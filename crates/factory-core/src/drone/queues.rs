@@ -275,3 +275,378 @@ impl DroneQueues {
         self.capacity_broadcast_countdown = CAPACITY_BROADCAST_INTERVAL;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drone::messages::DispatchFailureReason;
+    use factory_types::*;
+
+    // Helper constructors for minimal distinguishable messages.
+
+    fn station(index: u16) -> StationRef {
+        StationRef::new(SegmentId::new(index, 0), SegmentLocalStationId(0))
+    }
+
+    fn capacity_update(tick: Ticks) -> CapacityUpdate {
+        CapacityUpdate {
+            supplier: station(0),
+            slot_id: StationSlotId(0),
+            item_type: 1,
+            available: 10,
+            coordinates: Coordinates::new(0.0, 0.0),
+            network_id: DroneNetworkId(0),
+            tick,
+            push_enabled: false,
+            available_local_drones: 0,
+            available_global_drones: 0,
+            available_energy: 0,
+        }
+    }
+
+    fn demand_request(id: u64) -> DemandRequest {
+        DemandRequest {
+            request_id: RequestId(id),
+            network_id: DroneNetworkId(0),
+            demander: station(0),
+            demander_slot: StationSlotId(0),
+            demander_coords: Coordinates::new(0.0, 0.0),
+            item_type: 1,
+            quantity: 5,
+            min_batch: 1,
+            tick: 0,
+            has_available_local_drone: false,
+            has_available_global_drone: false,
+            available_energy: 0,
+        }
+    }
+
+    fn dispatch_failure(id: u64) -> DispatchFailure {
+        DispatchFailure {
+            request_id: RequestId(id),
+            network_id: DroneNetworkId(0),
+            reason: DispatchFailureReason::NoDroneAvailable,
+        }
+    }
+
+    fn cargo_pickup(quantity: u16) -> CargoPickup {
+        CargoPickup {
+            supplier: station(0),
+            slot_id: StationSlotId(0),
+            item_type: 1,
+            quantity,
+        }
+    }
+
+    fn cargo_delivery(quantity: u16) -> CargoDelivery {
+        CargoDelivery {
+            dest_station: station(0),
+            dest_slot: StationSlotId(0),
+            item_type: 1,
+            quantity,
+        }
+    }
+
+    fn drone_return(mode: TransportMode) -> DroneReturn {
+        DroneReturn {
+            owner_station: station(0),
+            transport_mode: mode,
+        }
+    }
+
+    fn dispatch_notification(id: u64) -> DispatchNotification {
+        DispatchNotification {
+            request_id: RequestId(id),
+            dispatcher: station(0),
+            energy_cost: 100,
+            supplier: station(1),
+            supplier_slot: StationSlotId(0),
+            demander: station(2),
+            demander_slot: StationSlotId(0),
+            item_type: 1,
+            quantity: 5,
+            arrival_tick: 100,
+            flight_id: FlightId(0),
+            drone_owner: station(0),
+            transport_mode: TransportMode::Local,
+        }
+    }
+
+    // =========================================================================
+    // Swap Buffer Tests
+    // =========================================================================
+
+    #[test]
+    fn swap_moves_outgoing_capacity_to_pending() {
+        let mut q = DroneQueues::new();
+        q.push_capacity_update(capacity_update(42));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_pending_capacity().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].tick, 42);
+    }
+
+    #[test]
+    fn swap_moves_outgoing_demand_requests_to_pending() {
+        let mut q = DroneQueues::new();
+        q.push_demand_request(demand_request(7));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_pending_demand_requests().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].request_id, RequestId(7));
+    }
+
+    #[test]
+    fn swap_moves_outgoing_dispatch_failures_to_pending() {
+        let mut q = DroneQueues::new();
+        q.push_dispatch_failure(dispatch_failure(3));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_pending_dispatch_failures().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].request_id, RequestId(3));
+    }
+
+    #[test]
+    fn swap_moves_incoming_pickups_write_to_read() {
+        let mut q = DroneQueues::new();
+        q.push_pickup(cargo_pickup(20));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_incoming_pickups().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].quantity, 20);
+    }
+
+    #[test]
+    fn swap_moves_incoming_cargo_write_to_read() {
+        let mut q = DroneQueues::new();
+        q.push_cargo(cargo_delivery(15));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_incoming_cargo().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].quantity, 15);
+    }
+
+    #[test]
+    fn swap_moves_incoming_drone_returns_write_to_read() {
+        let mut q = DroneQueues::new();
+        q.push_drone_return(drone_return(TransportMode::Global));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_incoming_drone_returns().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].transport_mode, TransportMode::Global);
+    }
+
+    #[test]
+    fn swap_moves_incoming_dispatches_write_to_read() {
+        let mut q = DroneQueues::new();
+        q.push_dispatch(dispatch_notification(99));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_incoming_dispatches().collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].request_id, RequestId(99));
+    }
+
+    // =========================================================================
+    // Push/Drain Symmetry: Outgoing → Pending
+    // =========================================================================
+
+    #[test]
+    fn multiple_capacity_updates_round_trip() {
+        let mut q = DroneQueues::new();
+        q.push_capacity_update(capacity_update(1));
+        q.push_capacity_update(capacity_update(2));
+        q.push_capacity_update(capacity_update(3));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_pending_capacity().collect();
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0].tick, 1);
+        assert_eq!(items[2].tick, 3);
+    }
+
+    #[test]
+    fn multiple_demand_requests_round_trip() {
+        let mut q = DroneQueues::new();
+        q.push_demand_request(demand_request(10));
+        q.push_demand_request(demand_request(20));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_pending_demand_requests().collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].request_id, RequestId(10));
+        assert_eq!(items[1].request_id, RequestId(20));
+    }
+
+    #[test]
+    fn multiple_dispatch_failures_round_trip() {
+        let mut q = DroneQueues::new();
+        q.push_dispatch_failure(dispatch_failure(5));
+        q.push_dispatch_failure(dispatch_failure(6));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_pending_dispatch_failures().collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[1].request_id, RequestId(6));
+    }
+
+    // =========================================================================
+    // Push/Drain Symmetry: Incoming
+    // =========================================================================
+
+    #[test]
+    fn multiple_pickups_round_trip() {
+        let mut q = DroneQueues::new();
+        q.push_pickup(cargo_pickup(1));
+        q.push_pickup(cargo_pickup(2));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_incoming_pickups().collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].quantity, 1);
+        assert_eq!(items[1].quantity, 2);
+    }
+
+    #[test]
+    fn multiple_cargo_deliveries_round_trip() {
+        let mut q = DroneQueues::new();
+        q.push_cargo(cargo_delivery(10));
+        q.push_cargo(cargo_delivery(20));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_incoming_cargo().collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].quantity, 10);
+        assert_eq!(items[1].quantity, 20);
+    }
+
+    #[test]
+    fn multiple_drone_returns_round_trip() {
+        let mut q = DroneQueues::new();
+        q.push_drone_return(drone_return(TransportMode::Local));
+        q.push_drone_return(drone_return(TransportMode::Global));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_incoming_drone_returns().collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].transport_mode, TransportMode::Local);
+        assert_eq!(items[1].transport_mode, TransportMode::Global);
+    }
+
+    #[test]
+    fn multiple_dispatches_round_trip() {
+        let mut q = DroneQueues::new();
+        q.push_dispatch(dispatch_notification(1));
+        q.push_dispatch(dispatch_notification(2));
+        q.swap_buffers();
+        let items: Vec<_> = q.drain_incoming_dispatches().collect();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].request_id, RequestId(1));
+        assert_eq!(items[1].request_id, RequestId(2));
+    }
+
+    // =========================================================================
+    // Outgoing Not Visible Until Swap
+    // =========================================================================
+
+    #[test]
+    fn outgoing_capacity_not_visible_in_pending_before_swap() {
+        let mut q = DroneQueues::new();
+        q.push_capacity_update(capacity_update(1));
+        assert_eq!(q.drain_pending_capacity().count(), 0);
+    }
+
+    #[test]
+    fn outgoing_demand_not_visible_in_pending_before_swap() {
+        let mut q = DroneQueues::new();
+        q.push_demand_request(demand_request(1));
+        assert_eq!(q.drain_pending_demand_requests().count(), 0);
+    }
+
+    #[test]
+    fn outgoing_failures_not_visible_in_pending_before_swap() {
+        let mut q = DroneQueues::new();
+        q.push_dispatch_failure(dispatch_failure(1));
+        assert_eq!(q.drain_pending_dispatch_failures().count(), 0);
+    }
+
+    #[test]
+    fn incoming_pickups_not_visible_in_read_before_swap() {
+        let mut q = DroneQueues::new();
+        q.push_pickup(cargo_pickup(1));
+        assert_eq!(q.drain_incoming_pickups().count(), 0);
+    }
+
+    // =========================================================================
+    // Request ID Generation
+    // =========================================================================
+
+    #[test]
+    fn next_request_id_starts_at_zero() {
+        let mut q = DroneQueues::new();
+        assert_eq!(q.next_request_id(), RequestId(0));
+    }
+
+    #[test]
+    fn next_request_id_monotonically_increments() {
+        let mut q = DroneQueues::new();
+        let a = q.next_request_id();
+        let b = q.next_request_id();
+        let c = q.next_request_id();
+        assert_eq!(a, RequestId(0));
+        assert_eq!(b, RequestId(1));
+        assert_eq!(c, RequestId(2));
+    }
+
+    // =========================================================================
+    // Capacity Broadcast Countdown
+    // =========================================================================
+
+    #[test]
+    fn broadcast_countdown_starts_at_interval() {
+        let q = DroneQueues::new();
+        assert!(!q.should_broadcast_capacity());
+    }
+
+    #[test]
+    fn countdown_reaches_zero_after_interval_ticks() {
+        let mut q = DroneQueues::new();
+        for _ in 0..CAPACITY_BROADCAST_INTERVAL {
+            assert!(!q.should_broadcast_capacity());
+            q.tick_broadcast_countdown();
+        }
+        assert!(q.should_broadcast_capacity());
+    }
+
+    #[test]
+    fn countdown_stays_at_zero_after_reaching_it() {
+        let mut q = DroneQueues::new();
+        for _ in 0..CAPACITY_BROADCAST_INTERVAL {
+            q.tick_broadcast_countdown();
+        }
+        assert!(q.should_broadcast_capacity());
+        // Extra ticks should not underflow; should remain at 0.
+        q.tick_broadcast_countdown();
+        assert!(q.should_broadcast_capacity());
+    }
+
+    #[test]
+    fn reset_broadcast_countdown_restores_interval() {
+        let mut q = DroneQueues::new();
+        for _ in 0..CAPACITY_BROADCAST_INTERVAL {
+            q.tick_broadcast_countdown();
+        }
+        assert!(q.should_broadcast_capacity());
+        q.reset_broadcast_countdown();
+        assert!(!q.should_broadcast_capacity());
+    }
+
+    #[test]
+    fn reset_then_countdown_cycle_works() {
+        let mut q = DroneQueues::new();
+        // First cycle
+        for _ in 0..CAPACITY_BROADCAST_INTERVAL {
+            q.tick_broadcast_countdown();
+        }
+        assert!(q.should_broadcast_capacity());
+        q.reset_broadcast_countdown();
+        // Second cycle
+        for _ in 0..CAPACITY_BROADCAST_INTERVAL {
+            q.tick_broadcast_countdown();
+        }
+        assert!(q.should_broadcast_capacity());
+    }
+}

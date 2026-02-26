@@ -23,11 +23,6 @@ use factory_types::{
     TransportCostConfigId,
 };
 
-// Re-export matching types and functions for convenience.
-pub use crate::drone::matching::{
-    DemanderMatch, SupplierMatch, find_closest_demander, find_closest_supplier,
-};
-
 /// Batch of cargo pickups to route to supplier segments.
 pub type CargoPickupBatch = Vec<(SegmentId, CargoPickup)>;
 
@@ -214,127 +209,72 @@ impl DroneNetwork {
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
-        // Collect demands where demander has available drones (local or global)
-        for (key, request) in &self.pending_demands {
-            // Skip if demander has no drones at all
-            if !request.has_available_local_drone && !request.has_available_global_drone {
-                continue;
-            }
+        // Collect candidate keys first to avoid borrowing self.pending_demands during mutation.
+        let candidates: Vec<_> = self
+            .pending_demands
+            .iter()
+            .filter(|(_, r)| r.has_available_local_drone || r.has_available_global_drone)
+            .map(|(key, _)| *key)
+            .collect();
 
-            // Find closest supplier with sufficient capacity.
-            // Uses find_supplier_any_global_position to include cross-global-position suppliers
-            // for global transport when no same-global-position supplier is available.
+        for key in candidates {
+            let request = self.pending_demands[&key];
+
             let supplier_match = self.supplier_cache.find_supplier_any_global_position(
                 request.item_type,
                 request.quantity.min(request.min_batch),
                 request.demander_coords,
             );
 
-            let Some((supplier_id, supplier_slot, capacity)) = supplier_match else {
-                continue; // No supplier found, try again next tick
+            let Some((supplier_id, supplier_slot, &capacity)) = supplier_match else {
+                continue;
             };
 
-            // Calculate transport distance between demander and supplier
             let distance =
                 TransportDistance::between(&request.demander_coords, &capacity.coordinates);
 
-            // Determine transport mode using per-network cost config
             let Some(transport_mode) = cost_config.determine_transport_mode(
                 distance,
                 request.has_available_local_drone,
                 request.has_available_global_drone,
                 request.available_energy,
             ) else {
-                continue; // No viable mode (insufficient energy or no appropriate drone)
+                continue;
             };
 
-            // Calculate actual trip cost for the selected mode
-            let trip_cost = cost_config.cost_for_distance(distance).round_trip();
-            let energy_cost = trip_cost.energy_cost;
-            let travel_ticks = trip_cost.travel_ticks / 2; // One-way travel time
-            let arrival_tick = self.current_tick.wrapping_add(travel_ticks);
-
-            // Determine quantity (min of requested, available, and min_batch threshold)
-            let quantity = request.quantity.min(capacity.available);
-            if quantity < request.min_batch {
-                continue; // Not enough to meet min_batch threshold
-            }
-
-            // Create flight record (drone owner = demander)
-            let flight_id = self.flight_arrays.start_flight(FlightRequest {
-                owner_station: request.demander,
-                from_station: supplier_id,
-                to_station: request.demander,
-                item_type: request.item_type,
-                quantity,
-                source_slot: supplier_slot,
-                dest_slot: request.demander_slot,
-                arrival_tick,
-                travel_ticks,
-                network_id: self.id,
-                transport_mode,
-            });
-
-            // Create dispatch notification for demander
-            dispatches.push((
-                request.demander.segment,
-                DispatchNotification {
-                    request_id: request.request_id,
-                    dispatcher: request.demander, // Demander dispatches in PULL mode
-                    energy_cost,
-                    supplier: supplier_id,
-                    supplier_slot,
-                    demander: request.demander,
-                    demander_slot: request.demander_slot,
-                    item_type: request.item_type,
-                    quantity,
-                    arrival_tick,
-                    flight_id,
-                    drone_owner: request.demander, // Drone returns to demander
-                    transport_mode,
-                },
-            ));
-
-            // Create pickup notification for supplier
-            pickups.push((
-                supplier_id.segment,
-                CargoPickup {
-                    supplier: supplier_id,
-                    slot_id: supplier_slot,
-                    item_type: request.item_type,
-                    quantity,
-                },
-            ));
-
-            // Decrement cached capacity to prevent over-commitment
-            self.supplier_cache.decrement_capacity(
-                request.item_type,
+            // PULL: demander dispatches and owns the drone
+            if let Some(request_id) = Self::fulfill_demand(
+                &mut self.flight_arrays,
+                &mut self.supplier_cache,
+                self.id,
+                self.current_tick,
+                &request,
                 supplier_id,
                 supplier_slot,
-                quantity,
-            );
-
-            fulfilled_keys.push((*key, request.request_id));
-        }
-
-        // Move fulfilled demands to pending_dispatches for failure tracking
-        for (key, request_id) in fulfilled_keys {
-            if let Some(demand) = self.pending_demands.remove(&key) {
-                self.pending_dispatches.insert(request_id, demand);
+                &capacity,
+                distance,
+                transport_mode,
+                cost_config,
+                request.demander,
+                &mut dispatches,
+                &mut pickups,
+            ) {
+                fulfilled_keys.push((key, request_id));
             }
         }
 
+        Self::move_fulfilled(
+            &mut self.pending_demands,
+            &mut self.pending_dispatches,
+            fulfilled_keys,
+        );
         (dispatches, pickups)
     }
 
     /// Phase 2: Schedule PUSH trips for demands without demander drones.
     ///
-    /// Find push-enabled suppliers that have:
-    /// - The requested item type
-    /// - Available drones (local or global)
-    /// - Sufficient energy for the round trip
-    ///
-    /// Considers both Local and Global transport modes for push deliveries.
+    /// Find push-enabled suppliers that have available drones and sufficient energy.
+    /// Same-global-position suppliers are preferred.
     fn schedule_push_trips(
         &mut self,
         cost_config: &TransportCostConfig,
@@ -343,8 +283,6 @@ impl DroneNetwork {
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
-        // Closure to compute minimum energy needed for a trip.
-        // Local → local cost, Global → global cost. No fallback.
         let min_energy_needed = |distance: TransportDistance| -> Energy {
             cost_config
                 .cost_for_distance(distance)
@@ -352,16 +290,17 @@ impl DroneNetwork {
                 .energy_cost
         };
 
-        // Collect demands without demander drones
-        for (key, request) in &self.pending_demands {
-            // Skip demands that have local drones (handled in PULL phase)
-            // Also skip if they have global drones (PULL phase handles global too now)
-            if request.has_available_local_drone || request.has_available_global_drone {
-                continue; // Already tried in PULL phase
-            }
+        // Collect candidate keys first to avoid borrowing self.pending_demands during mutation.
+        let candidates: Vec<_> = self
+            .pending_demands
+            .iter()
+            .filter(|(_, r)| !r.has_available_local_drone && !r.has_available_global_drone)
+            .map(|(key, _)| *key)
+            .collect();
 
-            // Find push-capable suppliers including cross-global-position with global drones.
-            // Same-global-position suppliers are preferred and returned first.
+        for key in candidates {
+            let request = self.pending_demands[&key];
+
             let push_suppliers = self.supplier_cache.find_push_suppliers_any_global_position(
                 request.item_type,
                 request.quantity.min(request.min_batch),
@@ -369,101 +308,143 @@ impl DroneNetwork {
                 min_energy_needed,
             );
 
-            // Try each supplier in order of distance
             for (supplier_id, supplier_slot, capacity, _distance) in push_suppliers {
-                // Calculate transport distance between supplier and demander
                 let distance =
                     TransportDistance::between(&capacity.coordinates, &request.demander_coords);
 
-                // Determine transport mode using supplier's drone availability
                 let Some(transport_mode) = cost_config.determine_transport_mode(
                     distance,
                     capacity.available_local_drones > 0,
                     capacity.available_global_drones > 0,
                     capacity.available_energy,
                 ) else {
-                    continue; // No viable mode for this supplier
+                    continue;
                 };
 
-                // Calculate actual trip cost for the selected mode
-                let trip_cost = cost_config.cost_for_distance(distance).round_trip();
-                let energy_cost = trip_cost.energy_cost;
-                let travel_ticks = trip_cost.travel_ticks / 2; // One-way travel time
-                let arrival_tick = self.current_tick.wrapping_add(travel_ticks);
-
-                // Determine quantity
-                let quantity = request.quantity.min(capacity.available);
-                if quantity < request.min_batch {
-                    continue; // Not enough to meet min_batch threshold
-                }
-
-                // Create flight record (drone owner = supplier in PUSH mode)
-                let flight_id = self.flight_arrays.start_flight(FlightRequest {
-                    owner_station: supplier_id,
-                    from_station: supplier_id,
-                    to_station: request.demander,
-                    item_type: request.item_type,
-                    quantity,
-                    source_slot: supplier_slot,
-                    dest_slot: request.demander_slot,
-                    arrival_tick,
-                    travel_ticks,
-                    network_id: self.id,
-                    transport_mode,
-                });
-
-                // Create dispatch notification for supplier (PUSH mode)
-                dispatches.push((
-                    supplier_id.segment,
-                    DispatchNotification {
-                        request_id: request.request_id,
-                        dispatcher: supplier_id, // Supplier dispatches in PUSH mode
-                        energy_cost,
-                        supplier: supplier_id,
-                        supplier_slot,
-                        demander: request.demander,
-                        demander_slot: request.demander_slot,
-                        item_type: request.item_type,
-                        quantity,
-                        arrival_tick,
-                        flight_id,
-                        drone_owner: supplier_id, // Drone returns to supplier
-                        transport_mode,
-                    },
-                ));
-
-                // Create pickup notification
-                pickups.push((
-                    supplier_id.segment,
-                    CargoPickup {
-                        supplier: supplier_id,
-                        slot_id: supplier_slot,
-                        item_type: request.item_type,
-                        quantity,
-                    },
-                ));
-
-                // Decrement cached capacity
-                self.supplier_cache.decrement_capacity(
-                    request.item_type,
+                // PUSH: supplier dispatches and owns the drone
+                if let Some(request_id) = Self::fulfill_demand(
+                    &mut self.flight_arrays,
+                    &mut self.supplier_cache,
+                    self.id,
+                    self.current_tick,
+                    &request,
                     supplier_id,
                     supplier_slot,
-                    quantity,
-                );
-
-                fulfilled_keys.push((*key, request.request_id));
-                break; // Found a supplier, stop looking
+                    &capacity,
+                    distance,
+                    transport_mode,
+                    cost_config,
+                    supplier_id,
+                    &mut dispatches,
+                    &mut pickups,
+                ) {
+                    fulfilled_keys.push((key, request_id));
+                    break;
+                }
             }
         }
 
-        // Move fulfilled demands to pending_dispatches for failure tracking
-        for (key, request_id) in fulfilled_keys {
-            if let Some(demand) = self.pending_demands.remove(&key) {
-                self.pending_dispatches.insert(request_id, demand);
-            }
-        }
-
+        Self::move_fulfilled(
+            &mut self.pending_demands,
+            &mut self.pending_dispatches,
+            fulfilled_keys,
+        );
         (dispatches, pickups)
+    }
+
+    /// Creates a flight, dispatch notification, and pickup for a matched demand-supplier pair.
+    ///
+    /// Returns `Some(request_id)` if the demand was fulfilled, `None` if quantity was
+    /// insufficient to meet the min_batch threshold.
+    ///
+    /// Takes individual fields instead of `&mut self` to allow callers to hold
+    /// an immutable borrow on `self.pending_demands` while mutating other fields.
+    #[allow(clippy::too_many_arguments)]
+    fn fulfill_demand(
+        flight_arrays: &mut FlightArrays,
+        supplier_cache: &mut SupplierCache,
+        network_id: DroneNetworkId,
+        current_tick: Ticks,
+        request: &DemandRequest,
+        supplier_id: StationRef,
+        supplier_slot: StationSlotId,
+        capacity: &crate::drone::cache::CachedCapacity,
+        distance: TransportDistance,
+        transport_mode: factory_types::TransportMode,
+        cost_config: &TransportCostConfig,
+        dispatcher_and_owner: StationRef,
+        dispatches: &mut DispatchNotificationBatch,
+        pickups: &mut CargoPickupBatch,
+    ) -> Option<RequestId> {
+        let trip_cost = cost_config.cost_for_distance(distance).round_trip();
+        let energy_cost = trip_cost.energy_cost;
+        let travel_ticks = trip_cost.travel_ticks / 2;
+        let arrival_tick = current_tick.wrapping_add(travel_ticks);
+
+        let quantity = request.quantity.min(capacity.available);
+        if quantity < request.min_batch {
+            return None;
+        }
+
+        let flight_id = flight_arrays.start_flight(FlightRequest {
+            owner_station: dispatcher_and_owner,
+            from_station: supplier_id,
+            to_station: request.demander,
+            item_type: request.item_type,
+            quantity,
+            source_slot: supplier_slot,
+            dest_slot: request.demander_slot,
+            arrival_tick,
+            travel_ticks,
+            network_id,
+            transport_mode,
+        });
+
+        dispatches.push((
+            dispatcher_and_owner.segment,
+            DispatchNotification {
+                request_id: request.request_id,
+                dispatcher: dispatcher_and_owner,
+                energy_cost,
+                supplier: supplier_id,
+                supplier_slot,
+                demander: request.demander,
+                demander_slot: request.demander_slot,
+                item_type: request.item_type,
+                quantity,
+                arrival_tick,
+                flight_id,
+                drone_owner: dispatcher_and_owner,
+                transport_mode,
+            },
+        ));
+
+        pickups.push((
+            supplier_id.segment,
+            CargoPickup {
+                supplier: supplier_id,
+                slot_id: supplier_slot,
+                item_type: request.item_type,
+                quantity,
+            },
+        ));
+
+        supplier_cache.decrement_capacity(request.item_type, supplier_id, supplier_slot, quantity);
+
+        Some(request.request_id)
+    }
+
+    /// Moves fulfilled demands from pending to dispatched for failure tracking.
+    fn move_fulfilled(
+        pending_demands: &mut HashMap<(StationRef, StationSlotId), DemandRequest>,
+        pending_dispatches: &mut HashMap<RequestId, DemandRequest>,
+        fulfilled_keys: Vec<((StationRef, StationSlotId), RequestId)>,
+    ) {
+        for (key, request_id) in fulfilled_keys {
+            if let Some(demand) = pending_demands.remove(&key) {
+                pending_dispatches.insert(request_id, demand);
+            }
+        }
     }
 
     /// Handles dispatch failures by re-scheduling failed demands.
@@ -555,7 +536,9 @@ impl DroneNetwork {
 mod tests {
     use super::*;
     use crate::drone::messages::CapacityUpdate;
-    use factory_types::{Coordinates, ItemType, RequestId, SegmentLocalStationId, StationRef};
+    use factory_types::{
+        Coordinates, ItemType, RequestId, SegmentLocalStationId, StationRef, TransportMode,
+    };
 
     fn test_cost_config() -> TransportCostConfig {
         TransportCostConfig::default_config()
@@ -921,5 +904,311 @@ mod tests {
         // One-way energy = 0 + ceil(50 * 2) = 100
         // Round-trip energy = 100 * 2 = 200
         assert_eq!(dispatch.energy_cost, 200);
+    }
+
+    // =========================================================================
+    // Demand Ingestion Tests
+    // =========================================================================
+
+    #[test]
+    fn ingest_demand_requests_duplicate_key_replaces_older() {
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
+        };
+
+        // First request for (demander, slot 0)
+        let demand_v1 = DemandRequest {
+            request_id: RequestId(1),
+            demander,
+            item_type: 42,
+            quantity: 5,
+            ..base_demand_request()
+        };
+        network.ingest_demand_requests(&[demand_v1]);
+        assert_eq!(network.pending_demand_count(), 1);
+
+        // Second request for same (demander, slot 0) with different quantity
+        let demand_v2 = DemandRequest {
+            request_id: RequestId(2),
+            demander,
+            item_type: 42,
+            quantity: 20,
+            ..base_demand_request()
+        };
+        network.ingest_demand_requests(&[demand_v2]);
+
+        // Still only 1 pending demand (replaced, not duplicated)
+        assert_eq!(network.pending_demand_count(), 1);
+
+        // The stored demand should be the newer one
+        let key = (demander, StationSlotId(0));
+        assert_eq!(network.pending_demands[&key].quantity, 20);
+        assert_eq!(network.pending_demands[&key].request_id, RequestId(2));
+    }
+
+    #[test]
+    fn ingest_demand_requests_ignores_wrong_network() {
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let demand = DemandRequest {
+            request_id: RequestId(1),
+            network_id: DroneNetworkId(99), // Wrong network
+            item_type: 42,
+            quantity: 5,
+            ..base_demand_request()
+        };
+        network.ingest_demand_requests(&[demand]);
+
+        assert_eq!(network.pending_demand_count(), 0);
+    }
+
+    // =========================================================================
+    // Dispatch Failure Tests
+    // =========================================================================
+
+    #[test]
+    fn handle_dispatch_failures_moves_demand_back_to_pending() {
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        // Set up supplier
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(1),
+        };
+        network.ingest_capacity_updates(&[make_capacity_update(
+            supplier,
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )]);
+
+        // Set up demand with available drone
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
+        };
+        let demand = DemandRequest {
+            request_id: RequestId(1),
+            demander,
+            item_type: 42,
+            quantity: 10,
+            has_available_local_drone: true,
+            available_energy: 10000,
+            ..base_demand_request()
+        };
+        network.ingest_demand_requests(&[demand]);
+
+        // Schedule - demand gets fulfilled and moved to pending_dispatches
+        let (dispatches, _) = network.schedule_trips(&cost_config);
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(network.pending_demand_count(), 0);
+
+        let request_id = dispatches[0].1.request_id;
+
+        // Simulate dispatch failure
+        let failure = DispatchFailure {
+            request_id,
+            network_id: DroneNetworkId(0),
+            reason: crate::drone::messages::DispatchFailureReason::NoDroneAvailable,
+        };
+        network.handle_dispatch_failures(&[failure]);
+
+        // Demand should be back in pending
+        assert_eq!(network.pending_demand_count(), 1);
+    }
+
+    // =========================================================================
+    // Flight Advancement Tests
+    // =========================================================================
+
+    #[test]
+    fn advance_flights_outbound_arrival_delivers_cargo_and_transitions() {
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        // Set up supplier close to demander (distance ~10)
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: SegmentLocalStationId(0),
+        };
+        network.ingest_capacity_updates(&[make_capacity_update(
+            supplier,
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )]);
+
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
+        };
+        let demand = DemandRequest {
+            request_id: RequestId(1),
+            demander,
+            item_type: 42,
+            quantity: 10,
+            has_available_local_drone: true,
+            available_energy: 10000,
+            ..base_demand_request()
+        };
+        network.ingest_demand_requests(&[demand]);
+        let (dispatches, _) = network.schedule_trips(&cost_config);
+        assert_eq!(dispatches.len(), 1);
+
+        let arrival_tick = dispatches[0].1.arrival_tick;
+
+        // Advance to arrival tick → outbound arrival
+        let (cargo_deliveries, drone_returns) = network.advance_flights(arrival_tick);
+
+        // Should deliver cargo to demander's segment
+        assert_eq!(cargo_deliveries.len(), 1);
+        let (seg, delivery) = &cargo_deliveries[0];
+        assert_eq!(*seg, demander.segment);
+        assert_eq!(delivery.dest_station, demander);
+        assert_eq!(delivery.item_type, 42);
+        assert_eq!(delivery.quantity, 10);
+
+        // No drone returns yet (drone is now Returning)
+        assert_eq!(drone_returns.len(), 0);
+
+        // Flight should still be active (in Returning state)
+        assert_eq!(network.flight_arrays().active_count(), 1);
+    }
+
+    #[test]
+    fn advance_flights_return_arrival_completes_flight() {
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: SegmentLocalStationId(0),
+        };
+        network.ingest_capacity_updates(&[make_capacity_update(
+            supplier,
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )]);
+
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
+        };
+        let demand = DemandRequest {
+            request_id: RequestId(1),
+            demander,
+            item_type: 42,
+            quantity: 10,
+            has_available_local_drone: true,
+            available_energy: 10000,
+            ..base_demand_request()
+        };
+        network.ingest_demand_requests(&[demand]);
+        let (dispatches, _) = network.schedule_trips(&cost_config);
+        let arrival_tick = dispatches[0].1.arrival_tick;
+
+        // Step 1: Outbound arrival → transitions to Returning
+        let (_, _) = network.advance_flights(arrival_tick);
+
+        // Step 2: Calculate return arrival tick (same travel time)
+        let flight_id = dispatches[0].1.flight_id;
+        let return_arrival = network
+            .flight_arrays()
+            .arrival_tick(flight_id)
+            .expect("flight should have return arrival tick");
+
+        // Step 3: Advance to return arrival
+        let (cargo_deliveries, drone_returns) = network.advance_flights(return_arrival);
+
+        // No more cargo
+        assert_eq!(cargo_deliveries.len(), 0);
+
+        // Drone should return to its owner (demander in PULL mode)
+        assert_eq!(drone_returns.len(), 1);
+        let (seg, ret) = &drone_returns[0];
+        assert_eq!(*seg, demander.segment);
+        assert_eq!(ret.owner_station, demander);
+        assert_eq!(ret.transport_mode, TransportMode::Local);
+
+        // Flight should be completed (no longer active)
+        assert_eq!(network.flight_arrays().active_count(), 0);
+    }
+
+    // =========================================================================
+    // Concurrent Demand Tests
+    // =========================================================================
+
+    #[test]
+    fn concurrent_demands_same_supplier_decrements_cache() {
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        // Supplier with limited capacity (15 items)
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(5),
+        };
+        network.ingest_capacity_updates(&[make_capacity_update(
+            supplier,
+            StationSlotId(0),
+            42,
+            15, // Only 15 available
+            Coordinates::new(10.0, 0.0),
+            0,
+        )]);
+
+        // Two demanders each wanting 10 items
+        let demander1 = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: SegmentLocalStationId(0),
+        };
+        let demander2 = StationRef {
+            segment: factory_types::SegmentId::new(2, 0),
+            local: SegmentLocalStationId(0),
+        };
+
+        let demands = vec![
+            DemandRequest {
+                request_id: RequestId(1),
+                demander: demander1,
+                demander_slot: StationSlotId(0),
+                item_type: 42,
+                quantity: 10,
+                has_available_local_drone: true,
+                available_energy: 10000,
+                ..base_demand_request()
+            },
+            DemandRequest {
+                request_id: RequestId(2),
+                demander: demander2,
+                demander_slot: StationSlotId(0),
+                item_type: 42,
+                quantity: 10,
+                has_available_local_drone: true,
+                available_energy: 10000,
+                ..base_demand_request()
+            },
+        ];
+        network.ingest_demand_requests(&demands);
+
+        let (dispatches, pickups) = network.schedule_trips(&cost_config);
+
+        // First demand should get 10, second should get 5 (remaining capacity)
+        assert_eq!(dispatches.len(), 2);
+        assert_eq!(pickups.len(), 2);
+
+        let total_quantity: u16 = dispatches.iter().map(|(_, d)| d.quantity).sum();
+        assert_eq!(total_quantity, 15); // Should not exceed available supply
     }
 }

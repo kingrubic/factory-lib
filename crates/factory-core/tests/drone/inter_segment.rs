@@ -669,8 +669,6 @@ fn get_station_available_drones(world: &World, segment_id: SegmentId, station_id
 // ============================================================================
 
 /// Tests demander-initiated (pull) transfers between segments.
-/// Note: Segment-level drone scheduling only implements pull mode.
-/// Push mode exists in scheduling.rs but is for world-level StationArrays.
 #[test]
 fn pull_mode_multi_segment_transfer() {
     let mut world = World::new();

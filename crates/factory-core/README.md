@@ -149,7 +149,6 @@ Point-to-point drone logistics (inspired by Dyson Sphere Program):
 
 | Type | Description |
 |------|-------------|
-| `StationArrays` | World-level station storage |
 | `SegmentStationArrays` | Segment-local station state |
 | `FlightArrays` | Active drone flight tracking |
 | `DroneQueues` | Pending drone requests |
@@ -305,7 +304,6 @@ SoA types belong in their domain module, not in `world/segment.rs`:
 | Belt | `BeltSleepArrays` | `logistics/belt_sleep.rs` |
 | Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
 | Station Power | `StationPowerBuffers` | `power/buffers.rs` |
-| Station (world) | `StationArrays` | `drone/station.rs` |
 | Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
 | Flight | `FlightArrays` | `drone/flight.rs` |
 | Drone Queues | `DroneQueues` | `drone/queues.rs` |

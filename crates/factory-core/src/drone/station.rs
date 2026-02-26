@@ -3,14 +3,11 @@
 //! Stations are world-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
-use super::config::{
-    DisplacedItems, DroneModeConfig, SlotConfiguration, StationConfig, StationSlotConfig,
-};
-use crate::drone::transport::TransportDistance;
+use super::config::StationConfig;
 use crate::logistics::buffer::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, ItemType, PowerConsumerId, PowerNetworkId, SegmentId,
-    SegmentLocalStationId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
+    Coordinates, DroneNetworkId, ItemType, PowerConsumerId, SegmentId, SegmentLocalStationId,
+    StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
 };
 
 // =============================================================================
@@ -381,9 +378,9 @@ impl SlotStateArrays {
 
 /// Trait for station types that provide slot operations.
 ///
-/// This trait abstracts over the common slot operation methods shared by
-/// `StationArrays` and `SegmentStationArrays`. Both types have identical
-/// slot operation logic, differing only in their station ID type.
+/// This trait abstracts common slot operation methods for station array types.
+/// Implementors provide their station ID type and access to `SlotStateArrays`,
+/// getting all slot query and mutation methods as defaults.
 ///
 /// # Required Methods
 ///
@@ -517,898 +514,6 @@ pub trait StationSlotOps {
         let idx = self.station_idx(station_id);
         self.slot_states_mut()
             .remove_items(idx, slot_id.0 as usize, quantity);
-    }
-}
-
-// =============================================================================
-// StationArrays - SoA Storage
-// =============================================================================
-
-/// SoA (Structure-of-Arrays) storage for all station data.
-/// Indexed by StationId (dense indices within world).
-#[derive(Debug, Default, Clone)]
-pub struct StationArrays {
-    // === HOT PATH (every drone scheduling tick) ===
-    /// Is this station awake (has pending work)?
-    is_awake: Vec<bool>,
-    /// Scheduled wake tick (if sleeping).
-    /// Uses `TICK_NEVER` to indicate no wake is scheduled.
-    wake_at_tick: Vec<Ticks>,
-    /// Number of local drones currently available at this station.
-    available_local_drones: Vec<u16>,
-    /// Number of local drones currently in flight from this station.
-    in_flight_local_drones: Vec<u16>,
-    /// Number of global drones currently available at this station.
-    available_global_drones: Vec<u16>,
-    /// Number of global drones currently in flight from this station.
-    in_flight_global_drones: Vec<u16>,
-    /// Flat SoA storage for slot state (item_counts, reserved_outgoing, reserved_incoming).
-    slot_states: SlotStateArrays,
-
-    // === WARM PATH (scheduling decisions) ===
-    /// 2D coordinates for distance calculation.
-    coordinates: Vec<Coordinates>,
-    /// Drone network membership.
-    network_ids: Vec<DroneNetworkId>,
-    /// Bound segment for belt integration.
-    /// Uses `SegmentId::NONE` when not bound.
-    segment_ids: Vec<SegmentId>,
-    /// Segment-local power consumer ID (set when bound to a segment).
-    /// Uses `PowerConsumerId::NONE` when not bound.
-    power_consumer_ids: Vec<PowerConsumerId>,
-    /// Current energy buffer for drone trips (deprecated - will be removed when
-    /// scheduling uses segment power buffers).
-    energy_buffers: Vec<Energy>,
-    /// Power network for energy distribution.
-    /// Uses `PowerNetworkId::NONE` when not assigned.
-    power_network_ids: Vec<PowerNetworkId>,
-
-    // === COLD PATH (configuration) ===
-    /// Station configurations.
-    configs: Vec<StationConfig>,
-}
-
-impl StationArrays {
-    /// Creates a new empty station arrays structure.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Returns the number of stations tracked.
-    pub fn len(&self) -> usize {
-        self.is_awake.len()
-    }
-
-    /// Returns true if there are no stations.
-    pub fn is_empty(&self) -> bool {
-        self.is_awake.is_empty()
-    }
-
-    /// Adds a station and returns its ID.
-    pub fn add(
-        &mut self,
-        config: StationConfig,
-        coordinates: Coordinates,
-        network_id: DroneNetworkId,
-    ) -> StationId {
-        let id = StationId(self.is_awake.len() as u32);
-
-        let local_drones = config.local_drones.drone_count;
-        let global_drones = config.global_drones.drone_count;
-        let slot_count = config.slots.len();
-
-        self.is_awake.push(true); // Start awake
-        self.wake_at_tick.push(TICK_NEVER);
-        self.available_local_drones.push(local_drones);
-        self.in_flight_local_drones.push(0);
-        self.available_global_drones.push(global_drones);
-        self.in_flight_global_drones.push(0);
-        self.slot_states.add_station(slot_count);
-        self.coordinates.push(coordinates);
-        self.network_ids.push(network_id);
-        self.segment_ids.push(SegmentId::NONE);
-        self.power_consumer_ids.push(PowerConsumerId::NONE);
-        self.energy_buffers.push(0);
-        self.power_network_ids.push(PowerNetworkId::NONE);
-        self.configs.push(config);
-
-        id
-    }
-
-    /// Sets the power consumer ID for a station (called when bound to segment).
-    pub fn set_power_consumer_id(&mut self, id: StationId, consumer_id: PowerConsumerId) {
-        if let Some(slot) = self.power_consumer_ids.get_mut(id.0 as usize) {
-            *slot = consumer_id;
-        }
-    }
-
-    /// Returns the power consumer ID for a station.
-    pub fn power_consumer_id(&self, id: StationId) -> Option<PowerConsumerId> {
-        self.power_consumer_ids
-            .get(id.0 as usize)
-            .copied()
-            .and_then(PowerConsumerId::to_option)
-    }
-
-    /// Binds a station to a segment for belt integration.
-    pub fn bind_to_segment(&mut self, id: StationId, segment: SegmentId) {
-        if let Some(slot) = self.segment_ids.get_mut(id.0 as usize) {
-            *slot = segment;
-        }
-    }
-
-    /// Sets the power network for a station.
-    pub fn set_power_network(&mut self, id: StationId, network_id: PowerNetworkId) {
-        if let Some(slot) = self.power_network_ids.get_mut(id.0 as usize) {
-            *slot = network_id;
-        }
-    }
-
-    /// Configures a station slot.
-    ///
-    /// Effects:
-    /// - Sets the item filter (slot will reject items that don't match)
-    /// - Sets the mode (supply/demand)
-    /// - If changing filter with items present, returns displaced items
-    ///
-    /// Note: Belt wake events should be emitted by the caller (World/Segment).
-    pub fn configure_slot(
-        &mut self,
-        slot_id: factory_types::GlobalSlotId,
-        config: SlotConfiguration,
-    ) -> Option<DisplacedItems> {
-        let station_idx = slot_id.station_id.0 as usize;
-        let slot_idx = slot_id.slot_index as usize;
-
-        // Get current state to check for displaced items
-        let displaced = {
-            let station_config = self.configs.get(station_idx)?;
-            let slot_config = station_config.slots.get(slot_idx)?;
-            let item_count = self.slot_states.item_count(station_idx, slot_idx)?;
-
-            // Check if we're changing item type and have items
-            if let Some(old_item_type) = slot_config.item_type {
-                if old_item_type != config.item_type && item_count > 0 {
-                    Some(DisplacedItems {
-                        item_type: old_item_type,
-                        count: item_count,
-                    })
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        };
-
-        // Clear items if displaced
-        if displaced.is_some() {
-            self.slot_states.set_item_count(station_idx, slot_idx, 0);
-            self.slot_states
-                .set_reserved_incoming(station_idx, slot_idx, 0);
-            self.slot_states
-                .set_reserved_outgoing(station_idx, slot_idx, 0);
-        }
-
-        // Update slot configuration
-        let station_config = self.configs.get_mut(station_idx)?;
-        let slot_config = station_config.slots.get_mut(slot_idx)?;
-        slot_config.item_type = Some(config.item_type);
-        slot_config.mode = config.mode;
-        slot_config.capacity = config.capacity;
-        slot_config.min_batch_size = config.min_batch_size;
-
-        displaced
-    }
-
-    /// Returns the slot configuration for a station slot (mutable).
-    pub fn slot_config_mut(
-        &mut self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-    ) -> Option<&mut StationSlotConfig> {
-        self.configs
-            .get_mut(station_id.0 as usize)?
-            .slots
-            .get_mut(slot_id.0 as usize)
-    }
-
-    // -------------------------------------------------------------------------
-    // Hot Path Accessors
-    // -------------------------------------------------------------------------
-
-    /// Returns whether a station is awake.
-    #[inline]
-    pub fn is_awake(&self, id: StationId) -> bool {
-        self.is_awake.get(id.0 as usize).copied().unwrap_or(false)
-    }
-
-    /// Wakes a station.
-    #[inline]
-    pub fn wake(&mut self, id: StationId) {
-        if let Some(slot) = self.is_awake.get_mut(id.0 as usize) {
-            *slot = true;
-        }
-    }
-
-    /// Clears the awake flag.
-    #[inline]
-    pub fn clear_awake(&mut self, id: StationId) {
-        if let Some(slot) = self.is_awake.get_mut(id.0 as usize) {
-            *slot = false;
-        }
-    }
-
-    /// Returns mutable references to (available, in_flight) drone arrays for a mode.
-    #[inline]
-    fn drone_arrays_for_mode_mut(&mut self, mode: TransportMode) -> (&mut Vec<u16>, &mut Vec<u16>) {
-        match mode {
-            TransportMode::Local => (
-                &mut self.available_local_drones,
-                &mut self.in_flight_local_drones,
-            ),
-            TransportMode::Global => (
-                &mut self.available_global_drones,
-                &mut self.in_flight_global_drones,
-            ),
-        }
-    }
-
-    /// Returns references to (available, in_flight) drone arrays for a mode.
-    #[inline]
-    fn drone_arrays_for_mode(&self, mode: TransportMode) -> (&Vec<u16>, &Vec<u16>) {
-        match mode {
-            TransportMode::Local => (&self.available_local_drones, &self.in_flight_local_drones),
-            TransportMode::Global => (&self.available_global_drones, &self.in_flight_global_drones),
-        }
-    }
-
-    /// Returns the number of available local drones at a station.
-    /// Defaults to local drones.
-    #[inline]
-    pub fn available_drones(&self, id: StationId) -> u16 {
-        self.available_local_drones
-            .get(id.0 as usize)
-            .copied()
-            .unwrap_or(0)
-    }
-
-    /// Returns the number of available drones for a specific transport mode.
-    #[inline]
-    pub fn available_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
-        let (available, _) = self.drone_arrays_for_mode(mode);
-        available.get(id.0 as usize).copied().unwrap_or(0)
-    }
-
-    /// Sets the total drone count for the given transport mode.
-    ///
-    /// Adjusts available drones by the delta (`new_count - current_total`).
-    /// Returns the previous total count.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `new_count` is less than the number of in-flight drones
-    /// (cannot recall drones mid-flight).
-    pub fn set_drone_count(&mut self, id: StationId, mode: TransportMode, new_count: u16) -> u16 {
-        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
-        let idx = id.0 as usize;
-        let avail = available.get(idx).copied().unwrap_or(0);
-        let flying = in_flight.get(idx).copied().unwrap_or(0);
-        let old_total = avail + flying;
-        assert!(
-            new_count >= flying,
-            "Cannot set drone count to {new_count}: {flying} drones are in flight"
-        );
-        available[idx] = new_count - flying;
-        old_total
-    }
-
-    /// Dispatches a local drone from a station (moves from available to in-flight).
-    pub fn dispatch_drone(&mut self, id: StationId) -> bool {
-        self.dispatch_drone_for_mode(id, TransportMode::Local)
-    }
-
-    /// Dispatches a drone for a specific transport mode.
-    pub fn dispatch_drone_for_mode(&mut self, id: StationId, mode: TransportMode) -> bool {
-        let idx = id.0 as usize;
-        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
-        if idx >= available.len() {
-            return false;
-        }
-        if available[idx] == 0 {
-            return false;
-        }
-        available[idx] -= 1;
-        in_flight[idx] += 1;
-        true
-    }
-
-    /// Returns a local drone to a station (moves from in-flight to available).
-    pub fn return_drone(&mut self, id: StationId) {
-        self.return_drone_for_mode(id, TransportMode::Local);
-    }
-
-    /// Returns a drone for a specific transport mode.
-    pub fn return_drone_for_mode(&mut self, id: StationId, mode: TransportMode) {
-        let idx = id.0 as usize;
-        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
-        if idx >= in_flight.len() {
-            return;
-        }
-        if in_flight[idx] > 0 {
-            in_flight[idx] -= 1;
-            available[idx] += 1;
-        }
-    }
-
-    /// Returns whether any drone is available (local or global).
-    pub fn has_any_drone(&self, id: StationId) -> bool {
-        self.available_drones_for_mode(id, TransportMode::Local) > 0
-            || self.available_drones_for_mode(id, TransportMode::Global) > 0
-    }
-
-    // -------------------------------------------------------------------------
-    // Warm Path Accessors
-    // -------------------------------------------------------------------------
-
-    /// Returns the coordinates of a station.
-    pub fn coordinates(&self, id: StationId) -> Coordinates {
-        self.coordinates
-            .get(id.0 as usize)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// Returns the drone network ID for a station.
-    pub fn network_id(&self, id: StationId) -> DroneNetworkId {
-        self.network_ids
-            .get(id.0 as usize)
-            .copied()
-            .unwrap_or_default()
-    }
-
-    /// Returns the bound segment ID for a station.
-    pub fn segment(&self, id: StationId) -> Option<SegmentId> {
-        self.segment_ids
-            .get(id.0 as usize)
-            .copied()
-            .and_then(SegmentId::to_option)
-    }
-
-    /// Returns the current energy buffer level.
-    pub fn energy_buffer(&self, id: StationId) -> Energy {
-        self.energy_buffers.get(id.0 as usize).copied().unwrap_or(0)
-    }
-
-    /// Deducts energy from a station's buffer.
-    pub fn deduct_energy(&mut self, id: StationId, amount: Energy) -> bool {
-        let idx = id.0 as usize;
-        if idx >= self.energy_buffers.len() {
-            return false;
-        }
-        if self.energy_buffers[idx] >= amount {
-            self.energy_buffers[idx] -= amount;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Adds energy to a station's buffer.
-    pub fn add_energy(&mut self, id: StationId, amount: Energy) {
-        let idx = id.0 as usize;
-        if idx >= self.energy_buffers.len() {
-            return;
-        }
-        let capacity = self.configs[idx].energy_buffer_capacity;
-        self.energy_buffers[idx] = (self.energy_buffers[idx] + amount).min(capacity);
-    }
-
-    /// Returns the power network ID for a station.
-    pub fn power_network_id(&self, id: StationId) -> Option<PowerNetworkId> {
-        self.power_network_ids
-            .get(id.0 as usize)
-            .copied()
-            .and_then(PowerNetworkId::to_option)
-    }
-
-    /// Calculates local distance between two stations.
-    ///
-    /// Returns `None` if the stations are at different global positions.
-    pub fn distance(&self, from: StationId, to: StationId) -> Option<f32> {
-        let from_coords = self.coordinates(from);
-        let to_coords = self.coordinates(to);
-        from_coords.distance_to(&to_coords)
-    }
-
-    /// Calculates global-space distance between two stations.
-    ///
-    /// Always returns a value — global distance is defined between any two stations.
-    pub fn global_distance(&self, from: StationId, to: StationId) -> f32 {
-        let from_coords = self.coordinates(from);
-        let to_coords = self.coordinates(to);
-        from_coords.global_distance_to(&to_coords)
-    }
-
-    /// Calculates the transport distance between two stations.
-    ///
-    /// Same global position → `Local(euclidean)`, different → `Global(global_distance)`.
-    pub fn transport_distance(&self, from: StationId, to: StationId) -> TransportDistance {
-        let from_coords = self.coordinates(from);
-        let to_coords = self.coordinates(to);
-        TransportDistance::between(&from_coords, &to_coords)
-    }
-
-    // -------------------------------------------------------------------------
-    // Cold Path Accessors
-    // -------------------------------------------------------------------------
-
-    /// Returns the configuration for a station.
-    pub fn config(&self, id: StationId) -> Option<&StationConfig> {
-        self.configs.get(id.0 as usize)
-    }
-
-    /// Returns the drone mode configuration for a specific mode.
-    pub fn drone_mode_config(
-        &self,
-        id: StationId,
-        mode: TransportMode,
-    ) -> Option<&DroneModeConfig> {
-        let config = self.configs.get(id.0 as usize)?;
-        Some(match mode {
-            TransportMode::Local => &config.local_drones,
-            TransportMode::Global => &config.global_drones,
-        })
-    }
-
-    /// Returns the number of slots in a station.
-    pub fn slot_count(&self, id: StationId) -> usize {
-        self.configs
-            .get(id.0 as usize)
-            .map(|c| c.slots.len())
-            .unwrap_or(0)
-    }
-
-    /// Returns the slot configuration for a station slot.
-    pub fn slot_config(
-        &self,
-        station_id: StationId,
-        slot_id: StationSlotId,
-    ) -> Option<&StationSlotConfig> {
-        self.configs
-            .get(station_id.0 as usize)?
-            .slots
-            .get(slot_id.0 as usize)
-    }
-
-    /// Returns a reference to the slot state arrays for direct access.
-    #[inline]
-    pub fn slot_states(&self) -> &SlotStateArrays {
-        &self.slot_states
-    }
-
-    /// Returns a mutable reference to the slot state arrays for direct access.
-    #[inline]
-    pub fn slot_states_mut(&mut self) -> &mut SlotStateArrays {
-        &mut self.slot_states
-    }
-
-    // -------------------------------------------------------------------------
-    // Slot Operations
-    // -------------------------------------------------------------------------
-
-    /// Finds a demand slot that needs items and has available space.
-    /// Skips unconfigured slots.
-    pub fn find_demand_slot_needing_items(
-        &self,
-        station_id: StationId,
-    ) -> Option<(StationSlotId, ItemType, u16)> {
-        let config = self.configs.get(station_id.0 as usize)?;
-
-        for (i, slot_config) in config.slots.iter().enumerate() {
-            // Skip unconfigured or non-demand slots
-            let Some(item_type) = slot_config.item_type else {
-                continue;
-            };
-            if !slot_config.is_demand() {
-                continue;
-            }
-            let available_space = self
-                .slot_states
-                .available_to_receive(station_id.0 as usize, i, slot_config.capacity)
-                .expect("slot_states out of sync with configs");
-            if available_space >= slot_config.min_batch_size {
-                return Some((StationSlotId(i as u32), item_type, available_space));
-            }
-        }
-        None
-    }
-
-    /// Finds a supply slot with enough items to ship.
-    /// Skips unconfigured slots.
-    pub fn find_supply_slot_with_items(
-        &self,
-        station_id: StationId,
-    ) -> Option<(StationSlotId, ItemType, u16)> {
-        let config = self.configs.get(station_id.0 as usize)?;
-
-        for (i, slot_config) in config.slots.iter().enumerate() {
-            // Skip unconfigured or non-supply slots
-            let Some(item_type) = slot_config.item_type else {
-                continue;
-            };
-            if !slot_config.is_supply() {
-                continue;
-            }
-            let available = self
-                .slot_states
-                .available_to_supply(station_id.0 as usize, i)
-                .expect("slot_states out of sync with configs");
-            if available >= slot_config.min_batch_size {
-                return Some((StationSlotId(i as u32), item_type, available));
-            }
-        }
-        None
-    }
-
-    /// Finds a push-enabled supply slot with enough items to ship.
-    /// Skips unconfigured slots.
-    pub fn find_push_supply_slot_with_items(
-        &self,
-        station_id: StationId,
-    ) -> Option<(StationSlotId, ItemType, u16)> {
-        let config = self.configs.get(station_id.0 as usize)?;
-
-        for (i, slot_config) in config.slots.iter().enumerate() {
-            // Skip unconfigured or non-supply slots
-            let Some(item_type) = slot_config.item_type else {
-                continue;
-            };
-            if !slot_config.is_supply() || !slot_config.is_push_enabled() {
-                continue;
-            }
-            let available = self
-                .slot_states
-                .available_to_supply(station_id.0 as usize, i)
-                .expect("slot_states out of sync with configs");
-            let min_batch = slot_config.min_batch_size.max(1);
-            if available >= min_batch {
-                return Some((StationSlotId(i as u32), item_type, available));
-            }
-        }
-        None
-    }
-
-    /// Finds a supply slot for a specific item type with enough items.
-    pub fn find_supply_slot_for_item(
-        &self,
-        station_id: StationId,
-        item_type: ItemType,
-        min_quantity: u16,
-    ) -> Option<(StationSlotId, u16)> {
-        let config = self.configs.get(station_id.0 as usize)?;
-
-        for (i, slot_config) in config.slots.iter().enumerate() {
-            if !slot_config.is_supply() || !slot_config.accepts_item(item_type) {
-                continue;
-            }
-            let available = self
-                .slot_states
-                .available_to_supply(station_id.0 as usize, i)
-                .expect("slot_states out of sync with configs");
-            if available >= min_quantity {
-                return Some((StationSlotId(i as u32), available));
-            }
-        }
-        None
-    }
-
-    /// Finds a demand slot for a specific item type with available space.
-    pub fn find_demand_slot_for_item(
-        &self,
-        station_id: StationId,
-        item_type: ItemType,
-    ) -> Option<(StationSlotId, u16)> {
-        let config = self.configs.get(station_id.0 as usize)?;
-
-        for (i, slot_config) in config.slots.iter().enumerate() {
-            if !slot_config.is_demand() || !slot_config.accepts_item(item_type) {
-                continue;
-            }
-            let available_space = self
-                .slot_states
-                .available_to_receive(station_id.0 as usize, i, slot_config.capacity)
-                .expect("slot_states out of sync with configs");
-            let min_batch = slot_config.min_batch_size.max(1);
-            if available_space >= min_batch {
-                return Some((StationSlotId(i as u32), available_space));
-            }
-        }
-        None
-    }
-
-    /// Returns all station IDs in a given network.
-    pub fn stations_in_network(&self, network_id: DroneNetworkId) -> Vec<StationId> {
-        self.network_ids
-            .iter()
-            .enumerate()
-            .filter(|(_, nid)| **nid == network_id)
-            .map(|(i, _)| StationId(i as u32))
-            .collect()
-    }
-
-    /// Returns all station IDs with available local drones in a given network.
-    /// For backwards compatibility.
-    pub fn stations_with_available_drones(&self, network_id: DroneNetworkId) -> Vec<StationId> {
-        self.network_ids
-            .iter()
-            .enumerate()
-            .filter(|(i, nid)| **nid == network_id && self.available_local_drones[*i] > 0)
-            .map(|(i, _)| StationId(i as u32))
-            .collect()
-    }
-
-    /// Returns all station IDs with available drones for a specific mode in a given network.
-    pub fn stations_with_available_drones_for_mode(
-        &self,
-        network_id: DroneNetworkId,
-        mode: TransportMode,
-    ) -> Vec<StationId> {
-        let (available, _) = self.drone_arrays_for_mode(mode);
-        self.network_ids
-            .iter()
-            .enumerate()
-            .filter(|(i, nid)| **nid == network_id && available[*i] > 0)
-            .map(|(i, _)| StationId(i as u32))
-            .collect()
-    }
-
-    /// Returns all station IDs with push-enabled supply slots in a given network.
-    pub fn stations_with_push_enabled(&self, network_id: DroneNetworkId) -> Vec<StationId> {
-        self.network_ids
-            .iter()
-            .enumerate()
-            .filter(|(i, nid)| {
-                if **nid != network_id {
-                    return false;
-                }
-                // Check if any slot has push enabled
-                self.configs
-                    .get(*i)
-                    .map(|c| c.slots.iter().any(|s| s.is_push_enabled()))
-                    .unwrap_or(false)
-            })
-            .map(|(i, _)| StationId(i as u32))
-            .collect()
-    }
-}
-
-// =============================================================================
-// StationSlotOps Implementation for StationArrays
-// =============================================================================
-
-impl StationSlotOps for StationArrays {
-    type StationId = StationId;
-
-    #[inline]
-    fn station_idx(&self, id: Self::StationId) -> usize {
-        id.0 as usize
-    }
-
-    #[inline]
-    fn slot_states(&self) -> &SlotStateArrays {
-        &self.slot_states
-    }
-
-    #[inline]
-    fn slot_states_mut(&mut self) -> &mut SlotStateArrays {
-        &mut self.slot_states
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use factory_types::SlotLimitConfigId;
-
-    #[test]
-    fn station_arrays_add_and_dispatch() {
-        let mut arrays = StationArrays::new();
-
-        let config = StationConfig::new(
-            vec![
-                StationSlotConfig::supply(1, 100, false),
-                StationSlotConfig::demand(2, 100),
-            ],
-            SlotLimitConfigId(0),
-        )
-        .with_drones(5);
-
-        let id = arrays.add(config, Coordinates::new(0.0, 0.0), DroneNetworkId(0));
-
-        assert_eq!(arrays.available_drones(id), 5);
-        assert!(arrays.dispatch_drone(id));
-        assert_eq!(arrays.available_drones(id), 4);
-
-        arrays.return_drone(id);
-        assert_eq!(arrays.available_drones(id), 5);
-    }
-
-    #[test]
-    fn distance_calculation() {
-        let mut arrays = StationArrays::new();
-
-        let config = StationConfig::new(vec![], SlotLimitConfigId(0)).with_drones(1);
-
-        let a = arrays.add(
-            config.clone(),
-            Coordinates::new(0.0, 0.0),
-            DroneNetworkId(0),
-        );
-        let b = arrays.add(config, Coordinates::new(30.0, 40.0), DroneNetworkId(0));
-
-        // Distance should be 50 (3-4-5 triangle scaled by 10)
-        let distance = arrays.distance(a, b).expect("same global position");
-        assert!((distance - 50.0).abs() < 0.001);
-    }
-
-    // =========================================================================
-    // SlotStateArrays Tests
-    // =========================================================================
-
-    #[test]
-    fn slot_state_arrays_basic() {
-        let mut arrays = SlotStateArrays::new();
-        assert_eq!(arrays.station_count(), 0);
-        assert_eq!(arrays.total_slot_count(), 0);
-
-        // Add a station with 3 slots
-        arrays.add_station(3);
-        assert_eq!(arrays.station_count(), 1);
-        assert_eq!(arrays.total_slot_count(), 3);
-        assert_eq!(arrays.slot_count(0), 3);
-
-        // All values should be zero initially
-        assert_eq!(arrays.item_count(0, 0), Some(0));
-        assert_eq!(arrays.item_count(0, 1), Some(0));
-        assert_eq!(arrays.item_count(0, 2), Some(0));
-    }
-
-    #[test]
-    fn slot_state_arrays_multiple_stations() {
-        let mut arrays = SlotStateArrays::new();
-
-        // Add stations with different slot counts
-        arrays.add_station(2); // Station 0: slots 0-1, flat indices 0-1
-        arrays.add_station(3); // Station 1: slots 0-2, flat indices 2-4
-        arrays.add_station(1); // Station 2: slot 0, flat index 5
-
-        assert_eq!(arrays.station_count(), 3);
-        assert_eq!(arrays.total_slot_count(), 6);
-        assert_eq!(arrays.slot_count(0), 2);
-        assert_eq!(arrays.slot_count(1), 3);
-        assert_eq!(arrays.slot_count(2), 1);
-
-        // Verify flat index calculation
-        assert_eq!(arrays.try_flat_idx(0, 0), Some(0));
-        assert_eq!(arrays.try_flat_idx(0, 1), Some(1));
-        assert_eq!(arrays.try_flat_idx(1, 0), Some(2));
-        assert_eq!(arrays.try_flat_idx(1, 1), Some(3));
-        assert_eq!(arrays.try_flat_idx(1, 2), Some(4));
-        assert_eq!(arrays.try_flat_idx(2, 0), Some(5));
-
-        // Modify and verify values are isolated
-        arrays.set_item_count(0, 0, 10);
-        arrays.set_item_count(1, 1, 20);
-        arrays.set_item_count(2, 0, 30);
-
-        assert_eq!(arrays.item_count(0, 0), Some(10));
-        assert_eq!(arrays.item_count(0, 1), Some(0)); // Unchanged
-        assert_eq!(arrays.item_count(1, 0), Some(0)); // Unchanged
-        assert_eq!(arrays.item_count(1, 1), Some(20));
-        assert_eq!(arrays.item_count(2, 0), Some(30));
-    }
-
-    #[test]
-    fn slot_state_arrays_invalid_indices() {
-        let mut arrays = SlotStateArrays::new();
-        arrays.add_station(2);
-        arrays.add_station(3);
-
-        // Invalid station index
-        assert_eq!(arrays.try_flat_idx(5, 0), None);
-        assert_eq!(arrays.item_count(5, 0), None);
-        assert_eq!(arrays.available_to_supply(5, 0), None);
-
-        // Invalid slot index for station 0 (has 2 slots)
-        assert_eq!(arrays.try_flat_idx(0, 2), None);
-        assert_eq!(arrays.try_flat_idx(0, 10), None);
-        assert_eq!(arrays.item_count(0, 5), None);
-
-        // Invalid slot index for station 1 (has 3 slots)
-        assert_eq!(arrays.try_flat_idx(1, 3), None);
-        assert_eq!(arrays.item_count(1, 3), None);
-
-        // Empty arrays
-        let empty = SlotStateArrays::new();
-        assert_eq!(empty.try_flat_idx(0, 0), None);
-        assert_eq!(empty.slot_count(0), 0);
-    }
-
-    #[test]
-    fn slot_state_arrays_derived_values() {
-        let mut arrays = SlotStateArrays::new();
-        arrays.add_station(2);
-
-        // Set up: item_count=50, reserved_outgoing=10, reserved_incoming=5
-        arrays.set_item_count(0, 0, 50);
-        arrays.reserve_outgoing(0, 0, 10);
-        arrays.reserve_incoming(0, 0, 5);
-
-        // available_to_supply = item_count - reserved_outgoing = 50 - 10 = 40
-        assert_eq!(arrays.available_to_supply(0, 0), Some(40));
-
-        // available_to_receive (capacity=100) = 100 - (50 + 5) = 45
-        assert_eq!(arrays.available_to_receive(0, 0, 100), Some(45));
-
-        // space_needed (capacity=100) = 100 - 50 = 50
-        assert_eq!(arrays.space_needed(0, 0, 100), Some(50));
-    }
-
-    #[test]
-    fn slot_state_arrays_mutations() {
-        let mut arrays = SlotStateArrays::new();
-        arrays.add_station(1);
-
-        // Test add_items
-        arrays.add_items(0, 0, 50);
-        assert_eq!(arrays.item_count(0, 0), Some(50));
-
-        // Test reserve_outgoing
-        arrays.reserve_outgoing(0, 0, 20);
-        assert_eq!(arrays.reserved_outgoing(0, 0), Some(20));
-
-        // Test remove_items (also clears reserved_outgoing)
-        arrays.remove_items(0, 0, 15);
-        assert_eq!(arrays.item_count(0, 0), Some(35));
-        assert_eq!(arrays.reserved_outgoing(0, 0), Some(5));
-
-        // Test reserve_incoming
-        arrays.reserve_incoming(0, 0, 10);
-        assert_eq!(arrays.reserved_incoming(0, 0), Some(10));
-
-        // Test clear_incoming_reservation
-        arrays.clear_incoming_reservation(0, 0, 7);
-        assert_eq!(arrays.reserved_incoming(0, 0), Some(3));
-
-        // Test clear_slot
-        arrays.clear_slot(0, 0);
-        assert_eq!(arrays.item_count(0, 0), Some(0));
-        assert_eq!(arrays.reserved_outgoing(0, 0), Some(0));
-        assert_eq!(arrays.reserved_incoming(0, 0), Some(0));
-    }
-
-    #[test]
-    fn slot_state_arrays_unchecked_access() {
-        let mut arrays = SlotStateArrays::new();
-        arrays.add_station(2);
-        arrays.add_station(3);
-
-        // Validate once, then use unchecked access
-        let flat_idx = arrays.try_flat_idx(1, 1).unwrap();
-        assert_eq!(flat_idx, 3);
-
-        // Use _at methods
-        arrays.add_items_at(flat_idx, 100);
-        assert_eq!(arrays.item_count_at(flat_idx), 100);
-
-        arrays.reserve_outgoing_at(flat_idx, 30);
-        assert_eq!(arrays.reserved_outgoing_at(flat_idx), 30);
-        assert_eq!(arrays.available_to_supply_at(flat_idx), 70);
-
-        arrays.reserve_incoming_at(flat_idx, 20);
-        assert_eq!(arrays.reserved_incoming_at(flat_idx), 20);
-        assert_eq!(arrays.available_to_receive_at(flat_idx, 200), 80);
     }
 }
 
@@ -1650,11 +755,13 @@ impl SegmentStationArrays {
     pub fn return_drone_for_mode(&mut self, id: SegmentLocalStationId, mode: TransportMode) {
         let idx = id.0 as usize;
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
-        if idx >= available.len() {
+        if idx >= in_flight.len() {
             return;
         }
-        available[idx] += 1;
-        in_flight[idx] = in_flight[idx].saturating_sub(1);
+        if in_flight[idx] > 0 {
+            in_flight[idx] -= 1;
+            available[idx] += 1;
+        }
     }
 
     /// Returns whether any drone is available (local or global).
@@ -1908,5 +1015,785 @@ impl StationSlotOps for SegmentStationArrays {
     #[inline]
     fn slot_states_mut(&mut self) -> &mut SlotStateArrays {
         &mut self.slot_states
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // =========================================================================
+    // SlotStateArrays Tests
+    // =========================================================================
+
+    #[test]
+    fn slot_state_arrays_basic() {
+        let mut arrays = SlotStateArrays::new();
+        assert_eq!(arrays.station_count(), 0);
+        assert_eq!(arrays.total_slot_count(), 0);
+
+        // Add a station with 3 slots
+        arrays.add_station(3);
+        assert_eq!(arrays.station_count(), 1);
+        assert_eq!(arrays.total_slot_count(), 3);
+        assert_eq!(arrays.slot_count(0), 3);
+
+        // All values should be zero initially
+        assert_eq!(arrays.item_count(0, 0), Some(0));
+        assert_eq!(arrays.item_count(0, 1), Some(0));
+        assert_eq!(arrays.item_count(0, 2), Some(0));
+    }
+
+    #[test]
+    fn slot_state_arrays_multiple_stations() {
+        let mut arrays = SlotStateArrays::new();
+
+        // Add stations with different slot counts
+        arrays.add_station(2); // Station 0: slots 0-1, flat indices 0-1
+        arrays.add_station(3); // Station 1: slots 0-2, flat indices 2-4
+        arrays.add_station(1); // Station 2: slot 0, flat index 5
+
+        assert_eq!(arrays.station_count(), 3);
+        assert_eq!(arrays.total_slot_count(), 6);
+        assert_eq!(arrays.slot_count(0), 2);
+        assert_eq!(arrays.slot_count(1), 3);
+        assert_eq!(arrays.slot_count(2), 1);
+
+        // Verify flat index calculation
+        assert_eq!(arrays.try_flat_idx(0, 0), Some(0));
+        assert_eq!(arrays.try_flat_idx(0, 1), Some(1));
+        assert_eq!(arrays.try_flat_idx(1, 0), Some(2));
+        assert_eq!(arrays.try_flat_idx(1, 1), Some(3));
+        assert_eq!(arrays.try_flat_idx(1, 2), Some(4));
+        assert_eq!(arrays.try_flat_idx(2, 0), Some(5));
+
+        // Modify and verify values are isolated
+        arrays.set_item_count(0, 0, 10);
+        arrays.set_item_count(1, 1, 20);
+        arrays.set_item_count(2, 0, 30);
+
+        assert_eq!(arrays.item_count(0, 0), Some(10));
+        assert_eq!(arrays.item_count(0, 1), Some(0)); // Unchanged
+        assert_eq!(arrays.item_count(1, 0), Some(0)); // Unchanged
+        assert_eq!(arrays.item_count(1, 1), Some(20));
+        assert_eq!(arrays.item_count(2, 0), Some(30));
+    }
+
+    #[test]
+    fn slot_state_arrays_invalid_indices() {
+        let mut arrays = SlotStateArrays::new();
+        arrays.add_station(2);
+        arrays.add_station(3);
+
+        // Invalid station index
+        assert_eq!(arrays.try_flat_idx(5, 0), None);
+        assert_eq!(arrays.item_count(5, 0), None);
+        assert_eq!(arrays.available_to_supply(5, 0), None);
+
+        // Invalid slot index for station 0 (has 2 slots)
+        assert_eq!(arrays.try_flat_idx(0, 2), None);
+        assert_eq!(arrays.try_flat_idx(0, 10), None);
+        assert_eq!(arrays.item_count(0, 5), None);
+
+        // Invalid slot index for station 1 (has 3 slots)
+        assert_eq!(arrays.try_flat_idx(1, 3), None);
+        assert_eq!(arrays.item_count(1, 3), None);
+
+        // Empty arrays
+        let empty = SlotStateArrays::new();
+        assert_eq!(empty.try_flat_idx(0, 0), None);
+        assert_eq!(empty.slot_count(0), 0);
+    }
+
+    #[test]
+    fn slot_state_arrays_derived_values() {
+        let mut arrays = SlotStateArrays::new();
+        arrays.add_station(2);
+
+        // Set up: item_count=50, reserved_outgoing=10, reserved_incoming=5
+        arrays.set_item_count(0, 0, 50);
+        arrays.reserve_outgoing(0, 0, 10);
+        arrays.reserve_incoming(0, 0, 5);
+
+        // available_to_supply = item_count - reserved_outgoing = 50 - 10 = 40
+        assert_eq!(arrays.available_to_supply(0, 0), Some(40));
+
+        // available_to_receive (capacity=100) = 100 - (50 + 5) = 45
+        assert_eq!(arrays.available_to_receive(0, 0, 100), Some(45));
+
+        // space_needed (capacity=100) = 100 - 50 = 50
+        assert_eq!(arrays.space_needed(0, 0, 100), Some(50));
+    }
+
+    #[test]
+    fn slot_state_arrays_mutations() {
+        let mut arrays = SlotStateArrays::new();
+        arrays.add_station(1);
+
+        // Test add_items
+        arrays.add_items(0, 0, 50);
+        assert_eq!(arrays.item_count(0, 0), Some(50));
+
+        // Test reserve_outgoing
+        arrays.reserve_outgoing(0, 0, 20);
+        assert_eq!(arrays.reserved_outgoing(0, 0), Some(20));
+
+        // Test remove_items (also clears reserved_outgoing)
+        arrays.remove_items(0, 0, 15);
+        assert_eq!(arrays.item_count(0, 0), Some(35));
+        assert_eq!(arrays.reserved_outgoing(0, 0), Some(5));
+
+        // Test reserve_incoming
+        arrays.reserve_incoming(0, 0, 10);
+        assert_eq!(arrays.reserved_incoming(0, 0), Some(10));
+
+        // Test clear_incoming_reservation
+        arrays.clear_incoming_reservation(0, 0, 7);
+        assert_eq!(arrays.reserved_incoming(0, 0), Some(3));
+
+        // Test clear_slot
+        arrays.clear_slot(0, 0);
+        assert_eq!(arrays.item_count(0, 0), Some(0));
+        assert_eq!(arrays.reserved_outgoing(0, 0), Some(0));
+        assert_eq!(arrays.reserved_incoming(0, 0), Some(0));
+    }
+
+    #[test]
+    fn slot_state_arrays_unchecked_access() {
+        let mut arrays = SlotStateArrays::new();
+        arrays.add_station(2);
+        arrays.add_station(3);
+
+        // Validate once, then use unchecked access
+        let flat_idx = arrays.try_flat_idx(1, 1).unwrap();
+        assert_eq!(flat_idx, 3);
+
+        // Use _at methods
+        arrays.add_items_at(flat_idx, 100);
+        assert_eq!(arrays.item_count_at(flat_idx), 100);
+
+        arrays.reserve_outgoing_at(flat_idx, 30);
+        assert_eq!(arrays.reserved_outgoing_at(flat_idx), 30);
+        assert_eq!(arrays.available_to_supply_at(flat_idx), 70);
+
+        arrays.reserve_incoming_at(flat_idx, 20);
+        assert_eq!(arrays.reserved_incoming_at(flat_idx), 20);
+        assert_eq!(arrays.available_to_receive_at(flat_idx, 200), 80);
+    }
+
+    // =========================================================================
+    // SegmentStationArrays Tests
+    // =========================================================================
+
+    use super::super::config::{DroneModeConfig, StationSlotConfig};
+    use factory_types::{
+        Coordinates, DroneNetworkId, PowerConsumerId, SegmentId, SlotLimitConfigId, TransportMode,
+    };
+
+    /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots
+    /// and `local_drones` local drones.
+    fn simple_config(slot_count: usize, local_drones: u16) -> StationConfig {
+        let slots: Vec<StationSlotConfig> = (0..slot_count)
+            .map(|_| StationSlotConfig::unconfigured(100))
+            .collect();
+        StationConfig::new(slots, SlotLimitConfigId(0)).with_drones(local_drones)
+    }
+
+    /// Helper: creates a StationConfig with both local and global drones.
+    fn dual_mode_config(slot_count: usize, local_drones: u16, global_drones: u16) -> StationConfig {
+        let slots: Vec<StationSlotConfig> = (0..slot_count)
+            .map(|_| StationSlotConfig::unconfigured(100))
+            .collect();
+        StationConfig::new(slots, SlotLimitConfigId(0))
+            .with_drones(local_drones)
+            .with_global_drones(DroneModeConfig::new(global_drones))
+    }
+
+    fn test_segment_id() -> SegmentId {
+        SegmentId::new(0, 0)
+    }
+
+    fn test_coords() -> Coordinates {
+        Coordinates::new(10.0, 20.0)
+    }
+
+    // ---- add() initializes all fields correctly ----
+
+    #[test]
+    fn segment_station_add_initializes_wake_state() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(2, 5),
+            test_coords(),
+            DroneNetworkId(1),
+            PowerConsumerId(7),
+        );
+
+        // Stations start awake with no scheduled wake.
+        assert!(arrays.is_awake(id));
+        assert_eq!(arrays.wake_at_tick(id), TICK_NEVER);
+    }
+
+    #[test]
+    fn segment_station_add_initializes_drones() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            dual_mode_config(1, 3, 2),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            3
+        );
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Global),
+            2
+        );
+    }
+
+    #[test]
+    fn segment_station_add_initializes_coordinates_and_network() {
+        let mut arrays = SegmentStationArrays::new();
+        let coords = Coordinates::new(42.0, 99.0);
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0),
+            coords,
+            DroneNetworkId(5),
+            PowerConsumerId(3),
+        );
+
+        assert_eq!(arrays.coordinates(id), coords);
+        assert_eq!(arrays.network_id(id), DroneNetworkId(5));
+        assert_eq!(arrays.power_consumer_id(id), PowerConsumerId(3));
+    }
+
+    #[test]
+    fn segment_station_add_initializes_slots() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(3, 0),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // Slot states should have 3 slots for this station, all zero.
+        assert_eq!(arrays.slot_states().slot_count(id.0 as usize), 3);
+        assert_eq!(arrays.slot_states().item_count(id.0 as usize, 0), Some(0));
+        assert_eq!(arrays.slot_states().item_count(id.0 as usize, 1), Some(0));
+        assert_eq!(arrays.slot_states().item_count(id.0 as usize, 2), Some(0));
+    }
+
+    #[test]
+    fn segment_station_add_returns_sequential_ids() {
+        let mut arrays = SegmentStationArrays::new();
+        let id0 = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+        let id1 = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert_eq!(id0.0, 0);
+        assert_eq!(id1.0, 1);
+        assert_eq!(arrays.len(), 2);
+    }
+
+    // ---- wake() / sleep() toggle is_awake ----
+
+    #[test]
+    fn segment_station_wake_sleep_toggle() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // Starts awake.
+        assert!(arrays.is_awake(id));
+
+        // Sleep puts it to sleep.
+        arrays.sleep(id);
+        assert!(!arrays.is_awake(id));
+
+        // Wake brings it back.
+        arrays.wake(id);
+        assert!(arrays.is_awake(id));
+
+        // Double-sleep is idempotent.
+        arrays.sleep(id);
+        arrays.sleep(id);
+        assert!(!arrays.is_awake(id));
+
+        // Double-wake is idempotent.
+        arrays.wake(id);
+        arrays.wake(id);
+        assert!(arrays.is_awake(id));
+    }
+
+    #[test]
+    fn segment_station_awake_stations_iterator() {
+        let mut arrays = SegmentStationArrays::new();
+        let id0 = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+        let id1 = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+        let _id2 = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // All start awake.
+        assert_eq!(arrays.awake_stations().count(), 3);
+
+        // Sleep station 1.
+        arrays.sleep(id1);
+        let awake: Vec<_> = arrays.awake_stations().collect();
+        assert_eq!(awake.len(), 2);
+        assert!(awake.contains(&id0));
+        assert!(!awake.contains(&id1));
+    }
+
+    // ---- schedule_wake() sets wake_at_tick ----
+
+    #[test]
+    fn segment_station_schedule_wake() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert_eq!(arrays.wake_at_tick(id), TICK_NEVER);
+
+        arrays.schedule_wake(id, 100);
+        assert_eq!(arrays.wake_at_tick(id), 100);
+
+        // Overwrite with a different tick.
+        arrays.schedule_wake(id, 42);
+        assert_eq!(arrays.wake_at_tick(id), 42);
+
+        // Reset to TICK_NEVER.
+        arrays.schedule_wake(id, TICK_NEVER);
+        assert_eq!(arrays.wake_at_tick(id), TICK_NEVER);
+    }
+
+    // ---- dispatch_drone_for_mode / return_drone_for_mode symmetry ----
+
+    #[test]
+    fn segment_station_dispatch_return_local_symmetry() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 3),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // Start with 3 local drones available.
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            3
+        );
+
+        // Dispatch one.
+        assert!(arrays.dispatch_drone_for_mode(id, TransportMode::Local));
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            2
+        );
+
+        // Dispatch another.
+        assert!(arrays.dispatch_drone_for_mode(id, TransportMode::Local));
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            1
+        );
+
+        // Return one.
+        arrays.return_drone_for_mode(id, TransportMode::Local);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            2
+        );
+
+        // Return remaining.
+        arrays.return_drone_for_mode(id, TransportMode::Local);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            3
+        );
+    }
+
+    #[test]
+    fn segment_station_dispatch_return_global_symmetry() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            dual_mode_config(1, 0, 2),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Global),
+            2
+        );
+
+        // Dispatch both global drones.
+        assert!(arrays.dispatch_drone_for_mode(id, TransportMode::Global));
+        assert!(arrays.dispatch_drone_for_mode(id, TransportMode::Global));
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Global),
+            0
+        );
+
+        // Cannot dispatch more.
+        assert!(!arrays.dispatch_drone_for_mode(id, TransportMode::Global));
+
+        // Return them.
+        arrays.return_drone_for_mode(id, TransportMode::Global);
+        arrays.return_drone_for_mode(id, TransportMode::Global);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Global),
+            2
+        );
+    }
+
+    #[test]
+    fn segment_station_dispatch_fails_when_no_drones() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0), // zero drones
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert!(!arrays.dispatch_drone_for_mode(id, TransportMode::Local));
+        assert!(!arrays.dispatch_drone_for_mode(id, TransportMode::Global));
+    }
+
+    #[test]
+    fn segment_station_dispatch_local_does_not_affect_global() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            dual_mode_config(1, 2, 3),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // Dispatch local drone.
+        arrays.dispatch_drone_for_mode(id, TransportMode::Local);
+
+        // Global count is untouched.
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Global),
+            3
+        );
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            1
+        );
+    }
+
+    // ---- Bug fix: return_drone_for_mode does NOT fabricate drones when in_flight == 0 ----
+
+    #[test]
+    fn segment_station_return_drone_no_fabrication_local() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 2),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // No drones in flight. Returning should be a no-op.
+        arrays.return_drone_for_mode(id, TransportMode::Local);
+
+        // Available count must NOT increase beyond the original 2.
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            2
+        );
+    }
+
+    #[test]
+    fn segment_station_return_drone_no_fabrication_global() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            dual_mode_config(1, 0, 3),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // No global drones in flight. Returning should be a no-op.
+        arrays.return_drone_for_mode(id, TransportMode::Global);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Global),
+            3
+        );
+    }
+
+    #[test]
+    fn segment_station_return_drone_no_fabrication_after_full_return() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 1),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // Dispatch and return the single drone.
+        assert!(arrays.dispatch_drone_for_mode(id, TransportMode::Local));
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            0
+        );
+
+        arrays.return_drone_for_mode(id, TransportMode::Local);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            1
+        );
+
+        // Extra return should NOT fabricate a drone.
+        arrays.return_drone_for_mode(id, TransportMode::Local);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            1
+        );
+    }
+
+    // ---- set_drone_count() updates correctly ----
+
+    #[test]
+    fn segment_station_set_drone_count_increases() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 2),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        let old = arrays.set_drone_count(id, TransportMode::Local, 5);
+        assert_eq!(old, 2);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            5
+        );
+    }
+
+    #[test]
+    fn segment_station_set_drone_count_decreases() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 5),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        let old = arrays.set_drone_count(id, TransportMode::Local, 2);
+        assert_eq!(old, 5);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            2
+        );
+    }
+
+    #[test]
+    fn segment_station_set_drone_count_with_in_flight() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 4),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // Dispatch 2 drones.
+        arrays.dispatch_drone_for_mode(id, TransportMode::Local);
+        arrays.dispatch_drone_for_mode(id, TransportMode::Local);
+        // Available: 2, in-flight: 2, total: 4
+
+        // Increase total to 6: available should become 4 (6 - 2 in flight).
+        let old = arrays.set_drone_count(id, TransportMode::Local, 6);
+        assert_eq!(old, 4);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Local),
+            4
+        );
+    }
+
+    #[test]
+    fn segment_station_set_drone_count_global_mode() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            dual_mode_config(1, 0, 3),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        let old = arrays.set_drone_count(id, TransportMode::Global, 10);
+        assert_eq!(old, 3);
+        assert_eq!(
+            arrays.available_drones_for_mode(id, TransportMode::Global),
+            10
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "Cannot set drone count")]
+    fn segment_station_set_drone_count_below_in_flight_panics() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 3),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        // Dispatch 2 drones.
+        arrays.dispatch_drone_for_mode(id, TransportMode::Local);
+        arrays.dispatch_drone_for_mode(id, TransportMode::Local);
+
+        // Setting count to 1 should panic since 2 are in flight.
+        arrays.set_drone_count(id, TransportMode::Local, 1);
+    }
+
+    // ---- has_any_drone() checks both local and global ----
+
+    #[test]
+    fn segment_station_has_any_drone_local_only() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 2), // 2 local, 0 global
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert!(arrays.has_any_drone(id));
+    }
+
+    #[test]
+    fn segment_station_has_any_drone_global_only() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            dual_mode_config(1, 0, 3), // 0 local, 3 global
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert!(arrays.has_any_drone(id));
+    }
+
+    #[test]
+    fn segment_station_has_any_drone_both() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            dual_mode_config(1, 2, 3),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert!(arrays.has_any_drone(id));
+    }
+
+    #[test]
+    fn segment_station_has_any_drone_none() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            simple_config(1, 0), // 0 local, 0 global
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert!(!arrays.has_any_drone(id));
+    }
+
+    #[test]
+    fn segment_station_has_any_drone_after_all_dispatched() {
+        let mut arrays = SegmentStationArrays::new();
+        let id = arrays.add(
+            test_segment_id(),
+            dual_mode_config(1, 1, 1),
+            test_coords(),
+            DroneNetworkId(0),
+            PowerConsumerId(0),
+        );
+
+        assert!(arrays.has_any_drone(id));
+
+        // Dispatch both drones.
+        arrays.dispatch_drone_for_mode(id, TransportMode::Local);
+        arrays.dispatch_drone_for_mode(id, TransportMode::Global);
+
+        // No drones available.
+        assert!(!arrays.has_any_drone(id));
+
+        // Return one global drone: has_any_drone should be true again.
+        arrays.return_drone_for_mode(id, TransportMode::Global);
+        assert!(arrays.has_any_drone(id));
     }
 }

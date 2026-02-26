@@ -629,4 +629,260 @@ mod tests {
         flights.complete_flight(id);
         assert_eq!(flights.travel_ticks(id), None);
     }
+
+    // =========================================================================
+    // Observation Edge-Case Tests
+    // =========================================================================
+
+    #[test]
+    fn observe_at_progress_0_50_100() {
+        let mut flights = FlightArrays::new();
+
+        // Flight starts at tick 0, arrives at tick 100, travel_ticks = 100.
+        let id = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 2),
+            item_type: 1,
+            quantity: 50,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 100,
+            travel_ticks: 100,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+
+        // 0% progress: observe at the departure tick (tick 0).
+        let obs = flights.observe_at(id, 0).unwrap();
+        assert_eq!(obs.progress, 0.0);
+        assert_eq!(obs.remaining_ticks, 100);
+
+        // 50% progress: observe at the midpoint (tick 50).
+        let obs = flights.observe_at(id, 50).unwrap();
+        assert!((obs.progress - 0.5).abs() < f32::EPSILON);
+        assert_eq!(obs.remaining_ticks, 50);
+
+        // 100% progress: observe at arrival (tick 100).
+        let obs = flights.observe_at(id, 100).unwrap();
+        assert_eq!(obs.progress, 1.0);
+        assert_eq!(obs.remaining_ticks, 0);
+    }
+
+    #[test]
+    fn observe_at_returns_none_for_inactive_slot() {
+        let mut flights = FlightArrays::new();
+
+        let id = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 0),
+            item_type: 1,
+            quantity: 10,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 10,
+            travel_ticks: 10,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+
+        // Active flight is observable.
+        assert!(flights.observe_at(id, 0).is_some());
+
+        // Complete it, making the slot inactive.
+        flights.complete_flight(id);
+
+        // Inactive slot returns None.
+        assert!(flights.observe_at(id, 5).is_none());
+
+        // Also test an ID that was never allocated.
+        assert!(flights.observe_at(FlightId(999), 0).is_none());
+    }
+
+    #[test]
+    fn observe_at_returning_swaps_origin_and_destination() {
+        let mut flights = FlightArrays::new();
+
+        let owner = station(0, 0);
+        let from = station(0, 1);
+        let to = station(0, 2);
+
+        let id = flights.start_flight(FlightRequest {
+            owner_station: owner,
+            from_station: from,
+            to_station: to,
+            item_type: 1,
+            quantity: 10,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 50,
+            travel_ticks: 50,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+
+        // Outbound: origin = from_station, destination = to_station.
+        let obs = flights.observe_at(id, 0).unwrap();
+        assert_eq!(obs.origin, from);
+        assert_eq!(obs.destination, to);
+        assert_eq!(obs.state, DroneFlightState::Outbound);
+
+        // Transition to Returning and set a new arrival tick for the return leg.
+        flights.set_state(id, DroneFlightState::Returning);
+        flights.set_arrival_tick(id, 100);
+
+        // Returning: origin = to_station, destination = owner_station.
+        let obs = flights.observe_at(id, 50).unwrap();
+        assert_eq!(obs.origin, to);
+        assert_eq!(obs.destination, owner);
+        assert_eq!(obs.state, DroneFlightState::Returning);
+    }
+
+    // =========================================================================
+    // Arrival-Processing Filtering Tests
+    // =========================================================================
+
+    #[test]
+    fn process_outbound_arrivals_ignores_returning_flights() {
+        let mut flights = FlightArrays::new();
+
+        // Flight 1: Outbound, arrives at tick 5.
+        let id1 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 0),
+            item_type: 1,
+            quantity: 10,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 5,
+            travel_ticks: 5,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+
+        // Flight 2: Also arrives at tick 5, but transition it to Returning.
+        let id2 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 2),
+            to_station: station(0, 0),
+            item_type: 2,
+            quantity: 20,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 5,
+            travel_ticks: 5,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+        flights.set_state(id2, DroneFlightState::Returning);
+
+        // At tick 10, only flight 1 (Outbound) should be returned.
+        let arrived = flights.process_outbound_arrivals(10);
+        assert_eq!(arrived.len(), 1);
+        assert_eq!(arrived[0], id1);
+    }
+
+    #[test]
+    fn process_return_arrivals_ignores_outbound_flights() {
+        let mut flights = FlightArrays::new();
+
+        // Flight 1: Outbound, arrives at tick 5 -- should NOT appear.
+        let _id1 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 0),
+            item_type: 1,
+            quantity: 10,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 5,
+            travel_ticks: 5,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+
+        // Flight 2: Transition to Returning, arrives at tick 5.
+        let id2 = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 2),
+            to_station: station(0, 0),
+            item_type: 2,
+            quantity: 20,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 5,
+            travel_ticks: 5,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+        flights.set_state(id2, DroneFlightState::Returning);
+
+        // At tick 10, only flight 2 (Returning) should be completed.
+        let completed = flights.process_return_arrivals(10);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].flight_id, id2);
+    }
+
+    // =========================================================================
+    // WaitingToDeliver Filter Tests
+    // =========================================================================
+
+    #[test]
+    fn waiting_to_deliver_returns_only_waiting_flights() {
+        let mut flights = FlightArrays::new();
+
+        // Flight 0: stays Outbound.
+        let _outbound = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: station(0, 0),
+            item_type: 1,
+            quantity: 10,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 100,
+            travel_ticks: 100,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+
+        // Flight 1: transition to WaitingToDeliver.
+        let waiting = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 2),
+            to_station: station(0, 0),
+            item_type: 2,
+            quantity: 20,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 10,
+            travel_ticks: 10,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+        flights.set_state(waiting, DroneFlightState::WaitingToDeliver);
+
+        // Flight 2: transition to Returning.
+        let _returning = flights.start_flight(FlightRequest {
+            owner_station: station(0, 0),
+            from_station: station(0, 3),
+            to_station: station(0, 0),
+            item_type: 3,
+            quantity: 30,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(1),
+            arrival_tick: 50,
+            travel_ticks: 50,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+        flights.set_state(_returning, DroneFlightState::Returning);
+
+        // Only the WaitingToDeliver flight should be returned.
+        let result = flights.waiting_to_deliver();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0], waiting);
+    }
 }

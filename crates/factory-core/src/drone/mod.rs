@@ -12,7 +12,6 @@
 //! - [`Messages`](messages) - IPC message types for queue-based communication
 //! - [`SupplierCache`](cache::SupplierCache) - Network-level supplier capacity cache
 //! - [`DroneQueues`](queues::DroneQueues) - Double-buffered IPC between segments and networks
-//! - [`Matching`](matching) - Distance-based supplier/demander matching algorithms
 //!
 //! # Design
 //!
@@ -94,7 +93,6 @@
 pub mod cache;
 pub mod config;
 pub mod flight;
-pub mod matching;
 pub mod messages;
 pub mod network;
 pub mod queues;
@@ -116,7 +114,6 @@ pub use config::{
     TransportCostConfig, TransportCostConfigRegistry, TripCost,
 };
 pub use flight::{DroneFlightState, FlightArrays, ObservedFlightState};
-pub use matching::{DemanderMatch, SupplierMatch, find_closest_demander, find_closest_supplier};
 pub use messages::{
     CapacityUpdate, CargoDelivery, DemandRequest, DispatchFailure, DispatchFailureReason,
     DispatchNotification, DroneReturn,
@@ -660,5 +657,442 @@ impl SegmentDroneState {
 
             self.drone_queues.push_capacity_update(update);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drone::config::{DroneModeConfig, StationConfig, StationSlotConfig};
+    use crate::drone::messages::{
+        CargoDelivery, CargoPickup, DispatchFailureReason, DispatchNotification, DroneReturn,
+    };
+    use crate::power::StationPowerBuffers;
+    use factory_types::{
+        Coordinates, DroneNetworkId, FlightId, PowerNetworkId, SegmentId, SegmentLocalStationId,
+        SlotLimitConfigId, StationRef, StationSlotId, TransportMode,
+    };
+
+    fn segment_id() -> SegmentId {
+        SegmentId::new(0, 0)
+    }
+
+    fn station_ref(local: u32) -> StationRef {
+        StationRef {
+            segment: segment_id(),
+            local: SegmentLocalStationId(local),
+        }
+    }
+
+    fn test_station_config() -> StationConfig {
+        StationConfig::new(
+            vec![
+                StationSlotConfig::supply(42, 100, false),
+                StationSlotConfig::demand(43, 100),
+            ],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(3)
+        .with_energy_buffer_capacity(10000)
+    }
+
+    fn add_test_station(
+        state: &mut SegmentDroneState,
+        power_buffers: &mut StationPowerBuffers,
+    ) -> SegmentLocalStationId {
+        let config = test_station_config();
+        let consumer_id = power_buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            config.energy_buffer_capacity,
+            SegmentLocalStationId(state.station_arrays.len() as u32),
+        );
+        state.add_station(
+            segment_id(),
+            config,
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+            consumer_id,
+        )
+    }
+
+    // =========================================================================
+    // drain_incoming_cargo Tests
+    // =========================================================================
+
+    #[test]
+    fn drain_incoming_cargo_adds_items_and_wakes_station() {
+        let mut state = SegmentDroneState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+        let local_id = add_test_station(&mut state, &mut power_buffers);
+
+        // Add some initial items to supply slot
+        state
+            .station_arrays
+            .add_items(local_id, StationSlotId(0), 10);
+
+        // Put station to sleep
+        state.station_arrays.sleep(local_id);
+        assert!(!state.station_arrays.is_awake(local_id));
+
+        // Write cargo delivery to incoming write buffer, then swap to make readable
+        let delivery = CargoDelivery {
+            dest_station: station_ref(local_id.0),
+            dest_slot: StationSlotId(0),
+            item_type: 42,
+            quantity: 5,
+        };
+        state.drone_queues.push_cargo(delivery);
+        state.drone_queues.swap_buffers();
+
+        // Drain incoming cargo
+        state.drain_incoming_cargo(segment_id());
+
+        // Station should be awake
+        assert!(state.station_arrays.is_awake(local_id));
+
+        // Items should be added
+        let available = state
+            .station_arrays
+            .slot_available_to_supply(local_id, StationSlotId(0))
+            .unwrap();
+        assert_eq!(available, 15); // 10 + 5
+    }
+
+    #[test]
+    fn drain_incoming_cargo_ignores_other_segments() {
+        let mut state = SegmentDroneState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+        let local_id = add_test_station(&mut state, &mut power_buffers);
+
+        // Delivery for a different segment
+        let delivery = CargoDelivery {
+            dest_station: StationRef {
+                segment: SegmentId::new(99, 0),
+                local: SegmentLocalStationId(0),
+            },
+            dest_slot: StationSlotId(0),
+            item_type: 42,
+            quantity: 5,
+        };
+        state.drone_queues.push_cargo(delivery);
+        state.drone_queues.swap_buffers();
+
+        state.drain_incoming_cargo(segment_id());
+
+        // No items should be added
+        let available = state
+            .station_arrays
+            .slot_available_to_supply(local_id, StationSlotId(0))
+            .unwrap();
+        assert_eq!(available, 0);
+    }
+
+    // =========================================================================
+    // drain_incoming_pickups Tests
+    // =========================================================================
+
+    #[test]
+    fn drain_incoming_pickups_removes_items_and_broadcasts_capacity() {
+        let mut state = SegmentDroneState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+        let local_id = add_test_station(&mut state, &mut power_buffers);
+
+        // Pre-populate supply slot with items
+        state
+            .station_arrays
+            .add_items(local_id, StationSlotId(0), 20);
+
+        // Write pickup to incoming write buffer, then swap
+        let pickup = CargoPickup {
+            supplier: station_ref(local_id.0),
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            quantity: 5,
+        };
+        state.drone_queues.push_pickup(pickup);
+        state.drone_queues.swap_buffers();
+
+        // Drain pickups
+        state.drain_incoming_pickups(segment_id(), 100, &power_buffers);
+
+        // Items should be removed
+        let available = state
+            .station_arrays
+            .slot_available_to_supply(local_id, StationSlotId(0))
+            .unwrap();
+        assert_eq!(available, 15); // 20 - 5
+
+        // Should have broadcast a capacity update (via outgoing queue).
+        // To verify, swap buffers and drain pending capacity.
+        state.drone_queues.swap_buffers();
+        let updates: Vec<_> = state.drone_queues.drain_pending_capacity().collect();
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].available, 15);
+        assert_eq!(updates[0].item_type, 42);
+    }
+
+    // =========================================================================
+    // drain_drone_returns Tests
+    // =========================================================================
+
+    #[test]
+    fn drain_drone_returns_increments_available_drones() {
+        let mut state = SegmentDroneState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+        let local_id = add_test_station(&mut state, &mut power_buffers);
+
+        // Dispatch a local drone to reduce available count
+        assert!(
+            state
+                .station_arrays
+                .dispatch_drone_for_mode(local_id, TransportMode::Local)
+        );
+        let before = state.station_arrays.available_drones(local_id);
+
+        // Write drone return to incoming write buffer, then swap
+        let ret = DroneReturn {
+            owner_station: station_ref(local_id.0),
+            transport_mode: TransportMode::Local,
+        };
+        state.drone_queues.push_drone_return(ret);
+        state.drone_queues.swap_buffers();
+
+        // Put station to sleep first
+        state.station_arrays.sleep(local_id);
+
+        // Drain returns
+        state.drain_drone_returns(segment_id());
+
+        // Available drones should increase
+        assert_eq!(state.station_arrays.available_drones(local_id), before + 1);
+
+        // Station should be woken
+        assert!(state.station_arrays.is_awake(local_id));
+    }
+
+    #[test]
+    fn drain_drone_returns_global_mode() {
+        let mut state = SegmentDroneState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+
+        // Create station with global drones
+        let config = StationConfig::new(
+            vec![StationSlotConfig::supply(42, 100, false)],
+            SlotLimitConfigId(0),
+        )
+        .with_global_drones(DroneModeConfig::new(2))
+        .with_energy_buffer_capacity(10000);
+
+        let consumer_id = power_buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            config.energy_buffer_capacity,
+            SegmentLocalStationId(0),
+        );
+        let local_id = state.add_station(
+            segment_id(),
+            config,
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+            consumer_id,
+        );
+
+        // Dispatch a global drone
+        assert!(
+            state
+                .station_arrays
+                .dispatch_drone_for_mode(local_id, TransportMode::Global)
+        );
+        let before = state
+            .station_arrays
+            .available_drones_for_mode(local_id, TransportMode::Global);
+
+        // Return the global drone
+        let ret = DroneReturn {
+            owner_station: station_ref(local_id.0),
+            transport_mode: TransportMode::Global,
+        };
+        state.drone_queues.push_drone_return(ret);
+        state.drone_queues.swap_buffers();
+
+        state.drain_drone_returns(segment_id());
+
+        assert_eq!(
+            state
+                .station_arrays
+                .available_drones_for_mode(local_id, TransportMode::Global),
+            before + 1
+        );
+    }
+
+    // =========================================================================
+    // drain_incoming_dispatches Tests
+    // =========================================================================
+
+    #[test]
+    fn drain_incoming_dispatches_success_dispatches_drone_and_deducts_energy() {
+        let mut state = SegmentDroneState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+        let local_id = add_test_station(&mut state, &mut power_buffers);
+
+        // Give station energy
+        power_buffers.add_energy(state.station_arrays.power_consumer_id(local_id), 5000);
+
+        let drones_before = state.station_arrays.available_drones(local_id);
+        let energy_before =
+            power_buffers.buffer_level(state.station_arrays.power_consumer_id(local_id));
+
+        // Write dispatch notification to write buffer, then swap
+        let dispatch = DispatchNotification {
+            request_id: RequestId(1),
+            dispatcher: station_ref(local_id.0),
+            energy_cost: 200,
+            supplier: station_ref(local_id.0),
+            supplier_slot: StationSlotId(0),
+            demander: StationRef {
+                segment: SegmentId::new(1, 0),
+                local: SegmentLocalStationId(0),
+            },
+            demander_slot: StationSlotId(0),
+            item_type: 42,
+            quantity: 10,
+            arrival_tick: 100,
+            flight_id: FlightId(0),
+            drone_owner: station_ref(local_id.0),
+            transport_mode: TransportMode::Local,
+        };
+        state.drone_queues.push_dispatch(dispatch);
+        state.drone_queues.swap_buffers();
+
+        // Process dispatches
+        state.drain_incoming_dispatches(segment_id(), &mut power_buffers);
+
+        // Drone should be dispatched
+        assert_eq!(
+            state.station_arrays.available_drones(local_id),
+            drones_before - 1
+        );
+
+        // Energy should be deducted
+        assert_eq!(
+            power_buffers.buffer_level(state.station_arrays.power_consumer_id(local_id)),
+            energy_before - 200
+        );
+
+        // No failures should be queued — verify by swapping and draining
+        state.drone_queues.swap_buffers();
+        let failures: Vec<_> = state
+            .drone_queues
+            .drain_pending_dispatch_failures()
+            .collect();
+        assert!(failures.is_empty());
+    }
+
+    #[test]
+    fn drain_incoming_dispatches_no_drone_sends_failure() {
+        let mut state = SegmentDroneState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+
+        // Create station with 0 drones
+        let config = StationConfig::new(
+            vec![StationSlotConfig::supply(42, 100, false)],
+            SlotLimitConfigId(0),
+        )
+        .with_energy_buffer_capacity(10000);
+
+        let consumer_id = power_buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            config.energy_buffer_capacity,
+            SegmentLocalStationId(0),
+        );
+        let local_id = state.add_station(
+            segment_id(),
+            config,
+            Coordinates::new(0.0, 0.0),
+            DroneNetworkId(0),
+            consumer_id,
+        );
+
+        power_buffers.add_energy(consumer_id, 5000);
+
+        // Write dispatch notification
+        let dispatch = DispatchNotification {
+            request_id: RequestId(1),
+            dispatcher: station_ref(local_id.0),
+            energy_cost: 200,
+            supplier: station_ref(local_id.0),
+            supplier_slot: StationSlotId(0),
+            demander: StationRef {
+                segment: SegmentId::new(1, 0),
+                local: SegmentLocalStationId(0),
+            },
+            demander_slot: StationSlotId(0),
+            item_type: 42,
+            quantity: 10,
+            arrival_tick: 100,
+            flight_id: FlightId(0),
+            drone_owner: station_ref(local_id.0),
+            transport_mode: TransportMode::Local,
+        };
+        state.drone_queues.push_dispatch(dispatch);
+        state.drone_queues.swap_buffers();
+
+        state.drain_incoming_dispatches(segment_id(), &mut power_buffers);
+
+        // Should have queued a dispatch failure — swap and drain to verify
+        state.drone_queues.swap_buffers();
+        let failures: Vec<_> = state
+            .drone_queues
+            .drain_pending_dispatch_failures()
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].request_id, RequestId(1));
+        assert_eq!(failures[0].reason, DispatchFailureReason::NoDroneAvailable);
+    }
+
+    #[test]
+    fn drain_incoming_dispatches_insufficient_energy_sends_failure() {
+        let mut state = SegmentDroneState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+        let local_id = add_test_station(&mut state, &mut power_buffers);
+
+        // Don't add any energy — buffer level is 0
+
+        let dispatch = DispatchNotification {
+            request_id: RequestId(1),
+            dispatcher: station_ref(local_id.0),
+            energy_cost: 200,
+            supplier: station_ref(local_id.0),
+            supplier_slot: StationSlotId(0),
+            demander: StationRef {
+                segment: SegmentId::new(1, 0),
+                local: SegmentLocalStationId(0),
+            },
+            demander_slot: StationSlotId(0),
+            item_type: 42,
+            quantity: 10,
+            arrival_tick: 100,
+            flight_id: FlightId(0),
+            drone_owner: station_ref(local_id.0),
+            transport_mode: TransportMode::Local,
+        };
+        state.drone_queues.push_dispatch(dispatch);
+        state.drone_queues.swap_buffers();
+
+        state.drain_incoming_dispatches(segment_id(), &mut power_buffers);
+
+        // Swap and drain to verify failure
+        state.drone_queues.swap_buffers();
+        let failures: Vec<_> = state
+            .drone_queues
+            .drain_pending_dispatch_failures()
+            .collect();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].reason,
+            DispatchFailureReason::InsufficientEnergy
+        );
+
+        // Drones should not have been dispatched
+        assert_eq!(state.station_arrays.available_drones(local_id), 3);
     }
 }
