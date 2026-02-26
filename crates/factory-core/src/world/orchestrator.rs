@@ -4,7 +4,7 @@
 //! and drone logistics into a coherent simulation tick.
 
 use crate::drone::DroneNetwork;
-use crate::drone::transport::{TransportCostConfig, TransportCostConfigRegistry};
+use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::execution::ThreadPool;
 use crate::fluid::{FactoryFluidBufferInfo, FluidNetwork};
 use crate::logistics::{

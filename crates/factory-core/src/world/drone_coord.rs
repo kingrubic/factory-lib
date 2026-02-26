@@ -4,11 +4,11 @@
 //! including message collection, network processing, and queue synchronization.
 
 use crate::drone::DroneNetwork;
+use crate::drone::config::TransportCostConfigRegistry;
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
-use crate::drone::transport::TransportCostConfigRegistry;
 use factory_types::{DroneNetworkId, SegmentId, Ticks};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;

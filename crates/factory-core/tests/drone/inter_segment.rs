@@ -7,7 +7,7 @@
 //!
 //! Each segment has its own power network.
 
-use factory_core::drone::station::{StationConfig, StationSlotConfig};
+use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
@@ -1698,7 +1698,7 @@ fn power_satisfaction_impact_on_drone_operations() {
 // Warp Transport Mode Tests
 // ============================================================================
 
-use factory_core::drone::station::DroneModeConfig;
+use factory_core::drone::DroneModeConfig;
 use factory_types::TransportMode;
 
 /// Helper to build a supplier segment with global drone capability.

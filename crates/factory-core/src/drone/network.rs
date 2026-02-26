@@ -11,12 +11,13 @@
 use std::collections::HashMap;
 
 use crate::drone::cache::SupplierCache;
+use crate::drone::config::TransportCostConfig;
 use crate::drone::flight::{FlightArrays, FlightRequest};
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
-use crate::drone::transport::{TransportCostConfig, TransportDistance};
+use crate::drone::transport::TransportDistance;
 use factory_types::{
     DroneNetworkId, Energy, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
     TransportCostConfigId,

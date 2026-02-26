@@ -92,6 +92,7 @@
 //! method moves failed demands back to pending for the next scheduling cycle.
 
 pub mod cache;
+pub mod config;
 pub mod flight;
 pub mod matching;
 pub mod messages;
@@ -107,9 +108,13 @@ use factory_types::{
     DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, SegmentLocalStationId,
     StationRef, StationSlotId, Ticks, TransportMode,
 };
-use station::{StationConfig, StationSlotOps};
+use station::StationSlotOps;
 
 pub use cache::{CachedCapacity, SupplierCache};
+pub use config::{
+    DisplacedItems, DroneModeConfig, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig,
+    TransportCostConfig, TransportCostConfigRegistry, TripCost,
+};
 pub use flight::{DroneFlightState, FlightArrays, ObservedFlightState};
 pub use matching::{DemanderMatch, SupplierMatch, find_closest_demander, find_closest_supplier};
 pub use messages::{
@@ -118,10 +123,8 @@ pub use messages::{
 };
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
-pub use station::{DroneModeConfig, SegmentStationArrays, SlotMode, StationSlotConfig};
-pub use transport::{
-    TransportCostConfig, TransportCostConfigRegistry, TransportDistance, TripCost,
-};
+pub use station::SegmentStationArrays;
+pub use transport::TransportDistance;
 
 // =============================================================================
 // SegmentDroneState - Segment-local drone logistics state

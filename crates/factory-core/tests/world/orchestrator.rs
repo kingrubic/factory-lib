@@ -9,7 +9,7 @@
 //! - Drone logistics
 
 use super::super::common::{run_checked, run_checked_multi};
-use factory_core::drone::station::{StationConfig, StationSlotConfig};
+use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig};
 use factory_core::power::PowerNetwork;
 use factory_core::production::FactoryArrays;

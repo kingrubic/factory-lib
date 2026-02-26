@@ -134,7 +134,7 @@ pub fn find_closest_demander(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drone::station::{StationConfig, StationSlotConfig};
+    use crate::drone::config::{StationConfig, StationSlotConfig};
     use factory_types::{Coordinates, SlotLimitConfigId};
 
     fn setup_test_stations() -> StationArrays {

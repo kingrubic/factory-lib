@@ -3,169 +3,15 @@
 //! Stations are world-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
+use super::config::{
+    DisplacedItems, DroneModeConfig, SlotConfiguration, StationConfig, StationSlotConfig,
+};
 use crate::drone::transport::TransportDistance;
 use crate::logistics::buffer::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, ItemType, PowerConsumerId, PowerNetworkId, SegmentId,
-    SegmentLocalStationId, SlotLimitConfigId, StationId, StationRef, StationSlotId, TICK_NEVER,
-    Ticks, TransportMode,
+    SegmentLocalStationId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
 };
-
-// =============================================================================
-// Slot Configuration and State
-// =============================================================================
-
-/// Mode for a station slot: supply items to the network or demand items from it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SlotMode {
-    /// Slot supplies items to the network (other stations can pull from here).
-    /// If `push_enabled` is true, this station can initiate trips to demanders.
-    Supply { push_enabled: bool },
-    /// Slot demands items from the network (will pull from suppliers).
-    Demand,
-    /// Slot is disabled and does not participate in drone logistics.
-    #[default]
-    Disabled,
-}
-
-/// Configuration for a station slot.
-/// Used when configuring an unconfigured slot or reconfiguring an existing slot.
-#[derive(Debug, Clone)]
-pub struct SlotConfiguration {
-    /// Item type filter for this slot.
-    pub item_type: ItemType,
-    /// Mode: supply, demand, or disabled.
-    pub mode: SlotMode,
-    /// Maximum number of items this slot can hold.
-    pub capacity: u16,
-    /// Minimum batch size before shipping.
-    pub min_batch_size: u16,
-}
-
-impl SlotConfiguration {
-    /// Creates a supply slot configuration.
-    pub fn supply(item_type: ItemType, capacity: u16, push_enabled: bool) -> Self {
-        Self {
-            item_type,
-            capacity,
-            mode: SlotMode::Supply { push_enabled },
-            min_batch_size: 1,
-        }
-    }
-
-    /// Creates a demand slot configuration.
-    pub fn demand(item_type: ItemType, capacity: u16) -> Self {
-        Self {
-            item_type,
-            capacity,
-            mode: SlotMode::Demand,
-            min_batch_size: 1,
-        }
-    }
-
-    /// Sets the minimum batch size.
-    pub fn with_min_batch_size(mut self, min_batch_size: u16) -> Self {
-        self.min_batch_size = min_batch_size;
-        self
-    }
-}
-
-/// Result of configuring a slot when items were already present with a different type.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DisplacedItems {
-    /// The item type that was displaced.
-    pub item_type: ItemType,
-    /// The number of items displaced.
-    pub count: u16,
-}
-
-/// Immutable configuration for a station slot.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StationSlotConfig {
-    /// Item type filter. None = unconfigured (rejects all items).
-    pub item_type: Option<ItemType>,
-    /// Maximum number of items this slot can hold.
-    pub capacity: u16,
-    /// Mode: supply or demand.
-    pub mode: SlotMode,
-    /// Minimum batch size before shipping (wait until this many items available).
-    pub min_batch_size: u16,
-    /// Belt input connection (items entering slot from belt).
-    pub(crate) input_connection: Option<InputItemBuffer>,
-    /// Belt output connection (items leaving slot to belt).
-    pub(crate) output_connection: Option<OutputItemBuffer>,
-}
-
-impl StationSlotConfig {
-    /// Creates an unconfigured slot with the given capacity.
-    /// Unconfigured slots reject all items and do not participate in drone logistics.
-    pub fn unconfigured(capacity: u16) -> Self {
-        Self {
-            item_type: None,
-            capacity,
-            mode: SlotMode::Disabled,
-            min_batch_size: 1,
-            input_connection: None,
-            output_connection: None,
-        }
-    }
-
-    /// Creates a new supply slot configuration.
-    pub fn supply(item_type: ItemType, capacity: u16, push_enabled: bool) -> Self {
-        Self {
-            item_type: Some(item_type),
-            capacity,
-            mode: SlotMode::Supply { push_enabled },
-            min_batch_size: 1,
-            input_connection: None,
-            output_connection: None,
-        }
-    }
-
-    /// Creates a new demand slot configuration.
-    pub fn demand(item_type: ItemType, capacity: u16) -> Self {
-        Self {
-            item_type: Some(item_type),
-            capacity,
-            mode: SlotMode::Demand,
-            min_batch_size: 1,
-            input_connection: None,
-            output_connection: None,
-        }
-    }
-
-    /// Sets the minimum batch size for shipping.
-    pub fn with_min_batch_size(mut self, min_batch_size: u16) -> Self {
-        self.min_batch_size = min_batch_size;
-        self
-    }
-
-    /// Returns true if this slot is configured (has an item type filter).
-    pub fn is_configured(&self) -> bool {
-        self.item_type.is_some()
-    }
-
-    /// Returns true if this slot accepts the given item type.
-    /// Unconfigured slots (item_type = None) reject all items.
-    pub fn accepts_item(&self, item: ItemType) -> bool {
-        self.item_type == Some(item)
-    }
-
-    /// Returns true if this is a supply slot.
-    pub fn is_supply(&self) -> bool {
-        matches!(self.mode, SlotMode::Supply { .. })
-    }
-
-    /// Returns true if this is a demand slot.
-    pub fn is_demand(&self) -> bool {
-        matches!(self.mode, SlotMode::Demand)
-    }
-
-    /// Returns true if push is enabled (only meaningful for supply slots).
-    pub fn is_push_enabled(&self) -> bool {
-        matches!(self.mode, SlotMode::Supply { push_enabled: true })
-    }
-}
 
 // =============================================================================
 // SlotStateArrays - Flat SoA Storage for Slot State
@@ -190,6 +36,11 @@ pub struct SlotStateArrays {
     item_counts: Vec<u16>,
     reserved_outgoing: Vec<u16>,
     reserved_incoming: Vec<u16>,
+
+    /// Belt input connections (items entering slot from belt).
+    input_connections: Vec<Option<InputItemBuffer>>,
+    /// Belt output connections (items leaving slot to belt).
+    output_connections: Vec<Option<OutputItemBuffer>>,
 }
 
 impl SlotStateArrays {
@@ -231,6 +82,10 @@ impl SlotStateArrays {
             .extend(std::iter::repeat_n(0, slot_count));
         self.reserved_incoming
             .extend(std::iter::repeat_n(0, slot_count));
+        self.input_connections
+            .extend(std::iter::repeat_n(None, slot_count));
+        self.output_connections
+            .extend(std::iter::repeat_n(None, slot_count));
     }
 
     /// Returns the flat index for a (station, slot) pair, or `None` if out of bounds.
@@ -466,96 +321,57 @@ impl SlotStateArrays {
     // Bulk/Utility Operations
     // -------------------------------------------------------------------------
 
-    /// Clears all state for a slot (sets all fields to zero).
+    /// Clears all state for a slot (counts, reservations, and connections).
     #[inline]
     pub fn clear_slot(&mut self, station_idx: usize, slot_idx: usize) {
         if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
             self.item_counts[idx] = 0;
             self.reserved_outgoing[idx] = 0;
             self.reserved_incoming[idx] = 0;
-        }
-    }
-}
-
-// =============================================================================
-// Station Configuration
-// =============================================================================
-
-/// Configuration for a drone mode (Local or Global).
-///
-/// Each station can have separate drone fleets for local (same global position)
-/// and global (cross-position) transport. Cost parameters (energy per distance,
-/// speed) are per-network via `TransportCostConfig`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub struct DroneModeConfig {
-    /// Number of drones in this fleet.
-    pub drone_count: u16,
-}
-
-impl DroneModeConfig {
-    /// Creates a new drone mode configuration.
-    pub fn new(drone_count: u16) -> Self {
-        Self { drone_count }
-    }
-}
-
-/// Immutable configuration for a logistics station.
-///
-/// Cost parameters (energy per distance, drone speed) are per-network
-/// via `TransportCostConfig`, not per-station.
-#[derive(Debug, Clone, PartialEq)]
-pub struct StationConfig {
-    /// Slot configurations for this station.
-    pub slots: Vec<StationSlotConfig>,
-    /// Local drone configuration (same global position transport).
-    pub local_drones: DroneModeConfig,
-    /// Global drone configuration (cross-position transport).
-    pub global_drones: DroneModeConfig,
-    /// Energy buffer capacity (shared between local and global drones).
-    pub energy_buffer_capacity: Energy,
-    /// Slot limit config ID for connection buffer item limits.
-    pub slot_limit_config_id: SlotLimitConfigId,
-}
-
-impl StationConfig {
-    /// Creates a new station configuration with the given slots.
-    pub fn new(slots: Vec<StationSlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
-        Self {
-            slots,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
-            energy_buffer_capacity: 1000,
-            slot_limit_config_id,
+            self.input_connections[idx] = None;
+            self.output_connections[idx] = None;
         }
     }
 
-    /// Sets the number of local drones.
-    pub fn with_drones(mut self, count: u16) -> Self {
-        self.local_drones.drone_count = count;
-        self
+    // -------------------------------------------------------------------------
+    // Connection Accessors
+    // -------------------------------------------------------------------------
+
+    /// Returns a mutable reference to a slot's input connection.
+    #[inline]
+    pub fn input_connection_mut(&mut self, flat_idx: usize) -> Option<&mut InputItemBuffer> {
+        self.input_connections[flat_idx].as_mut()
     }
 
-    /// Sets the local drone configuration.
-    pub fn with_local_drones(mut self, config: DroneModeConfig) -> Self {
-        self.local_drones = config;
-        self
+    /// Returns a mutable reference to a slot's output connection.
+    #[inline]
+    pub fn output_connection_mut(&mut self, flat_idx: usize) -> Option<&mut OutputItemBuffer> {
+        self.output_connections[flat_idx].as_mut()
     }
 
-    /// Sets the global drone configuration.
-    pub fn with_global_drones(mut self, config: DroneModeConfig) -> Self {
-        self.global_drones = config;
-        self
+    /// Sets the input connection for a slot.
+    #[inline]
+    pub fn set_input_connection(&mut self, flat_idx: usize, conn: Option<InputItemBuffer>) {
+        self.input_connections[flat_idx] = conn;
     }
 
-    /// Sets the energy buffer capacity.
-    pub fn with_energy_buffer_capacity(mut self, capacity: Energy) -> Self {
-        self.energy_buffer_capacity = capacity;
-        self
+    /// Sets the output connection for a slot.
+    #[inline]
+    pub fn set_output_connection(&mut self, flat_idx: usize, conn: Option<OutputItemBuffer>) {
+        self.output_connections[flat_idx] = conn;
     }
 
-    /// Returns the total number of drones (local + global).
-    pub fn total_drones(&self) -> u16 {
-        self.local_drones.drone_count + self.global_drones.drone_count
+    /// Returns mutable references to two different connection arrays for safe pair access.
+    ///
+    /// Returns `(&mut [Option<OutputItemBuffer>], &mut [Option<InputItemBuffer>])`.
+    #[inline]
+    pub fn connection_arrays_mut(
+        &mut self,
+    ) -> (
+        &mut [Option<OutputItemBuffer>],
+        &mut [Option<InputItemBuffer>],
+    ) {
+        (&mut self.output_connections, &mut self.input_connections)
     }
 }
 
@@ -1393,6 +1209,7 @@ impl StationSlotOps for StationArrays {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_types::SlotLimitConfigId;
 
     #[test]
     fn station_arrays_add_and_dispatch() {
@@ -1910,12 +1727,10 @@ impl SegmentStationArrays {
         station_id: SegmentLocalStationId,
         slot_id: StationSlotId,
     ) -> Option<&mut InputItemBuffer> {
-        self.configs
-            .get_mut(station_id.0 as usize)?
-            .slots
-            .get_mut(slot_id.0 as usize)?
-            .input_connection
-            .as_mut()
+        let idx = self
+            .slot_states
+            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)?;
+        self.slot_states.input_connection_mut(idx)
     }
 
     /// Returns a mutable reference to a slot's output connection (for belt transfers).
@@ -1924,12 +1739,10 @@ impl SegmentStationArrays {
         station_id: SegmentLocalStationId,
         slot_id: StationSlotId,
     ) -> Option<&mut OutputItemBuffer> {
-        self.configs
-            .get_mut(station_id.0 as usize)?
-            .slots
-            .get_mut(slot_id.0 as usize)?
-            .output_connection
-            .as_mut()
+        let idx = self
+            .slot_states
+            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)?;
+        self.slot_states.output_connection_mut(idx)
     }
 
     /// Returns mutable references to two different slot connections safely.
@@ -1943,64 +1756,28 @@ impl SegmentStationArrays {
         to_station: SegmentLocalStationId,
         to_slot: StationSlotId,
     ) -> (Option<&mut OutputItemBuffer>, Option<&mut InputItemBuffer>) {
-        let from_idx = from_station.0 as usize;
-        let to_idx = to_station.0 as usize;
+        let Some(from_flat) = self
+            .slot_states
+            .try_flat_idx(from_station.0 as usize, from_slot.0 as usize)
+        else {
+            return (None, None);
+        };
+        let Some(to_flat) = self
+            .slot_states
+            .try_flat_idx(to_station.0 as usize, to_slot.0 as usize)
+        else {
+            return (None, None);
+        };
 
-        if from_idx == to_idx {
-            // Same station - need to split borrow the slots within the same config
-            let config = match self.configs.get_mut(from_idx) {
-                Some(c) => c,
-                None => return (None, None),
-            };
-
-            if from_slot.0 == to_slot.0 {
-                // Same slot - cannot borrow both
-                return (None, None);
-            }
-
-            // Use split_at_mut for safe borrowing of different slots
-            let (from_slot_idx, to_slot_idx) = (from_slot.0 as usize, to_slot.0 as usize);
-            if from_slot_idx < to_slot_idx {
-                let (left, right) = config.slots.split_at_mut(to_slot_idx);
-                let output = left
-                    .get_mut(from_slot_idx)
-                    .and_then(|s| s.output_connection.as_mut());
-                let input = right.first_mut().and_then(|s| s.input_connection.as_mut());
-                (output, input)
-            } else {
-                let (left, right) = config.slots.split_at_mut(from_slot_idx);
-                let input = left
-                    .get_mut(to_slot_idx)
-                    .and_then(|s| s.input_connection.as_mut());
-                let output = right.first_mut().and_then(|s| s.output_connection.as_mut());
-                (output, input)
-            }
-        } else {
-            // Different stations - use split_at_mut on configs array
-            if from_idx < to_idx {
-                let (left, right) = self.configs.split_at_mut(to_idx);
-                let output = left
-                    .get_mut(from_idx)
-                    .and_then(|c| c.slots.get_mut(from_slot.0 as usize))
-                    .and_then(|s| s.output_connection.as_mut());
-                let input = right
-                    .first_mut()
-                    .and_then(|c| c.slots.get_mut(to_slot.0 as usize))
-                    .and_then(|s| s.input_connection.as_mut());
-                (output, input)
-            } else {
-                let (left, right) = self.configs.split_at_mut(from_idx);
-                let input = left
-                    .get_mut(to_idx)
-                    .and_then(|c| c.slots.get_mut(to_slot.0 as usize))
-                    .and_then(|s| s.input_connection.as_mut());
-                let output = right
-                    .first_mut()
-                    .and_then(|c| c.slots.get_mut(from_slot.0 as usize))
-                    .and_then(|s| s.output_connection.as_mut());
-                (output, input)
-            }
+        if from_flat == to_flat {
+            return (None, None);
         }
+
+        // Use connection_arrays_mut to get disjoint output/input slices,
+        // then index independently — no split_at_mut needed since they're
+        // separate arrays.
+        let (outputs, inputs) = self.slot_states.connection_arrays_mut();
+        (outputs[from_flat].as_mut(), inputs[to_flat].as_mut())
     }
 
     /// Adds items to a station slot.
