@@ -19,6 +19,7 @@ fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, watts: u64) -> Fact
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         1, // cycle_ticks
         SlotLimitConfigId(0),
@@ -598,6 +599,7 @@ fn reject_power_independent_factory_attachment() {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         1,
         SlotLimitConfigId(0),

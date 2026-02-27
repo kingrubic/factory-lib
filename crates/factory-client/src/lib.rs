@@ -115,6 +115,7 @@ pub use factory_core::world::mutation::{
     CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
 };
 pub use factory_core::world::{AddSegmentError, InsertError};
+pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -235,6 +236,25 @@ impl ClientSubsystem {
     /// Returns the current simulation tick.
     pub fn current_tick(&self) -> Ticks {
         self.world.current_tick()
+    }
+
+    // -------------------------------------------------------------------------
+    // Research
+    // -------------------------------------------------------------------------
+
+    /// Drains all accumulated research points, resetting the accumulator.
+    pub fn drain_research(&mut self) -> HashMap<ResearchTypeId, u64> {
+        self.world.drain_research()
+    }
+
+    /// Returns the current accumulated research points without draining.
+    pub fn research_accumulated(&self) -> &HashMap<ResearchTypeId, u64> {
+        self.world.research_accumulated()
+    }
+
+    /// Returns accumulated points for a specific research type.
+    pub fn research_points(&self, research_type: ResearchTypeId) -> u64 {
+        self.world.research_points(research_type)
     }
 
     /// Returns a reference to the world.
@@ -1662,6 +1682,7 @@ mod tests {
                 network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
+                research_contribution: None,
             },
             1,
             SlotLimitConfigId(0),
@@ -1724,6 +1745,7 @@ mod tests {
                 network_id: Some(network_b),
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
+                research_contribution: None,
             },
             1,
             SlotLimitConfigId(0),
@@ -1782,6 +1804,7 @@ mod tests {
                 network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
+                research_contribution: None,
             },
             1,
             SlotLimitConfigId(0),

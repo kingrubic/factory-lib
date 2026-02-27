@@ -210,7 +210,7 @@ use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
     CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidNetworkId, FluidProducerId,
     FluidRequirement, FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId,
-    PowerRole, SlotLimitConfigId, TICK_NEVER, Ticks,
+    PowerRole, ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 
 /// A factory's production recipe - what it consumes and produces per cycle.
@@ -330,6 +330,9 @@ pub struct FactoryConfig {
     /// Each entry specifies a fluid type, volume per cycle, buffer capacity,
     /// and which fluid network to deposit into.
     pub fluid_outputs: Vec<FluidRequirement>,
+    /// Research points contributed when this factory completes a production cycle.
+    /// `None` means factory does not contribute research.
+    pub research_contribution: Option<ResearchContribution>,
 }
 
 impl FactoryConfig {
@@ -348,6 +351,7 @@ impl FactoryConfig {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         }
     }
 
@@ -365,6 +369,7 @@ impl FactoryConfig {
             network_id,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         }
     }
 
@@ -1728,6 +1733,7 @@ impl FactoryArrays {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         };
         let id = self.add(config, 1, slot_limit_config_id); // ticks_per_cycle=1 (unused until recipe set)
         self.wake_at_tick[id.idx()] = TICK_NEVER;
@@ -3446,6 +3452,7 @@ pub(crate) mod tests {
                 network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
+                research_contribution: None,
             },
             ticks_per_cycle,
             TEST_CONFIG_ID,
@@ -3577,6 +3584,7 @@ pub(crate) mod tests {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         };
         let fid = arrays.add(config, 10, TEST_CONFIG_ID);
         // Set up mid-cycle state: remaining=5, wake at tick 100, last computed at 95
@@ -3607,6 +3615,7 @@ pub(crate) mod tests {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         };
         let fid = arrays.add(config, 10, TEST_CONFIG_ID);
         arrays.set_remaining_ticks_in_cycle(fid, 5);
@@ -3907,6 +3916,7 @@ pub(crate) mod tests {
                 network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
+                research_contribution: None,
             },
             10,
             TEST_CONFIG_ID,
@@ -3950,6 +3960,7 @@ pub(crate) mod tests {
                 network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
+                research_contribution: None,
             },
             10,
             TEST_CONFIG_ID,

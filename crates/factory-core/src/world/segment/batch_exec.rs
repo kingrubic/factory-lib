@@ -966,6 +966,20 @@ impl Segment {
         // Deposit fluid outputs for emitted factories
         deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &emitted);
 
+        // Accumulate research points for factories that completed a cycle
+        for &fid in &emitted {
+            if let Some(contrib) = self
+                .factory_arrays
+                .config(fid)
+                .and_then(|c| c.research_contribution)
+            {
+                *self
+                    .research_counters
+                    .entry(contrib.research_type)
+                    .or_insert(0) += contrib.amount as u64;
+            }
+        }
+
         // Step C: Check input availability on emitted factories (items + fluids)
         let mut can_start: Vec<FactoryId> = Vec::with_capacity(emitted.len());
         let mut input_blocked: Vec<FactoryId> = Vec::new();

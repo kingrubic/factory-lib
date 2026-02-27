@@ -15,8 +15,9 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId, RouterId,
-    SegmentId, SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks, TransportMode,
+    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId, ResearchTypeId,
+    RouterId, SegmentId, SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks,
+    TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use std::collections::HashMap;
@@ -189,6 +190,10 @@ pub struct Segment {
     /// Accumulated during `execute_factory_batch` Phase 4, processed by World
     /// in `prepare_and_run_segment` after `run()` returns.
     pub(super) fluid_reports: Vec<FluidReport>,
+    /// Segment-local research point accumulator for the current tick.
+    /// Incremented during factory cycle completions, cleared at tick start.
+    /// Read by World after segment execution to merge into global accumulator.
+    pub(super) research_counters: HashMap<ResearchTypeId, u64>,
 
     // === Unified Graph Representation ===
     /// Unified graph edges including router connections.
@@ -376,6 +381,7 @@ impl Segment {
             fluid_delivered_set_by_world: false,
             fluid_pool_drain_rates: Vec::new(),
             fluid_reports: Vec::new(),
+            research_counters: HashMap::new(),
             // Unified graph representation
             graph_edges,
             belt_to_graph_edge,
@@ -447,6 +453,12 @@ impl Segment {
     /// Returns the number of factories in this segment.
     pub fn factory_count(&self) -> usize {
         self.factory_arrays.len()
+    }
+
+    /// Returns the research points accumulated during this tick.
+    /// Cleared at the start of each `run()` call.
+    pub fn research_counters(&self) -> &HashMap<ResearchTypeId, u64> {
+        &self.research_counters
     }
 
     /// Returns a reference to the router arrays in this segment.
@@ -892,6 +904,7 @@ impl Segment {
         // 1. Advance global tick counter + clear transient state
         self.current_tick = self.current_tick.wrapping_add(1);
         self.fluid_reports.clear();
+        self.research_counters.clear();
 
         // 2. Check power satisfaction
         let satisfaction = if let Some(network_id) = compiled.power_network_id {
@@ -958,6 +971,18 @@ impl Segment {
                     }
                 }
 
+                // Accumulate research points for completed cycle
+                if let Some(contrib) = self
+                    .factory_arrays
+                    .config(fid)
+                    .and_then(|c| c.research_contribution)
+                {
+                    *self
+                        .research_counters
+                        .entry(contrib.research_type)
+                        .or_insert(0) += contrib.amount as u64;
+                }
+
                 // Start new cycle
                 let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(fid);
                 self.factory_arrays
@@ -999,6 +1024,7 @@ impl Segment {
         // 3. Advance global tick counter + clear transient state
         self.current_tick = self.current_tick.wrapping_add(1);
         self.fluid_reports.clear();
+        self.research_counters.clear();
 
         // 4. Collect components due to run this tick (sets bits on sync bitmaps)
         //    Work set is fixed at tick start - no mid-tick additions

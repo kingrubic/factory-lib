@@ -389,6 +389,7 @@ fn consumer_without_network_is_no_power() {
         network_id: None,                     // And no network
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contribution: None,
     };
 
     let unlimited = SlotLimitConfig::unlimited();
@@ -464,6 +465,7 @@ fn power_role_none_runs_at_full_speed() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contribution: None,
     };
 
     let unlimited = SlotLimitConfig::unlimited();

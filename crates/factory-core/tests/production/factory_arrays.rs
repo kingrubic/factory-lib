@@ -60,6 +60,7 @@ fn sample_factory(
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contribution: None,
     };
 
     let fid = fixture
@@ -477,6 +478,7 @@ fn buffer_info_returns_filter_and_contents() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contribution: None,
     };
 
     let fid = fixture
@@ -584,6 +586,7 @@ fn buffer_info_reflects_recipe_filter_change() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contribution: None,
     };
 
     let fid = fixture

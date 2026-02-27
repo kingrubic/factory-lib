@@ -74,8 +74,8 @@ use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, FactoryId, FluidConsumerId,
     FluidNetworkId, FluidProducerId, FluidRequirement, ItemBatch, NodeId, Power, PowerNetworkId,
-    PowerNodeId, PowerRole, RouterId, SegmentLocalStationId, SlotLimitConfigId, StationSlotId,
-    StorageId,
+    PowerNodeId, PowerRole, ResearchContribution, RouterId, SegmentLocalStationId,
+    SlotLimitConfigId, StationSlotId, StorageId,
 };
 use std::collections::HashMap;
 
@@ -768,6 +768,8 @@ pub struct FactorySpec {
     pub fluid_inputs: Vec<FluidRequirement>,
     /// Fluid outputs produced per production cycle.
     pub fluid_outputs: Vec<FluidRequirement>,
+    /// Research points contributed per cycle completion.
+    pub research_contribution: Option<ResearchContribution>,
 }
 
 impl FactorySpec {
@@ -794,6 +796,7 @@ impl FactorySpec {
             input_filters: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         }
     }
 
@@ -821,6 +824,7 @@ impl FactorySpec {
             input_filters: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         }
     }
 
@@ -870,6 +874,7 @@ impl FactorySpec {
             network_id: self.network_id,
             fluid_inputs: self.fluid_inputs.clone(),
             fluid_outputs: self.fluid_outputs.clone(),
+            research_contribution: self.research_contribution,
         }
     }
 
@@ -3898,6 +3903,7 @@ mod tests {
                 input_filters: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
+                research_contribution: None,
             });
 
             // Belt from source, dangling at front

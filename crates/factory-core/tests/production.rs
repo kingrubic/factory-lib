@@ -8,6 +8,7 @@ mod production {
     mod factory_arrays;
     mod parallel_execution;
     mod recipe_change;
+    mod research;
     mod simple_chain;
     mod streaming_pipeline;
     mod stress_test;

@@ -176,6 +176,7 @@ fn factory_wakes_when_power_becomes_available() {
             network_id: Some(power_network_id),
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         1,
         SlotLimitConfigId(0),

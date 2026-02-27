@@ -677,6 +677,23 @@ impl GlobalSlotId {
 }
 
 // =============================================================================
+// Research IDs
+// =============================================================================
+
+define_simple_id!(ResearchTypeId, u32);
+
+/// Research points contributed per factory cycle completion.
+///
+/// When a factory with this config completes a production cycle, the specified
+/// amount is accumulated into a segment-local counter. After all segments run,
+/// the World merges counters into a persistent accumulator that game code drains.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ResearchContribution {
+    pub research_type: ResearchTypeId,
+    pub amount: u16,
+}
+
+// =============================================================================
 // Spatial Types
 // =============================================================================
 

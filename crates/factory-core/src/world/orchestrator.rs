@@ -15,9 +15,9 @@ use crate::power::{NetworkStats, PowerNetwork, PowerNodeGraph};
 use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
 use factory_types::{
     Coordinates, DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId,
-    FluidNetworkId, ItemType, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, RouterRef,
-    SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportCostConfigId,
-    TransportMode,
+    FluidNetworkId, ItemType, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
+    TransportCostConfigId, TransportMode,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -132,6 +132,11 @@ pub struct World {
     /// scheduling cycle.
     transport_cost_registry: TransportCostConfigRegistry,
 
+    /// Accumulated research points across all segments and ticks.
+    /// Merged from segment-local counters after each tick.
+    /// Game code drains this via `drain_research()`.
+    research_accumulator: HashMap<ResearchTypeId, u64>,
+
     // Reusable scratch buffers for fluid flow phase (avoid per-tick allocation)
     pub(super) fluid_drain_totals: Vec<u64>,
     pub(super) fluid_drain_accepted: Vec<u64>,
@@ -180,6 +185,7 @@ impl World {
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
             transport_cost_registry: TransportCostConfigRegistry::new(),
+            research_accumulator: HashMap::new(),
             fluid_drain_totals: Vec::new(),
             fluid_drain_accepted: Vec::new(),
             fluid_drain_remaining_total: Vec::new(),
@@ -808,6 +814,30 @@ impl World {
         self.current_tick
     }
 
+    // -------------------------------------------------------------------------
+    // Research Accumulator
+    // -------------------------------------------------------------------------
+
+    /// Drains all accumulated research points, resetting the accumulator.
+    ///
+    /// Returns the accumulated points per research type since the last drain.
+    pub fn drain_research(&mut self) -> HashMap<ResearchTypeId, u64> {
+        std::mem::take(&mut self.research_accumulator)
+    }
+
+    /// Returns the current accumulated research points without draining.
+    pub fn research_accumulated(&self) -> &HashMap<ResearchTypeId, u64> {
+        &self.research_accumulator
+    }
+
+    /// Returns accumulated points for a specific research type.
+    pub fn research_points(&self, research_type: ResearchTypeId) -> u64 {
+        self.research_accumulator
+            .get(&research_type)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// Returns a reference to the stack size configuration.
     pub fn stack_size_config(&self) -> &StackSizeConfig {
         &self.stack_size_config
@@ -1231,7 +1261,15 @@ impl World {
             }
         }
 
-        // 2b. Fluid flow phase (sequential, deterministic)
+        // 2b. Merge research counters from all segments
+        for segment_arc in self.segments.values() {
+            let segment = segment_arc.lock().unwrap();
+            for (&rt, &amount) in segment.research_counters() {
+                *self.research_accumulator.entry(rt).or_insert(0) += amount;
+            }
+        }
+
+        // 2c. Fluid flow phase (sequential, deterministic)
         self.fluid_flow_phase();
 
         // 3. Generate outgoing messages

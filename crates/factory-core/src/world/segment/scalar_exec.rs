@@ -442,6 +442,18 @@ impl Segment {
         // Deposit fluid outputs if factory completed a cycle
         if produced {
             deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &[factory_id]);
+
+            // Accumulate research points for completed cycle
+            if let Some(contrib) = self
+                .factory_arrays
+                .config(factory_id)
+                .and_then(|c| c.research_contribution)
+            {
+                *self
+                    .research_counters
+                    .entry(contrib.research_type)
+                    .or_insert(0) += contrib.amount as u64;
+            }
         }
 
         // Consume fluid inputs on every cycle start (not just transitions).

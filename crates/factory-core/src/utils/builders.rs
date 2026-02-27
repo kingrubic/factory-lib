@@ -53,6 +53,8 @@ pub struct FactoryBuilder {
     pub fluid_inputs: Vec<FluidRequirement>,
     /// Fluid outputs produced per cycle
     pub fluid_outputs: Vec<FluidRequirement>,
+    /// Research contribution per cycle completion
+    pub research_contribution: Option<factory_types::ResearchContribution>,
 }
 
 impl FactoryBuilder {
@@ -70,6 +72,7 @@ impl FactoryBuilder {
             slot_limit_config_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         }
     }
 
@@ -91,6 +94,7 @@ impl FactoryBuilder {
             slot_limit_config_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         }
     }
 
@@ -108,6 +112,7 @@ impl FactoryBuilder {
             slot_limit_config_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         }
     }
 
@@ -224,6 +229,7 @@ impl FactoryBuilder {
             network_id: self.network_id, // Normally set by World, can be set explicitly for tests
             fluid_inputs: self.fluid_inputs.clone(),
             fluid_outputs: self.fluid_outputs.clone(),
+            research_contribution: self.research_contribution,
         }
     }
 
@@ -287,7 +293,21 @@ impl FactoryBuilder {
             input_filters,
             fluid_inputs: self.fluid_inputs.clone(),
             fluid_outputs: self.fluid_outputs.clone(),
+            research_contribution: self.research_contribution,
         }
+    }
+
+    /// Sets research contribution for this factory.
+    pub fn with_research(
+        mut self,
+        research_type: factory_types::ResearchTypeId,
+        amount: u16,
+    ) -> Self {
+        self.research_contribution = Some(factory_types::ResearchContribution {
+            research_type,
+            amount,
+        });
+        self
     }
 }
 
@@ -1167,6 +1187,7 @@ pub fn source_factory(
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1194,6 +1215,7 @@ pub fn sink_factory(
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1226,6 +1248,7 @@ pub fn processor_factory(
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1255,6 +1278,7 @@ pub fn powered_source_factory(
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1284,6 +1308,7 @@ pub fn powered_sink_factory(
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1315,6 +1340,7 @@ pub fn source_factory_dual_output(
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1356,6 +1382,7 @@ pub fn processor_factory_dual_input(
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         cycle_ticks,
         TEST_CONFIG_ID,
@@ -1390,6 +1417,7 @@ pub fn fuel_generator(
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contribution: None,
         },
         cycle_ticks,
         TEST_CONFIG_ID,

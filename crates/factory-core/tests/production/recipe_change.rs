@@ -50,6 +50,7 @@ fn make_config(inputs: &[(ItemType, u16)], outputs: &[(ItemType, u16)]) -> Facto
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contribution: None,
     }
 }
 
@@ -548,6 +549,7 @@ fn clear_recipe_on_no_recipe_factory_errors() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contribution: None,
     };
     let factory_id = factory_arrays.add_from_config(config, 1, SlotLimitConfigId(0));
 
