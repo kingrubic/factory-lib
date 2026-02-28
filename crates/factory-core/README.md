@@ -77,6 +77,11 @@ src/
 ├── production/         # Factory systems with SoA layout
 ├── power/              # Power networks and distribution
 ├── drone/              # Point-to-point drone logistics
+│   ├── config.rs            # StationConfig, TransportCostConfig, SlotMode
+│   ├── flight.rs            # FlightArrays (in-flight drone tracking)
+│   ├── network.rs           # DroneNetwork (supply/demand matching)
+│   ├── queues.rs            # DroneQueues (double-buffered IPC)
+│   └── station.rs           # SegmentStationArrays (segment-local stations)
 ├── execution/          # Lazy eval, batch scheduling
 ├── world/              # Segment orchestration
 │   ├── segment.rs           # Segment struct, topology caches
@@ -124,10 +129,11 @@ Factory systems using Structure-of-Arrays (SoA) layout:
 | Type | Description |
 |------|-------------|
 | `FactoryArrays` | SoA storage for all factory data (hot/warm/cold paths) |
-| `FactoryConfig` | Recipe definition: inputs, outputs, cycle time, power |
+| `FactoryConfig` | Recipe definition: inputs, outputs, cycle time, power, research |
 | `FactoryPowerParams` | Power requirements for powered factories |
+| `ResearchContribution` | Research points accumulated per completed cycle |
 
-**Factory execution**: Consumes inputs per cycle, produces outputs after `ticks_per_cycle`, emits to connection buffers. Stalls when inputs insufficient, outputs full, or power unavailable.
+**Factory execution**: Consumes inputs per cycle, produces outputs after `ticks_per_cycle`, emits to connection buffers. Stalls when inputs insufficient, outputs full, or power unavailable. Factories with `ResearchContribution` accumulate research points on each cycle completion (segment-local counters merged by World each tick).
 
 ### power
 
@@ -145,13 +151,23 @@ Power generation and distribution:
 
 ### drone
 
-Point-to-point drone logistics (inspired by Dyson Sphere Program):
+Point-to-point drone logistics between stations (inspired by Dyson Sphere Program). Uses queue-based IPC with three-phase execution:
+
+1. **Network phase** (sequential): Ingest capacity/demand, schedule trips, advance flights, route notifications
+2. **Segment phase** (parallel): Process dispatches, pickups, deliveries, returns; generate capacity/demand broadcasts
+3. **Prepare next tick**
 
 | Type | Description |
 |------|-------------|
-| `SegmentStationArrays` | Segment-local station state |
-| `FlightArrays` | Active drone flight tracking |
-| `DroneQueues` | Pending drone requests |
+| `SegmentStationArrays` | Segment-local station state (SoA) |
+| `SlotStateArrays` | Flat SoA for slot state (item counts, reservations, connections) |
+| `FlightArrays` | Active drone flight tracking and cargo |
+| `DroneNetwork` | Network-scoped supply/demand matching |
+| `DroneQueues` | Double-buffered IPC between segments and networks |
+| `StationConfig` | Station configuration (in `config.rs`) |
+| `TransportCostConfig` | Distance-based transport cost config (in `config.rs`) |
+
+**Transport modes**: `Local` (same-position stations) and `Global` (cross-position, coordinate-based distance matching). Closest supplier is preferred; dispatch failures are re-scheduled.
 
 ### execution
 
@@ -244,7 +260,7 @@ pub struct Segment {
 pub type ItemType = u16;   // Item identifier
 pub type Energy = u64;     // Joules
 pub type Power = u64;      // Watts (Joules per tick)
-pub type Ticks = u64;      // Simulation time
+pub type Ticks = u32;      // Simulation time
 pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
 ```
 

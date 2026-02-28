@@ -161,12 +161,15 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | Game engine integration | `ClientSubsystem` | `new_offline()`, `tick()`, `belt_cache_mut()` |
 | All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
 | Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
-| Add power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()` |
-| Query via world (read-only) | `client.world()` | `power_satisfaction()`, `network_for_node()` |
-| Run simulation (direct) | `World` | `run()` |
+| Power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()` |
+| Fluid networks | `ClientSubsystem` | `add_fluid_network()`, `attach_fluid_input_to_network()` |
+| Drone networks | `ClientSubsystem` | `add_drone_network()`, `set_station_coords()` |
+| Energy buffers | `ClientSubsystem` | `add_energy_buffer()`, `attach_energy_buffer()` |
+| Research accumulation | `ClientSubsystem` | `drain_research()`, `research_points()` |
+| Query entity counts | `ClientSubsystem` | `factory_count()`, `belt_count()`, `storage_count()` |
+| Query via world (read-only) | `client.world()` | `segment_count()`, `segment_ids()` |
 | Add entities at runtime | `ClientSubsystem` | `mutate_segment()` → `SegmentMutation` |
 | Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()` |
-| Query entity counts | `Segment` | `factory_count()`, `belt_count()` |
 
 ### Do NOT Access Internal Arrays Directly
 
@@ -438,7 +441,7 @@ This models factory game logistics inspired by Satisfactory's splitter-based ite
 - **`production`**: Factory/production systems with SoA (Structure-of-Arrays) layout
 - **`power`**: Power generation and distribution between networks and segments
 - **`execution`**: Lazy evaluation (sleep/wake), parallel execution, batch scheduling
-- **`drone`**: Point-to-point drone logistics between stations (inspired by Dyson Sphere Program)
+- **`drone`**: Point-to-point drone logistics between stations (inspired by Dyson Sphere Program). Config types in `drone/config.rs`, stations in `drone/station.rs`, flights in `drone/flight.rs`, queues in `drone/queues.rs`
 - **`world`**: Segment orchestration and high-level simulation scheduling
 - **`utils`**: Utility builders and test helpers
 
@@ -458,8 +461,9 @@ The logistics module models conveyor belt systems:
 - **`FactoryArrays`**: SoA (Structure-of-Arrays) storage for all factory data:
   - Hot path: `is_awake`, `wake_at_tick`, `remaining_ticks_in_cycle`, `last_computed_tick`
   - Warm path: `ticks_per_cycle`, input/output connections
-  - Cold path: `FactoryConfig` (input requirements, output products, power config)
+  - Cold path: `FactoryConfig` (input requirements, output products, power config, research contribution)
 - **Factory execution**: Consumes input items per cycle, produces outputs after `ticks_per_cycle`, emits to output connections. Stalls when inputs are insufficient, outputs are full, or power is unavailable.
+- **Research accumulation**: Factories with `ResearchContribution` config accumulate research points on each completed cycle. Counters are segment-local and merged by World each tick. Game clients drain via `client.drain_research()`.
 - **Powered factories**: Declared via `FactoryPowerParams` with energy requirements (no buffers - uses network satisfaction ratios directly).
 
 ### Scheduling System (Lazy Evaluation)
@@ -586,8 +590,8 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Belt | `BeltSleepArrays` | `logistics/belt.rs` |
 | Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
 | Station Power | `StationPowerBuffers` | `power/buffers.rs` |
-| Station (world) | `StationArrays` | `drone/station.rs` |
 | Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
+| Slot State | `SlotStateArrays` | `drone/station.rs` |
 | Flight | `FlightArrays` | `drone/flight.rs` |
 | Drone Queues | `DroneQueues` | `drone/queues.rs` |
 | Storage | `StorageId` | `logistics/storage.rs` |
@@ -703,11 +707,46 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Set slot limit config ID | factory-client | `client.set_storage_slot_limit_config_id(StorageRef, SlotLimitConfigId)` |
 | Add slot limit config | factory-client | `client.add_slot_limit_config(SlotLimitConfig)` |
 | Get stack size config | factory-client | `client.stack_size_config()` / `client.stack_size_config_mut()` |
-| Add drone network | factory-client | `client.add_drone_network()` |
 | Query router topology | factory-client | `client.router_info(RouterRef)` |
+| **Research** | | |
+| Drain research | factory-client | `client.drain_research()` |
+| Query research | factory-client | `client.research_points(ResearchTypeId)` |
+| **Fluid Networks** | | |
+| Add fluid network | factory-client | `client.add_fluid_network(FluidType)` |
+| Remove fluid network | factory-client | `client.remove_fluid_network(id)` |
+| Fluid satisfaction | factory-client | `client.fluid_satisfaction(network_id)` |
+| Fluid pool level | factory-client | `client.fluid_pool_level(network_id)` |
+| Fluid network stats | factory-client | `client.fluid_network_stats(network_id)` |
+| Add fluid source | factory-client | `client.add_passive_fluid_source(network, rate)` |
+| Add tank capacity | factory-client | `client.add_tank_capacity(network, capacity)` |
+| Add fluid to pool | factory-client | `client.add_fluid_to_pool(network, amount)` |
+| Attach fluid input | factory-client | `client.attach_fluid_input_to_network(factory, idx, net)` |
+| Attach fluid output | factory-client | `client.attach_fluid_output_to_network(factory, idx, net)` |
+| Detach fluid input | factory-client | `client.detach_fluid_input(factory, idx)` |
+| Detach fluid output | factory-client | `client.detach_fluid_output(factory, idx)` |
+| Query fluid buffers | factory-client | `client.factory_fluid_buffer_info(FactoryRef)` |
+| **Drone Networks** | | |
+| Add drone network | factory-client | `client.add_drone_network()` |
+| Add drone network (with config) | factory-client | `client.add_drone_network_with_config(config_id)` |
+| Drone network count | factory-client | `client.drone_network_count()` |
+| Add transport cost config | factory-client | `client.add_transport_cost_config(config)` |
+| Set transport cost config | factory-client | `client.set_transport_cost_config(id, config)` |
+| Set network transport config | factory-client | `client.set_drone_network_transport_cost_config(net, cfg)` |
+| Set station coords | factory-client | `client.set_station_coords(station, coords)` |
+| Get station coords | factory-client | `client.station_coords(station)` |
+| Set drone count | factory-client | `client.set_station_drone_count(station, mode, count)` |
+| **Energy Buffers** | | |
+| Add energy buffer | factory-client | `client.add_energy_buffer(capacity)` |
+| Remove energy buffer | factory-client | `client.remove_energy_buffer(id)` |
+| Attach energy buffer | factory-client | `client.attach_energy_buffer(id, node)` |
+| Detach energy buffer | factory-client | `client.detach_energy_buffer(id)` |
+| Query buffer info | factory-client | `client.energy_buffer_info(id)` |
+| Query buffer charge | factory-client | `client.energy_buffer_charge(id)` |
+| **Rendering** | | |
 | Render belt items | factory-client | `client.belt_cache_mut(seg)` |
 | Render factories | factory-client | `client.factory_cache_mut(seg)` |
 | Render fluid buffers | factory-client | `client.fluid_buffer_cache(seg)` |
+| **Testing** | | |
 | Build test segment | factory-core | `SegmentBuilder::new()...build_with_world(&world)` |
 
 ## Future Work Notes

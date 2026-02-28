@@ -153,41 +153,140 @@ if let Some(cache) = services.factory_cache(segment_id) {
 }
 ```
 
+### Fluid Buffer Cache
+
+Fluid buffers share the factory observation set. Consumer buffers interpolate fill level based on network satisfaction; producer buffers are static snapshots:
+
+```rust
+let services = client.services_mut();
+
+// Fluid buffer caches use the same observation set as factories
+services.set_observed_factories(segment_id, &visible_factory_ids);
+
+if let Some(cache) = services.fluid_buffer_cache(segment_id) {
+    if let Some(entry) = cache.get(factory_id) {
+        // Consumer buffers interpolate fill based on satisfaction
+        let fill = entry.consumer_fill_ratio(0, render);  // Option<f32>, 0.0-1.0
+        let level = entry.consumer_level(0, render);       // Option<f32>, in mB
+
+        // Producer buffers are static snapshots (no interpolation)
+        let fill = entry.producer_fill_ratio(0);           // Option<f32>, 0.0-1.0
+    }
+}
+```
+
 ## Querying State
 
 Most query methods are available directly on `ClientSubsystem` (preferred) or via `client.world()`:
 
 ```rust
-// Preferred: query directly on ClientSubsystem
+// Query directly on ClientSubsystem
 let items = client.storage_item_count(StorageRef::new(segment_id, storage_id))?;
 let items_by_type = client.storage_item_count_by_type(storage_ref, item_type)?;
 let satisfaction = client.power_satisfaction(network_id)?;
 let factory_power = client.factory_satisfaction(FactoryRef::new(segment_id, factory_id))?;
-
-// Also available via client.world() for read-only access
-let items = client.world().storage_item_count(StorageRef::new(segment_id, storage_id))?;
 ```
 
-## Segment Access (When Needed)
+## Research Accumulation
 
-For functionality not exposed through high-level APIs:
+Factories can contribute research points on each completed cycle. Research accumulates across all segments and is drained by the game client:
 
 ```rust
-// Get the segment (wrapped in Arc<Mutex<>>)
-let segment_arc = client.world().segment(segment_id).unwrap();
-let segment = segment_arc.lock().unwrap();
+// Each tick, factories with ResearchContribution configs accumulate points
+client.tick();
 
-// Query counts
-let factory_count = segment.factory_count();
-let belt_count = segment.belt_count();
+// Drain accumulated research (resets counters)
+let research = client.drain_research();
+for (research_type, points) in &research {
+    update_research_ui(*research_type, *points);
+}
 
-// Runtime mutation
-let mut mutation = segment.begin_mutation();
-mutation.add_factory(FactorySpec { ... })?;
-mutation.commit()?;
+// Or query without draining
+let total = client.research_points(my_research_type);
 ```
 
-**Note:** Avoid accessing internal SoA arrays (`factory_arrays`, `router_arrays`, etc.) directly unless implementing new execution features.
+## Fluid Networks
+
+Fluid networks distribute fluids (water, oil, etc.) to factory inputs/outputs with satisfaction-based scaling:
+
+```rust
+// Create a fluid network for a specific fluid type
+let fluid_net = client.add_fluid_network(WATER);
+
+// Add passive source (infinite production at a fixed rate)
+client.add_passive_fluid_source(fluid_net, 100)?;  // 100 mB/tick
+
+// Add tank storage capacity to the network pool
+client.add_tank_capacity(fluid_net, 10_000)?;  // 10,000 mB capacity
+
+// Attach factory fluid inputs/outputs to the network
+client.attach_fluid_input_to_network(factory_ref, 0, fluid_net)?;
+client.attach_fluid_output_to_network(factory_ref, 0, fluid_net)?;
+
+// Query fluid state
+let satisfaction = client.fluid_satisfaction(fluid_net);       // 0-1024 scale
+let (level, capacity) = client.fluid_pool_level(fluid_net)?;   // mB values
+let stats = client.fluid_network_stats(fluid_net)?;
+```
+
+## Drone Networks
+
+Drone networks provide point-to-point item transport between stations. Stations are segment-local; the network coordinates supply/demand matching across segments:
+
+```rust
+// Create a drone network (optionally with transport cost config)
+let drone_net = client.add_drone_network();
+
+// Configure transport costs
+let cost_config = client.add_transport_cost_config(TransportCostConfig { ... });
+client.set_drone_network_transport_cost_config(drone_net, cost_config);
+
+// Set station coordinates (for distance-based matching)
+client.set_station_coords(station_ref, Coordinates { ... });
+
+// Set drone count per transport mode
+client.set_station_drone_count(station_ref, TransportMode::Local, 10);
+client.set_station_drone_count(station_ref, TransportMode::Global, 5);
+
+// Query station state
+let coords = client.station_coords(station_ref);
+let network_count = client.drone_network_count();
+```
+
+**Note:** Station creation is currently done at segment build time (via `Segment::add_station()`), not through the `ClientSubsystem` mutation API. This is a known gap.
+
+## Energy Buffers
+
+Energy buffers store power for station drone launches. They charge from a power network and are consumed per-trip:
+
+```rust
+// Create and attach an energy buffer
+let buffer_id = client.add_energy_buffer(10_000);  // 10,000 J capacity
+client.attach_energy_buffer(buffer_id, power_node)?;
+
+// Query buffer state
+let info = client.energy_buffer_info(buffer_id)?;   // EnergyBufferInfo
+let charge = client.energy_buffer_charge(buffer_id)?; // current J
+
+// Detach or remove
+let remaining = client.detach_energy_buffer(buffer_id)?;  // returns remaining J
+client.remove_energy_buffer(buffer_id)?;
+```
+
+## Segment Mutation
+
+**Always use `client.mutate_segment()`** which automatically prunes render caches for removed entities. Using `World::mutate_segment()` directly bypasses cache invalidation.
+
+```rust
+client.mutate_segment(segment_id, |mutation| {
+    let factory = mutation.add_factory(FactorySpec { ... })?;
+    let storage = mutation.add_storage(StorageSpec { ... })?;
+    mutation.add_edge(PendingEdgeSpec { ... })?;
+    mutation.commit()
+})?;
+```
+
+Direct segment access via `client.world().segment(id)` is available for advanced use cases but should be avoided when a `ClientSubsystem` method exists.
 
 ## Game Engine Integration
 
@@ -320,24 +419,53 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `belt_cache_mut(segment)` | Get belt cache (mutable) |
 | `factory_cache(segment)` | Get factory cache (read-only) |
 | `factory_cache_mut(segment)` | Get factory cache (mutable) |
+| **Research** | |
+| `drain_research()` | Drain accumulated research (resets counters) |
+| `research_accumulated()` | Get accumulated research without draining |
+| `research_points(ResearchTypeId)` | Get points for a specific research type |
+| **Fluid Networks** | |
+| `add_fluid_network(FluidType)` | Create fluid network for a fluid type |
+| `remove_fluid_network(FluidNetworkId)` | Remove a fluid network |
+| `fluid_network_count()` | Number of fluid networks |
+| `fluid_satisfaction(FluidNetworkId)` | Fluid satisfaction ratio (0-1024) |
+| `fluid_pool_level(FluidNetworkId)` | Pool (level, capacity) in mB |
+| `fluid_network_stats(FluidNetworkId)` | Full fluid network stats |
+| `add_passive_fluid_source(network, rate)` | Add passive fluid source (mB/tick) |
+| `remove_passive_fluid_source(network, rate)` | Remove passive fluid source |
+| `add_tank_capacity(network, capacity)` | Add tank storage capacity (mB) |
+| `remove_tank_capacity(network, capacity)` | Remove tank storage capacity |
+| `add_fluid_to_pool(network, amount)` | Add fluid to network pool |
+| `attach_fluid_input_to_network(factory, idx, net)` | Attach factory fluid input to network |
+| `detach_fluid_input(factory, idx)` | Detach factory fluid input |
+| `attach_fluid_output_to_network(factory, idx, net)` | Attach factory fluid output to network |
+| `detach_fluid_output(factory, idx)` | Detach factory fluid output |
+| `factory_fluid_buffer_info(FactoryRef)` | Get fluid buffer layout for a factory |
+| **Drone Networks** | |
 | `add_drone_network()` | Add drone network |
-
-### ClientServices Methods
-
-| Method | Description |
-|--------|-------------|
-| `belt_cache(segment_id)` | Get belt cache for segment (read-only) |
-| `belt_cache_mut(segment_id)` | Get belt cache for segment (mutable) |
-| `ensure_belt_cache(segment_id)` | Get or create belt cache for segment |
-| `factory_cache(segment_id)` | Get factory cache for segment (read-only) |
-| `factory_cache_mut(segment_id)` | Get factory cache for segment (mutable) |
-| `ensure_factory_cache(segment_id)` | Get or create factory cache for segment |
-| `set_observed_factories(segment_id, &[ids])` | Register factories for observation (replaces set) |
-| `observe_factory(segment_id, id)` | Add a single factory to observation set |
-| `unobserve_factory(segment_id, id)` | Remove a single factory from observation set |
-| `observed_factories(segment_id)` | Get observed factory IDs for a segment |
-| `cleanup_factory_cache(segment_id)` | Free memory from stale cache entries |
-| `remove_segment(segment_id)` | Remove all caches for a segment |
+| `add_drone_network_with_config(config_id)` | Add drone network with transport cost config |
+| `drone_network_count()` | Number of drone networks |
+| `add_transport_cost_config(config)` | Register transport cost config |
+| `set_transport_cost_config(id, config)` | Update transport cost config |
+| `set_drone_network_transport_cost_config(net, cfg)` | Set config for a drone network |
+| `set_station_coords(station, coords)` | Set station coordinates |
+| `station_coords(station)` | Get station coordinates |
+| `set_station_drone_count(station, mode, count)` | Set drone count per transport mode |
+| **Energy Buffers** | |
+| `add_energy_buffer(capacity)` | Create energy buffer with capacity (J) |
+| `remove_energy_buffer(id)` | Remove energy buffer |
+| `attach_energy_buffer(id, node)` | Attach buffer to power node |
+| `detach_energy_buffer(id)` | Detach buffer, returns remaining J |
+| `energy_buffer_info(id)` | Get buffer info (capacity, charge, etc.) |
+| `energy_buffer_charge(id)` | Get current charge (J) |
+| **Rendering Caches** | |
+| `belt_cache(segment)` / `belt_cache_mut(segment)` | Belt item position cache |
+| `factory_cache(segment)` / `factory_cache_mut(segment)` | Factory progress cache |
+| `fluid_buffer_cache(segment)` / `fluid_buffer_cache_mut(segment)` | Fluid buffer fill cache |
+| `observe_factory(segment, id)` | Add factory to observation set (syncs cache) |
+| `unobserve_factory(segment, id)` | Remove factory from observation set |
+| `observed_factories(segment)` | Get observed factory IDs |
+| `set_observed_factories(segment, &[ids])` | Replace observation set (syncs caches) |
+| `cleanup_factory_cache(segment)` | Free stale factory cache entries |
 
 ### RenderTick Methods
 

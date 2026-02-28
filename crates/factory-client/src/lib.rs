@@ -1240,6 +1240,16 @@ impl ClientSubsystem {
         self.world.set_station_coords(station, coords);
     }
 
+    /// Returns the coordinates of a station, if the segment and station exist.
+    pub fn station_coords(&self, station: StationRef) -> Option<Coordinates> {
+        self.world.station_coords(station)
+    }
+
+    /// Returns the number of drone networks.
+    pub fn drone_network_count(&self) -> usize {
+        self.world.drone_network_count()
+    }
+
     /// Sets the total drone count for a station.
     ///
     /// Adjusts available drones by the delta. Returns the previous total count.

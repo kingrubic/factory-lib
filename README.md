@@ -6,34 +6,36 @@ Rust libraries for simulating factory game components. Built for scale with lazy
 
 ```rust
 use factory_client::ClientSubsystem;
-use factory_core::{World, utils::builders::{FactoryBuilder, SegmentBuilder}};
-use factory_core::logistics::SlotLimitConfig;
+use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_client::{SlotLimitConfig, Stack};
+use factory_client::factory_types::{StorageRef, StorageId};
 
-// Build a segment
-let mut world = World::new_sequential();
-let power_node = world.add_power_node();
-let network = world.network_for_node(power_node).unwrap();
-world.add_passive_generator(network, 1000).unwrap();
+// Create an offline client (single-player, no networking)
+let mut client = ClientSubsystem::new_offline();
 
-let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+// Power setup
+let power_node = client.add_power_node();
+let network = client.network_for_node(power_node).unwrap();
+client.add_passive_generator(network, 1000).unwrap();
 
+let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+// Build and add a segment
 let segment = SegmentBuilder::new()
     .factory(FactoryBuilder::source(1, 1, 60)
         .with_power_consumer(power_node, 100))
     .storage(1000, cfg)
     .connect_factory_to_storage(0, 0)
-    .build_with_world(&world);
+    .build_with_world(client.world());
 
-let segment_id = world.add_segment(segment).unwrap();
+let segment_id = client.add_segment(segment).unwrap();
 
-// Run simulation
+// Game loop: run simulation and query state
 for _ in 0..100 {
-    world.run();
+    client.tick();
 }
 
-// Query state
-use factory_core::{StorageRef, StorageId};
-let items = world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0))).unwrap();
+let items = client.storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0))).unwrap();
 ```
 
 ## API Layers
@@ -52,9 +54,10 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 
 | Use Case | Layer | Key Methods |
 |----------|-------|-------------|
-| Game engine integration | `ClientSubsystem` | `new_offline()`, `tick()`, `belt_cache_mut()` |
-| Run simulation, query state | `World` | `run()`, `storage_item_count()`, `power_satisfaction()` |
-| Add entities at runtime | `Segment` | `begin_mutation()` |
+| All game client code | `ClientSubsystem` | `new_offline()`, `tick()`, `mutate_segment()` |
+| Queries (via client) | `ClientSubsystem` | `storage_item_count()`, `power_satisfaction()`, `factory_status()` |
+| Rendering caches | `ClientSubsystem` | `belt_cache_mut()`, `factory_cache()`, `fluid_buffer_cache()` |
+| Read-only world access | `client.world()` | `segment_count()`, `segment_ids()` |
 | Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()` |
 
 ## Crates
