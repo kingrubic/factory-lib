@@ -151,6 +151,12 @@ pub enum DecompileReason {
         /// The item type that couldn't be stored.
         item_type: ItemType,
     },
+
+    /// Factory's research type is at cap — cannot emit output.
+    ResearchCapped {
+        /// The factory that is blocked by research cap.
+        factory: FactoryId,
+    },
 }
 
 impl std::fmt::Display for DecompileReason {
@@ -183,6 +189,9 @@ impl std::fmt::Display for DecompileReason {
                     "Storage {:?} overflowed for factory {:?} output item type {}",
                     storage, factory, item_type
                 )
+            }
+            DecompileReason::ResearchCapped { factory } => {
+                write!(f, "Factory {factory:?} blocked by research cap")
             }
         }
     }

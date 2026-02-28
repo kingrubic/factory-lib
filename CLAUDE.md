@@ -174,6 +174,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | Drone networks | `ClientSubsystem` | `add_drone_network()`, `set_station_coords()` |
 | Energy buffers | `ClientSubsystem` | `add_energy_buffer()`, `attach_energy_buffer()` |
 | Research accumulation | `ClientSubsystem` | `drain_research()`, `research_points()` |
+| Research caps | `ClientSubsystem` | `set_research_cap()`, `remove_research_cap()`, `is_research_capped()` |
 | Query entity counts | `ClientSubsystem` | `factory_count()`, `belt_count()`, `storage_count()` |
 | Query via world (read-only) | `client.world()` | `segment_count()`, `segment_ids()` |
 | Add entities at runtime | `ClientSubsystem` | `mutate_segment()` → `SegmentMutation` |
@@ -471,7 +472,7 @@ The logistics module models conveyor belt systems:
   - Warm path: `ticks_per_cycle`, input/output connections
   - Cold path: `FactoryConfig` (input requirements, output products, power config, research contribution)
 - **Factory execution**: Consumes input items per cycle, produces outputs after `ticks_per_cycle`, emits to output connections. Stalls when inputs are insufficient, outputs are full, or power is unavailable.
-- **Research accumulation**: Factories with `ResearchContribution` config accumulate research points on each completed cycle. Counters are segment-local and merged by World each tick. Game clients drain via `client.drain_research()`.
+- **Research accumulation**: Factories with `ResearchContribution` config accumulate research points on each completed cycle. Counters are segment-local and merged by World each tick. Game clients drain via `client.drain_research()`. Research caps (`set_research_cap()`) output-block factories when accumulated points reach the cap; factories resume when the cap is raised or points are drained.
 - **Powered factories**: Declared via `FactoryPowerParams` with energy requirements (no buffers - uses network satisfaction ratios directly).
 
 ### Scheduling System (Lazy Evaluation)
@@ -719,6 +720,11 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | **Research** | | |
 | Drain research | factory-client | `client.drain_research()` |
 | Query research | factory-client | `client.research_points(ResearchTypeId)` |
+| Set research cap | factory-client | `client.set_research_cap(ResearchTypeId, u64)` |
+| Remove research cap | factory-client | `client.remove_research_cap(ResearchTypeId)` |
+| Query research cap | factory-client | `client.research_cap(ResearchTypeId)` |
+| Query all research caps | factory-client | `client.research_caps()` |
+| Check if capped | factory-client | `client.is_research_capped(ResearchTypeId)` |
 | **Fluid Networks** | | |
 | Add fluid network | factory-client | `client.add_fluid_network(FluidType)` |
 | Remove fluid network | factory-client | `client.remove_fluid_network(id)` |

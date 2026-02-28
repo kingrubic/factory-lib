@@ -13,6 +13,8 @@ use crate::logistics::{
 };
 use crate::power::{NetworkStats, PowerNetwork, PowerNodeGraph};
 use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
+use crate::utils::WakeableArrays;
+use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
     Coordinates, DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId,
     FluidNetworkId, ItemType, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
@@ -137,6 +139,15 @@ pub struct World {
     /// Game code drains this via `drain_research()`.
     research_accumulator: HashMap<ResearchTypeId, u64>,
 
+    /// Per-research-type caps. When accumulated >= cap, factories producing
+    /// that type are treated as output-blocked until the cap is raised or
+    /// accumulated research is drained.
+    research_caps: HashMap<ResearchTypeId, u64>,
+
+    /// Bitmap of blocked research type IDs (avoids per-tick allocation).
+    /// 256 bits covers the full `ResearchTypeId` (u8) range.
+    research_blocked_bitmap: PackedBitmap,
+
     // Reusable scratch buffers for fluid flow phase (avoid per-tick allocation)
     pub(super) fluid_drain_totals: Vec<u64>,
     pub(super) fluid_drain_accepted: Vec<u64>,
@@ -186,6 +197,8 @@ impl World {
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
             transport_cost_registry: TransportCostConfigRegistry::new(),
             research_accumulator: HashMap::new(),
+            research_caps: HashMap::new(),
+            research_blocked_bitmap: PackedBitmap::new(256),
             fluid_drain_totals: Vec::new(),
             fluid_drain_accepted: Vec::new(),
             fluid_drain_remaining_total: Vec::new(),
@@ -821,8 +834,26 @@ impl World {
     /// Drains all accumulated research points, resetting the accumulator.
     ///
     /// Returns the accumulated points per research type since the last drain.
+    /// If any drained types were at cap, wakes their factories.
     pub fn drain_research(&mut self) -> HashMap<ResearchTypeId, u64> {
-        std::mem::take(&mut self.research_accumulator)
+        // Collect types that were at cap before draining
+        let mut types_to_wake: Vec<ResearchTypeId> = Vec::new();
+        for (&rt, &accumulated) in &self.research_accumulator {
+            if let Some(&cap) = self.research_caps.get(&rt)
+                && accumulated >= cap
+            {
+                types_to_wake.push(rt);
+            }
+        }
+
+        let drained = std::mem::take(&mut self.research_accumulator);
+
+        // Wake factories for types that were at cap (now at 0)
+        for rt in types_to_wake {
+            self.wake_research_factories(rt);
+        }
+
+        drained
     }
 
     /// Returns the current accumulated research points without draining.
@@ -836,6 +867,76 @@ impl World {
             .get(&research_type)
             .copied()
             .unwrap_or(0)
+    }
+
+    // -------------------------------------------------------------------------
+    // Research Caps
+    // -------------------------------------------------------------------------
+
+    /// Sets a cap for a research type. When accumulated >= cap, factories
+    /// producing that type are output-blocked until the cap is raised or
+    /// accumulated research is drained.
+    ///
+    /// If the new cap is above accumulated, wakes factories for that type.
+    pub fn set_research_cap(&mut self, rt: ResearchTypeId, cap: u64) {
+        let accumulated = self.research_points(rt);
+        let was_blocked = self
+            .research_caps
+            .get(&rt)
+            .is_some_and(|&old_cap| accumulated >= old_cap);
+        self.research_caps.insert(rt, cap);
+        let now_unblocked = accumulated < cap;
+        if was_blocked && now_unblocked {
+            self.wake_research_factories(rt);
+        }
+    }
+
+    /// Removes a cap for a research type. If the type was blocked, wakes
+    /// factories producing that type.
+    pub fn remove_research_cap(&mut self, rt: ResearchTypeId) {
+        let was_blocked = self.is_research_capped(rt);
+        self.research_caps.remove(&rt);
+        if was_blocked {
+            self.wake_research_factories(rt);
+        }
+    }
+
+    /// Returns the cap for a research type, or None if uncapped.
+    pub fn research_cap(&self, rt: ResearchTypeId) -> Option<u64> {
+        self.research_caps.get(&rt).copied()
+    }
+
+    /// Returns all research caps.
+    pub fn research_caps(&self) -> &HashMap<ResearchTypeId, u64> {
+        &self.research_caps
+    }
+
+    /// Returns true if a research type is currently at or above its cap.
+    pub fn is_research_capped(&self, rt: ResearchTypeId) -> bool {
+        if let Some(&cap) = self.research_caps.get(&rt) {
+            self.research_points(rt) >= cap
+        } else {
+            false
+        }
+    }
+
+    /// Wakes all factories across all segments that produce a specific research type.
+    fn wake_research_factories(&mut self, rt: ResearchTypeId) {
+        let _span = info_span!("wake_research_factories").entered();
+        let next_tick = self.current_tick + 1;
+        for segment_arc in self.segments.values() {
+            let mut segment = segment_arc.lock().unwrap();
+            for fid in segment.factory_arrays.alive_factories().collect::<Vec<_>>() {
+                if segment
+                    .factory_arrays
+                    .config(fid)
+                    .and_then(|c| c.research_contribution)
+                    .is_some_and(|contrib| contrib.research_type == rt)
+                {
+                    segment.factory_arrays.wake(fid, next_tick);
+                }
+            }
+        }
     }
 
     /// Returns a reference to the stack size configuration.
@@ -1187,6 +1288,28 @@ impl World {
         self.collect_fluid_delivered();
         self.collect_fluid_pool_drain_rates();
 
+        // Compute research blocked bitmap once per tick
+        {
+            let _span = info_span!("compute_research_blocked").entered();
+            self.research_blocked_bitmap.clear();
+            for (&rt, &cap) in &self.research_caps {
+                if self.research_accumulator.get(&rt).copied().unwrap_or(0) >= cap {
+                    self.research_blocked_bitmap.set(rt.0 as usize);
+                }
+            }
+        }
+
+        // Broadcast research blocked bitmap to all segments
+        {
+            let _span = info_span!("broadcast_research_blocked").entered();
+            for segment_arc in self.segments.values() {
+                segment_arc
+                    .lock()
+                    .unwrap()
+                    .set_research_blocked(&self.research_blocked_bitmap);
+            }
+        }
+
         // 1. Drain incoming messages from drone networks
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().unwrap();
@@ -1262,10 +1385,13 @@ impl World {
         }
 
         // 2b. Merge research counters from all segments
-        for segment_arc in self.segments.values() {
-            let segment = segment_arc.lock().unwrap();
-            for (&rt, &amount) in segment.research_counters() {
-                *self.research_accumulator.entry(rt).or_insert(0) += amount;
+        {
+            let _span = info_span!("merge_research_counters").entered();
+            for segment_arc in self.segments.values() {
+                let segment = segment_arc.lock().unwrap();
+                for (&rt, &amount) in segment.research_counters() {
+                    *self.research_accumulator.entry(rt).or_insert(0) += amount;
+                }
             }
         }
 

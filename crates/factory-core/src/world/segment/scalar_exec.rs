@@ -346,9 +346,11 @@ impl Segment {
             return;
         }
 
-        // For idle factories, gate on fluid buffer availability before calling
-        // run_lazy. This prevents starting a cycle without the required fluids.
+        // For idle factories, gate on fluid buffer availability and research cap
+        // before calling run_lazy. This prevents starting a cycle without the
+        // required fluids or when research is capped.
         let remaining = self.factory_arrays.remaining_ticks_in_cycle(factory_id);
+        let research_blocked = self.is_research_blocked(factory_id);
         if remaining == 0 {
             // Flush consumer buffers so has_fluid_inputs sees current levels
             {
@@ -363,7 +365,7 @@ impl Segment {
                 has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, factory_id);
             let fluid_output_ok =
                 has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, factory_id);
-            if !fluid_input_ok || !fluid_output_ok {
+            if !fluid_input_ok || !fluid_output_ok || research_blocked {
                 // Can't start — handle offline transition if needed.
                 if self.factory_arrays.is_online(factory_id) {
                     self.factory_arrays.set_online(factory_id, false);
@@ -437,6 +439,7 @@ impl Segment {
             power_delivered,
             networks,
             &mut self.connection_buffers,
+            research_blocked,
         );
 
         // Deposit fluid outputs if factory completed a cycle

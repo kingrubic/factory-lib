@@ -99,6 +99,7 @@ fn run_tick(fixture: &mut TestFixture, id: FactoryId, tick: Ticks) {
         power_delivered,
         &[], // networks - empty for tests without power generation
         &mut fixture.buffers,
+        false,
     );
 }
 

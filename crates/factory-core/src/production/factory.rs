@@ -1406,6 +1406,7 @@ impl FactoryArrays {
         network_power_delivered: u64,
         networks: &[&PowerNetwork],
         buffers: &mut ConnectionBufferArrays,
+        research_blocked: bool,
     ) -> bool {
         debug_assert!(
             !self.input_buffer_ids(id).is_empty() || !self.output_buffer_ids(id).is_empty(),
@@ -1442,13 +1443,18 @@ impl FactoryArrays {
 
         // If we fast-forwarded to completion, emit outputs
         if was_mid_cycle && remaining == 0 {
-            self.emit_outputs(id, config.output_products(), buffers);
-            self.remaining_ticks_in_cycle[id.idx()] = 0;
-            // drain_due_factories already cleared the one-shot wake
-            if self.wake_at_tick[id.idx()] > current_tick + 1 {
-                self.wake_at_tick[id.idx()] = current_tick + 1;
+            if !research_blocked {
+                self.emit_outputs(id, config.output_products(), buffers);
+                self.remaining_ticks_in_cycle[id.idx()] = 0;
+                // drain_due_factories already cleared the one-shot wake
+                if self.wake_at_tick[id.idx()] > current_tick + 1 {
+                    self.wake_at_tick[id.idx()] = current_tick + 1;
+                }
+                return true;
             }
-            return true;
+            // Research capped: don't emit, fall through to idle path for
+            // proper offline transition and wake threshold handling.
+            self.remaining_ticks_in_cycle[id.idx()] = 0;
         }
 
         if remaining > 0 {
@@ -1457,14 +1463,18 @@ impl FactoryArrays {
             remaining = remaining.saturating_sub(tick_progress);
 
             if remaining == 0 {
-                // Cycle completes; push products to outputs
-                self.emit_outputs(id, config.output_products(), buffers);
-                self.remaining_ticks_in_cycle[id.idx()] = 0;
-                // drain_due_factories already cleared the one-shot wake
-                if self.wake_at_tick[id.idx()] > current_tick + 1 {
-                    self.wake_at_tick[id.idx()] = current_tick + 1;
+                if !research_blocked {
+                    // Cycle completes; push products to outputs
+                    self.emit_outputs(id, config.output_products(), buffers);
+                    self.remaining_ticks_in_cycle[id.idx()] = 0;
+                    // drain_due_factories already cleared the one-shot wake
+                    if self.wake_at_tick[id.idx()] > current_tick + 1 {
+                        self.wake_at_tick[id.idx()] = current_tick + 1;
+                    }
+                    return true;
                 }
-                return true;
+                // Research capped: don't emit, fall through to idle path.
+                self.remaining_ticks_in_cycle[id.idx()] = 0;
             } else {
                 // Still mid-cycle: sleep until expected completion based on current satisfaction
                 let expected_ticks = Self::calculate_expected_ticks(remaining, satisfaction)
@@ -1479,12 +1489,14 @@ impl FactoryArrays {
         }
 
         // Try to start a new cycle using buffers
-        if !self.can_start_cycle(
-            id,
-            config.input_requirements(),
-            config.output_products(),
-            buffers,
-        ) {
+        if research_blocked
+            || !self.can_start_cycle(
+                id,
+                config.input_requirements(),
+                config.output_products(),
+                buffers,
+            )
+        {
             // Going IDLE - report offline if powered factory was online
             let idx = id.idx();
             if let Some(network_id) = config.network_id

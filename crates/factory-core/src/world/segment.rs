@@ -194,6 +194,10 @@ pub struct Segment {
     /// Incremented during factory cycle completions, cleared at tick start.
     /// Read by World after segment execution to merge into global accumulator.
     pub(super) research_counters: HashMap<ResearchTypeId, u64>,
+    /// Bitmap of research type IDs that are currently at their cap.
+    /// Set by World before each `run()` call. Factories producing a blocked
+    /// research type are treated as output-blocked.
+    research_blocked: PackedBitmap,
 
     // === Unified Graph Representation ===
     /// Unified graph edges including router connections.
@@ -382,6 +386,7 @@ impl Segment {
             fluid_pool_drain_rates: Vec::new(),
             fluid_reports: Vec::new(),
             research_counters: HashMap::new(),
+            research_blocked: PackedBitmap::new(256),
             // Unified graph representation
             graph_edges,
             belt_to_graph_edge,
@@ -459,6 +464,23 @@ impl Segment {
     /// Cleared at the start of each `run()` call.
     pub fn research_counters(&self) -> &HashMap<ResearchTypeId, u64> {
         &self.research_counters
+    }
+
+    /// Sets the bitmap of research types that are currently at their cap.
+    /// Called by World before each `run()`.
+    pub(crate) fn set_research_blocked(&mut self, blocked: &PackedBitmap) {
+        self.research_blocked.clone_from(blocked);
+    }
+
+    /// Returns true if the factory produces a research type that is currently capped.
+    pub(crate) fn is_research_blocked(&self, fid: FactoryId) -> bool {
+        if !self.research_blocked.any() {
+            return false;
+        }
+        self.factory_arrays
+            .config(fid)
+            .and_then(|c| c.research_contribution)
+            .is_some_and(|contrib| self.research_blocked.get(contrib.research_type.0 as usize))
     }
 
     /// Returns a reference to the router arrays in this segment.
@@ -952,6 +974,13 @@ impl Segment {
             // Check if factory completed a cycle
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
             if remaining == 0 {
+                // Check research cap before emitting
+                if self.is_research_blocked(fid) {
+                    return Err(super::compiled_state::DecompileReason::ResearchCapped {
+                        factory: fid,
+                    });
+                }
+
                 // Factory completed - emit outputs directly to storage
                 if let Some(outputs) = external_outputs.get(&fid) {
                     for output in outputs {

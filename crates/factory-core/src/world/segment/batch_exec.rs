@@ -925,7 +925,7 @@ impl Segment {
             &self.fluid_delivered,
         );
 
-        // Step A: Check output space and partition (items + fluids)
+        // Step A: Check output space and research cap, then partition (items + fluids)
         let mut can_emit: Vec<FactoryId> = Vec::with_capacity(completing.len());
         let mut output_blocked: Vec<FactoryId> = Vec::new();
 
@@ -936,7 +936,8 @@ impl Segment {
                 .has_output_space(fid, &self.connection_buffers);
             let fluid_output_ok =
                 has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
-            if item_output_ok && fluid_output_ok {
+            let research_ok = !self.is_research_blocked(fid);
+            if item_output_ok && fluid_output_ok && research_ok {
                 can_emit.push(fid);
             } else {
                 output_blocked.push(fid);
@@ -980,7 +981,7 @@ impl Segment {
             }
         }
 
-        // Step C: Check input availability on emitted factories (items + fluids)
+        // Step C: Check input availability and research cap on emitted factories (items + fluids)
         let mut can_start: Vec<FactoryId> = Vec::with_capacity(emitted.len());
         let mut input_blocked: Vec<FactoryId> = Vec::new();
 
@@ -989,7 +990,8 @@ impl Segment {
                 .factory_arrays
                 .has_inputs_available(fid, &self.connection_buffers);
             let fluid_input_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, fid);
-            if item_input_ok && fluid_input_ok {
+            let research_ok = !self.is_research_blocked(fid);
+            if item_input_ok && fluid_input_ok && research_ok {
                 can_start.push(fid);
             } else {
                 input_blocked.push(fid);
@@ -1062,7 +1064,7 @@ impl Segment {
             &self.fluid_delivered,
         );
 
-        // Check if factory can start (items + fluids: both inputs and outputs)
+        // Check if factory can start (items + fluids + research: both inputs and outputs)
         let mut can_start: Vec<FactoryId> = Vec::with_capacity(idle_factories.len());
         let mut still_blocked: Vec<FactoryId> = Vec::new();
 
@@ -1073,7 +1075,8 @@ impl Segment {
             let fluid_input_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, fid);
             let fluid_output_ok =
                 has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
-            if item_ok && fluid_input_ok && fluid_output_ok {
+            let research_ok = !self.is_research_blocked(fid);
+            if item_ok && fluid_input_ok && fluid_output_ok && research_ok {
                 can_start.push(fid);
             } else {
                 still_blocked.push(fid);

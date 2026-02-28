@@ -257,6 +257,36 @@ impl ClientSubsystem {
         self.world.research_points(research_type)
     }
 
+    // -------------------------------------------------------------------------
+    // Research Caps
+    // -------------------------------------------------------------------------
+
+    /// Sets a cap for a research type. Factories producing that type are
+    /// output-blocked when accumulated >= cap.
+    pub fn set_research_cap(&mut self, rt: ResearchTypeId, cap: u64) {
+        self.world.set_research_cap(rt, cap);
+    }
+
+    /// Removes a cap for a research type, unblocking any blocked factories.
+    pub fn remove_research_cap(&mut self, rt: ResearchTypeId) {
+        self.world.remove_research_cap(rt);
+    }
+
+    /// Returns the cap for a research type, or None if uncapped.
+    pub fn research_cap(&self, rt: ResearchTypeId) -> Option<u64> {
+        self.world.research_cap(rt)
+    }
+
+    /// Returns all research caps.
+    pub fn research_caps(&self) -> &HashMap<ResearchTypeId, u64> {
+        self.world.research_caps()
+    }
+
+    /// Returns true if a research type is currently at or above its cap.
+    pub fn is_research_capped(&self, rt: ResearchTypeId) -> bool {
+        self.world.is_research_capped(rt)
+    }
+
     /// Returns a reference to the world.
     pub fn world(&self) -> &World {
         &self.world

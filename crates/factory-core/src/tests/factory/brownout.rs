@@ -169,6 +169,7 @@ fn scales_factory_progress() {
         power_delivered,
         &[],
         &mut fixture.buffers,
+        false,
     );
 
     assert_eq!(
@@ -195,6 +196,7 @@ fn truncation_at_low_elapsed() {
         power_delivered,
         &[],
         &mut fixture.buffers,
+        false,
     );
 
     assert_eq!(
@@ -221,6 +223,7 @@ fn accumulates_over_elapsed_time() {
         power_delivered,
         &[],
         &mut fixture.buffers,
+        false,
     );
 
     assert_eq!(
@@ -251,6 +254,7 @@ fn power_fluctuation_during_sleep_uses_accumulated_power() {
         power_delivered,
         &[],
         &mut fixture.buffers,
+        false,
     );
 
     assert_eq!(
@@ -292,6 +296,7 @@ fn consumer_reports_online_when_starting_cycle() {
         POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        false,
     );
 
     assert!(
@@ -325,6 +330,7 @@ fn consumer_reports_offline_when_going_idle() {
         POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        false,
     );
     assert!(fixture.arrays.is_online(fid));
     assert_eq!(network.online_consumption(), 100);
@@ -336,6 +342,7 @@ fn consumer_reports_offline_when_going_idle() {
         2 * POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        false,
     );
     assert!(fixture.arrays.is_online(fid));
 
@@ -346,6 +353,7 @@ fn consumer_reports_offline_when_going_idle() {
         3 * POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        false,
     );
 
     assert!(!fixture.arrays.is_online(fid));
@@ -376,6 +384,7 @@ fn producer_reports_offline_when_going_idle() {
         POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        false,
     );
     assert!(fixture.arrays.is_online(fid));
     assert_eq!(network.online_fuel_capacity(), 500);
@@ -387,6 +396,7 @@ fn producer_reports_offline_when_going_idle() {
         2 * POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        false,
     );
     assert!(fixture.arrays.is_online(fid));
 
@@ -397,6 +407,7 @@ fn producer_reports_offline_when_going_idle() {
         3 * POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        false,
     );
 
     assert!(!fixture.arrays.is_online(fid));

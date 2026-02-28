@@ -680,7 +680,7 @@ impl GlobalSlotId {
 // Research IDs
 // =============================================================================
 
-define_simple_id!(ResearchTypeId, u32);
+define_simple_id!(ResearchTypeId, u8);
 
 /// Research points contributed per factory cycle completion.
 ///
