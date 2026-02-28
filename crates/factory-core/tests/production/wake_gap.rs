@@ -399,3 +399,75 @@ fn input_threshold_sink_factory() {
 
     // Success = no panics from run_checked (belt FIFO invariant holds)
 }
+
+/// Factory output buffer fills up (no belt connected), then a belt is added
+/// via mutation. Items should drain gradually (one per tick at belt speed),
+/// NOT burst onto the belt all at once.
+///
+/// Regression test for a bug where newly created belts had `last_computed_tick = 0`
+/// regardless of the current tick, causing them to fast-forward with elapsed_ticks
+/// equal to the current tick and pull the entire output buffer in one go.
+#[test]
+fn late_belt_connection_drains_gradually_not_burst() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::new(10));
+
+    // Source factory: 1 item per tick cycle. No output belt yet.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 1).with_power_consumer(power_node, 100))
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run until factory fills output buffer (capacity=10) and goes idle.
+    // At 1 item/tick, ~10 ticks to fill + some extra to confirm it's blocked.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    // Now mutate: add a long belt (16 slots) + storage.
+    // Belt speed = ITEM_SIZE means 1 item-slot of movement per tick.
+    // With 16 slots, the first item needs ~14 ticks to travel from back to front.
+    world
+        .mutate_segment(segment_id, |mutation| {
+            let storage = mutation.add_storage(StorageSpec::new(1000, cfg));
+
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::factory(FactoryId::new(0, 0), 0),
+                to: BeltEndpointRef::pending_storage(storage),
+                belt_length: ITEM_SIZE as BeltDistance * 16,
+                belt_speed: ITEM_SIZE as BeltSpeed,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run exactly 10 ticks. With correct behavior (elapsed=1 on first belt run):
+    //   - Tick 1: belt pulls 2 items (empty-belt rule), placed at back
+    //   - Ticks 2-10: items advance 1 slot/tick, belt pulls 1 more each tick
+    //   - First item is ~4 slots from front after 10 ticks — hasn't reached storage yet
+    //
+    // With the bug (elapsed=200 on first belt run):
+    //   - Tick 1: belt pulls min(16, 10) = 10 items instantly
+    //   - Items placed at back, empty_space_front = 6 slots
+    //   - By tick 7: items reach front, start draining to storage
+    //   - By tick 10: ~4 items already in storage
+    for _ in 0..10 {
+        world.run();
+    }
+
+    let items = storage_items(&world, segment_id, 0);
+    assert_eq!(
+        items, 0,
+        "After 10 ticks, items should still be traveling the belt — \
+         got {items} in storage (burst drain bug)"
+    );
+
+    // After 20 more ticks, items should start arriving at storage
+    run_checked(&mut world, segment_id, 20);
+    let items = storage_items(&world, segment_id, 0);
+    assert!(
+        items > 0,
+        "After 30 ticks total, some items should have reached storage"
+    );
+}

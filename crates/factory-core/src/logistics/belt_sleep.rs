@@ -56,19 +56,24 @@ impl BeltSleepArrays {
         self.wake_at_tick.is_empty()
     }
 
-    /// Adds a belt's sleep state (scheduled for tick 1).
+    /// Adds a belt's sleep state, scheduled for `current_tick + 1`.
+    ///
+    /// `current_tick` anchors `last_computed_tick` so the belt's first
+    /// `run_lazy` gets `elapsed = 1` instead of fast-forwarding through
+    /// all ticks since tick 0.
     ///
     /// Returns a `BeltId` for the new (or reused) slot. The caller must ensure
     /// `Segment::belts` is updated to match: overwrite `belts[id.idx()]` when
     /// reusing a slot, or push when appending.
-    pub fn add(&mut self) -> BeltId {
+    pub fn add(&mut self, current_tick: Ticks) -> BeltId {
+        let wake_tick = current_tick + 1;
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
             let generation = self.generations[idx].wrapping_add(1);
             self.generations[idx] = generation;
             self.is_alive.set(idx);
-            self.wake_at_tick[idx] = 1; // Schedule for tick 1
-            self.last_computed_tick[idx] = 0;
+            self.wake_at_tick[idx] = wake_tick;
+            self.last_computed_tick[idx] = current_tick;
             self.dead_count -= 1;
             BeltId::from_parts(reuse_idx, generation)
         } else {
@@ -76,8 +81,8 @@ impl BeltSleepArrays {
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
-            self.wake_at_tick.push(1); // Schedule for tick 1
-            self.last_computed_tick.push(0);
+            self.wake_at_tick.push(wake_tick);
+            self.last_computed_tick.push(current_tick);
             BeltId::from_parts(idx as u32, 0)
         }
     }
@@ -344,9 +349,9 @@ mod tests {
         assert!(belts[2].add_item(Stack::new(1, 1)));
 
         let mut arrays = BeltSleepArrays::new();
-        arrays.add(); // Belt 0 - wake_at_tick = 1
-        arrays.add(); // Belt 1 - wake_at_tick = 1
-        arrays.add(); // Belt 2 - wake_at_tick = 1
+        arrays.add(0); // Belt 0 - wake_at_tick = 1
+        arrays.add(0); // Belt 1 - wake_at_tick = 1
+        arrays.add(0); // Belt 2 - wake_at_tick = 1
 
         let belt_ids = vec![BeltId::new(0, 0), BeltId::new(1, 0), BeltId::new(2, 0)];
         // Use current_tick = 1 so belts are due (wake_at_tick <= current_tick)
@@ -374,7 +379,7 @@ mod tests {
         // It classifies ALL provided belts regardless of wake status.
         let belts = vec![belt_with_slots(10, ITEM_SIZE as BeltSpeed)];
         let mut arrays = BeltSleepArrays::new();
-        arrays.add();
+        arrays.add(0);
         arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Belt is sleeping
 
         let belt_ids = vec![BeltId::new(0, 0)];
@@ -401,8 +406,8 @@ mod tests {
         // The wake filtering now happens in drain_due_belts, not classify_batch.
         // This test verifies drain_due_belts correctly filters by wake_at_tick.
         let mut arrays = BeltSleepArrays::new();
-        arrays.add(); // Belt 0: wake_at_tick = 1
-        arrays.add(); // Belt 1: wake_at_tick = 1
+        arrays.add(0); // Belt 0: wake_at_tick = 1
+        arrays.add(0); // Belt 1: wake_at_tick = 1
         arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Clear belt 0's wake
         arrays.wake(BeltId::new(0, 0), 10); // Schedule belt 0 for tick 10
 
@@ -428,8 +433,8 @@ mod tests {
     #[test]
     fn apply_advance_results_updates_state() {
         let mut arrays = BeltSleepArrays::new();
-        arrays.add();
-        arrays.add();
+        arrays.add(0);
+        arrays.add(0);
 
         let results = vec![
             (
@@ -475,7 +480,7 @@ mod tests {
         );
 
         let mut arrays = BeltSleepArrays::new();
-        arrays.add();
+        arrays.add(0);
 
         let belt_ids = vec![BeltId::new(0, 0)];
         let mut result = BeltClassificationResult::default();
@@ -514,7 +519,7 @@ mod tests {
         );
 
         let mut arrays = BeltSleepArrays::new();
-        arrays.add();
+        arrays.add(0);
 
         let belt_ids = vec![BeltId::new(0, 0)];
         let mut result = BeltClassificationResult::default();
@@ -538,8 +543,8 @@ mod tests {
     #[test]
     fn set_sleeping_batch_clears_wake_state() {
         let mut arrays = BeltSleepArrays::new();
-        arrays.add();
-        arrays.add();
+        arrays.add(0);
+        arrays.add(0);
         arrays.wake(BeltId::new(0, 0), 100);
         arrays.wake(BeltId::new(1, 0), 200);
 

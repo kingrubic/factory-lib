@@ -335,10 +335,11 @@ impl Segment {
         let factory_count = factory_arrays.len();
         let router_count = router_arrays.len();
 
-        // Initialize belt sleep arrays with default state (wake at tick 1)
+        // Initialize belt sleep arrays with default state (wake at tick 1).
+        // current_tick = 0 during construction, so wake_at = 1, lct = 0.
         let mut belt_sleep_arrays = BeltSleepArrays::new();
         for _belt in &belts {
-            belt_sleep_arrays.add();
+            belt_sleep_arrays.add(0);
         }
 
         let mut segment = Self {
@@ -540,7 +541,7 @@ impl Segment {
     /// Adds a standalone belt (for router use, without a connecting edge).
     /// Returns the belt ID.
     pub fn add_belt(&mut self, belt: Belt) -> BeltId {
-        let belt_id = self.belt_sleep_arrays.add();
+        let belt_id = self.belt_sleep_arrays.add(self.current_tick);
         let idx = belt_id.idx();
         if idx < self.belts.len() {
             // Reusing a tombstoned slot
