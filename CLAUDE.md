@@ -6,12 +6,16 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 # Run all tests (nextest for unit/integration, cargo test for doctests)
-# IMPORTANT: Always use --all-features to enable the sanity-check feature
-cargo nextest run --all-features
+# Uses --features sanity-check for fast per-commit runs (~seconds for stress tests)
+cargo nextest run --features sanity-check
 cargo test --doc
 
+# Run all tests including full stress tests (~45s extra)
+# Use --all-features to enable stress-tests feature (larger entity counts, more ticks)
+cargo nextest run --all-features
+
 # Run a specific test
-cargo nextest run --all-features <test_name>
+cargo nextest run --features sanity-check <test_name>
 
 # Build
 cargo build
@@ -30,7 +34,11 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 The `sanity-check` feature flag enables runtime invariant checking (`debug_assert!`) inside `sanity_check()` methods on `Segment`, `ConnectionBufferArrays`, `RouterArrays`, `FactoryArrays`, etc. These checks catch bugs like tombstone bookkeeping errors that are invisible without the flag.
 
-**Always run tests with `--all-features`** (or `--features sanity-check`). Test failures are almost never transient — if a test fails, it's a real bug. The sanity-check feature is the most common reason a test passes without flags but fails with them.
+**Always run tests with `--features sanity-check`** (or `--all-features` for full stress tests). Test failures are almost never transient — if a test fails, it's a real bug. The sanity-check feature is the most common reason a test passes without flags but fails with them.
+
+### Stress-Tests Feature
+
+The `stress-tests` feature flag scales up stress test constants (more entities, more ticks). Without it, stress tests run with smaller configurations (~10 producers, ~200 ticks) that still exercise the same code paths. With it, tests use the full scale (~50 producers, ~2500-5000 ticks). Use `--all-features` to include stress tests, or `--features sanity-check` for fast per-commit runs.
 
 ## Pre-commit Hooks
 

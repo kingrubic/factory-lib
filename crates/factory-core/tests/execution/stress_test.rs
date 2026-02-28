@@ -22,9 +22,18 @@ use factory_types::{
     StorageId,
 };
 
+#[cfg(feature = "stress-tests")]
 const NUM_PRODUCERS: usize = 50;
+#[cfg(not(feature = "stress-tests"))]
+const NUM_PRODUCERS: usize = 10;
+
 const CYCLE_TICKS: u16 = 10;
+
+#[cfg(feature = "stress-tests")]
 const SIMULATION_TICKS: u32 = 2500;
+#[cfg(not(feature = "stress-tests"))]
+const SIMULATION_TICKS: u32 = 200;
+
 const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 
 /// Creates a test with 50 producers and 1 consumer that needs all 50 inputs

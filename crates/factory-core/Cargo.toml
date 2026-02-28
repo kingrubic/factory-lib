@@ -8,6 +8,7 @@ license.workspace = true
 [features]
 default = []
 sanity-check = []
+stress-tests = []
 testing = []
 
 [dependencies]

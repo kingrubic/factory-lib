@@ -47,8 +47,19 @@ use factory_types::{
 };
 
 // Configuration constants
+#[cfg(feature = "stress-tests")]
 const NUM_PRODUCERS: usize = 50;
+#[cfg(not(feature = "stress-tests"))]
+const NUM_PRODUCERS: usize = 5;
+
 const NUM_LAYERS: usize = 10;
+const REDUCTION_GROUP_SIZE: usize = if NUM_PRODUCERS >= 10 {
+    10
+} else {
+    NUM_PRODUCERS
+};
+const NUM_REDUCTION_FACTORIES: usize = NUM_PRODUCERS.div_ceil(REDUCTION_GROUP_SIZE);
+
 const PRODUCER_CYCLE_TICKS: u16 = 10;
 const PROCESSOR_CYCLE_TICKS: u16 = 10;
 const ENDGAME_CYCLE_TICKS: u16 = 15;
@@ -320,13 +331,17 @@ fn build_merging_segment(
         factory_output_buffers.push(output);
     }
 
-    // Create reduction layer: 5 factories, each taking 10 inputs (quantity 1 each)
+    // Create reduction layer: NUM_REDUCTION_FACTORIES factories, each taking
+    // REDUCTION_GROUP_SIZE inputs (quantity 1 each)
     let reduction_item_base = 40000 as ItemType;
-    for i in 0..5 {
-        let inputs: Vec<ItemType> = (0..10)
-            .map(|j| merger_item_base + (i * 10 + j) as ItemType)
+    for i in 0..NUM_REDUCTION_FACTORIES {
+        let group_start = i * REDUCTION_GROUP_SIZE;
+        let group_end = ((i + 1) * REDUCTION_GROUP_SIZE).min(NUM_PRODUCERS);
+        let group_size = group_end - group_start;
+        let inputs: Vec<ItemType> = (0..group_size)
+            .map(|j| merger_item_base + (group_start + j) as ItemType)
             .collect();
-        let input_quantities = vec![1; 10]; // 1 of each input (fast throughput)
+        let input_quantities = vec![1; group_size];
         let _reduction_id = add_multi_input_processor(
             &mut factory_arrays,
             &inputs,
@@ -336,7 +351,6 @@ fn build_merging_segment(
             ENDGAME_CYCLE_TICKS,
             power_node_id,
         );
-        // Allocate 10 input buffers and 1 output buffer
         let input_bufs: Vec<_> = inputs
             .iter()
             .map(|&item_type| {
@@ -357,21 +371,21 @@ fn build_merging_segment(
         factory_output_buffers.push(output);
     }
 
-    // Final factory: takes 5 inputs (quantity 1 each), produces 1 output
-    let final_inputs: Vec<ItemType> = (0..5)
+    // Final factory: takes NUM_REDUCTION_FACTORIES inputs (quantity 1 each), produces 1 output
+    let final_inputs: Vec<ItemType> = (0..NUM_REDUCTION_FACTORIES)
         .map(|i| reduction_item_base + i as ItemType)
         .collect();
     let final_output = 50000 as ItemType;
+    let final_input_quantities = vec![1u16; NUM_REDUCTION_FACTORIES];
     let _final_id = add_multi_input_processor(
         &mut factory_arrays,
         &final_inputs,
-        &[1; 5],
+        &final_input_quantities,
         final_output,
         1,
         ENDGAME_CYCLE_TICKS,
         power_node_id,
     );
-    // Allocate 5 input buffers and 1 output buffer
     let final_input_bufs: Vec<_> = final_inputs
         .iter()
         .map(|&item_type| {
@@ -398,8 +412,7 @@ fn build_merging_segment(
         factory_arrays.set_output_buffer_ids(fid, vec![factory_output_buffers[factory_idx]]);
     }
 
-    // Belts: 50 (mergers to reduction) + 5 (reduction to final) + 1 (final to storage) = 56
-    let total_belts = 50 + 5 + 1;
+    let total_belts = NUM_PRODUCERS + NUM_REDUCTION_FACTORIES + 1;
 
     let belts: Vec<Belt> = (0..total_belts)
         .map(|_| Belt::new(BELT_LENGTH, ITEM_SIZE as BeltSpeed))
@@ -415,8 +428,8 @@ fn build_merging_segment(
     let reduction_start_idx = NUM_PRODUCERS;
     for i in 0..NUM_PRODUCERS {
         let merger_idx = i;
-        let reduction_idx = reduction_start_idx + (i / 10);
-        let input_idx = i % 10;
+        let reduction_idx = reduction_start_idx + (i / REDUCTION_GROUP_SIZE);
+        let input_idx = i % REDUCTION_GROUP_SIZE;
 
         let merger_id = FactoryId::new(merger_idx as u32, 0);
         let reduction_id = FactoryId::new(reduction_idx as u32, 0);
@@ -447,9 +460,11 @@ fn build_merging_segment(
     }
 
     // Connect reduction layer to final factory
-    let final_factory_idx = reduction_start_idx + 5;
+    let final_factory_idx = reduction_start_idx + NUM_REDUCTION_FACTORIES;
     let final_factory_id = FactoryId::new(final_factory_idx as u32, 0);
-    for (i, reduction_idx) in (reduction_start_idx..reduction_start_idx + 5).enumerate() {
+    for (i, reduction_idx) in
+        (reduction_start_idx..reduction_start_idx + NUM_REDUCTION_FACTORIES).enumerate()
+    {
         let reduction_id = FactoryId::new(reduction_idx as u32, 0);
 
         let src_output_buf = factory_output_buffers[reduction_idx];
@@ -519,7 +534,7 @@ fn stress_test_dense_world() {
     // Create power nodes and networks
     let seg1_factories = NUM_PRODUCERS * (NUM_LAYERS + 1);
     let seg2_factories = NUM_PRODUCERS * (NUM_LAYERS + 1);
-    let seg3_factories = NUM_PRODUCERS + 5 + 1; // mergers + reduction + final
+    let seg3_factories = NUM_PRODUCERS + NUM_REDUCTION_FACTORIES + 1; // mergers + reduction + final
 
     // Power node for segment 1
     let power_node_1 = world.add_power_node();
@@ -572,7 +587,10 @@ fn stress_test_dense_world() {
     // - 11 factories at 10 ticks each = 110 ticks for factory processing
     // - Belt travel: 29 ticks per belt (30 slots, speed 128), 11 belts = 319 ticks
     // - Total ~429 ticks for first item to reach storage in segments 1/2
+    #[cfg(feature = "stress-tests")]
     let num_ticks = 5000;
+    #[cfg(not(feature = "stress-tests"))]
+    let num_ticks = 1000;
     run_checked_multi(&mut world, &[seg_1_id, seg_2_id, seg_3_id], num_ticks);
 
     // Verify results
