@@ -57,6 +57,7 @@
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
+use crate::drone::StationConfig;
 use crate::logistics::buffer::BufferFilter;
 use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, RouterPort, RouterPortKind,
@@ -72,9 +73,9 @@ use crate::world::graph::{
 };
 use crate::world::segment::NO_EDGE;
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, FactoryId, FluidConsumerId,
-    FluidNetworkId, FluidProducerId, FluidRequirement, ItemBatch, NodeId, Power, PowerNetworkId,
-    PowerNodeId, PowerRole, ResearchContribution, RouterId, SegmentLocalStationId,
+    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, Coordinates, DroneNetworkId, FactoryId,
+    FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, ItemBatch, NodeId, Power,
+    PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId, SegmentLocalStationId,
     SlotLimitConfigId, StationSlotId, StorageId,
 };
 use std::collections::HashMap;
@@ -102,6 +103,10 @@ pub struct PendingRouterId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PendingBeltId(pub usize);
 
+/// Pending station ID for a station that will be created on commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PendingStationId(pub usize);
+
 // =============================================================================
 // Connection Target Types
 // =============================================================================
@@ -121,6 +126,8 @@ pub enum BufferedNodeRef {
     PendingFactory(PendingFactoryId),
     /// A storage container that will be created by this mutation.
     PendingStorage(PendingStorageId),
+    /// A station slot on a station that will be created by this mutation.
+    PendingStationSlot(PendingStationId, StationSlotId),
 }
 
 impl From<FactoryId> for BufferedNodeRef {
@@ -248,6 +255,22 @@ impl ConnectionTarget {
         }
     }
 
+    /// Create a connection target for an existing station slot.
+    pub fn station_slot(id: SegmentLocalStationId, slot: StationSlotId) -> Self {
+        ConnectionTarget::Buffered {
+            node: BufferedNodeRef::ExistingStationSlot(id, slot),
+            index: 0,
+        }
+    }
+
+    /// Create a connection target for a pending station slot.
+    pub fn pending_station_slot(id: PendingStationId, slot: StationSlotId) -> Self {
+        ConnectionTarget::Buffered {
+            node: BufferedNodeRef::PendingStationSlot(id, slot),
+            index: 0,
+        }
+    }
+
     /// Create a connection target for a pending router with the given port kind.
     pub fn pending_router(id: PendingRouterId, kind: RouterPortKind) -> Self {
         ConnectionTarget::Router {
@@ -334,6 +357,16 @@ impl BeltEndpointRef {
             id,
             RouterPortKind::Priority,
         ))
+    }
+
+    /// Creates a connected endpoint targeting an existing station slot.
+    pub fn station_slot(id: SegmentLocalStationId, slot: StationSlotId) -> Self {
+        Self::Connected(ConnectionTarget::station_slot(id, slot))
+    }
+
+    /// Creates a connected endpoint targeting a pending station slot.
+    pub fn pending_station_slot(id: PendingStationId, slot: StationSlotId) -> Self {
+        Self::Connected(ConnectionTarget::pending_station_slot(id, slot))
     }
 }
 
@@ -647,6 +680,8 @@ pub struct CommitResult {
     pub router_id_map: HashMap<PendingRouterId, RouterId>,
     /// Mapping from pending belt IDs to actual belt IDs.
     pub belt_id_map: HashMap<PendingBeltId, BeltId>,
+    /// Mapping from pending station IDs to actual segment-local station IDs.
+    pub station_id_map: HashMap<PendingStationId, SegmentLocalStationId>,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
     /// Power generators that went offline during removal.
@@ -695,6 +730,11 @@ impl CommitResult {
     /// Looks up the actual belt ID for a pending ID.
     pub fn belt(&self, pending: PendingBeltId) -> Option<BeltId> {
         self.belt_id_map.get(&pending).copied()
+    }
+
+    /// Looks up the actual station ID for a pending ID.
+    pub fn station(&self, pending: PendingStationId) -> Option<SegmentLocalStationId> {
+        self.station_id_map.get(&pending).copied()
     }
 }
 
@@ -950,6 +990,24 @@ pub struct RouterSpec {
     pub rr_output_count: usize,
 }
 
+/// Specification for creating a new station via the mutation API.
+///
+/// Wraps `StationConfig` with placement and network information.
+/// Belt connections to station slots can reference the pending station
+/// via `BeltEndpointRef::pending_station_slot`.
+#[derive(Debug, Clone)]
+pub struct StationSpec {
+    /// Station configuration (slots, drones, energy buffer, charge rate).
+    pub config: StationConfig,
+    /// 2D coordinates for distance-based drone matching.
+    pub coordinates: Coordinates,
+    /// Drone network this station belongs to.
+    pub network_id: DroneNetworkId,
+    /// Power network for energy buffer charging.
+    /// `None` means the station has no power source (buffer won't charge).
+    pub power_network_id: Option<PowerNetworkId>,
+}
+
 // =============================================================================
 // Pending Operations
 // =============================================================================
@@ -1025,6 +1083,11 @@ pub(crate) enum PendingOperation {
         end: BeltEnd,
         amount: BeltDistance,
     },
+    /// Add a new station.
+    AddStation {
+        pending_id: PendingStationId,
+        spec: StationSpec,
+    },
 }
 
 // =============================================================================
@@ -1042,6 +1105,7 @@ pub struct SegmentMutation<'a> {
     pending_storage_count: usize,
     pending_router_count: usize,
     pending_belt_count: usize,
+    pending_station_count: usize,
 }
 
 impl<'a> SegmentMutation<'a> {
@@ -1054,6 +1118,7 @@ impl<'a> SegmentMutation<'a> {
             pending_storage_count: 0,
             pending_router_count: 0,
             pending_belt_count: 0,
+            pending_station_count: 0,
         }
     }
 
@@ -1108,6 +1173,20 @@ impl<'a> SegmentMutation<'a> {
         let id = PendingRouterId(self.pending_router_count);
         self.pending_router_count += 1;
         self.pending.push(PendingOperation::AddRouter {
+            pending_id: id,
+            spec,
+        });
+        id
+    }
+
+    /// Queues a station to be added.
+    ///
+    /// Returns a pending ID that can be used in edge specifications to connect
+    /// belts to the station's slots via `BeltEndpointRef::pending_station_slot`.
+    pub fn add_station(&mut self, spec: StationSpec) -> PendingStationId {
+        let id = PendingStationId(self.pending_station_count);
+        self.pending_station_count += 1;
+        self.pending.push(PendingOperation::AddStation {
             pending_id: id,
             spec,
         });
@@ -1409,6 +1488,7 @@ impl<'a> SegmentMutation<'a> {
         let mut storage_adds = Vec::new();
         let mut edge_adds = Vec::new();
         let mut router_adds = Vec::new();
+        let mut station_adds = Vec::new();
         let mut removals = Vec::new();
         let mut reconnects = Vec::new();
         let mut recipe_ops = Vec::new();
@@ -1486,6 +1566,9 @@ impl<'a> SegmentMutation<'a> {
                 }
                 PendingOperation::ShrinkBelt { belt, end, amount } => {
                     belt_modifications.push((belt, end, amount, false)); // false = shrink
+                }
+                PendingOperation::AddStation { pending_id, spec } => {
+                    station_adds.push((pending_id, spec));
                 }
             }
         }
@@ -1640,6 +1723,17 @@ impl<'a> SegmentMutation<'a> {
             }
             let storage_id = segment.add_storage(storage);
             result.storage_id_map.insert(pending_id, storage_id);
+        }
+
+        // Step 2.25: Add stations
+        for (pending_id, spec) in station_adds {
+            let station_ref = segment.add_station(
+                spec.config,
+                spec.coordinates,
+                spec.network_id,
+                spec.power_network_id,
+            );
+            result.station_id_map.insert(pending_id, station_ref.local);
         }
 
         // Step 2.5: Create routers and pre-allocate stack buffers.
@@ -2724,6 +2818,26 @@ fn resolve_buffered_node_ref(
                     index: 0,
                 },
             }),
+        BufferedNodeRef::PendingStationSlot(pending_id, slot_id) => {
+            let &local_id = result.station_id_map.get(&pending_id).ok_or(
+                MutationError::InvalidEdgeEndpoint {
+                    edge_index: 0,
+                    endpoint: ConnectionTarget::Buffered {
+                        node: node_ref,
+                        index: 0,
+                    },
+                },
+            )?;
+            let slot_arrays = segment.drone_state().station_arrays().slot_states();
+            let slot_count = slot_arrays.slot_count(local_id.0 as usize);
+            if slot_id.0 as usize >= slot_count {
+                return Err(MutationError::StationSlotNotFound {
+                    station: local_id,
+                    slot: slot_id,
+                });
+            }
+            Ok(NodeId::StationSlot(local_id, slot_id))
+        }
     }
 }
 

@@ -622,6 +622,21 @@ fn test_batch_locations_are_valid() {
                     loc.batch_idx
                 );
             }
+            BatchType::StationSlot => {
+                assert!(
+                    loc.layer_idx < schedule.layers.len(),
+                    "Component {} has invalid layer_idx {} (only {} layers)",
+                    idx,
+                    loc.layer_idx,
+                    schedule.layers.len()
+                );
+                assert!(
+                    loc.batch_idx < schedule.layers[loc.layer_idx].station_slots.len(),
+                    "Component {} has invalid station_slot batch_idx {}",
+                    idx,
+                    loc.batch_idx
+                );
+            }
             BatchType::Unknown => {
                 panic!("Component {} has Unknown batch type", idx);
             }

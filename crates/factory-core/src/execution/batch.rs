@@ -6,7 +6,7 @@
 //! - Organizing execution into topological layers
 
 use crate::execution::ExecutionStep;
-use factory_types::{BeltId, FactoryId, RouterId, StorageId};
+use factory_types::{BeltId, FactoryId, RouterId, SegmentLocalStationId, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 /// Classification for batch execution (set at runtime each tick).
@@ -61,6 +61,8 @@ pub struct BatchLayer {
     pub factory_batches: Vec<BatchGroup<FactoryId>>,
     /// Storage IDs in this layer
     pub storages: Vec<StorageId>,
+    /// Station slot IDs in this layer (segment-local station + slot pairs)
+    pub station_slots: Vec<(SegmentLocalStationId, StationSlotId)>,
     /// Stable execution order for this layer (mix of batches + scalars)
     pub steps: Vec<BatchStep>,
 }
@@ -102,6 +104,7 @@ pub struct SccBlock {
     pub factory_batches: Vec<BatchGroup<FactoryId>>,
     pub router_batches: Vec<BatchGroup<RouterId>>,
     pub storages: Vec<StorageId>,
+    pub station_slots: Vec<(SegmentLocalStationId, StationSlotId)>,
 }
 
 /// Pre-computed batch schedule for a segment.
@@ -135,6 +138,8 @@ pub enum BatchType {
     Router,
     Factory,
     Storage,
+    /// Station slot for drone logistics
+    StationSlot,
     /// Component is in an SCC that runs linearly
     LinearScc,
 }

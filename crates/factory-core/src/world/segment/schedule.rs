@@ -9,7 +9,7 @@ use crate::execution::{
     SccBlock, partition_into_batches,
 };
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, RouterId, StorageId};
+use factory_types::{BeltId, FactoryId, RouterId, SegmentLocalStationId, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::Segment;
@@ -46,6 +46,8 @@ impl Segment {
         let mut layer_routers: Vec<Vec<RouterId>> = vec![vec![]; num_layers];
         let mut layer_factories: Vec<Vec<FactoryId>> = vec![vec![]; num_layers];
         let mut layer_storages: Vec<Vec<StorageId>> = vec![vec![]; num_layers];
+        let mut layer_station_slots: Vec<Vec<(SegmentLocalStationId, StationSlotId)>> =
+            vec![vec![]; num_layers];
         let mut layer_step_order: Vec<Vec<LayerStep>> = vec![vec![]; num_layers];
 
         // Track which SCCs have been added as blocks
@@ -91,7 +93,9 @@ impl Segment {
                     ExecutionStep::Node(GraphNode::Storage(sid)) => {
                         scc_blocks[block_idx].storages.push(*sid);
                     }
-                    ExecutionStep::Node(GraphNode::StationSlot(..)) => {}
+                    ExecutionStep::Node(GraphNode::StationSlot(g, s)) => {
+                        scc_blocks[block_idx].station_slots.push((*g, *s));
+                    }
                 }
 
                 // Add SCC block reference to layer if not already there
@@ -112,7 +116,9 @@ impl Segment {
                 ExecutionStep::Node(GraphNode::Storage(sid)) => {
                     layer_storages[layer_idx].push(*sid)
                 }
-                ExecutionStep::Node(GraphNode::StationSlot(..)) => {}
+                ExecutionStep::Node(GraphNode::StationSlot(g, s)) => {
+                    layer_station_slots[layer_idx].push((*g, *s))
+                }
             }
             layer_step_order[layer_idx].push(LayerStep::Scalar(*step));
         }
@@ -258,6 +264,7 @@ impl Segment {
                 router_batches,
                 factory_batches,
                 storages: layer_storages[layer_idx].clone(),
+                station_slots: layer_station_slots[layer_idx].clone(),
                 steps,
             });
         }
@@ -794,6 +801,19 @@ impl Segment {
                     order_to_batch[order_idx] = BatchLocation {
                         layer_idx,
                         batch_type: BatchType::Storage,
+                        batch_idx: idx,
+                        idx_in_batch: 0,
+                    };
+                }
+            }
+
+            // Station slots
+            for (idx, &(g, s)) in layer.station_slots.iter().enumerate() {
+                let step = ExecutionStep::Node(GraphNode::StationSlot(g, s));
+                if let Some(&order_idx) = step_to_order.get(&step) {
+                    order_to_batch[order_idx] = BatchLocation {
+                        layer_idx,
+                        batch_type: BatchType::StationSlot,
                         batch_idx: idx,
                         idx_in_batch: 0,
                     };

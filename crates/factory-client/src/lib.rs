@@ -95,6 +95,7 @@ pub use factory_core;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
+pub use factory_core::drone::{StationInfo, StationSlotInfo};
 pub use factory_core::fluid::{
     FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidDetachResult,
     FluidNetworkError, FluidNetworkStats,
@@ -128,8 +129,8 @@ use factory_protocol::DroneFlightSchedule;
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId, FactoryRef, FluidNetworkId,
     FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId,
-    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
-    TransportCostConfigId, TransportMode,
+    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId,
+    StorageRef, Ticks, TransportCostConfigId, TransportMode,
 };
 use tracing::info;
 
@@ -1291,6 +1292,77 @@ impl ClientSubsystem {
         count: u16,
     ) -> u16 {
         self.world.set_station_drone_count(station, mode, count)
+    }
+
+    /// Returns a full snapshot of station state, including config, energy,
+    /// slot contents, and drone counts.
+    pub fn station_info(&self, station: StationRef) -> Option<StationInfo> {
+        self.world.station_info(station)
+    }
+
+    /// Returns the number of stations in a segment.
+    pub fn station_count(&self, segment_id: SegmentId) -> Option<usize> {
+        self.world.station_count(segment_id)
+    }
+
+    /// Returns the current energy level of a station's power buffer.
+    pub fn station_energy_level(&self, station: StationRef) -> Option<Energy> {
+        self.world.station_energy_level(station)
+    }
+
+    /// Returns `(available, in_flight, total)` drone counts for a station and transport mode.
+    pub fn station_drone_counts(
+        &self,
+        station: StationRef,
+        mode: TransportMode,
+    ) -> Option<(u16, u16, u16)> {
+        self.world.station_drone_counts(station, mode)
+    }
+
+    /// Adds items to a station slot. Returns the new item count.
+    /// Wakes the station so it can dispatch new deliveries.
+    pub fn station_slot_add_items(
+        &mut self,
+        station: StationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        self.world.station_slot_add_items(station, slot, quantity)
+    }
+
+    /// Removes items from a station slot. Returns the number of items actually removed.
+    /// Wakes the station so it can accept new deliveries.
+    pub fn station_slot_remove_items(
+        &mut self,
+        station: StationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        self.world
+            .station_slot_remove_items(station, slot, quantity)
+    }
+
+    /// Adds drones to a station for the given transport mode.
+    /// Returns the new total drone count. Wakes the station.
+    pub fn add_station_drones(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> Option<u16> {
+        self.world.add_station_drones(station, mode, count)
+    }
+
+    /// Removes available drones from a station.
+    /// Returns the new total drone count.
+    /// Panics if `count` exceeds available (non-in-flight) drones.
+    pub fn remove_station_drones(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> Option<u16> {
+        self.world.remove_station_drones(station, mode, count)
     }
 
     // === Private Implementation ===

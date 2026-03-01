@@ -1,5 +1,5 @@
-use crate::drone::SegmentDroneState;
 use crate::drone::config::StationConfig;
+use crate::drone::{SegmentDroneState, StationInfo, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::FluidBufferArrays;
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
@@ -15,9 +15,9 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId, ResearchTypeId,
-    RouterId, SegmentId, SegmentLocalStationId, StationRef, StationSlotId, StorageId, Ticks,
-    TransportMode,
+    BeltId, Coordinates, DroneNetworkId, Energy, FactoryId, FluidNetworkId, PowerNetworkId,
+    ResearchTypeId, RouterId, SegmentId, SegmentLocalStationId, StationRef, StationSlotId,
+    StorageId, Ticks, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use std::collections::HashMap;
@@ -1166,6 +1166,141 @@ impl Segment {
         } else {
             None
         }
+    }
+
+    /// Returns observed state of a station.
+    pub fn station_info(&self, id: SegmentLocalStationId) -> Option<StationInfo> {
+        let arrays = self.drone_state.station_arrays();
+        let config = arrays.config(id)?.clone();
+        let consumer_id = arrays.power_consumer_id(id);
+
+        let slots: Vec<StationSlotInfo> = (0..config.slots.len())
+            .map(|i| {
+                let slot_states = arrays.slot_states();
+                StationSlotInfo {
+                    config: config.slots[i].clone(),
+                    item_count: slot_states.item_count(id.0 as usize, i).unwrap_or(0),
+                    reserved_outgoing: slot_states.reserved_outgoing(id.0 as usize, i).unwrap_or(0),
+                    reserved_incoming: slot_states.reserved_incoming(id.0 as usize, i).unwrap_or(0),
+                }
+            })
+            .collect();
+
+        Some(StationInfo {
+            coordinates: arrays.coordinates(id),
+            network_id: arrays.network_id(id),
+            energy_level: self.power_buffers.buffer_level(consumer_id),
+            energy_capacity: config.energy_buffer_capacity,
+            energy_charge_rate: config.energy_charge_rate,
+            available_local_drones: arrays.available_drones_for_mode(id, TransportMode::Local),
+            in_flight_local_drones: arrays.in_flight_drones_for_mode(id, TransportMode::Local),
+            available_global_drones: arrays.available_drones_for_mode(id, TransportMode::Global),
+            in_flight_global_drones: arrays.in_flight_drones_for_mode(id, TransportMode::Global),
+            config,
+            slots,
+        })
+    }
+
+    /// Returns the current energy buffer level for a station.
+    pub fn station_energy_level(&self, id: SegmentLocalStationId) -> Option<Energy> {
+        let arrays = self.drone_state.station_arrays();
+        if (id.0 as usize) >= arrays.len() {
+            return None;
+        }
+        let consumer_id = arrays.power_consumer_id(id);
+        Some(self.power_buffers.buffer_level(consumer_id))
+    }
+
+    /// Returns (available, in_flight, total) drone counts for a station.
+    pub fn station_drone_counts(
+        &self,
+        id: SegmentLocalStationId,
+        mode: TransportMode,
+    ) -> Option<(u16, u16, u16)> {
+        let arrays = self.drone_state.station_arrays();
+        if (id.0 as usize) >= arrays.len() {
+            return None;
+        }
+        let available = arrays.available_drones_for_mode(id, mode);
+        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
+        Some((available, in_flight, available + in_flight))
+    }
+
+    /// Adds items to a station slot. Returns the new item count, or None if invalid.
+    /// Wakes the station so it can evaluate dispatch opportunities.
+    pub fn station_slot_add_items(
+        &mut self,
+        id: SegmentLocalStationId,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        let si = id.0 as usize;
+        let sl = slot.0 as usize;
+        let arrays = self.drone_state.station_arrays_mut();
+        let count_before = arrays.slot_states().item_count(si, sl)?;
+        arrays.slot_states_mut().add_items(si, sl, quantity);
+        arrays.wake(id);
+        Some(count_before + quantity)
+    }
+
+    /// Removes items from a station slot. Returns the number actually removed, or None if invalid.
+    /// Wakes the station so it can re-evaluate demand.
+    pub fn station_slot_remove_items(
+        &mut self,
+        id: SegmentLocalStationId,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        let si = id.0 as usize;
+        let sl = slot.0 as usize;
+        let arrays = self.drone_state.station_arrays_mut();
+        let count = arrays.slot_states().item_count(si, sl)?;
+        let removed = quantity.min(count);
+        arrays.slot_states_mut().remove_items(si, sl, removed);
+        arrays.wake(id);
+        Some(removed)
+    }
+
+    /// Increases drone count for a station. Returns new total. Wakes the station.
+    pub fn add_station_drones(
+        &mut self,
+        id: SegmentLocalStationId,
+        mode: TransportMode,
+        count: u16,
+    ) -> Option<u16> {
+        let arrays = self.drone_state.station_arrays_mut();
+        if (id.0 as usize) >= arrays.len() {
+            return None;
+        }
+        let available = arrays.available_drones_for_mode(id, mode);
+        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
+        let new_total = available + in_flight + count;
+        arrays.set_drone_count(id, mode, new_total);
+        arrays.wake(id);
+        Some(new_total)
+    }
+
+    /// Decreases drone count for a station. Returns new total.
+    /// Panics if `count` exceeds available (non-in-flight) drones.
+    pub fn remove_station_drones(
+        &mut self,
+        id: SegmentLocalStationId,
+        mode: TransportMode,
+        count: u16,
+    ) -> Option<u16> {
+        let arrays = self.drone_state.station_arrays_mut();
+        if (id.0 as usize) >= arrays.len() {
+            return None;
+        }
+        let available = arrays.available_drones_for_mode(id, mode);
+        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
+        assert!(
+            count <= available,
+            "Cannot remove {count} drones: only {available} available ({in_flight} in flight)"
+        );
+        let new_total = available + in_flight - count;
+        arrays.set_drone_count(id, mode, new_total);
+        Some(new_total)
     }
 
     /// Clears and resizes all per-tick sync bitmaps to match current entity counts.

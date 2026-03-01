@@ -3,8 +3,8 @@
 //! Contains the `World` struct that coordinates segments, power networks,
 //! and drone logistics into a coherent simulation tick.
 
-use crate::drone::DroneNetwork;
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
+use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::ThreadPool;
 use crate::fluid::{FactoryFluidBufferInfo, FluidNetwork};
 use crate::logistics::{
@@ -16,10 +16,10 @@ use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactorySt
 use crate::utils::WakeableArrays;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
-    Coordinates, DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId,
+    Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId,
     FluidNetworkId, ItemType, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
-    TransportCostConfigId, TransportMode,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
+    Ticks, TransportCostConfigId, TransportMode,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -820,6 +820,109 @@ impl World {
             .lock()
             .unwrap()
             .station_coords(station.local)
+    }
+
+    /// Returns observed state of a station.
+    pub fn station_info(&self, station: StationRef) -> Option<StationInfo> {
+        self.segments
+            .get(&station.segment)?
+            .lock()
+            .unwrap()
+            .station_info(station.local)
+    }
+
+    /// Returns the number of stations in a segment.
+    pub fn station_count(&self, segment: SegmentId) -> Option<usize> {
+        Some(
+            self.segments
+                .get(&segment)?
+                .lock()
+                .unwrap()
+                .drone_state()
+                .station_arrays()
+                .len(),
+        )
+    }
+
+    /// Returns the current energy buffer level for a station.
+    pub fn station_energy_level(&self, station: StationRef) -> Option<Energy> {
+        self.segments
+            .get(&station.segment)?
+            .lock()
+            .unwrap()
+            .station_energy_level(station.local)
+    }
+
+    /// Returns (available, in_flight, total) drone counts for a station.
+    pub fn station_drone_counts(
+        &self,
+        station: StationRef,
+        mode: TransportMode,
+    ) -> Option<(u16, u16, u16)> {
+        self.segments
+            .get(&station.segment)?
+            .lock()
+            .unwrap()
+            .station_drone_counts(station.local, mode)
+    }
+
+    /// Adds items to a station slot. Returns new item count.
+    /// Wakes the station so it can evaluate dispatch opportunities.
+    pub fn station_slot_add_items(
+        &mut self,
+        station: StationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        self.segments
+            .get(&station.segment)?
+            .lock()
+            .unwrap()
+            .station_slot_add_items(station.local, slot, quantity)
+    }
+
+    /// Removes items from a station slot. Returns number actually removed.
+    /// Wakes the station so it can re-evaluate demand.
+    pub fn station_slot_remove_items(
+        &mut self,
+        station: StationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        self.segments
+            .get(&station.segment)?
+            .lock()
+            .unwrap()
+            .station_slot_remove_items(station.local, slot, quantity)
+    }
+
+    /// Increases drone count for a station. Returns new total. Wakes the station.
+    pub fn add_station_drones(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> Option<u16> {
+        self.segments
+            .get(&station.segment)?
+            .lock()
+            .unwrap()
+            .add_station_drones(station.local, mode, count)
+    }
+
+    /// Decreases drone count for a station. Returns new total.
+    /// Panics if `count` exceeds available drones.
+    pub fn remove_station_drones(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> Option<u16> {
+        self.segments
+            .get(&station.segment)?
+            .lock()
+            .unwrap()
+            .remove_station_drones(station.local, mode, count)
     }
 
     /// Returns the current world tick.

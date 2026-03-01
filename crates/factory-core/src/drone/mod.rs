@@ -99,6 +99,8 @@ pub mod queues;
 pub mod station;
 pub mod transport;
 
+pub use station::{StationInfo, StationSlotInfo};
+
 use std::collections::HashMap;
 
 use crate::power::StationPowerBuffers;

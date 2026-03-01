@@ -3,12 +3,56 @@
 //! Stations are world-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
-use super::config::StationConfig;
+use super::config::{StationConfig, StationSlotConfig};
 use crate::logistics::buffer::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
-    Coordinates, DroneNetworkId, ItemType, PowerConsumerId, SegmentId, SegmentLocalStationId,
-    StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
+    Coordinates, DroneNetworkId, Energy, ItemType, Power, PowerConsumerId, SegmentId,
+    SegmentLocalStationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
 };
+
+// =============================================================================
+// Station Query Types
+// =============================================================================
+
+/// Observed state of a station for query APIs.
+#[derive(Debug, Clone)]
+pub struct StationInfo {
+    /// Station configuration.
+    pub config: StationConfig,
+    /// Station coordinates.
+    pub coordinates: Coordinates,
+    /// Drone network ID.
+    pub network_id: DroneNetworkId,
+    /// Current energy buffer level (Joules).
+    pub energy_level: Energy,
+    /// Energy buffer capacity (Joules).
+    pub energy_capacity: Energy,
+    /// Energy charge rate (Watts per tick at 100% satisfaction).
+    pub energy_charge_rate: Power,
+    /// Per-slot state.
+    pub slots: Vec<StationSlotInfo>,
+    /// Available local drones.
+    pub available_local_drones: u16,
+    /// In-flight local drones.
+    pub in_flight_local_drones: u16,
+    /// Available global drones.
+    pub available_global_drones: u16,
+    /// In-flight global drones.
+    pub in_flight_global_drones: u16,
+}
+
+/// Observed state of a single station slot.
+#[derive(Debug, Clone)]
+pub struct StationSlotInfo {
+    /// Slot configuration (item type, mode, capacity, min batch).
+    pub config: StationSlotConfig,
+    /// Current item count in this slot.
+    pub item_count: u16,
+    /// Items reserved for outgoing drone trips.
+    pub reserved_outgoing: u16,
+    /// Space reserved for incoming drone trips.
+    pub reserved_incoming: u16,
+}
 
 // =============================================================================
 // SlotStateArrays - Flat SoA Storage for Slot State
@@ -686,6 +730,13 @@ impl SegmentStationArrays {
     pub fn available_drones_for_mode(&self, id: SegmentLocalStationId, mode: TransportMode) -> u16 {
         let (available, _) = self.drone_arrays_for_mode(mode);
         available.get(id.0 as usize).copied().unwrap_or(0)
+    }
+
+    /// Returns the number of in-flight drones for a specific transport mode.
+    #[inline]
+    pub fn in_flight_drones_for_mode(&self, id: SegmentLocalStationId, mode: TransportMode) -> u16 {
+        let (_, in_flight) = self.drone_arrays_for_mode(mode);
+        in_flight.get(id.0 as usize).copied().unwrap_or(0)
     }
 
     /// Sets the total drone count for the given transport mode.

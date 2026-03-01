@@ -1,0 +1,462 @@
+//! Tests for station mutation API, query APIs, and incremental drone management.
+
+use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::World;
+use factory_core::world::mutation::{
+    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, StationSpec,
+};
+use factory_types::{
+    Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNodeId, SegmentLocalStationId,
+    SlotLimitConfigId, StationRef, StationSlotId, TransportMode,
+};
+
+const ITEM_A: ItemType = 1;
+const ITEM_B: ItemType = 2;
+
+/// Creates a world with power and a drone network.
+fn setup_world() -> (World, PowerNodeId, SlotLimitConfigId) {
+    let mut world = World::new_sequential();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(network, 10_000).unwrap();
+    world.add_drone_network();
+    let cfg = world.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
+    (world, power_node, cfg)
+}
+
+/// Builds a minimal segment with one source factory.
+fn build_source_segment(
+    world: &World,
+    power_node: PowerNodeId,
+    cfg: SlotLimitConfigId,
+) -> factory_core::world::Segment {
+    SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 60).with_power_consumer(power_node, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(world)
+}
+
+/// Helper to create a basic supply station spec.
+fn supply_station_spec(item: ItemType) -> StationSpec {
+    StationSpec {
+        config: StationConfig::new(
+            vec![StationSlotConfig::supply(item, 100, true)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(2)
+        .with_energy_buffer_capacity(1000),
+        coordinates: Coordinates::new(0.0, 0.0),
+        network_id: DroneNetworkId(0),
+        power_network_id: None,
+    }
+}
+
+/// Helper to create a demand station spec.
+fn demand_station_spec(item: ItemType) -> StationSpec {
+    StationSpec {
+        config: StationConfig::new(
+            vec![StationSlotConfig::demand(item, 100)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(2)
+        .with_energy_buffer_capacity(1000),
+        coordinates: Coordinates::new(10.0, 0.0),
+        network_id: DroneNetworkId(0),
+        power_network_id: None,
+    }
+}
+
+// =========================================================================
+// Mutation: Add Station
+// =========================================================================
+
+#[test]
+fn add_station_via_mutation() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    // station_id_map should have one entry
+    assert_eq!(result.station_id_map.len(), 1);
+
+    // station count should be 1
+    assert_eq!(world.station_count(segment_id), Some(1));
+}
+
+#[test]
+fn add_multiple_stations_in_one_batch() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+            m.add_station(demand_station_spec(ITEM_B));
+        })
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(result.station_id_map.len(), 2);
+    assert_eq!(world.station_count(segment_id), Some(2));
+}
+
+#[test]
+fn add_station_with_belt_to_pending_slot() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            let station = m.add_station(supply_station_spec(ITEM_A));
+
+            // Connect factory output 0 → station slot 0 via belt
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
+                    FactoryId::new(0, 0),
+                    0,
+                )),
+                to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    // Both station and belt should be created
+    assert_eq!(result.station_id_map.len(), 1);
+    assert!(!result.belt_id_map.is_empty());
+}
+
+// =========================================================================
+// Query: station_info
+// =========================================================================
+
+#[test]
+fn station_info_returns_correct_data() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Add station via mutation
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![
+                        StationSlotConfig::supply(ITEM_A, 50, true),
+                        StationSlotConfig::demand(ITEM_B, 80),
+                    ],
+                    SlotLimitConfigId(0),
+                )
+                .with_drones(3)
+                .with_energy_buffer_capacity(500)
+                .with_charge_rate(25),
+                coordinates: Coordinates::new(5.0, 10.0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: local_id,
+    };
+
+    let info = world.station_info(station_ref).unwrap();
+
+    // Config fields
+    assert_eq!(info.config.slots.len(), 2);
+    assert_eq!(info.energy_capacity, 500);
+    assert_eq!(info.energy_charge_rate, 25);
+
+    // Drone counts (3 local, 0 global, none in flight)
+    assert_eq!(info.available_local_drones, 3);
+    assert_eq!(info.in_flight_local_drones, 0);
+    assert_eq!(info.available_global_drones, 0);
+    assert_eq!(info.in_flight_global_drones, 0);
+
+    // Slot info
+    assert_eq!(info.slots.len(), 2);
+    assert_eq!(info.slots[0].config.capacity, 50);
+    assert_eq!(info.slots[0].item_count, 0);
+    assert_eq!(info.slots[1].config.capacity, 80);
+}
+
+// =========================================================================
+// Query: station_energy_level
+// =========================================================================
+
+#[test]
+fn station_energy_level_starts_at_zero() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(0),
+    };
+    let energy = world.station_energy_level(station_ref).unwrap();
+    assert_eq!(energy, 0);
+}
+
+// =========================================================================
+// Query: station_drone_counts
+// =========================================================================
+
+#[test]
+fn station_drone_counts_matches_config() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(0),
+    };
+    let (available, in_flight, total) = world
+        .station_drone_counts(station_ref, TransportMode::Local)
+        .unwrap();
+    assert_eq!(available, 2);
+    assert_eq!(in_flight, 0);
+    assert_eq!(total, 2);
+}
+
+// =========================================================================
+// Write: station_slot_add_items / station_slot_remove_items
+// =========================================================================
+
+#[test]
+fn station_slot_add_and_remove_items() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(0),
+    };
+    let slot = StationSlotId(0);
+
+    // Add 10 items
+    let new_count = world.station_slot_add_items(station_ref, slot, 10).unwrap();
+    assert_eq!(new_count, 10);
+
+    // Verify via station_info
+    let info = world.station_info(station_ref).unwrap();
+    assert_eq!(info.slots[0].item_count, 10);
+
+    // Remove 3
+    let removed = world
+        .station_slot_remove_items(station_ref, slot, 3)
+        .unwrap();
+    assert_eq!(removed, 3);
+
+    // Verify count is now 7
+    let info = world.station_info(station_ref).unwrap();
+    assert_eq!(info.slots[0].item_count, 7);
+}
+
+#[test]
+fn station_slot_remove_items_clamps_to_available() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(0),
+    };
+    let slot = StationSlotId(0);
+
+    // Add 5 items then try to remove 20
+    world.station_slot_add_items(station_ref, slot, 5).unwrap();
+    let removed = world
+        .station_slot_remove_items(station_ref, slot, 20)
+        .unwrap();
+    assert_eq!(removed, 5);
+
+    // Slot should be empty
+    let info = world.station_info(station_ref).unwrap();
+    assert_eq!(info.slots[0].item_count, 0);
+}
+
+// =========================================================================
+// Drone Management: add_station_drones / remove_station_drones
+// =========================================================================
+
+#[test]
+fn add_station_drones_increments_count() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(0),
+    };
+
+    // Start with 2 local drones, add 3 more
+    let new_total = world
+        .add_station_drones(station_ref, TransportMode::Local, 3)
+        .unwrap();
+    assert_eq!(new_total, 5);
+
+    let (available, _, total) = world
+        .station_drone_counts(station_ref, TransportMode::Local)
+        .unwrap();
+    assert_eq!(available, 5);
+    assert_eq!(total, 5);
+}
+
+#[test]
+fn remove_station_drones_decrements_count() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(0),
+    };
+
+    // Start with 2 local drones, remove 1
+    let new_total = world
+        .remove_station_drones(station_ref, TransportMode::Local, 1)
+        .unwrap();
+    assert_eq!(new_total, 1);
+
+    let (available, _, total) = world
+        .station_drone_counts(station_ref, TransportMode::Local)
+        .unwrap();
+    assert_eq!(available, 1);
+    assert_eq!(total, 1);
+}
+
+#[test]
+#[should_panic(expected = "Cannot remove")]
+fn remove_station_drones_panics_when_exceeding_available() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(0),
+    };
+
+    // Try to remove 5 when only 2 available — should panic
+    world.remove_station_drones(station_ref, TransportMode::Local, 5);
+}
+
+// =========================================================================
+// Invalid references
+// =========================================================================
+
+#[test]
+fn station_info_returns_none_for_invalid_station() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(99),
+    };
+    assert!(world.station_info(station_ref).is_none());
+}
+
+#[test]
+fn station_slot_ops_return_none_for_invalid_slot() {
+    let (mut world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&world, power_node, cfg);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    world
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: SegmentLocalStationId(0),
+    };
+
+    // Slot 5 doesn't exist (station has only slot 0)
+    assert!(
+        world
+            .station_slot_add_items(station_ref, StationSlotId(5), 1)
+            .is_none()
+    );
+    assert!(
+        world
+            .station_slot_remove_items(station_ref, StationSlotId(5), 1)
+            .is_none()
+    );
+}
