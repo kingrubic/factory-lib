@@ -84,9 +84,8 @@ impl Segment {
                 let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
                 self.wake_storage_neighbors(storage_id, current_tick);
             }
-            NodeId::StationSlot(_, _) => {
-                let _station_slot_span = tracing::trace_span!("run_station_slot_scalar").entered();
-                // Station slots are handled at World level, not in segment execution
+            NodeId::StationSlot(station_id, slot_id) => {
+                self.execute_station_slot(station_id, slot_id, current_tick);
             }
             NodeId::Router(_) => {
                 // Routers are executed separately via run_routers, not through run_node_scalar

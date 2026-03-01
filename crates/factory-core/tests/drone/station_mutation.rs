@@ -8,7 +8,7 @@ use factory_core::world::mutation::{
 };
 use factory_types::{
     Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNodeId, SegmentLocalStationId,
-    SlotLimitConfigId, StationRef, StationSlotId, TransportMode,
+    SlotLimitConfigId, StationRef, StationSlotId, StorageId, StorageRef, TransportMode,
 };
 
 const ITEM_A: ItemType = 1;
@@ -458,5 +458,195 @@ fn station_slot_ops_return_none_for_invalid_slot() {
         world
             .station_slot_remove_items(station_ref, StationSlotId(5), 1)
             .is_none()
+    );
+}
+
+// =========================================================================
+// Belt ↔ Station Slot Item Transfer
+// =========================================================================
+
+#[test]
+fn belt_to_station_slot_transfers_items() {
+    let (mut world, power_node, _cfg) = setup_world();
+
+    // Build segment with just a factory (no storage connection sharing the output).
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 60).with_power_consumer(power_node, 100))
+        .build_with_world(&world);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Add a demand station slot connected to the factory output via belt.
+    // Factory 0 produces ITEM_A → belt → station slot (demand mode receives items).
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            let station = m.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::demand(ITEM_A, 100)],
+                    SlotLimitConfigId(0),
+                )
+                .with_drones(0)
+                .with_energy_buffer_capacity(0),
+                coordinates: Coordinates::new(0.0, 0.0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+            });
+
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
+                    FactoryId::new(0, 0),
+                    0,
+                )),
+                to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: local_id,
+    };
+
+    // Run enough ticks for factory to produce and belt to deliver items.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let info = world.station_info(station_ref).unwrap();
+    assert!(
+        info.slots[0].item_count > 0,
+        "Items should have been transferred from belt into station slot"
+    );
+}
+
+#[test]
+fn station_slot_to_belt_to_storage_transfers_items() {
+    let (mut world, _power_node, cfg) = setup_world();
+
+    // Build a segment with just a storage (no factories producing items).
+    let segment = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Add a supply station slot connected to the storage via belt.
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            let station = m.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+                    SlotLimitConfigId(0),
+                )
+                .with_drones(0)
+                .with_energy_buffer_capacity(0),
+                coordinates: Coordinates::new(0.0, 0.0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+            });
+
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: local_id,
+    };
+
+    // Pre-fill station slot with items.
+    world.station_slot_add_items(station_ref, StationSlotId(0), 50);
+
+    // Run enough ticks for the belt to carry items to storage.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_items = world.storage_item_count(storage_ref).unwrap();
+    assert!(
+        storage_items > 0,
+        "Items should have flowed from station slot through belt into storage"
+    );
+
+    // Station slot should have fewer items than we started with.
+    let info = world.station_info(station_ref).unwrap();
+    assert!(
+        info.slots[0].item_count < 50,
+        "Station slot should have been drained by belt transfer"
+    );
+}
+
+#[test]
+fn manual_add_items_wakes_downstream_belt() {
+    let (mut world, _power_node, cfg) = setup_world();
+
+    // Build segment with storage only.
+    let segment = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Add supply station slot → belt → storage.
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            let station = m.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+                    SlotLimitConfigId(0),
+                )
+                .with_drones(0)
+                .with_energy_buffer_capacity(0),
+                coordinates: Coordinates::new(0.0, 0.0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+            });
+
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: local_id,
+    };
+
+    // Run a few ticks to stabilize — belt should go to sleep (no items).
+    for _ in 0..20 {
+        world.run();
+    }
+
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let items_before = world.storage_item_count(storage_ref).unwrap();
+    assert_eq!(items_before, 0, "No items should be in storage yet");
+
+    // Manually add items — this should wake the downstream belt.
+    world.station_slot_add_items(station_ref, StationSlotId(0), 30);
+
+    // Run enough ticks for belt to carry items to storage.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let items_after = world.storage_item_count(storage_ref).unwrap();
+    assert!(
+        items_after > 0,
+        "Downstream belt should have been woken and delivered items to storage"
     );
 }

@@ -4,7 +4,6 @@
 //! Each station has multiple storage slots, each locked to a specific item type.
 
 use super::config::{StationConfig, StationSlotConfig};
-use crate::logistics::buffer::{InputItemBuffer, OutputItemBuffer};
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, ItemType, Power, PowerConsumerId, SegmentId,
     SegmentLocalStationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
@@ -78,10 +77,10 @@ pub struct SlotStateArrays {
     reserved_outgoing: Vec<u16>,
     reserved_incoming: Vec<u16>,
 
-    /// Belt input connections (items entering slot from belt).
-    input_connections: Vec<Option<InputItemBuffer>>,
-    /// Belt output connections (items leaving slot to belt).
-    output_connections: Vec<Option<OutputItemBuffer>>,
+    /// Transition flag: slot went from empty to non-empty since last check.
+    became_non_empty: Vec<bool>,
+    /// Transition flag: slot went from full to non-full since last check.
+    became_non_full: Vec<bool>,
 }
 
 impl SlotStateArrays {
@@ -123,10 +122,10 @@ impl SlotStateArrays {
             .extend(std::iter::repeat_n(0, slot_count));
         self.reserved_incoming
             .extend(std::iter::repeat_n(0, slot_count));
-        self.input_connections
-            .extend(std::iter::repeat_n(None, slot_count));
-        self.output_connections
-            .extend(std::iter::repeat_n(None, slot_count));
+        self.became_non_empty
+            .extend(std::iter::repeat_n(false, slot_count));
+        self.became_non_full
+            .extend(std::iter::repeat_n(false, slot_count));
     }
 
     /// Returns the flat index for a (station, slot) pair, or `None` if out of bounds.
@@ -362,57 +361,48 @@ impl SlotStateArrays {
     // Bulk/Utility Operations
     // -------------------------------------------------------------------------
 
-    /// Clears all state for a slot (counts, reservations, and connections).
+    /// Clears all state for a slot (counts, reservations, and transition flags).
     #[inline]
     pub fn clear_slot(&mut self, station_idx: usize, slot_idx: usize) {
         if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
             self.item_counts[idx] = 0;
             self.reserved_outgoing[idx] = 0;
             self.reserved_incoming[idx] = 0;
-            self.input_connections[idx] = None;
-            self.output_connections[idx] = None;
+            self.became_non_empty[idx] = false;
+            self.became_non_full[idx] = false;
         }
     }
 
     // -------------------------------------------------------------------------
-    // Connection Accessors
+    // Transition Flags
     // -------------------------------------------------------------------------
 
-    /// Returns a mutable reference to a slot's input connection.
+    /// Marks that a slot transitioned from empty to non-empty.
     #[inline]
-    pub fn input_connection_mut(&mut self, flat_idx: usize) -> Option<&mut InputItemBuffer> {
-        self.input_connections[flat_idx].as_mut()
+    pub fn set_became_non_empty(&mut self, flat_idx: usize) {
+        self.became_non_empty[flat_idx] = true;
     }
 
-    /// Returns a mutable reference to a slot's output connection.
+    /// Marks that a slot transitioned from full to non-full.
     #[inline]
-    pub fn output_connection_mut(&mut self, flat_idx: usize) -> Option<&mut OutputItemBuffer> {
-        self.output_connections[flat_idx].as_mut()
+    pub fn set_became_non_full(&mut self, flat_idx: usize) {
+        self.became_non_full[flat_idx] = true;
     }
 
-    /// Sets the input connection for a slot.
+    /// Checks and clears transition flags for a slot.
+    /// Returns `(became_non_empty, became_non_full)`, or `None` if out of bounds.
     #[inline]
-    pub fn set_input_connection(&mut self, flat_idx: usize, conn: Option<InputItemBuffer>) {
-        self.input_connections[flat_idx] = conn;
-    }
-
-    /// Sets the output connection for a slot.
-    #[inline]
-    pub fn set_output_connection(&mut self, flat_idx: usize, conn: Option<OutputItemBuffer>) {
-        self.output_connections[flat_idx] = conn;
-    }
-
-    /// Returns mutable references to two different connection arrays for safe pair access.
-    ///
-    /// Returns `(&mut [Option<OutputItemBuffer>], &mut [Option<InputItemBuffer>])`.
-    #[inline]
-    pub fn connection_arrays_mut(
+    pub fn check_and_clear_transitions(
         &mut self,
-    ) -> (
-        &mut [Option<OutputItemBuffer>],
-        &mut [Option<InputItemBuffer>],
-    ) {
-        (&mut self.output_connections, &mut self.input_connections)
+        station_idx: usize,
+        slot_idx: usize,
+    ) -> Option<(bool, bool)> {
+        let idx = self.try_flat_idx(station_idx, slot_idx)?;
+        let non_empty = self.became_non_empty[idx];
+        let non_full = self.became_non_full[idx];
+        self.became_non_empty[idx] = false;
+        self.became_non_full[idx] = false;
+        Some((non_empty, non_full))
     }
 }
 
@@ -879,86 +869,48 @@ impl SegmentStationArrays {
         &mut self.slot_states
     }
 
-    /// Returns a mutable reference to a slot's input connection (for belt transfers).
-    pub fn slot_input_connection_mut(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-    ) -> Option<&mut InputItemBuffer> {
-        let idx = self
-            .slot_states
-            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)?;
-        self.slot_states.input_connection_mut(idx)
-    }
-
-    /// Returns a mutable reference to a slot's output connection (for belt transfers).
-    pub fn slot_output_connection_mut(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-    ) -> Option<&mut OutputItemBuffer> {
-        let idx = self
-            .slot_states
-            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)?;
-        self.slot_states.output_connection_mut(idx)
-    }
-
-    /// Returns mutable references to two different slot connections safely.
-    ///
-    /// Used for station-to-station belt transfers within the same segment.
-    /// Returns None for both if the same slot is referenced twice.
-    pub fn connection_pair_mut(
-        &mut self,
-        from_station: SegmentLocalStationId,
-        from_slot: StationSlotId,
-        to_station: SegmentLocalStationId,
-        to_slot: StationSlotId,
-    ) -> (Option<&mut OutputItemBuffer>, Option<&mut InputItemBuffer>) {
-        let Some(from_flat) = self
-            .slot_states
-            .try_flat_idx(from_station.0 as usize, from_slot.0 as usize)
-        else {
-            return (None, None);
-        };
-        let Some(to_flat) = self
-            .slot_states
-            .try_flat_idx(to_station.0 as usize, to_slot.0 as usize)
-        else {
-            return (None, None);
-        };
-
-        if from_flat == to_flat {
-            return (None, None);
-        }
-
-        // Use connection_arrays_mut to get disjoint output/input slices,
-        // then index independently — no split_at_mut needed since they're
-        // separate arrays.
-        let (outputs, inputs) = self.slot_states.connection_arrays_mut();
-        (outputs[from_flat].as_mut(), inputs[to_flat].as_mut())
-    }
-
     /// Adds items to a station slot.
+    /// Sets the `became_non_empty` transition flag if the slot was empty.
     pub fn add_items(
         &mut self,
         station_id: SegmentLocalStationId,
         slot_id: StationSlotId,
         quantity: u16,
     ) {
-        self.slot_states
-            .add_items(station_id.0 as usize, slot_id.0 as usize, quantity);
+        let si = station_id.0 as usize;
+        let sl = slot_id.0 as usize;
+        if let Some(flat_idx) = self.slot_states.try_flat_idx(si, sl) {
+            let was_empty = self.slot_states.item_count_at(flat_idx) == 0;
+            self.slot_states.add_items(si, sl, quantity);
+            if was_empty && quantity > 0 {
+                self.slot_states.set_became_non_empty(flat_idx);
+            }
+        }
     }
 
     /// Removes items from a station slot (for pickup by drones).
     /// Also clears the corresponding outgoing reservation.
+    /// Sets the `became_non_full` transition flag if the slot was at capacity.
     pub fn remove_items(
         &mut self,
         station_id: SegmentLocalStationId,
         slot_id: StationSlotId,
         quantity: u16,
     ) {
-        self.slot_states
-            .remove_items(station_id.0 as usize, slot_id.0 as usize, quantity);
+        let si = station_id.0 as usize;
+        let sl = slot_id.0 as usize;
+        if let Some(flat_idx) = self.slot_states.try_flat_idx(si, sl) {
+            let capacity = self
+                .configs
+                .get(si)
+                .and_then(|c| c.slots.get(sl))
+                .map_or(0, |s| s.capacity);
+            let was_full = self.slot_states.item_count_at(flat_idx) >= capacity;
+            self.slot_states.remove_items(si, sl, quantity);
+            if was_full && self.slot_states.item_count_at(flat_idx) < capacity {
+                self.slot_states.set_became_non_full(flat_idx);
+            }
+        }
     }
 
     /// Calculates the distance to a target coordinate.

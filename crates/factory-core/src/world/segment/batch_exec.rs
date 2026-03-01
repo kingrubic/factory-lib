@@ -145,6 +145,9 @@ impl Segment {
                 }
             }
             BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
+            BatchStep::StationSlot(station_id, slot_id) => {
+                self.execute_station_slot(station_id, slot_id, ctx.current_tick);
+            }
             BatchStep::Scalar(step) => self.run_step_scalar(
                 step,
                 ctx.current_tick,
@@ -195,6 +198,9 @@ impl Segment {
                     }
                 }
                 BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
+                BatchStep::StationSlot(station_id, slot_id) => {
+                    self.execute_station_slot(station_id, slot_id, ctx.current_tick);
+                }
                 BatchStep::Scalar(step) => {
                     self.batch_metrics.scc_components_total += 1;
                     self.batch_metrics.scc_components_scalar += 1;

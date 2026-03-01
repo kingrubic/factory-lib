@@ -479,7 +479,7 @@ fn test_layer_steps_preserve_order() {
                         batch_idx
                     );
                 }
-                BatchStep::Storage(_) | BatchStep::Scalar(_) => {
+                BatchStep::Storage(_) | BatchStep::StationSlot(_, _) | BatchStep::Scalar(_) => {
                     // Individual steps are always valid
                 }
             }

@@ -80,6 +80,8 @@ pub enum BatchStep {
     RouterBatch(usize),
     /// Execute a storage (passive, but tracked for completeness).
     Storage(StorageId),
+    /// Execute a station slot (buffer drain/fill + wake propagation).
+    StationSlot(SegmentLocalStationId, StationSlotId),
     /// Execute an SCC block by index.
     SccBlock(usize),
 }

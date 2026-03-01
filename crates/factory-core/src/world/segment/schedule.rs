@@ -400,7 +400,7 @@ impl Segment {
             Factory(FactoryId, Option<usize>),
             Router(RouterId, Option<usize>),
             Storage(StorageId),
-            Other,
+            StationSlot(SegmentLocalStationId, StationSlotId),
         }
 
         let classified: Vec<StepKind> = order
@@ -414,7 +414,7 @@ impl Segment {
                     StepKind::Router(*rid, router_to_batch.get(rid).copied())
                 }
                 ExecutionStep::Node(GraphNode::Storage(sid)) => StepKind::Storage(*sid),
-                ExecutionStep::Node(GraphNode::StationSlot(..)) => StepKind::Other,
+                ExecutionStep::Node(GraphNode::StationSlot(g, s)) => StepKind::StationSlot(*g, *s),
             })
             .collect();
 
@@ -526,7 +526,8 @@ impl Segment {
                     steps.push(BatchStep::Storage(sid));
                     i += 1;
                 }
-                StepKind::Other => {
+                StepKind::StationSlot(g, s) => {
+                    steps.push(BatchStep::StationSlot(g, s));
                     i += 1;
                 }
             }
@@ -577,8 +578,8 @@ impl Segment {
             Factory(FactoryId, Option<usize>), // (id, batch_idx)
             Router(RouterId, Option<usize>),   // (id, batch_idx)
             Storage(StorageId),
+            StationSlot(SegmentLocalStationId, StationSlotId),
             SccBlock(usize),
-            Other,
         }
 
         let classified: Vec<StepKind> = order
@@ -595,7 +596,9 @@ impl Segment {
                         StepKind::Factory(*fid, factory_to_batch.get(fid).copied())
                     }
                     ExecutionStep::Node(GraphNode::Storage(sid)) => StepKind::Storage(*sid),
-                    ExecutionStep::Node(GraphNode::StationSlot(..)) => StepKind::Other,
+                    ExecutionStep::Node(GraphNode::StationSlot(g, s)) => {
+                        StepKind::StationSlot(*g, *s)
+                    }
                 },
                 LayerStep::SccBlock(idx) => StepKind::SccBlock(*idx),
             })
@@ -718,12 +721,12 @@ impl Segment {
                     steps.push(BatchStep::Storage(sid));
                     i += 1;
                 }
-                StepKind::SccBlock(idx) => {
-                    steps.push(BatchStep::SccBlock(idx));
+                StepKind::StationSlot(g, s) => {
+                    steps.push(BatchStep::StationSlot(g, s));
                     i += 1;
                 }
-                StepKind::Other => {
-                    // Skip station slots
+                StepKind::SccBlock(idx) => {
+                    steps.push(BatchStep::SccBlock(idx));
                     i += 1;
                 }
             }

@@ -4,6 +4,7 @@
 //! and deriving station slot adjacency information.
 
 use crate::execution::{BatchSchedule, ExecutionStep};
+use crate::logistics::buffer::BufferRef;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::world::graph::GraphNode;
 use factory_types::{BeltId, FactoryId, RouterId, SegmentLocalStationId, StationSlotId, StorageId};
@@ -251,6 +252,8 @@ impl Segment {
     pub(super) fn derive_station_slot_adjacency(&mut self) {
         self.station_slot_input_belts.clear();
         self.station_slot_output_belts.clear();
+        self.station_slot_input_buffer_ids.clear();
+        self.station_slot_output_buffer_ids.clear();
 
         for edge in &self.graph_edges {
             // Belt feeds INTO station slot (station slot is consumer)
@@ -261,6 +264,12 @@ impl Segment {
                     .entry((g, s))
                     .or_default()
                     .push(edge.belt);
+                if let BufferRef::Buffer(buf_id) = to.buffer {
+                    self.station_slot_input_buffer_ids
+                        .entry((g, s))
+                        .or_default()
+                        .push(buf_id);
+                }
             }
             // Station slot feeds OUT to belt (station slot is producer)
             if let Some(ref from) = edge.from
@@ -270,6 +279,12 @@ impl Segment {
                     .entry((g, s))
                     .or_default()
                     .push(edge.belt);
+                if let BufferRef::Buffer(buf_id) = from.buffer {
+                    self.station_slot_output_buffer_ids
+                        .entry((g, s))
+                        .or_default()
+                        .push(buf_id);
+                }
             }
         }
     }

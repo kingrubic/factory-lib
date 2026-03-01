@@ -2890,19 +2890,19 @@ fn allocate_buffer_for_node(
                     .expect("factory input buffer at index should exist");
                 BufferRef::Buffer(id)
             }
-            NodeId::StationSlot(station_id, _) => {
-                let config_id = segment
-                    .drone_state()
-                    .station_arrays()
-                    .config(station_id)
+            NodeId::StationSlot(station_id, slot_id) => {
+                let station_cfg = segment.drone_state().station_arrays().config(station_id);
+                let config_id = station_cfg
                     .map(|c| c.slot_limit_config_id)
                     .unwrap_or(SlotLimitConfigId(0));
+                let filter = station_cfg
+                    .and_then(|c| c.slots.get(slot_id.0 as usize))
+                    .and_then(|s| s.item_type)
+                    .map_or(BufferFilter::RejectAll, BufferFilter::Typed);
                 let config = registry.get(config_id);
-                let id = segment.connection_buffers_mut().allocate_input_item(
-                    config_id,
-                    config,
-                    BufferFilter::RejectAll,
-                );
+                let id = segment
+                    .connection_buffers_mut()
+                    .allocate_input_item(config_id, config, filter);
                 BufferRef::Buffer(id)
             }
             NodeId::Router(_) => {
@@ -2921,19 +2921,21 @@ fn allocate_buffer_for_node(
                     .expect("factory output buffer at index should exist");
                 BufferRef::Buffer(id)
             }
-            NodeId::StationSlot(station_id, _) => {
-                let config_id = segment
-                    .drone_state()
-                    .station_arrays()
-                    .config(station_id)
+            NodeId::StationSlot(station_id, slot_id) => {
+                let station_cfg = segment.drone_state().station_arrays().config(station_id);
+                let config_id = station_cfg
                     .map(|c| c.slot_limit_config_id)
                     .unwrap_or(SlotLimitConfigId(0));
+                let filter = station_cfg
+                    .and_then(|c| c.slots.get(slot_id.0 as usize))
+                    .and_then(|s| s.item_type)
+                    .map_or(BufferFilter::RejectAll, BufferFilter::Typed);
                 let config = registry.get(config_id);
                 let id = segment.connection_buffers_mut().allocate_output_item(
                     config_id,
                     config,
                     Some(DEFAULT_OUTPUT_STACK_SIZE),
-                    BufferFilter::RejectAll,
+                    filter,
                 );
                 BufferRef::Buffer(id)
             }
