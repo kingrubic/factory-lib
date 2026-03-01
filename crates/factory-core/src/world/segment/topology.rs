@@ -91,18 +91,18 @@ impl Segment {
             HashSet::new();
         for edge in &self.graph_edges {
             if let Some(ref from) = edge.from
-                && let GraphNode::StationSlot(g, s) = from.node()
-                && seen_station_slots.insert((g, s))
+                && let GraphNode::StationSlot(station_id, slot_id) = from.node()
+                && seen_station_slots.insert((station_id, slot_id))
             {
-                let step = ExecutionStep::Node(GraphNode::StationSlot(g, s));
+                let step = ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id));
                 step_to_vertex.insert(step, vertex_to_step.len());
                 vertex_to_step.push(step);
             }
             if let Some(ref to) = edge.to
-                && let GraphNode::StationSlot(g, s) = to.node()
-                && seen_station_slots.insert((g, s))
+                && let GraphNode::StationSlot(station_id, slot_id) = to.node()
+                && seen_station_slots.insert((station_id, slot_id))
             {
-                let step = ExecutionStep::Node(GraphNode::StationSlot(g, s));
+                let step = ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id));
                 step_to_vertex.insert(step, vertex_to_step.len());
                 vertex_to_step.push(step);
             }
@@ -252,38 +252,37 @@ impl Segment {
     pub(super) fn derive_station_slot_adjacency(&mut self) {
         self.station_slot_input_belts.clear();
         self.station_slot_output_belts.clear();
-        self.station_slot_input_buffer_ids.clear();
-        self.station_slot_output_buffer_ids.clear();
+        self.drone_state
+            .station_arrays_mut()
+            .clear_buffer_topology();
 
         for edge in &self.graph_edges {
             // Belt feeds INTO station slot (station slot is consumer)
             if let Some(ref to) = edge.to
-                && let GraphNode::StationSlot(g, s) = to.node()
+                && let GraphNode::StationSlot(station_id, slot_id) = to.node()
             {
                 self.station_slot_input_belts
-                    .entry((g, s))
+                    .entry((station_id, slot_id))
                     .or_default()
                     .push(edge.belt);
                 if let BufferRef::Buffer(buf_id) = to.buffer {
-                    self.station_slot_input_buffer_ids
-                        .entry((g, s))
-                        .or_default()
-                        .push(buf_id);
+                    self.drone_state
+                        .station_arrays_mut()
+                        .add_slot_input_buffer(station_id, slot_id, buf_id);
                 }
             }
             // Station slot feeds OUT to belt (station slot is producer)
             if let Some(ref from) = edge.from
-                && let GraphNode::StationSlot(g, s) = from.node()
+                && let GraphNode::StationSlot(station_id, slot_id) = from.node()
             {
                 self.station_slot_output_belts
-                    .entry((g, s))
+                    .entry((station_id, slot_id))
                     .or_default()
                     .push(edge.belt);
                 if let BufferRef::Buffer(buf_id) = from.buffer {
-                    self.station_slot_output_buffer_ids
-                        .entry((g, s))
-                        .or_default()
-                        .push(buf_id);
+                    self.drone_state
+                        .station_arrays_mut()
+                        .add_slot_output_buffer(station_id, slot_id, buf_id);
                 }
             }
         }

@@ -3,9 +3,7 @@ use crate::drone::{SegmentDroneState, StationInfo, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::FluidBufferArrays;
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
-use crate::logistics::buffer::{
-    BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays, ConnectionBufferId,
-};
+use crate::logistics::buffer::{BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays};
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltRunResult, BeltSleepArrays, RouterArrays, RouterInfo,
     SlotLimitConfigRegistry, StackSizeConfig, Storage,
@@ -217,12 +215,6 @@ pub struct Segment {
     /// Precomputed output belts for each station slot (belts that slot feeds into).
     pub(super) station_slot_output_belts:
         HashMap<(SegmentLocalStationId, StationSlotId), Vec<BeltId>>,
-    /// Precomputed input buffer IDs for each station slot (buffers belts write into).
-    pub(super) station_slot_input_buffer_ids:
-        HashMap<(SegmentLocalStationId, StationSlotId), Vec<ConnectionBufferId>>,
-    /// Precomputed output buffer IDs for each station slot (buffers belts read from).
-    pub(super) station_slot_output_buffer_ids:
-        HashMap<(SegmentLocalStationId, StationSlotId), Vec<ConnectionBufferId>>,
 
     // === Pre-computed Belt Endpoint Flags ===
     /// Cached bitmap: belt at index `bid.idx()` has an input source.
@@ -402,8 +394,6 @@ impl Segment {
             station_slot_to_order_index: HashMap::new(),
             station_slot_input_belts: HashMap::new(),
             station_slot_output_belts: HashMap::new(),
-            station_slot_input_buffer_ids: HashMap::new(),
-            station_slot_output_buffer_ids: HashMap::new(),
             // Belt endpoint caches (rebuilt in recompute_execution_order)
             belt_has_input_cache: PackedBitmap::new(belt_count),
             belt_has_output_cache: PackedBitmap::new(belt_count),
@@ -1147,11 +1137,9 @@ impl Segment {
         current_tick: Ticks,
     ) {
         self.batch_metrics.components_executed += 1;
-        let si = station_id.0 as usize;
-        let sl = slot_id.0 as usize;
-        let key = (station_id, slot_id);
 
         // Read config for this slot (capacity, item_type)
+        let sl = slot_id.0 as usize;
         let station_cfg = self.drone_state.station_arrays().config(station_id);
         let slot_cfg = match station_cfg.and_then(|c| c.slots.get(sl)) {
             Some(cfg) => cfg,
@@ -1163,66 +1151,16 @@ impl Segment {
             None => return, // Unconfigured slot — nothing to transfer
         };
 
-        let flat_idx = match self
-            .drone_state
-            .station_arrays()
-            .slot_states()
-            .try_flat_idx(si, sl)
-        {
-            Some(idx) => idx,
-            None => return,
-        };
-
-        // Phase 1: Drain input buffers → item_count
-        if let Some(buf_ids) = self.station_slot_input_buffer_ids.get(&key) {
-            for &buf_id in buf_ids {
-                let current_count = self
-                    .drone_state
-                    .station_arrays()
-                    .slot_states()
-                    .item_count_at(flat_idx);
-                let space = capacity.saturating_sub(current_count);
-                if space == 0 {
-                    break;
-                }
-                if let Some(buf) = self.connection_buffers.get_mut(buf_id)
-                    && let Some(input_buf) = buf.as_input_item_mut()
-                {
-                    let remainder = input_buf.dec_item_count(space);
-                    let drained = space - remainder;
-                    if drained > 0 {
-                        self.drone_state
-                            .station_arrays_mut()
-                            .add_items(station_id, slot_id, drained);
-                    }
-                }
-            }
-        }
-
-        // Phase 2: Fill output buffers ← item_count
-        if let Some(buf_ids) = self.station_slot_output_buffer_ids.get(&key) {
-            for &buf_id in buf_ids {
-                let current_count = self
-                    .drone_state
-                    .station_arrays()
-                    .slot_states()
-                    .item_count_at(flat_idx);
-                if current_count == 0 {
-                    break;
-                }
-                if let Some(buf) = self.connection_buffers.get_mut(buf_id)
-                    && let Some(output_buf) = buf.as_output_item_mut()
-                {
-                    let remainder = output_buf.inc_item_count(item_type, current_count);
-                    let pushed = current_count - remainder;
-                    if pushed > 0 {
-                        self.drone_state
-                            .station_arrays_mut()
-                            .remove_items(station_id, slot_id, pushed);
-                    }
-                }
-            }
-        }
+        // Phase 1+2: Drain input buffers / fill output buffers (domain logic in station.rs)
+        let arrays = self.drone_state.station_arrays_mut();
+        arrays.drain_input_buffers(station_id, slot_id, capacity, &mut self.connection_buffers);
+        arrays.fill_output_buffers(
+            station_id,
+            slot_id,
+            capacity,
+            item_type,
+            &mut self.connection_buffers,
+        );
 
         // Phase 3: Wake neighboring belts on state transitions
         self.wake_station_slot_neighbors(station_id, slot_id, current_tick);

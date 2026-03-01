@@ -3,7 +3,10 @@
 //! Stations are world-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
+use std::collections::HashMap;
+
 use super::config::{StationConfig, StationSlotConfig};
+use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_types::{
     Coordinates, DroneNetworkId, Energy, ItemType, Power, PowerConsumerId, SegmentId,
     SegmentLocalStationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
@@ -257,10 +260,23 @@ impl SlotStateArrays {
         }
     }
 
-    /// Removes items from a slot (after reservation, when drone departs).
-    /// Also clears the corresponding outgoing reservation.
+    /// Removes items from a slot (item count only, does not touch reservations).
     #[inline]
     pub fn remove_items(&mut self, station_idx: usize, slot_idx: usize, quantity: u16) {
+        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
+            self.item_counts[idx] = self.item_counts[idx].saturating_sub(quantity);
+        }
+    }
+
+    /// Removes items from a slot and clears the corresponding outgoing reservation.
+    /// Used for drone pickup (reservation is fulfilled when items depart).
+    #[inline]
+    pub fn remove_items_with_reservation(
+        &mut self,
+        station_idx: usize,
+        slot_idx: usize,
+        quantity: u16,
+    ) {
         if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
             self.item_counts[idx] = self.item_counts[idx].saturating_sub(quantity);
             self.reserved_outgoing[idx] = self.reserved_outgoing[idx].saturating_sub(quantity);
@@ -330,12 +346,10 @@ impl SlotStateArrays {
         self.item_counts[flat_idx] += quantity;
     }
 
-    /// Removes items at a pre-validated flat index.
+    /// Removes items at a pre-validated flat index (item count only, no reservation clearing).
     #[inline]
     pub fn remove_items_at(&mut self, flat_idx: usize, quantity: u16) {
         self.item_counts[flat_idx] = self.item_counts[flat_idx].saturating_sub(quantity);
-        self.reserved_outgoing[flat_idx] =
-            self.reserved_outgoing[flat_idx].saturating_sub(quantity);
     }
 
     /// Reserves outgoing at a pre-validated flat index.
@@ -537,7 +551,8 @@ pub trait StationSlotOps {
             .add_items(idx, slot_id.0 as usize, quantity);
     }
 
-    /// Removes items from a station slot.
+    /// Removes items from a station slot and clears outgoing reservation.
+    /// Used for drone pickup (reservation is fulfilled when items depart).
     #[inline]
     fn slot_remove_items(
         &mut self,
@@ -547,7 +562,7 @@ pub trait StationSlotOps {
     ) {
         let idx = self.station_idx(station_id);
         self.slot_states_mut()
-            .remove_items(idx, slot_id.0 as usize, quantity);
+            .remove_items_with_reservation(idx, slot_id.0 as usize, quantity);
     }
 }
 
@@ -592,6 +607,13 @@ pub struct SegmentStationArrays {
     configs: Vec<StationConfig>,
     /// Maps to global identity (segment + local_id).
     global_ids: Vec<StationRef>,
+
+    // === TOPOLOGY (rebuilt when edges change) ===
+    /// Input buffer IDs for each station slot (buffers that belts write into).
+    slot_input_buffer_ids: HashMap<(SegmentLocalStationId, StationSlotId), Vec<ConnectionBufferId>>,
+    /// Output buffer IDs for each station slot (buffers that belts read from).
+    slot_output_buffer_ids:
+        HashMap<(SegmentLocalStationId, StationSlotId), Vec<ConnectionBufferId>>,
 }
 
 impl SegmentStationArrays {
@@ -906,7 +928,8 @@ impl SegmentStationArrays {
                 .and_then(|c| c.slots.get(sl))
                 .map_or(0, |s| s.capacity);
             let was_full = self.slot_states.item_count_at(flat_idx) >= capacity;
-            self.slot_states.remove_items(si, sl, quantity);
+            self.slot_states
+                .remove_items_with_reservation(si, sl, quantity);
             if was_full && self.slot_states.item_count_at(flat_idx) < capacity {
                 self.slot_states.set_became_non_full(flat_idx);
             }
@@ -995,6 +1018,137 @@ impl SegmentStationArrays {
             }
         }
         result
+    }
+
+    // -------------------------------------------------------------------------
+    // Buffer Topology
+    // -------------------------------------------------------------------------
+
+    /// Clears precomputed buffer topology (called before rebuilding).
+    pub fn clear_buffer_topology(&mut self) {
+        self.slot_input_buffer_ids.clear();
+        self.slot_output_buffer_ids.clear();
+    }
+
+    /// Registers an input buffer ID for a station slot.
+    pub fn add_slot_input_buffer(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+        buf_id: ConnectionBufferId,
+    ) {
+        self.slot_input_buffer_ids
+            .entry((station_id, slot_id))
+            .or_default()
+            .push(buf_id);
+    }
+
+    /// Registers an output buffer ID for a station slot.
+    pub fn add_slot_output_buffer(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+        buf_id: ConnectionBufferId,
+    ) {
+        self.slot_output_buffer_ids
+            .entry((station_id, slot_id))
+            .or_default()
+            .push(buf_id);
+    }
+
+    // -------------------------------------------------------------------------
+    // Belt Buffer Transfer
+    // -------------------------------------------------------------------------
+
+    /// Drains items from input connection buffers into the station slot's item_count.
+    ///
+    /// For each input buffer connected to this slot, pulls items up to remaining capacity.
+    /// Sets the `became_non_empty` transition flag if the slot was empty and items arrived.
+    pub fn drain_input_buffers(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+        capacity: u16,
+        buffers: &mut ConnectionBufferArrays,
+    ) {
+        let si = station_id.0 as usize;
+        let sl = slot_id.0 as usize;
+        let flat_idx = match self.slot_states.try_flat_idx(si, sl) {
+            Some(idx) => idx,
+            None => return,
+        };
+
+        let buf_ids = match self.slot_input_buffer_ids.get(&(station_id, slot_id)) {
+            Some(ids) => ids.as_slice(),
+            None => return,
+        };
+
+        for &buf_id in buf_ids {
+            let current_count = self.slot_states.item_count_at(flat_idx);
+            let space = capacity.saturating_sub(current_count);
+            if space == 0 {
+                break;
+            }
+            if let Some(buf) = buffers.get_mut(buf_id)
+                && let Some(input_buf) = buf.as_input_item_mut()
+            {
+                let remainder = input_buf.dec_item_count(space);
+                let drained = space - remainder;
+                if drained > 0 {
+                    let was_empty = self.slot_states.item_count_at(flat_idx) == 0;
+                    self.slot_states.add_items_at(flat_idx, drained);
+                    if was_empty {
+                        self.slot_states.set_became_non_empty(flat_idx);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Fills output connection buffers from the station slot's item_count.
+    ///
+    /// For each output buffer connected to this slot, pushes items from the slot.
+    /// Does NOT clear outgoing reservations (belt-driven removal, not drone pickup).
+    /// Sets the `became_non_full` transition flag if the slot was at capacity and items left.
+    pub fn fill_output_buffers(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        slot_id: StationSlotId,
+        capacity: u16,
+        item_type: ItemType,
+        buffers: &mut ConnectionBufferArrays,
+    ) {
+        let si = station_id.0 as usize;
+        let sl = slot_id.0 as usize;
+        let flat_idx = match self.slot_states.try_flat_idx(si, sl) {
+            Some(idx) => idx,
+            None => return,
+        };
+
+        let buf_ids = match self.slot_output_buffer_ids.get(&(station_id, slot_id)) {
+            Some(ids) => ids.as_slice(),
+            None => return,
+        };
+
+        for &buf_id in buf_ids {
+            let current_count = self.slot_states.item_count_at(flat_idx);
+            if current_count == 0 {
+                break;
+            }
+            if let Some(buf) = buffers.get_mut(buf_id)
+                && let Some(output_buf) = buf.as_output_item_mut()
+            {
+                let remainder = output_buf.inc_item_count(item_type, current_count);
+                let pushed = current_count - remainder;
+                if pushed > 0 {
+                    let was_full = self.slot_states.item_count_at(flat_idx) >= capacity;
+                    self.slot_states.remove_items_at(flat_idx, pushed);
+                    if was_full && self.slot_states.item_count_at(flat_idx) < capacity {
+                        self.slot_states.set_became_non_full(flat_idx);
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1141,10 +1295,15 @@ mod tests {
         arrays.reserve_outgoing(0, 0, 20);
         assert_eq!(arrays.reserved_outgoing(0, 0), Some(20));
 
-        // Test remove_items (also clears reserved_outgoing)
+        // Test remove_items (item count only, no reservation clearing)
         arrays.remove_items(0, 0, 15);
         assert_eq!(arrays.item_count(0, 0), Some(35));
-        assert_eq!(arrays.reserved_outgoing(0, 0), Some(5));
+        assert_eq!(arrays.reserved_outgoing(0, 0), Some(20)); // unchanged
+
+        // Test remove_items_with_reservation (clears reserved_outgoing)
+        arrays.remove_items_with_reservation(0, 0, 10);
+        assert_eq!(arrays.item_count(0, 0), Some(25));
+        assert_eq!(arrays.reserved_outgoing(0, 0), Some(10));
 
         // Test reserve_incoming
         arrays.reserve_incoming(0, 0, 10);

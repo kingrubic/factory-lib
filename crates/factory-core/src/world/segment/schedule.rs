@@ -93,8 +93,10 @@ impl Segment {
                     ExecutionStep::Node(GraphNode::Storage(sid)) => {
                         scc_blocks[block_idx].storages.push(*sid);
                     }
-                    ExecutionStep::Node(GraphNode::StationSlot(g, s)) => {
-                        scc_blocks[block_idx].station_slots.push((*g, *s));
+                    ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
+                        scc_blocks[block_idx]
+                            .station_slots
+                            .push((*station_id, *slot_id));
                     }
                 }
 
@@ -116,8 +118,8 @@ impl Segment {
                 ExecutionStep::Node(GraphNode::Storage(sid)) => {
                     layer_storages[layer_idx].push(*sid)
                 }
-                ExecutionStep::Node(GraphNode::StationSlot(g, s)) => {
-                    layer_station_slots[layer_idx].push((*g, *s))
+                ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
+                    layer_station_slots[layer_idx].push((*station_id, *slot_id))
                 }
             }
             layer_step_order[layer_idx].push(LayerStep::Scalar(*step));
@@ -414,7 +416,9 @@ impl Segment {
                     StepKind::Router(*rid, router_to_batch.get(rid).copied())
                 }
                 ExecutionStep::Node(GraphNode::Storage(sid)) => StepKind::Storage(*sid),
-                ExecutionStep::Node(GraphNode::StationSlot(g, s)) => StepKind::StationSlot(*g, *s),
+                ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
+                    StepKind::StationSlot(*station_id, *slot_id)
+                }
             })
             .collect();
 
@@ -526,8 +530,8 @@ impl Segment {
                     steps.push(BatchStep::Storage(sid));
                     i += 1;
                 }
-                StepKind::StationSlot(g, s) => {
-                    steps.push(BatchStep::StationSlot(g, s));
+                StepKind::StationSlot(station_id, slot_id) => {
+                    steps.push(BatchStep::StationSlot(station_id, slot_id));
                     i += 1;
                 }
             }
@@ -596,8 +600,8 @@ impl Segment {
                         StepKind::Factory(*fid, factory_to_batch.get(fid).copied())
                     }
                     ExecutionStep::Node(GraphNode::Storage(sid)) => StepKind::Storage(*sid),
-                    ExecutionStep::Node(GraphNode::StationSlot(g, s)) => {
-                        StepKind::StationSlot(*g, *s)
+                    ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
+                        StepKind::StationSlot(*station_id, *slot_id)
                     }
                 },
                 LayerStep::SccBlock(idx) => StepKind::SccBlock(*idx),
@@ -721,8 +725,8 @@ impl Segment {
                     steps.push(BatchStep::Storage(sid));
                     i += 1;
                 }
-                StepKind::StationSlot(g, s) => {
-                    steps.push(BatchStep::StationSlot(g, s));
+                StepKind::StationSlot(station_id, slot_id) => {
+                    steps.push(BatchStep::StationSlot(station_id, slot_id));
                     i += 1;
                 }
                 StepKind::SccBlock(idx) => {
@@ -811,8 +815,8 @@ impl Segment {
             }
 
             // Station slots
-            for (idx, &(g, s)) in layer.station_slots.iter().enumerate() {
-                let step = ExecutionStep::Node(GraphNode::StationSlot(g, s));
+            for (idx, &(station_id, slot_id)) in layer.station_slots.iter().enumerate() {
+                let step = ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id));
                 if let Some(&order_idx) = step_to_order.get(&step) {
                     order_to_batch[order_idx] = BatchLocation {
                         layer_idx,

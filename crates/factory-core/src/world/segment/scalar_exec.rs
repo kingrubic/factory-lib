@@ -533,9 +533,12 @@ impl Segment {
             GraphNode::Storage(sid) => {
                 self.run_node_scalar(NodeId::Storage(sid), current_tick, order_idx, networks)
             }
-            GraphNode::StationSlot(g, s) => {
-                self.run_node_scalar(NodeId::StationSlot(g, s), current_tick, order_idx, networks)
-            }
+            GraphNode::StationSlot(station_id, slot_id) => self.run_node_scalar(
+                NodeId::StationSlot(station_id, slot_id),
+                current_tick,
+                order_idx,
+                networks,
+            ),
             GraphNode::Router(rid) => self.run_router_scalar(rid, order_idx, current_tick),
         }
     }
