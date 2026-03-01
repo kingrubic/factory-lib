@@ -1601,7 +1601,7 @@ pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
                     )
                 })
                 .collect();
-            factory_arrays.set_output_buffer_ids(fid, output_buffer_ids);
+            factory_arrays.set_output_buffer_ids(fid, &output_buffer_ids);
         }
 
         if !inputs.is_empty() {
@@ -1615,7 +1615,7 @@ pub fn factories_only_segment(mut factory_arrays: FactoryArrays) -> Segment {
                     )
                 })
                 .collect();
-            factory_arrays.set_input_buffer_ids(fid, input_buffer_ids);
+            factory_arrays.set_input_buffer_ids(fid, &input_buffer_ids);
         }
     }
 

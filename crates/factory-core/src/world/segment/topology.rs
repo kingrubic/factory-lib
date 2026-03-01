@@ -157,31 +157,28 @@ impl Segment {
     pub(super) fn compute_factory_belt_indices(&mut self) {
         let factory_count = self.factory_arrays.len();
 
-        // Clear and resize
-        self.factory_to_upstream_belts.clear();
-        self.factory_to_upstream_belts
-            .resize(factory_count, Vec::new());
-        self.factory_to_downstream_belts.clear();
-        self.factory_to_downstream_belts
-            .resize(factory_count, Vec::new());
+        let mut upstream: Vec<Vec<BeltId>> = vec![Vec::new(); factory_count];
+        let mut downstream: Vec<Vec<BeltId>> = vec![Vec::new(); factory_count];
 
-        // Populate from graph edges
         for edge in &self.graph_edges {
-            // Upstream: edge.to is the factory's input
             if let Some(ref to) = edge.to
                 && let GraphNode::Factory(fid) = to.node()
                 && fid.idx() < factory_count
             {
-                self.factory_to_upstream_belts[fid.idx()].push(edge.belt);
+                upstream[fid.idx()].push(edge.belt);
             }
-            // Downstream: edge.from is the factory's output
             if let Some(ref from) = edge.from
                 && let GraphNode::Factory(fid) = from.node()
                 && fid.idx() < factory_count
             {
-                self.factory_to_downstream_belts[fid.idx()].push(edge.belt);
+                downstream[fid.idx()].push(edge.belt);
             }
         }
+
+        self.factory_to_upstream_belts
+            .rebuild_from_slices(upstream.iter().map(|v| v.as_slice()));
+        self.factory_to_downstream_belts
+            .rebuild_from_slices(downstream.iter().map(|v| v.as_slice()));
     }
 
     /// Computes storage-to-belt indices for O(1) upstream/downstream belt lookup.
@@ -191,27 +188,28 @@ impl Segment {
     pub(super) fn compute_storage_belt_indices(&mut self) {
         let storage_count = self.storages.len();
 
-        self.storage_to_upstream_belts.clear();
-        self.storage_to_upstream_belts
-            .resize(storage_count, Vec::new());
-        self.storage_to_downstream_belts.clear();
-        self.storage_to_downstream_belts
-            .resize(storage_count, Vec::new());
+        let mut upstream: Vec<Vec<BeltId>> = vec![Vec::new(); storage_count];
+        let mut downstream: Vec<Vec<BeltId>> = vec![Vec::new(); storage_count];
 
         for edge in &self.graph_edges {
             if let Some(ref to) = edge.to
                 && let GraphNode::Storage(sid) = to.node()
                 && sid.idx() < storage_count
             {
-                self.storage_to_upstream_belts[sid.idx()].push(edge.belt);
+                upstream[sid.idx()].push(edge.belt);
             }
             if let Some(ref from) = edge.from
                 && let GraphNode::Storage(sid) = from.node()
                 && sid.idx() < storage_count
             {
-                self.storage_to_downstream_belts[sid.idx()].push(edge.belt);
+                downstream[sid.idx()].push(edge.belt);
             }
         }
+
+        self.storage_to_upstream_belts
+            .rebuild_from_slices(upstream.iter().map(|v| v.as_slice()));
+        self.storage_to_downstream_belts
+            .rebuild_from_slices(downstream.iter().map(|v| v.as_slice()));
     }
 
     /// Computes router-to-belt indices for O(1) upstream/downstream belt lookup.
@@ -221,27 +219,28 @@ impl Segment {
     pub(super) fn compute_router_belt_indices(&mut self) {
         let router_count = self.router_arrays.len();
 
-        self.router_to_upstream_belts.clear();
-        self.router_to_upstream_belts
-            .resize(router_count, Vec::new());
-        self.router_to_downstream_belts.clear();
-        self.router_to_downstream_belts
-            .resize(router_count, Vec::new());
+        let mut upstream: Vec<Vec<BeltId>> = vec![Vec::new(); router_count];
+        let mut downstream: Vec<Vec<BeltId>> = vec![Vec::new(); router_count];
 
         for edge in &self.graph_edges {
             if let Some(ref to) = edge.to
                 && let GraphNode::Router(rid) = to.node()
                 && rid.idx() < router_count
             {
-                self.router_to_upstream_belts[rid.idx()].push(edge.belt);
+                upstream[rid.idx()].push(edge.belt);
             }
             if let Some(ref from) = edge.from
                 && let GraphNode::Router(rid) = from.node()
                 && rid.idx() < router_count
             {
-                self.router_to_downstream_belts[rid.idx()].push(edge.belt);
+                downstream[rid.idx()].push(edge.belt);
             }
         }
+
+        self.router_to_upstream_belts
+            .rebuild_from_slices(upstream.iter().map(|v| v.as_slice()));
+        self.router_to_downstream_belts
+            .rebuild_from_slices(downstream.iter().map(|v| v.as_slice()));
     }
 
     /// Derives station slot adjacency maps from graph_edges.

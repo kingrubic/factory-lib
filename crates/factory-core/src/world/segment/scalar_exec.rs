@@ -306,17 +306,13 @@ impl Segment {
         if routed {
             let rid_idx = router_id.idx();
             let next_tick = current_tick + 1;
-            if let Some(downstream_belts) = self.router_to_downstream_belts.get(rid_idx) {
-                for &belt_id in downstream_belts {
-                    self.belt_sleep_arrays.wake(belt_id, next_tick);
-                    self.batch_metrics.belts_event_wakes += 1;
-                }
+            for &belt_id in self.router_to_downstream_belts.get(rid_idx) {
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
             }
-            if let Some(upstream_belts) = self.router_to_upstream_belts.get(rid_idx) {
-                for &belt_id in upstream_belts {
-                    self.belt_sleep_arrays.wake(belt_id, next_tick);
-                    self.batch_metrics.belts_event_wakes += 1;
-                }
+            for &belt_id in self.router_to_upstream_belts.get(rid_idx) {
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
             }
         }
     }
@@ -502,17 +498,13 @@ impl Segment {
         // Wake downstream/upstream belts if produced
         if produced {
             let next_tick = current_tick + 1;
-            if let Some(downstream) = self.factory_to_downstream_belts.get(factory_id.idx()) {
-                for &belt_id in downstream {
-                    self.belt_sleep_arrays.wake(belt_id, next_tick);
-                    self.batch_metrics.belts_event_wakes += 1;
-                }
+            for &belt_id in self.factory_to_downstream_belts.get(factory_id.idx()) {
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
             }
-            if let Some(upstream) = self.factory_to_upstream_belts.get(factory_id.idx()) {
-                for &belt_id in upstream {
-                    self.belt_sleep_arrays.wake(belt_id, next_tick);
-                    self.batch_metrics.belts_event_wakes += 1;
-                }
+            for &belt_id in self.factory_to_upstream_belts.get(factory_id.idx()) {
+                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                self.batch_metrics.belts_event_wakes += 1;
             }
         }
     }

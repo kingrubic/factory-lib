@@ -149,7 +149,7 @@
 //!
 //! // Allocate an input buffer
 //! let input_buf_id = buffers.allocate_input_item(10, Some(vec![1]));
-//! factory_arrays.set_input_buffer_ids(factory_id, vec![input_buf_id]);
+//! factory_arrays.set_input_buffer_ids(factory_id, &[input_buf_id]);
 //! ```
 //!
 //! # Sleep/Wake Behavior
@@ -205,6 +205,7 @@ use crate::logistics::buffer::{BufferFilter, BufferSlotInfo};
 use crate::logistics::config::SlotLimitConfig;
 use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
+use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
@@ -771,9 +772,9 @@ pub struct FactoryArrays {
     ticks_per_cycle_stored: Vec<u16>,
     /// Buffer IDs for input connections (into the shared ConnectionBufferArrays).
     /// Used for optimized endpoint resolution and future parallel execution.
-    input_buffer_ids: Vec<Vec<ConnectionBufferId>>,
+    input_buffer_ids: FlatVecMap<ConnectionBufferId>,
     /// Buffer IDs for output connections (into the shared ConnectionBufferArrays).
-    output_buffer_ids: Vec<Vec<ConnectionBufferId>>,
+    output_buffer_ids: FlatVecMap<ConnectionBufferId>,
     // === COLD PATH (construction, rarely accessed) ===
     /// Factory configurations (input requirements, output production, energy config)
     configs: Vec<FactoryConfig>,
@@ -795,10 +796,10 @@ pub struct FactoryArrays {
     // === FLUID BUFFER IDS ===
     /// Fluid consumer buffer IDs per factory (indexes into segment's FluidBufferArrays).
     /// Ordered to match `FactoryConfig::fluid_inputs` — slot N maps to fluid_inputs[N].
-    fluid_consumer_ids: Vec<Vec<FluidConsumerId>>,
+    fluid_consumer_ids: FlatVecMap<FluidConsumerId>,
     /// Fluid producer buffer IDs per factory (indexes into segment's FluidBufferArrays).
     /// Ordered to match `FactoryConfig::fluid_outputs` — slot N maps to fluid_outputs[N].
-    fluid_producer_ids: Vec<Vec<FluidProducerId>>,
+    fluid_producer_ids: FlatVecMap<FluidProducerId>,
 
     // === OPTIMIZATION CACHES ===
     /// Reusable cache for grouping factories by network during fast-forward.
@@ -854,14 +855,14 @@ impl FactoryArrays {
             self.remaining_ticks_in_cycle[idx] = 0;
             self.last_computed_tick[idx] = 0;
             self.ticks_per_cycle_stored[idx] = ticks_per_cycle;
-            self.input_buffer_ids[idx] = Vec::new();
-            self.output_buffer_ids[idx] = Vec::new();
+            self.input_buffer_ids.clear_entity(idx);
+            self.output_buffer_ids.clear_entity(idx);
             self.configs[idx] = config;
             self.slot_limit_config_ids[idx] = slot_limit_config_id;
             self.last_observed_power[idx] = 0;
             self.is_online[idx] = false;
-            self.fluid_consumer_ids[idx] = Vec::new();
-            self.fluid_producer_ids[idx] = Vec::new();
+            self.fluid_consumer_ids.clear_entity(idx);
+            self.fluid_producer_ids.clear_entity(idx);
             self.dead_count -= 1;
             FactoryId::new(reuse_idx, generation)
         } else {
@@ -876,14 +877,14 @@ impl FactoryArrays {
             self.remaining_ticks_in_cycle.push(0);
             self.last_computed_tick.push(0);
             self.ticks_per_cycle_stored.push(ticks_per_cycle);
-            self.input_buffer_ids.push(Vec::new());
-            self.output_buffer_ids.push(Vec::new());
+            self.input_buffer_ids.push_entity(&[]);
+            self.output_buffer_ids.push_entity(&[]);
             self.configs.push(config);
             self.slot_limit_config_ids.push(slot_limit_config_id);
             self.last_observed_power.push(0);
             self.is_online.push(false);
-            self.fluid_consumer_ids.push(Vec::new());
-            self.fluid_producer_ids.push(Vec::new());
+            self.fluid_consumer_ids.push_entity(&[]);
+            self.fluid_producer_ids.push_entity(&[]);
             id
         }
     }
@@ -905,6 +906,10 @@ impl FactoryArrays {
         let idx = id.idx();
         self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
+        self.input_buffer_ids.clear_entity(idx);
+        self.output_buffer_ids.clear_entity(idx);
+        self.fluid_consumer_ids.clear_entity(idx);
+        self.fluid_producer_ids.clear_entity(idx);
         self.dead_count += 1;
         self.free_list.push(id.index);
         true
@@ -1238,18 +1243,12 @@ impl FactoryArrays {
 
     /// Returns the input buffer IDs for a factory.
     pub fn input_buffer_ids(&self, id: FactoryId) -> &[ConnectionBufferId] {
-        self.input_buffer_ids
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        self.input_buffer_ids.get(id.idx())
     }
 
     /// Returns the output buffer IDs for a factory.
     pub fn output_buffer_ids(&self, id: FactoryId) -> &[ConnectionBufferId] {
-        self.output_buffer_ids
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        self.output_buffer_ids.get(id.idx())
     }
 
     /// Returns per-buffer information for a factory's input and output connections.
@@ -1334,44 +1333,44 @@ impl FactoryArrays {
 
     /// Sets the input buffer IDs for a factory.
     /// Used by SegmentBuilder after allocating buffers in the buffer arrays.
-    pub fn set_input_buffer_ids(&mut self, id: FactoryId, ids: Vec<ConnectionBufferId>) {
-        self.input_buffer_ids[id.idx()] = ids;
+    pub fn set_input_buffer_ids(&mut self, id: FactoryId, ids: &[ConnectionBufferId]) {
+        self.input_buffer_ids.replace_entity(id.idx(), ids);
     }
 
     /// Sets the output buffer IDs for a factory.
     /// Used by SegmentBuilder after allocating buffers in the buffer arrays.
-    pub fn set_output_buffer_ids(&mut self, id: FactoryId, ids: Vec<ConnectionBufferId>) {
-        self.output_buffer_ids[id.idx()] = ids;
+    pub fn set_output_buffer_ids(&mut self, id: FactoryId, ids: &[ConnectionBufferId]) {
+        self.output_buffer_ids.replace_entity(id.idx(), ids);
     }
 
     /// Adds an input buffer ID to a factory's list.
     pub fn add_input_buffer_id(&mut self, id: FactoryId, buffer_id: ConnectionBufferId) {
-        self.input_buffer_ids[id.idx()].push(buffer_id);
+        self.input_buffer_ids.push_to_entity(id.idx(), buffer_id);
     }
 
     /// Adds an output buffer ID to a factory's list.
     pub fn add_output_buffer_id(&mut self, id: FactoryId, buffer_id: ConnectionBufferId) {
-        self.output_buffer_ids[id.idx()].push(buffer_id);
+        self.output_buffer_ids.push_to_entity(id.idx(), buffer_id);
     }
 
     /// Returns the fluid consumer buffer IDs for a factory.
     pub fn fluid_consumer_ids(&self, id: FactoryId) -> &[FluidConsumerId] {
-        &self.fluid_consumer_ids[id.idx()]
+        self.fluid_consumer_ids.get(id.idx())
     }
 
     /// Returns the fluid producer buffer IDs for a factory.
     pub fn fluid_producer_ids(&self, id: FactoryId) -> &[FluidProducerId] {
-        &self.fluid_producer_ids[id.idx()]
+        self.fluid_producer_ids.get(id.idx())
     }
 
     /// Sets the fluid consumer buffer IDs for a factory.
-    pub fn set_fluid_consumer_ids(&mut self, id: FactoryId, ids: Vec<FluidConsumerId>) {
-        self.fluid_consumer_ids[id.idx()] = ids;
+    pub fn set_fluid_consumer_ids(&mut self, id: FactoryId, ids: &[FluidConsumerId]) {
+        self.fluid_consumer_ids.replace_entity(id.idx(), ids);
     }
 
     /// Sets the fluid producer buffer IDs for a factory.
-    pub fn set_fluid_producer_ids(&mut self, id: FactoryId, ids: Vec<FluidProducerId>) {
-        self.fluid_producer_ids[id.idx()] = ids;
+    pub fn set_fluid_producer_ids(&mut self, id: FactoryId, ids: &[FluidProducerId]) {
+        self.fluid_producer_ids.replace_entity(id.idx(), ids);
     }
 
     /// Collects factory IDs due to run at the current tick into a Vec.
@@ -1708,8 +1707,8 @@ impl FactoryArrays {
     /// // Allocate connection buffers and set IDs
     /// let input_buf = buffers.allocate_input_item(10, Some(vec![1]));
     /// let output_buf = buffers.allocate_output_item(10, 3, None);
-    /// factory_arrays.set_input_buffer_ids(id, vec![input_buf]);
-    /// factory_arrays.set_output_buffer_ids(id, vec![output_buf]);
+    /// factory_arrays.set_input_buffer_ids(id, &[input_buf]);
+    /// factory_arrays.set_output_buffer_ids(id, &[output_buf]);
     /// ```
     pub fn add_from_config(
         &mut self,
@@ -1831,7 +1830,7 @@ impl FactoryArrays {
                 .into_iter()
                 .map(|filter| buffers.allocate_input_item(config_id, slot_limit_config, filter))
                 .collect();
-            self.set_input_buffer_ids(id, input_ids);
+            self.set_input_buffer_ids(id, &input_ids);
         }
 
         // Allocate output buffers with recipe-based filters (or reject-all if no recipe)
@@ -1847,7 +1846,7 @@ impl FactoryArrays {
                     )
                 })
                 .collect();
-            self.set_output_buffer_ids(id, output_ids);
+            self.set_output_buffer_ids(id, &output_ids);
         }
 
         id
@@ -1910,8 +1909,9 @@ impl FactoryArrays {
         let mut result = BufferResizeResult::default();
 
         // Shrink input buffers (remove from end)
-        while self.input_buffer_ids[idx].len() > target_inputs {
-            let buffer_id = self.input_buffer_ids[idx].pop().unwrap();
+        // O(N_total) per pop due to flat storage compaction — acceptable for infrequent topology changes.
+        while self.input_buffer_ids.entity_len(idx) > target_inputs {
+            let buffer_id = self.input_buffer_ids.pop_from_entity(idx).unwrap();
             if let Some(buf) = buffers.get_mut(buffer_id)
                 && let Some(input_buf) = buf.as_input_item_mut()
                 && let Some(item_type) = input_buf.current_item_type()
@@ -1930,16 +1930,16 @@ impl FactoryArrays {
         }
 
         // Grow input buffers (append new with reject-all filter)
-        while self.input_buffer_ids[idx].len() < target_inputs {
+        while self.input_buffer_ids.entity_len(idx) < target_inputs {
             let new_id =
                 buffers.allocate_input_item(config_id, slot_limit_config, BufferFilter::RejectAll);
-            self.input_buffer_ids[idx].push(new_id);
+            self.input_buffer_ids.push_to_entity(idx, new_id);
             result.new_input_buffers.push(new_id);
         }
 
         // Shrink output buffers (remove from end)
-        while self.output_buffer_ids[idx].len() > target_outputs {
-            let buffer_id = self.output_buffer_ids[idx].pop().unwrap();
+        while self.output_buffer_ids.entity_len(idx) > target_outputs {
+            let buffer_id = self.output_buffer_ids.pop_from_entity(idx).unwrap();
             if let Some(buf) = buffers.get(buffer_id)
                 && let Some(output_buf) = buf.as_output_item()
                 && let Some(stack) = output_buf.buffer()
@@ -1956,14 +1956,14 @@ impl FactoryArrays {
         }
 
         // Grow output buffers (append new with reject-all filter)
-        while self.output_buffer_ids[idx].len() < target_outputs {
+        while self.output_buffer_ids.entity_len(idx) < target_outputs {
             let new_id = buffers.allocate_output_item(
                 config_id,
                 slot_limit_config,
                 buffer_params.output_stack_size,
                 BufferFilter::RejectAll,
             );
-            self.output_buffer_ids[idx].push(new_id);
+            self.output_buffer_ids.push_to_entity(idx, new_id);
             result.new_output_buffers.push(new_id);
         }
 
@@ -2020,8 +2020,9 @@ impl FactoryArrays {
         let mut result = FluidBufferResizeResult::default();
 
         // Shrink consumer buffers (remove from tail)
-        while self.fluid_consumer_ids[idx].len() > target_consumers {
-            let cid = self.fluid_consumer_ids[idx].pop().unwrap();
+        // O(N_total) per pop due to flat storage compaction — acceptable for infrequent topology changes.
+        while self.fluid_consumer_ids.entity_len(idx) > target_consumers {
+            let cid = self.fluid_consumer_ids.pop_from_entity(idx).unwrap();
             let level = fluid_buffers.consumer_level(cid);
             if level > 0 {
                 result.displaced_consumers.push(DisplacedFluid {
@@ -2035,7 +2036,7 @@ impl FactoryArrays {
         }
 
         // Grow consumer buffers (append inert: no network, vpc=0)
-        while self.fluid_consumer_ids[idx].len() < target_consumers {
+        while self.fluid_consumer_ids.entity_len(idx) < target_consumers {
             let new_id = fluid_buffers.add_consumer(
                 None, // no network
                 consumer_capacity,
@@ -2044,13 +2045,13 @@ impl FactoryArrays {
                 0, // placeholder fluid_type
             );
             fluid_buffers.register_consumer_owner(new_id, id);
-            self.fluid_consumer_ids[idx].push(new_id);
+            self.fluid_consumer_ids.push_to_entity(idx, new_id);
             result.new_consumers.push(new_id);
         }
 
         // Shrink producer buffers (remove from tail)
-        while self.fluid_producer_ids[idx].len() > target_producers {
-            let pid = self.fluid_producer_ids[idx].pop().unwrap();
+        while self.fluid_producer_ids.entity_len(idx) > target_producers {
+            let pid = self.fluid_producer_ids.pop_from_entity(idx).unwrap();
             let level = fluid_buffers.producer_level(pid);
             if level > 0 {
                 result.displaced_producers.push(DisplacedFluid {
@@ -2064,7 +2065,7 @@ impl FactoryArrays {
         }
 
         // Grow producer buffers (append inert: no network)
-        while self.fluid_producer_ids[idx].len() < target_producers {
+        while self.fluid_producer_ids.entity_len(idx) < target_producers {
             let new_id = fluid_buffers.add_producer(
                 None, // no network
                 producer_capacity,
@@ -2072,7 +2073,7 @@ impl FactoryArrays {
                 0, // placeholder fluid_type
             );
             fluid_buffers.register_producer_owner(new_id, id);
-            self.fluid_producer_ids[idx].push(new_id);
+            self.fluid_producer_ids.push_to_entity(idx, new_id);
             result.new_producers.push(new_id);
         }
 
@@ -2130,7 +2131,7 @@ impl FactoryArrays {
         let idx = id.idx();
 
         // Validate sufficient item buffers
-        let have_inputs = self.input_buffer_ids[idx].len();
+        let have_inputs = self.input_buffer_ids.entity_len(idx);
         let need_inputs = recipe.input_requirements.len();
         if have_inputs < need_inputs {
             return Err(RecipeChangeError::InsufficientInputBuffers {
@@ -2139,7 +2140,7 @@ impl FactoryArrays {
             });
         }
 
-        let have_outputs = self.output_buffer_ids[idx].len();
+        let have_outputs = self.output_buffer_ids.entity_len(idx);
         let need_outputs = recipe.output_products.len();
         if have_outputs < need_outputs {
             return Err(RecipeChangeError::InsufficientOutputBuffers {
@@ -2149,7 +2150,7 @@ impl FactoryArrays {
         }
 
         // Validate sufficient fluid buffers
-        let have_fluid_consumers = self.fluid_consumer_ids[idx].len();
+        let have_fluid_consumers = self.fluid_consumer_ids.entity_len(idx);
         let need_fluid_consumers = recipe.fluid_inputs.len();
         if have_fluid_consumers < need_fluid_consumers {
             return Err(RecipeChangeError::InsufficientFluidConsumerBuffers {
@@ -2158,7 +2159,7 @@ impl FactoryArrays {
             });
         }
 
-        let have_fluid_producers = self.fluid_producer_ids[idx].len();
+        let have_fluid_producers = self.fluid_producer_ids.entity_len(idx);
         let need_fluid_producers = recipe.fluid_outputs.len();
         if have_fluid_producers < need_fluid_producers {
             return Err(RecipeChangeError::InsufficientFluidProducerBuffers {
@@ -2171,7 +2172,7 @@ impl FactoryArrays {
 
         // Update input buffer filters (set_filter displaces incompatible items)
         for (slot_idx, req) in recipe.input_requirements.iter().enumerate() {
-            let buffer_id = self.input_buffer_ids[idx][slot_idx];
+            let buffer_id = self.input_buffer_ids.get(idx)[slot_idx];
             let buf = buffers
                 .get_mut(buffer_id)
                 .expect("valid buffer id")
@@ -2191,7 +2192,7 @@ impl FactoryArrays {
 
         // Update output buffer filters (set_filter displaces incompatible items)
         for (slot_idx, product) in recipe.output_products.iter().enumerate() {
-            let buffer_id = self.output_buffer_ids[idx][slot_idx];
+            let buffer_id = self.output_buffer_ids.get(idx)[slot_idx];
             let buf = buffers
                 .get_mut(buffer_id)
                 .expect("valid buffer id")
@@ -2211,7 +2212,7 @@ impl FactoryArrays {
 
         // Lock out unused input buffers (set_reject_all displaces any items)
         for slot_idx in need_inputs..have_inputs {
-            let buffer_id = self.input_buffer_ids[idx][slot_idx];
+            let buffer_id = self.input_buffer_ids.get(idx)[slot_idx];
             let buf = buffers
                 .get_mut(buffer_id)
                 .expect("valid buffer id")
@@ -2229,7 +2230,7 @@ impl FactoryArrays {
 
         // Lock out unused output buffers (set_reject_all displaces any items)
         for slot_idx in need_outputs..have_outputs {
-            let buffer_id = self.output_buffer_ids[idx][slot_idx];
+            let buffer_id = self.output_buffer_ids.get(idx)[slot_idx];
             let buf = buffers
                 .get_mut(buffer_id)
                 .expect("valid buffer id")
@@ -2251,7 +2252,7 @@ impl FactoryArrays {
 
         // Update used consumer buffers
         for (slot_idx, batch) in recipe.fluid_inputs.iter().enumerate() {
-            let cid = self.fluid_consumer_ids[idx][slot_idx];
+            let cid = self.fluid_consumer_ids.get(idx)[slot_idx];
             // Displace if fluid type changed and buffer has fluid
             if fluid_buffers.consumer_fluid_type(cid) != batch.fluid_type
                 && fluid_buffers.consumer_level(cid) > 0
@@ -2273,7 +2274,7 @@ impl FactoryArrays {
 
         // Update used producer buffers
         for (slot_idx, batch) in recipe.fluid_outputs.iter().enumerate() {
-            let pid = self.fluid_producer_ids[idx][slot_idx];
+            let pid = self.fluid_producer_ids.get(idx)[slot_idx];
             // Displace if fluid type changed and buffer has fluid
             if fluid_buffers.producer_fluid_type(pid) != batch.fluid_type
                 && fluid_buffers.producer_level(pid) > 0
@@ -2291,7 +2292,7 @@ impl FactoryArrays {
 
         // Deactivate unused consumer buffers
         for slot_idx in need_fluid_consumers..have_fluid_consumers {
-            let cid = self.fluid_consumer_ids[idx][slot_idx];
+            let cid = self.fluid_consumer_ids.get(idx)[slot_idx];
             if let Some((fluid_type, volume)) = fluid_buffers.deactivate_consumer(cid) {
                 result.displaced_fluid_inputs.push(DisplacedFluid {
                     fluid_type,
@@ -2303,7 +2304,7 @@ impl FactoryArrays {
 
         // Deactivate unused producer buffers
         for slot_idx in need_fluid_producers..have_fluid_producers {
-            let pid = self.fluid_producer_ids[idx][slot_idx];
+            let pid = self.fluid_producer_ids.get(idx)[slot_idx];
             if let Some((fluid_type, volume)) = fluid_buffers.deactivate_producer(pid) {
                 result.displaced_fluid_outputs.push(DisplacedFluid {
                     fluid_type,
@@ -2319,7 +2320,7 @@ impl FactoryArrays {
             .iter()
             .enumerate()
             .map(|(i, batch)| {
-                let cid = self.fluid_consumer_ids[idx][i];
+                let cid = self.fluid_consumer_ids.get(idx)[i];
                 FluidRequirement {
                     fluid_type: batch.fluid_type,
                     volume_per_cycle: batch.volume_per_cycle,
@@ -2335,7 +2336,7 @@ impl FactoryArrays {
             .iter()
             .enumerate()
             .map(|(i, batch)| {
-                let pid = self.fluid_producer_ids[idx][i];
+                let pid = self.fluid_producer_ids.get(idx)[i];
                 FluidRequirement {
                     fluid_type: batch.fluid_type,
                     volume_per_cycle: batch.volume_per_cycle,
@@ -3298,15 +3299,15 @@ impl FactoryArrays {
         debug_assert_eq!(self.remaining_ticks_in_cycle.len(), len);
         debug_assert_eq!(self.last_computed_tick.len(), len);
         debug_assert_eq!(self.ticks_per_cycle_stored.len(), len);
-        debug_assert_eq!(self.input_buffer_ids.len(), len);
-        debug_assert_eq!(self.output_buffer_ids.len(), len);
+        debug_assert_eq!(self.input_buffer_ids.entity_count(), len);
+        debug_assert_eq!(self.output_buffer_ids.entity_count(), len);
         debug_assert_eq!(self.configs.len(), len);
         debug_assert_eq!(self.slot_limit_config_ids.len(), len);
         debug_assert_eq!(self.last_observed_power.len(), len);
         debug_assert_eq!(self.is_online.len(), len);
         debug_assert_eq!(self.generations.len(), len);
-        debug_assert_eq!(self.fluid_consumer_ids.len(), len);
-        debug_assert_eq!(self.fluid_producer_ids.len(), len);
+        debug_assert_eq!(self.fluid_consumer_ids.entity_count(), len);
+        debug_assert_eq!(self.fluid_producer_ids.entity_count(), len);
 
         // 2. Bitmaps have sufficient capacity
         debug_assert!(
@@ -3362,33 +3363,33 @@ impl FactoryArrays {
             // 5c. Buffer count >= recipe requirement count
             if let Some(recipe) = &self.configs[idx].recipe {
                 debug_assert!(
-                    self.input_buffer_ids[idx].len() >= recipe.input_requirements.len(),
+                    self.input_buffer_ids.entity_len(idx) >= recipe.input_requirements.len(),
                     "factory[{}]: input_buffer_ids.len()={} < recipe inputs.len()={}",
                     idx,
-                    self.input_buffer_ids[idx].len(),
+                    self.input_buffer_ids.entity_len(idx),
                     recipe.input_requirements.len()
                 );
                 debug_assert!(
-                    self.output_buffer_ids[idx].len() >= recipe.output_products.len(),
+                    self.output_buffer_ids.entity_len(idx) >= recipe.output_products.len(),
                     "factory[{}]: output_buffer_ids.len()={} < recipe outputs.len()={}",
                     idx,
-                    self.output_buffer_ids[idx].len(),
+                    self.output_buffer_ids.entity_len(idx),
                     recipe.output_products.len()
                 );
 
                 // 5d. Fluid buffer count >= recipe fluid requirement count
                 debug_assert!(
-                    self.fluid_consumer_ids[idx].len() >= recipe.fluid_inputs.len(),
+                    self.fluid_consumer_ids.entity_len(idx) >= recipe.fluid_inputs.len(),
                     "factory[{}]: fluid_consumer_ids.len()={} < recipe fluid_inputs.len()={}",
                     idx,
-                    self.fluid_consumer_ids[idx].len(),
+                    self.fluid_consumer_ids.entity_len(idx),
                     recipe.fluid_inputs.len()
                 );
                 debug_assert!(
-                    self.fluid_producer_ids[idx].len() >= recipe.fluid_outputs.len(),
+                    self.fluid_producer_ids.entity_len(idx) >= recipe.fluid_outputs.len(),
                     "factory[{}]: fluid_producer_ids.len()={} < recipe fluid_outputs.len()={}",
                     idx,
-                    self.fluid_producer_ids[idx].len(),
+                    self.fluid_producer_ids.entity_len(idx),
                     recipe.fluid_outputs.len()
                 );
             }
@@ -3938,7 +3939,7 @@ pub(crate) mod tests {
         // Allocate output buffer with capacity 1 (from config)
         let output_buf =
             buffers.allocate_output_item(TEST_CONFIG_ID, &config, Some(1), BufferFilter::Typed(1));
-        arrays.set_output_buffer_ids(fid, vec![output_buf]);
+        arrays.set_output_buffer_ids(fid, &[output_buf]);
 
         // Empty buffer → has space
         assert!(arrays.has_output_space(fid, &buffers));
@@ -3981,7 +3982,7 @@ pub(crate) mod tests {
         let config = test_slot_limit_config();
         let input_buf =
             buffers.allocate_input_item(TEST_CONFIG_ID, &config, BufferFilter::Typed(1));
-        arrays.set_input_buffer_ids(fid, vec![input_buf]);
+        arrays.set_input_buffer_ids(fid, &[input_buf]);
 
         // No inputs → false
         assert!(!arrays.has_inputs_available(fid, &buffers));

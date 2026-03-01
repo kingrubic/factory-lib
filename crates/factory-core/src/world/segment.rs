@@ -10,6 +10,7 @@ use crate::logistics::{
 };
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
+use crate::utils::FlatVecMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
@@ -130,22 +131,22 @@ pub struct Segment {
     pub(super) batch_metrics: BatchExecutionMetrics,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
-    pub(super) factory_to_upstream_belts: Vec<Vec<BeltId>>,
+    pub(super) factory_to_upstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed downstream belts for each factory (edges where from.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
-    pub(super) factory_to_downstream_belts: Vec<Vec<BeltId>>,
+    pub(super) factory_to_downstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed upstream belts for each storage (edges where to.node == Storage(id)).
     /// Indexed by StorageId.idx() for O(1) lookup, replacing O(E) edge scans.
-    pub(super) storage_to_upstream_belts: Vec<Vec<BeltId>>,
+    pub(super) storage_to_upstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed downstream belts for each storage (edges where from.node == Storage(id)).
     /// Indexed by StorageId.idx() for O(1) lookup, replacing O(E) edge scans.
-    pub(super) storage_to_downstream_belts: Vec<Vec<BeltId>>,
+    pub(super) storage_to_downstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed upstream belts for each router (edges where to.node == Router(id)).
     /// Indexed by RouterId.idx() for O(1) lookup, replacing O(E) edge scans.
-    pub(super) router_to_upstream_belts: Vec<Vec<BeltId>>,
+    pub(super) router_to_upstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed downstream belts for each router (edges where from.node == Router(id)).
     /// Indexed by RouterId.idx() for O(1) lookup, replacing O(E) edge scans.
-    pub(super) router_to_downstream_belts: Vec<Vec<BeltId>>,
+    pub(super) router_to_downstream_belts: FlatVecMap<BeltId>,
     /// Reusable belt classification result (avoids per-tick allocation).
     pub(super) belt_classification: BeltClassificationResult,
     /// Reusable buffer for belt I/O results (avoids per-tick allocation).
@@ -362,12 +363,12 @@ impl Segment {
             batch_schedule: BatchSchedule::default(),
             batch_metrics: BatchExecutionMetrics::default(),
             // Entity-to-belt indices (will be computed below)
-            factory_to_upstream_belts: Vec::new(),
-            factory_to_downstream_belts: Vec::new(),
-            storage_to_upstream_belts: Vec::new(),
-            storage_to_downstream_belts: Vec::new(),
-            router_to_upstream_belts: Vec::new(),
-            router_to_downstream_belts: Vec::new(),
+            factory_to_upstream_belts: FlatVecMap::new(),
+            factory_to_downstream_belts: FlatVecMap::new(),
+            storage_to_upstream_belts: FlatVecMap::new(),
+            storage_to_downstream_belts: FlatVecMap::new(),
+            router_to_upstream_belts: FlatVecMap::new(),
+            router_to_downstream_belts: FlatVecMap::new(),
             belt_classification: BeltClassificationResult::default(),
             belt_io_results: Vec::new(),
             ff_completed_scratch: FixedBitSet::new(),
@@ -1105,10 +1106,8 @@ impl Segment {
         let sid_idx = storage_id.idx();
         let next_tick = current_tick + 1;
 
-        if wake_downstream
-            && let Some(downstream_belts) = self.storage_to_downstream_belts.get(sid_idx)
-        {
-            for &belt_id in downstream_belts {
+        if wake_downstream {
+            for &belt_id in self.storage_to_downstream_belts.get(sid_idx) {
                 // Skip waking full belts - they can't pull anything anyway
                 if let Some(belt) = self.belts.get(belt_id.idx())
                     && belt.is_full()
@@ -1120,8 +1119,8 @@ impl Segment {
             }
         }
 
-        if wake_upstream && let Some(upstream_belts) = self.storage_to_upstream_belts.get(sid_idx) {
-            for &belt_id in upstream_belts {
+        if wake_upstream {
+            for &belt_id in self.storage_to_upstream_belts.get(sid_idx) {
                 self.belt_sleep_arrays.wake(belt_id, next_tick);
                 self.batch_metrics.belts_event_wakes += 1;
             }

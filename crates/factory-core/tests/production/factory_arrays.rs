@@ -82,8 +82,8 @@ fn sample_factory(
     );
 
     // Set buffer IDs on factory
-    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
-    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+    fixture.arrays.set_input_buffer_ids(fid, &[input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, &[output_buf]);
 
     (fid, input_buf, output_buf)
 }
@@ -501,8 +501,8 @@ fn buffer_info_returns_filter_and_contents() {
         BufferFilter::Typed(OUTPUT_TYPE),
     );
 
-    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
-    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+    fixture.arrays.set_input_buffer_ids(fid, &[input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, &[output_buf]);
 
     // Add some items to the input buffer
     fixture.buffers.inc_item_count(input_buf, INPUT_TYPE, 7);
@@ -605,8 +605,8 @@ fn buffer_info_reflects_recipe_filter_change() {
         Some(3),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
-    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+    fixture.arrays.set_input_buffer_ids(fid, &[input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, &[output_buf]);
 
     // Change recipe to different item types
     let new_item: ItemType = 42;

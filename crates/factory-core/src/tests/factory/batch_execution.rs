@@ -29,8 +29,8 @@ fn sample_factory_with_buffers(
         Some(3),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    arrays.set_input_buffer_ids(fid, vec![input_buf]);
-    arrays.set_output_buffer_ids(fid, vec![output_buf]);
+    arrays.set_input_buffer_ids(fid, &[input_buf]);
+    arrays.set_output_buffer_ids(fid, &[output_buf]);
     fid
 }
 
@@ -78,7 +78,7 @@ fn emit_outputs_batch_emits_outputs() {
         Some(1),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
+    arrays.set_output_buffer_ids(fid, &[output_buffer_id]);
 
     arrays.set_remaining_ticks_in_cycle(fid, 1);
     arrays.wake(fid, 100);
@@ -114,8 +114,8 @@ fn consume_start_batch_consumes_inputs() {
         Some(1),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
-    arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
+    arrays.set_input_buffer_ids(fid, &[input_buffer_id]);
+    arrays.set_output_buffer_ids(fid, &[output_buffer_id]);
 
     arrays.set_remaining_ticks_in_cycle(fid, 0);
     arrays.wake(fid, 100);
@@ -158,8 +158,8 @@ fn consume_start_batch_one_tick_cycle() {
         Some(1),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    arrays.set_input_buffer_ids(fid, vec![input_buffer_id]);
-    arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
+    arrays.set_input_buffer_ids(fid, &[input_buffer_id]);
+    arrays.set_output_buffer_ids(fid, &[output_buffer_id]);
 
     arrays.set_remaining_ticks_in_cycle(fid, 0);
     arrays.wake(fid, 100);

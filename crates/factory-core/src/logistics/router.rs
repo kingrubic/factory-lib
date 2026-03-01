@@ -129,6 +129,7 @@
 
 use crate::logistics::MultiStack;
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
+use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{RouterId, TICK_NEVER, Ticks};
@@ -330,13 +331,13 @@ pub struct RouterArrays {
 
     // === BUFFER STORAGE (graph-unified model) ===
     /// Connection IDs for priority input buffers (stored in segment's ConnectionBufferArrays).
-    priority_input_connections: Vec<Vec<ConnectionBufferId>>,
+    priority_input_connections: FlatVecMap<ConnectionBufferId>,
     /// Connection IDs for round-robin input buffers (stored in segment's ConnectionBufferArrays).
-    rr_input_connections: Vec<Vec<ConnectionBufferId>>,
+    rr_input_connections: FlatVecMap<ConnectionBufferId>,
     /// Connection IDs for priority output buffers (stored in segment's ConnectionBufferArrays).
-    priority_output_connections: Vec<Vec<ConnectionBufferId>>,
+    priority_output_connections: FlatVecMap<ConnectionBufferId>,
     /// Connection IDs for round-robin output buffers (stored in segment's ConnectionBufferArrays).
-    rr_output_connections: Vec<Vec<ConnectionBufferId>>,
+    rr_output_connections: FlatVecMap<ConnectionBufferId>,
 
     // === PRE-ALLOCATED BUFFERS (not yet connected to belts) ===
     /// Pre-allocated priority input buffers awaiting belt connection.
@@ -381,10 +382,10 @@ impl RouterArrays {
             self.wake_at_tick[idx] = 1; // Schedule for tick 1
 
             // Clear connection lists (already empty from remove(), but be explicit)
-            self.priority_input_connections[idx].clear();
-            self.rr_input_connections[idx].clear();
-            self.priority_output_connections[idx].clear();
-            self.rr_output_connections[idx].clear();
+            self.priority_input_connections.clear_entity(idx);
+            self.rr_input_connections.clear_entity(idx);
+            self.priority_output_connections.clear_entity(idx);
+            self.rr_output_connections.clear_entity(idx);
 
             // Clear pre-allocated buffer lists
             self.preallocated_priority_inputs[idx].clear();
@@ -407,10 +408,10 @@ impl RouterArrays {
             self.wake_at_tick.push(1); // Schedule for tick 1
 
             // Empty connection lists — ports added via append_port when belts connect
-            self.priority_input_connections.push(Vec::new());
-            self.rr_input_connections.push(Vec::new());
-            self.priority_output_connections.push(Vec::new());
-            self.rr_output_connections.push(Vec::new());
+            self.priority_input_connections.push_entity(&[]);
+            self.rr_input_connections.push_entity(&[]);
+            self.priority_output_connections.push_entity(&[]);
+            self.rr_output_connections.push_entity(&[]);
 
             // Empty pre-allocated buffer lists
             self.preallocated_priority_inputs.push(Vec::new());
@@ -444,20 +445,20 @@ impl RouterArrays {
 
         // Collect all connection buffer IDs for caller to remove from pool
         let mut buffer_ids = Vec::new();
-        buffer_ids.extend(self.priority_input_connections[idx].iter().copied());
-        buffer_ids.extend(self.rr_input_connections[idx].iter().copied());
-        buffer_ids.extend(self.priority_output_connections[idx].iter().copied());
-        buffer_ids.extend(self.rr_output_connections[idx].iter().copied());
+        buffer_ids.extend_from_slice(self.priority_input_connections.get(idx));
+        buffer_ids.extend_from_slice(self.rr_input_connections.get(idx));
+        buffer_ids.extend_from_slice(self.priority_output_connections.get(idx));
+        buffer_ids.extend_from_slice(self.rr_output_connections.get(idx));
         buffer_ids.extend(self.preallocated_priority_inputs[idx].iter().copied());
         buffer_ids.extend(self.preallocated_rr_inputs[idx].iter().copied());
         buffer_ids.extend(self.preallocated_priority_outputs[idx].iter().copied());
         buffer_ids.extend(self.preallocated_rr_outputs[idx].iter().copied());
 
         // Clear connection and pre-allocated lists
-        self.priority_input_connections[idx].clear();
-        self.rr_input_connections[idx].clear();
-        self.priority_output_connections[idx].clear();
-        self.rr_output_connections[idx].clear();
+        self.priority_input_connections.clear_entity(idx);
+        self.rr_input_connections.clear_entity(idx);
+        self.priority_output_connections.clear_entity(idx);
+        self.rr_output_connections.clear_entity(idx);
         self.preallocated_priority_inputs[idx].clear();
         self.preallocated_rr_inputs[idx].clear();
         self.preallocated_priority_outputs[idx].clear();
@@ -474,34 +475,22 @@ impl RouterArrays {
 
     /// Returns the priority input connection IDs for a router.
     pub fn priority_input_connections(&self, id: RouterId) -> &[ConnectionBufferId] {
-        self.priority_input_connections
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        self.priority_input_connections.get(id.idx())
     }
 
     /// Returns the round-robin input connection IDs for a router.
     pub fn rr_input_connections(&self, id: RouterId) -> &[ConnectionBufferId] {
-        self.rr_input_connections
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        self.rr_input_connections.get(id.idx())
     }
 
     /// Returns the priority output connection IDs for a router.
     pub fn priority_output_connections(&self, id: RouterId) -> &[ConnectionBufferId] {
-        self.priority_output_connections
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        self.priority_output_connections.get(id.idx())
     }
 
     /// Returns the round-robin output connection IDs for a router.
     pub fn rr_output_connections(&self, id: RouterId) -> &[ConnectionBufferId] {
-        self.rr_output_connections
-            .get(id.idx())
-            .map(|v| v.as_slice())
-            .unwrap_or(&[])
+        self.rr_output_connections.get(id.idx())
     }
 
     /// Returns an iterator over all input connections for a router.
@@ -535,26 +524,10 @@ impl RouterArrays {
         }
         let idx = id.idx();
         Some(RouterInfo {
-            num_priority_inputs: self
-                .priority_input_connections
-                .get(idx)
-                .map(|v| v.len())
-                .unwrap_or(0),
-            num_rr_inputs: self
-                .rr_input_connections
-                .get(idx)
-                .map(|v| v.len())
-                .unwrap_or(0),
-            num_priority_outputs: self
-                .priority_output_connections
-                .get(idx)
-                .map(|v| v.len())
-                .unwrap_or(0),
-            num_rr_outputs: self
-                .rr_output_connections
-                .get(idx)
-                .map(|v| v.len())
-                .unwrap_or(0),
+            num_priority_inputs: self.priority_input_connections.entity_len(idx),
+            num_rr_inputs: self.rr_input_connections.entity_len(idx),
+            num_priority_outputs: self.priority_output_connections.entity_len(idx),
+            num_rr_outputs: self.rr_output_connections.entity_len(idx),
         })
     }
 
@@ -576,24 +549,16 @@ impl RouterArrays {
     }
 
     /// Returns a mutable reference to the connection list for a given port.
-    fn port_connections_mut(
-        &mut self,
-        idx: usize,
-        port: RouterPort,
-    ) -> &mut Vec<ConnectionBufferId> {
+    fn port_map_mut(&mut self, port: RouterPort) -> &mut FlatVecMap<ConnectionBufferId> {
         match (port.kind, port.direction) {
             (RouterPortKind::Priority, PortDirection::Input) => {
-                &mut self.priority_input_connections[idx]
+                &mut self.priority_input_connections
             }
-            (RouterPortKind::RoundRobin, PortDirection::Input) => {
-                &mut self.rr_input_connections[idx]
-            }
+            (RouterPortKind::RoundRobin, PortDirection::Input) => &mut self.rr_input_connections,
             (RouterPortKind::Priority, PortDirection::Output) => {
-                &mut self.priority_output_connections[idx]
+                &mut self.priority_output_connections
             }
-            (RouterPortKind::RoundRobin, PortDirection::Output) => {
-                &mut self.rr_output_connections[idx]
-            }
+            (RouterPortKind::RoundRobin, PortDirection::Output) => &mut self.rr_output_connections,
         }
     }
 
@@ -603,6 +568,9 @@ impl RouterArrays {
     ///
     /// The caller is responsible for allocating the `ConnectionBufferId` from the
     /// connection buffer pool before calling this method.
+    ///
+    /// O(N_total) due to flat storage compaction. Intended for infrequent topology changes.
+    /// Prefer configuring port counts upfront via `RouterSpec`.
     ///
     /// # Panics
     /// Panics if `id` is not a valid router.
@@ -614,9 +582,9 @@ impl RouterArrays {
     ) -> usize {
         assert!(self.is_valid(id), "append_port: invalid router ID {id:?}");
         let idx = id.idx();
-        let connections = self.port_connections_mut(idx, port);
-        let port_index = connections.len();
-        connections.push(buffer_id);
+        let map = self.port_map_mut(port);
+        let port_index = map.entity_len(idx);
+        map.push_to_entity(idx, buffer_id);
         port_index
     }
 
@@ -672,6 +640,8 @@ impl RouterArrays {
     ///
     /// Searches the port list for a matching buffer ID and removes it.
     /// Returns the `ConnectionBufferId` if found, or `None` if not found.
+    ///
+    /// O(N_total) due to flat storage compaction. Intended for infrequent topology changes.
     pub(crate) fn remove_port_by_buffer(
         &mut self,
         id: RouterId,
@@ -682,9 +652,7 @@ impl RouterArrays {
             return None;
         }
         let idx = id.idx();
-        let connections = self.port_connections_mut(idx, port);
-        let pos = connections.iter().position(|&id| id == buffer_id)?;
-        let removed = connections.remove(pos);
+        let removed = self.port_map_mut(port).remove_from_entity(idx, buffer_id)?;
         if port.kind == RouterPortKind::RoundRobin {
             let rr_index = match port.direction {
                 PortDirection::Input => &mut self.input_rr_indices[idx],
@@ -793,8 +761,8 @@ impl RouterArrays {
         let (mut input_rr_idx, mut output_rr_idx) = self.rr_indices(id);
 
         // Normalize RR indices
-        let rr_input_count = self.rr_input_connections[idx].len();
-        let rr_output_count = self.rr_output_connections[idx].len();
+        let rr_input_count = self.rr_input_connections.entity_len(idx);
+        let rr_output_count = self.rr_output_connections.entity_len(idx);
         if rr_input_count == 0 {
             input_rr_idx = 0;
         } else if input_rr_idx >= rr_input_count {
@@ -807,13 +775,13 @@ impl RouterArrays {
         }
 
         // Pass connection slices by reference — pool is a separate &mut parameter,
-        // so borrowing self's connection Vecs immutably doesn't conflict.
+        // so borrowing self's FlatVecMap fields immutably doesn't conflict.
         let routed = Self::route_buffers(
             pool,
-            &self.priority_input_connections[idx],
-            &self.rr_input_connections[idx],
-            &self.priority_output_connections[idx],
-            &self.rr_output_connections[idx],
+            self.priority_input_connections.get(idx),
+            self.rr_input_connections.get(idx),
+            self.priority_output_connections.get(idx),
+            self.rr_output_connections.get(idx),
             &mut input_rr_idx,
             &mut output_rr_idx,
         );
@@ -1009,10 +977,10 @@ impl RouterArrays {
         // 1. Parallel array lengths
         debug_assert_eq!(self.input_rr_indices.len(), len);
         debug_assert_eq!(self.output_rr_indices.len(), len);
-        debug_assert_eq!(self.priority_input_connections.len(), len);
-        debug_assert_eq!(self.rr_input_connections.len(), len);
-        debug_assert_eq!(self.priority_output_connections.len(), len);
-        debug_assert_eq!(self.rr_output_connections.len(), len);
+        debug_assert_eq!(self.priority_input_connections.entity_count(), len);
+        debug_assert_eq!(self.rr_input_connections.entity_count(), len);
+        debug_assert_eq!(self.priority_output_connections.entity_count(), len);
+        debug_assert_eq!(self.rr_output_connections.entity_count(), len);
         debug_assert_eq!(self.preallocated_priority_inputs.len(), len);
         debug_assert_eq!(self.preallocated_rr_inputs.len(), len);
         debug_assert_eq!(self.preallocated_priority_outputs.len(), len);
@@ -1053,8 +1021,8 @@ impl RouterArrays {
 
         // 5. Per-alive-router invariants
         for idx in self.is_alive.iter_set_bits() {
-            let rr_input_count = self.rr_input_connections[idx].len();
-            let rr_output_count = self.rr_output_connections[idx].len();
+            let rr_input_count = self.rr_input_connections.entity_len(idx);
+            let rr_output_count = self.rr_output_connections.entity_len(idx);
 
             // 5a. RR index bounds (when ports are non-empty)
             if rr_input_count > 0 {
@@ -1078,10 +1046,10 @@ impl RouterArrays {
 
             // 5b. All buffer IDs in port lists are valid
             let port_lists: [&[ConnectionBufferId]; 4] = [
-                &self.priority_input_connections[idx],
-                &self.rr_input_connections[idx],
-                &self.priority_output_connections[idx],
-                &self.rr_output_connections[idx],
+                self.priority_input_connections.get(idx),
+                self.rr_input_connections.get(idx),
+                self.priority_output_connections.get(idx),
+                self.rr_output_connections.get(idx),
             ];
             for list in &port_lists {
                 for &buf_id in *list {

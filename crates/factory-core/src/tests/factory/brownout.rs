@@ -61,8 +61,8 @@ fn sample_factory(
         Some(3),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
-    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+    fixture.arrays.set_input_buffer_ids(fid, &[input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, &[output_buf]);
     (fid, input_buf, output_buf)
 }
 
@@ -104,8 +104,8 @@ fn consumer_factory(
         Some(3),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
-    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+    fixture.arrays.set_input_buffer_ids(fid, &[input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, &[output_buf]);
     (fid, input_buf, output_buf)
 }
 
@@ -147,8 +147,8 @@ fn producer_factory(
         Some(3),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    fixture.arrays.set_input_buffer_ids(fid, vec![input_buf]);
-    fixture.arrays.set_output_buffer_ids(fid, vec![output_buf]);
+    fixture.arrays.set_input_buffer_ids(fid, &[input_buf]);
+    fixture.arrays.set_output_buffer_ids(fid, &[output_buf]);
     (fid, input_buf, output_buf)
 }
 

@@ -8,6 +8,7 @@
 //! - `soa_lifecycle`: Traits for SoA tombstone and wake/sleep management
 
 pub mod builders;
+pub mod flat_vec_map;
 pub mod metrics;
 pub mod packed_bitmap;
 pub mod simd;
@@ -47,6 +48,7 @@ pub use builders::{
     storage_to_sink_segment,
 };
 
+pub use flat_vec_map::FlatVecMap;
 pub use metrics::print_batch_metrics;
 pub use packed_bitmap::PackedBitmap;
 pub use simd::{batch_decrement_u64, batch_decrement_u64_variable};

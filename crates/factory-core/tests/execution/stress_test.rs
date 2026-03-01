@@ -191,10 +191,10 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     // Set factory buffer IDs (for pool-based execution path)
     for (producer_idx, &output_buf) in producer_output_buffers.iter().enumerate() {
         let producer_id = FactoryId::new(producer_idx as u32, 0);
-        factory_arrays.set_output_buffer_ids(producer_id, vec![output_buf]);
+        factory_arrays.set_output_buffer_ids(producer_id, &[output_buf]);
     }
-    factory_arrays.set_input_buffer_ids(processor_id, processor_input_buffers.clone());
-    factory_arrays.set_output_buffer_ids(processor_id, vec![processor_output_buffer]);
+    factory_arrays.set_input_buffer_ids(processor_id, &processor_input_buffers);
+    factory_arrays.set_output_buffer_ids(processor_id, &[processor_output_buffer]);
 
     // Create belts - one for each producer -> processor connection, plus one for output
     let mut belts: Vec<Belt> = (0..NUM_PRODUCERS)
@@ -358,10 +358,10 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     // Set factory buffer IDs (for pool-based execution path)
     for (producer_idx, &output_buf) in producer_output_buffers.iter().enumerate() {
         let producer_id = FactoryId::new(producer_idx as u32, 0);
-        factory_arrays.set_output_buffer_ids(producer_id, vec![output_buf]);
+        factory_arrays.set_output_buffer_ids(producer_id, &[output_buf]);
     }
-    factory_arrays.set_input_buffer_ids(processor_id, processor_input_buffers.clone());
-    factory_arrays.set_output_buffer_ids(processor_id, vec![processor_output_buffer]);
+    factory_arrays.set_input_buffer_ids(processor_id, &processor_input_buffers);
+    factory_arrays.set_output_buffer_ids(processor_id, &[processor_output_buffer]);
 
     // Create belts with DIFFERENT SPEEDS - this tests various timing scenarios
     // Note: Belt speed cannot exceed ITEM_SIZE due to router throughput limits

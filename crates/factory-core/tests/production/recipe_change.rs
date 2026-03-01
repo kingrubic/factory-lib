@@ -91,8 +91,8 @@ fn create_factory(
         .collect();
 
     let factory_id = factory_arrays.add_from_config(config, ticks_per_cycle, slot_limit_config_id);
-    factory_arrays.set_input_buffer_ids(factory_id, input_ids);
-    factory_arrays.set_output_buffer_ids(factory_id, output_ids);
+    factory_arrays.set_input_buffer_ids(factory_id, &input_ids);
+    factory_arrays.set_output_buffer_ids(factory_id, &output_ids);
     factory_id
 }
 
@@ -620,8 +620,8 @@ fn create_factory_with_extra_buffers(
     }
 
     let factory_id = factory_arrays.add_from_config(config, ticks_per_cycle, slot_limit_config_id);
-    factory_arrays.set_input_buffer_ids(factory_id, input_ids);
-    factory_arrays.set_output_buffer_ids(factory_id, output_ids);
+    factory_arrays.set_input_buffer_ids(factory_id, &input_ids);
+    factory_arrays.set_output_buffer_ids(factory_id, &output_ids);
     factory_id
 }
 
@@ -729,8 +729,8 @@ fn set_recipe_displaces_items_from_unused_buffers() {
 
     let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
     let factory_id = factory_arrays.add_from_config(config, 10, slot_limit_config_id);
-    factory_arrays.set_input_buffer_ids(factory_id, vec![input_id_0, input_id_1]);
-    factory_arrays.set_output_buffer_ids(factory_id, vec![output_id]);
+    factory_arrays.set_input_buffer_ids(factory_id, &[input_id_0, input_id_1]);
+    factory_arrays.set_output_buffer_ids(factory_id, &[output_id]);
 
     // Put items in the extra input buffer (index 1, typed COPPER)
     let unused_input_id = input_id_1;

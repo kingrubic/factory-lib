@@ -874,12 +874,10 @@ impl Segment {
         let metrics = &mut self.batch_metrics;
 
         for &fid in &result.emitted {
-            if let Some(belts) = factory_to_downstream.get(fid.idx()) {
-                for &belt in belts {
-                    belt_sleep.wake(belt, next_tick);
-                    metrics.wake_events_emitted += 1;
-                    metrics.belts_event_wakes += 1;
-                }
+            for &belt in factory_to_downstream.get(fid.idx()) {
+                belt_sleep.wake(belt, next_tick);
+                metrics.wake_events_emitted += 1;
+                metrics.belts_event_wakes += 1;
             }
         }
         wake_downstream_span.exit();
@@ -887,12 +885,10 @@ impl Segment {
         // Wake upstream belts for factories that started (may pull more items)
         let wake_upstream_span = tracing::trace_span!("wake_upstream_belts").entered();
         for &fid in &result.started {
-            if let Some(belts) = factory_to_upstream.get(fid.idx()) {
-                for &belt in belts {
-                    belt_sleep.wake(belt, next_tick);
-                    metrics.wake_events_emitted += 1;
-                    metrics.belts_event_wakes += 1;
-                }
+            for &belt in factory_to_upstream.get(fid.idx()) {
+                belt_sleep.wake(belt, next_tick);
+                metrics.wake_events_emitted += 1;
+                metrics.belts_event_wakes += 1;
             }
         }
         wake_upstream_span.exit();

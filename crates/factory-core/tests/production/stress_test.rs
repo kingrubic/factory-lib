@@ -180,9 +180,9 @@ fn build_linear_pipeline_segment(
     // Set factory buffer IDs
     for (factory_idx, &output_buf) in factory_output_buffers.iter().enumerate() {
         let fid = FactoryId::new(factory_idx as u32, 0);
-        factory_arrays.set_output_buffer_ids(fid, vec![output_buf]);
+        factory_arrays.set_output_buffer_ids(fid, &[output_buf]);
         if let Some(input_buf) = factory_input_buffers[factory_idx] {
-            factory_arrays.set_input_buffer_ids(fid, vec![input_buf]);
+            factory_arrays.set_input_buffer_ids(fid, &[input_buf]);
         }
     }
 
@@ -408,8 +408,8 @@ fn build_merging_segment(
     // Set factory buffer IDs
     for (factory_idx, input_bufs) in factory_input_buffers.iter().enumerate() {
         let fid = FactoryId::new(factory_idx as u32, 0);
-        factory_arrays.set_input_buffer_ids(fid, input_bufs.clone());
-        factory_arrays.set_output_buffer_ids(fid, vec![factory_output_buffers[factory_idx]]);
+        factory_arrays.set_input_buffer_ids(fid, input_bufs);
+        factory_arrays.set_output_buffer_ids(fid, &[factory_output_buffers[factory_idx]]);
     }
 
     let total_belts = NUM_PRODUCERS + NUM_REDUCTION_FACTORIES + 1;

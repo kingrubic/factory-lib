@@ -189,10 +189,10 @@ fn build_producer_segment_with_supplier(
     );
 
     // Set factory buffer IDs
-    factory_arrays.set_output_buffer_ids(factory_0, vec![src1_out]);
-    factory_arrays.set_output_buffer_ids(factory_1, vec![src2_out]);
-    factory_arrays.set_input_buffer_ids(factory_2, vec![proc_in0, proc_in1]);
-    factory_arrays.set_output_buffer_ids(factory_2, vec![proc_out]);
+    factory_arrays.set_output_buffer_ids(factory_0, &[src1_out]);
+    factory_arrays.set_output_buffer_ids(factory_1, &[src2_out]);
+    factory_arrays.set_input_buffer_ids(factory_2, &[proc_in0, proc_in1]);
+    factory_arrays.set_output_buffer_ids(factory_2, &[proc_out]);
 
     // Create edges with real buffer refs
     let edges = vec![

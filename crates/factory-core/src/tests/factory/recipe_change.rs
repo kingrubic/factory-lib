@@ -48,8 +48,8 @@ fn mid_cycle_resets_progress_on_recipe_change() {
         None,
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    factory_arrays.set_input_buffer_ids(factory_id, vec![input_buf]);
-    factory_arrays.set_output_buffer_ids(factory_id, vec![output_buf]);
+    factory_arrays.set_input_buffer_ids(factory_id, &[input_buf]);
+    factory_arrays.set_output_buffer_ids(factory_id, &[output_buf]);
 
     // Simulate mid-cycle by setting remaining ticks
     factory_arrays.set_remaining_ticks_in_cycle(factory_id, 50);
@@ -113,7 +113,7 @@ fn fluid_type_change_displaces_consumer() {
     // Allocate a fluid consumer buffer with WATER
     let cid = fluid_buffers.add_consumer(None, 1000, 100, 60, WATER);
     fluid_buffers.register_consumer_owner(cid, factory_id);
-    factory_arrays.set_fluid_consumer_ids(factory_id, vec![cid]);
+    factory_arrays.set_fluid_consumer_ids(factory_id, &[cid]);
 
     // Put some fluid in the consumer buffer
     fluid_buffers.set_consumer_level(cid, 500);
@@ -188,7 +188,7 @@ fn fluid_type_change_displaces_producer() {
 
     // Allocate a fluid producer buffer with WATER
     let pid = fluid_buffers.add_producer(None, 1000, 0, WATER);
-    factory_arrays.set_fluid_producer_ids(factory_id, vec![pid]);
+    factory_arrays.set_fluid_producer_ids(factory_id, &[pid]);
 
     // Put some fluid in the producer buffer
     fluid_buffers.set_producer_level(pid, 300);
@@ -262,7 +262,7 @@ fn same_fluid_type_preserves_level() {
 
     let cid = fluid_buffers.add_consumer(None, 1000, 100, 60, WATER);
     fluid_buffers.register_consumer_owner(cid, factory_id);
-    factory_arrays.set_fluid_consumer_ids(factory_id, vec![cid]);
+    factory_arrays.set_fluid_consumer_ids(factory_id, &[cid]);
     fluid_buffers.set_consumer_level(cid, 500);
 
     // Set recipe with same fluid type but different vpc
@@ -336,8 +336,8 @@ fn resize_below_active_recipe_rejected_items() {
         None,
         BufferFilter::Typed(OUTPUT_TYPE),
     );
-    factory_arrays.set_input_buffer_ids(factory_id, vec![input_buf]);
-    factory_arrays.set_output_buffer_ids(factory_id, vec![output_buf]);
+    factory_arrays.set_input_buffer_ids(factory_id, &[input_buf]);
+    factory_arrays.set_output_buffer_ids(factory_id, &[output_buf]);
 
     // Try to shrink inputs to 0 — should fail
     let result = factory_arrays.resize_buffers(
@@ -409,10 +409,10 @@ fn resize_below_active_recipe_rejected_fluids() {
 
     let cid = fluid_buffers.add_consumer(None, 1000, 100, 60, WATER);
     fluid_buffers.register_consumer_owner(cid, factory_id);
-    factory_arrays.set_fluid_consumer_ids(factory_id, vec![cid]);
+    factory_arrays.set_fluid_consumer_ids(factory_id, &[cid]);
 
     let pid = fluid_buffers.add_producer(None, 1000, 0, OIL);
-    factory_arrays.set_fluid_producer_ids(factory_id, vec![pid]);
+    factory_arrays.set_fluid_producer_ids(factory_id, &[pid]);
 
     // Try to shrink consumers to 0 — should fail
     let result =

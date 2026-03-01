@@ -184,7 +184,7 @@ fn factory_wakes_when_power_becomes_available() {
 
     // Set output buffer ID on factory
     let fid = FactoryId::new(0, 0);
-    factory_arrays.set_output_buffer_ids(fid, vec![output_buffer_id]);
+    factory_arrays.set_output_buffer_ids(fid, &[output_buffer_id]);
 
     let segment = Segment::new(
         vec![],

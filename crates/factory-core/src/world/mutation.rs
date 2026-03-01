@@ -1616,7 +1616,7 @@ impl<'a> SegmentMutation<'a> {
                 all_ids.append(&mut extra_ids);
                 segment
                     .factory_arrays_mut()
-                    .set_input_buffer_ids(factory_id, all_ids);
+                    .set_input_buffer_ids(factory_id, &all_ids);
             }
             if spec.num_outputs > recipe_outputs {
                 let extra_count = spec.num_outputs - recipe_outputs;
@@ -1638,7 +1638,7 @@ impl<'a> SegmentMutation<'a> {
                 all_ids.append(&mut extra_ids);
                 segment
                     .factory_arrays_mut()
-                    .set_output_buffer_ids(factory_id, all_ids);
+                    .set_output_buffer_ids(factory_id, &all_ids);
             }
 
             // Allocate fluid buffers in segment's FluidBufferArrays
@@ -1677,7 +1677,7 @@ impl<'a> SegmentMutation<'a> {
                 }
                 segment
                     .factory_arrays_mut()
-                    .set_fluid_consumer_ids(factory_id, consumer_ids);
+                    .set_fluid_consumer_ids(factory_id, &consumer_ids);
             }
             if !spec.fluid_outputs.is_empty() {
                 let producer_ids: Vec<_> = spec
@@ -1699,7 +1699,7 @@ impl<'a> SegmentMutation<'a> {
                 }
                 segment
                     .factory_arrays_mut()
-                    .set_fluid_producer_ids(factory_id, producer_ids);
+                    .set_fluid_producer_ids(factory_id, &producer_ids);
             }
 
             result.factory_id_map.insert(pending_id, factory_id);
