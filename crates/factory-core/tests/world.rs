@@ -4,6 +4,7 @@
 mod common;
 
 mod world {
+    mod complex_integration;
     mod fluid;
     mod orchestrator;
 }
