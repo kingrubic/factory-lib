@@ -3,8 +3,6 @@
 //! Stations are world-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
-use std::collections::HashMap;
-
 use super::config::{StationConfig, StationSlotConfig};
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_types::{
@@ -84,6 +82,12 @@ pub struct SlotStateArrays {
     became_non_empty: Vec<bool>,
     /// Transition flag: slot went from full to non-full since last check.
     became_non_full: Vec<bool>,
+
+    // === TOPOLOGY (rebuilt when edges change, indexed by flat_idx) ===
+    /// Input buffer IDs for each slot (buffers that belts write into).
+    slot_input_buffer_ids: Vec<Vec<ConnectionBufferId>>,
+    /// Output buffer IDs for each slot (buffers that belts read from).
+    slot_output_buffer_ids: Vec<Vec<ConnectionBufferId>>,
 }
 
 impl SlotStateArrays {
@@ -129,6 +133,10 @@ impl SlotStateArrays {
             .extend(std::iter::repeat_n(false, slot_count));
         self.became_non_full
             .extend(std::iter::repeat_n(false, slot_count));
+        self.slot_input_buffer_ids
+            .extend(std::iter::repeat_n(Vec::new(), slot_count));
+        self.slot_output_buffer_ids
+            .extend(std::iter::repeat_n(Vec::new(), slot_count));
     }
 
     /// Returns the flat index for a (station, slot) pair, or `None` if out of bounds.
@@ -418,6 +426,44 @@ impl SlotStateArrays {
         self.became_non_full[idx] = false;
         Some((non_empty, non_full))
     }
+
+    // -------------------------------------------------------------------------
+    // Buffer Topology
+    // -------------------------------------------------------------------------
+
+    /// Clears all buffer topology entries (called before rebuilding from graph edges).
+    pub fn clear_buffer_topology(&mut self) {
+        for v in &mut self.slot_input_buffer_ids {
+            v.clear();
+        }
+        for v in &mut self.slot_output_buffer_ids {
+            v.clear();
+        }
+    }
+
+    /// Registers an input buffer ID for a slot at the given flat index.
+    #[inline]
+    pub fn add_input_buffer_at(&mut self, flat_idx: usize, buf_id: ConnectionBufferId) {
+        self.slot_input_buffer_ids[flat_idx].push(buf_id);
+    }
+
+    /// Registers an output buffer ID for a slot at the given flat index.
+    #[inline]
+    pub fn add_output_buffer_at(&mut self, flat_idx: usize, buf_id: ConnectionBufferId) {
+        self.slot_output_buffer_ids[flat_idx].push(buf_id);
+    }
+
+    /// Returns the input buffer IDs for a slot at the given flat index.
+    #[inline]
+    pub fn input_buffer_ids_at(&self, flat_idx: usize) -> &[ConnectionBufferId] {
+        &self.slot_input_buffer_ids[flat_idx]
+    }
+
+    /// Returns the output buffer IDs for a slot at the given flat index.
+    #[inline]
+    pub fn output_buffer_ids_at(&self, flat_idx: usize) -> &[ConnectionBufferId] {
+        &self.slot_output_buffer_ids[flat_idx]
+    }
 }
 
 // =============================================================================
@@ -607,13 +653,6 @@ pub struct SegmentStationArrays {
     configs: Vec<StationConfig>,
     /// Maps to global identity (segment + local_id).
     global_ids: Vec<StationRef>,
-
-    // === TOPOLOGY (rebuilt when edges change) ===
-    /// Input buffer IDs for each station slot (buffers that belts write into).
-    slot_input_buffer_ids: HashMap<(SegmentLocalStationId, StationSlotId), Vec<ConnectionBufferId>>,
-    /// Output buffer IDs for each station slot (buffers that belts read from).
-    slot_output_buffer_ids:
-        HashMap<(SegmentLocalStationId, StationSlotId), Vec<ConnectionBufferId>>,
 }
 
 impl SegmentStationArrays {
@@ -1026,8 +1065,7 @@ impl SegmentStationArrays {
 
     /// Clears precomputed buffer topology (called before rebuilding).
     pub fn clear_buffer_topology(&mut self) {
-        self.slot_input_buffer_ids.clear();
-        self.slot_output_buffer_ids.clear();
+        self.slot_states.clear_buffer_topology();
     }
 
     /// Registers an input buffer ID for a station slot.
@@ -1037,10 +1075,12 @@ impl SegmentStationArrays {
         slot_id: StationSlotId,
         buf_id: ConnectionBufferId,
     ) {
-        self.slot_input_buffer_ids
-            .entry((station_id, slot_id))
-            .or_default()
-            .push(buf_id);
+        if let Some(flat_idx) = self
+            .slot_states
+            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)
+        {
+            self.slot_states.add_input_buffer_at(flat_idx, buf_id);
+        }
     }
 
     /// Registers an output buffer ID for a station slot.
@@ -1050,10 +1090,12 @@ impl SegmentStationArrays {
         slot_id: StationSlotId,
         buf_id: ConnectionBufferId,
     ) {
-        self.slot_output_buffer_ids
-            .entry((station_id, slot_id))
-            .or_default()
-            .push(buf_id);
+        if let Some(flat_idx) = self
+            .slot_states
+            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)
+        {
+            self.slot_states.add_output_buffer_at(flat_idx, buf_id);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1071,24 +1113,21 @@ impl SegmentStationArrays {
         capacity: u16,
         buffers: &mut ConnectionBufferArrays,
     ) {
-        let si = station_id.0 as usize;
-        let sl = slot_id.0 as usize;
-        let flat_idx = match self.slot_states.try_flat_idx(si, sl) {
+        let flat_idx = match self
+            .slot_states
+            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)
+        {
             Some(idx) => idx,
             None => return,
         };
 
-        let buf_ids = match self.slot_input_buffer_ids.get(&(station_id, slot_id)) {
-            Some(ids) => ids.as_slice(),
-            None => return,
-        };
-
-        for &buf_id in buf_ids {
+        for i in 0..self.slot_states.input_buffer_ids_at(flat_idx).len() {
             let current_count = self.slot_states.item_count_at(flat_idx);
             let space = capacity.saturating_sub(current_count);
             if space == 0 {
                 break;
             }
+            let buf_id = self.slot_states.input_buffer_ids_at(flat_idx)[i];
             if let Some(buf) = buffers.get_mut(buf_id)
                 && let Some(input_buf) = buf.as_input_item_mut()
             {
@@ -1118,23 +1157,20 @@ impl SegmentStationArrays {
         item_type: ItemType,
         buffers: &mut ConnectionBufferArrays,
     ) {
-        let si = station_id.0 as usize;
-        let sl = slot_id.0 as usize;
-        let flat_idx = match self.slot_states.try_flat_idx(si, sl) {
+        let flat_idx = match self
+            .slot_states
+            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)
+        {
             Some(idx) => idx,
             None => return,
         };
 
-        let buf_ids = match self.slot_output_buffer_ids.get(&(station_id, slot_id)) {
-            Some(ids) => ids.as_slice(),
-            None => return,
-        };
-
-        for &buf_id in buf_ids {
+        for i in 0..self.slot_states.output_buffer_ids_at(flat_idx).len() {
             let current_count = self.slot_states.item_count_at(flat_idx);
             if current_count == 0 {
                 break;
             }
+            let buf_id = self.slot_states.output_buffer_ids_at(flat_idx)[i];
             if let Some(buf) = buffers.get_mut(buf_id)
                 && let Some(output_buf) = buf.as_output_item_mut()
             {
