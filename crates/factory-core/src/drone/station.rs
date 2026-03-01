@@ -708,11 +708,14 @@ impl SegmentStationArrays {
         self.is_awake.get(id.0 as usize).copied().unwrap_or(false)
     }
 
-    /// Wakes a station.
+    /// Wakes a station and clears any pending timed wake (redundant once awake).
     #[inline]
     pub fn wake(&mut self, id: SegmentLocalStationId) {
         if let Some(slot) = self.is_awake.get_mut(id.0 as usize) {
             *slot = true;
+        }
+        if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize) {
+            *slot = TICK_NEVER;
         }
     }
 
@@ -735,11 +738,44 @@ impl SegmentStationArrays {
     }
 
     /// Schedules a timed wake for a station.
+    ///
+    /// Uses min-wins semantics: keeps the earlier of the existing and new wake tick.
     #[inline]
     pub fn schedule_wake(&mut self, id: SegmentLocalStationId, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize)
+            && tick < *slot
+        {
             *slot = tick;
         }
+    }
+
+    /// Clears any pending timed wake for a station.
+    #[inline]
+    pub fn clear_scheduled_wake(&mut self, id: SegmentLocalStationId) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize) {
+            *slot = TICK_NEVER;
+        }
+    }
+
+    /// Returns true if any demand slot has space_needed >= min_batch_size.
+    ///
+    /// Used for the sleep decision: stations with no actionable demand sleep immediately.
+    pub fn has_actionable_demand(&self, id: SegmentLocalStationId) -> bool {
+        let Some(config) = self.configs.get(id.0 as usize) else {
+            return false;
+        };
+        for (slot_idx, slot_config) in config.slots.iter().enumerate() {
+            if !slot_config.is_demand() {
+                continue;
+            }
+            let slot_id = StationSlotId(slot_idx as u32);
+            if let Some(needed) = self.slot_space_needed(id, slot_id, slot_config.capacity)
+                && needed >= slot_config.min_batch_size
+            {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns mutable references to (available, in_flight) drone arrays for a mode.
@@ -1601,12 +1637,16 @@ mod tests {
         arrays.schedule_wake(id, 100);
         assert_eq!(arrays.wake_at_tick(id), 100);
 
-        // Overwrite with a different tick.
+        // Min-wins: earlier tick replaces later tick.
         arrays.schedule_wake(id, 42);
         assert_eq!(arrays.wake_at_tick(id), 42);
 
-        // Reset to TICK_NEVER.
-        arrays.schedule_wake(id, TICK_NEVER);
+        // Min-wins: later tick does NOT replace earlier tick.
+        arrays.schedule_wake(id, 200);
+        assert_eq!(arrays.wake_at_tick(id), 42);
+
+        // Use clear_scheduled_wake() for explicit reset.
+        arrays.clear_scheduled_wake(id);
         assert_eq!(arrays.wake_at_tick(id), TICK_NEVER);
     }
 

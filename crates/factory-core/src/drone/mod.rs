@@ -384,22 +384,49 @@ impl SegmentDroneState {
         for station_idx in 0..self.station_arrays.len() {
             let station_id = SegmentLocalStationId(station_idx as u32);
 
+            // Process timed wakes
+            if self.station_arrays.wake_at_tick(station_id) <= current_tick {
+                self.station_arrays.wake(station_id);
+            }
+
             if !self.station_arrays.is_awake(station_id) {
                 continue;
             }
 
-            self.process_station_demand_requests(station_id, segment, current_tick, power_buffers);
+            // No actionable demand → sleep immediately
+            if !self.station_arrays.has_actionable_demand(station_id) {
+                self.station_arrays.sleep(station_id);
+                continue;
+            }
+
+            let generated = self.process_station_demand_requests(
+                station_id,
+                segment,
+                current_tick,
+                power_buffers,
+            );
+
+            // Always sleep after processing — wake on events or timed retry
+            self.station_arrays.sleep(station_id);
+
+            if !generated {
+                // Had demand space but no supplier in cache → timed retry
+                self.station_arrays
+                    .schedule_wake(station_id, current_tick + CAPACITY_BROADCAST_INTERVAL + 1);
+            }
         }
     }
 
     /// Processes demand slots for a single station, generating DemandRequests.
+    ///
+    /// Returns `true` if at least one `DemandRequest` was pushed.
     fn process_station_demand_requests(
         &mut self,
         station_id: SegmentLocalStationId,
         segment: SegmentId,
         tick: Ticks,
         power_buffers: &StationPowerBuffers,
-    ) {
+    ) -> bool {
         let network_id = self.station_arrays.network_id(station_id);
         let demander_coords = self.station_arrays.coordinates(station_id);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
@@ -414,6 +441,8 @@ impl SegmentDroneState {
 
         // Get demand slots needing items (with min_batch from slot config)
         let demand_info = self.collect_demand_slots_with_min_batch(station_id);
+
+        let mut generated = false;
 
         for (slot_id, item_type, needed, min_batch) in demand_info {
             // Use local cache as optimization to skip obviously-doomed requests.
@@ -462,7 +491,10 @@ impl SegmentDroneState {
 
             // Submit request to drone network
             self.drone_queues.push_demand_request(request);
+            generated = true;
         }
+
+        generated
     }
 
     /// Collects demand slot information including min_batch for each slot.

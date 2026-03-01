@@ -1207,10 +1207,15 @@ impl Segment {
                 self.batch_metrics.belts_event_wakes += 1;
             }
         }
-        if wake_upstream && let Some(belts) = self.station_slot_input_belts.get(&key) {
-            for &belt_id in belts {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
-                self.batch_metrics.belts_event_wakes += 1;
+        if wake_upstream {
+            // Space opened in a demand slot → wake the station for demand re-evaluation
+            self.drone_state.station_arrays_mut().wake(station_id);
+
+            if let Some(belts) = self.station_slot_input_belts.get(&key) {
+                for &belt_id in belts {
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
             }
         }
     }
