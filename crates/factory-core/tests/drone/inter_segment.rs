@@ -1207,7 +1207,8 @@ fn energy_depletion_mid_operation() {
         SlotLimitConfigId(0),
     )
     .with_drones(5) // lots of drones
-    .with_energy_buffer_capacity(200);
+    .with_energy_buffer_capacity(200)
+    .with_charge_rate(20);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::new(0.0, 0.0),
@@ -1646,7 +1647,8 @@ fn power_satisfaction_impact_on_drone_operations() {
         SlotLimitConfigId(0),
     )
     .with_drones(3)
-    .with_energy_buffer_capacity(500);
+    .with_energy_buffer_capacity(500)
+    .with_charge_rate(50);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::new(0.0, 0.0),
@@ -1725,7 +1727,8 @@ fn build_global_supplier_segment(
     )
     .with_local_drones(DroneModeConfig::new(drones.local_drones))
     .with_global_drones(DroneModeConfig::new(drones.global_drones))
-    .with_energy_buffer_capacity(2000);
+    .with_energy_buffer_capacity(2000)
+    .with_charge_rate(200);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -1769,7 +1772,8 @@ fn build_global_demander_segment(
     )
     .with_local_drones(DroneModeConfig::new(drones.local_drones))
     .with_global_drones(DroneModeConfig::new(drones.global_drones))
-    .with_energy_buffer_capacity(2000);
+    .with_energy_buffer_capacity(2000)
+    .with_charge_rate(200);
     segment.add_station(
         demander_config,
         station_coords,
@@ -2024,7 +2028,8 @@ fn no_global_fallback_for_local_trips() {
     )
     .with_local_drones(DroneModeConfig::new(2))
     .with_global_drones(DroneModeConfig::new(2))
-    .with_energy_buffer_capacity(200);
+    .with_energy_buffer_capacity(200)
+    .with_charge_rate(20);
     let supplier_id = segment_0.add_station(
         supplier_config,
         Coordinates::with_global(0.0, 0.0, 0, 0, 0),
@@ -2054,7 +2059,8 @@ fn no_global_fallback_for_local_trips() {
     )
     .with_local_drones(DroneModeConfig::new(2))
     .with_global_drones(DroneModeConfig::new(2))
-    .with_energy_buffer_capacity(200);
+    .with_energy_buffer_capacity(200)
+    .with_charge_rate(20);
     segment_1.add_station(
         demander_config,
         Coordinates::with_global(100.0, 0.0, 0, 0, 0), // distance 100
@@ -2364,7 +2370,8 @@ fn build_global_push_supplier_segment(
     ) // push_enabled
     .with_local_drones(DroneModeConfig::new(drones.local_drones))
     .with_global_drones(DroneModeConfig::new(drones.global_drones))
-    .with_energy_buffer_capacity(2000);
+    .with_energy_buffer_capacity(2000)
+    .with_charge_rate(200);
     let supplier_id = segment.add_station(
         supplier_config,
         station_coords,
@@ -2407,7 +2414,8 @@ fn build_no_drone_demander_segment(
         SlotLimitConfigId(0),
     )
     .with_drones(0) // NO drones!
-    .with_energy_buffer_capacity(100);
+    .with_energy_buffer_capacity(100)
+    .with_charge_rate(10);
     segment.add_station(
         demander_config,
         station_coords,

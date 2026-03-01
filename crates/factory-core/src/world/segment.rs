@@ -797,6 +797,7 @@ impl Segment {
         let consumer_id = self.power_buffers.add_station_consumer(
             power_network_id,
             config.energy_buffer_capacity,
+            config.energy_charge_rate,
             SegmentLocalStationId(local_idx),
         );
 

@@ -70,6 +70,7 @@ impl StationPowerBuffers {
         &mut self,
         network_id: Option<PowerNetworkId>,
         buffer_capacity: Energy,
+        charge_rate: Power,
         station_id: SegmentLocalStationId,
     ) -> PowerConsumerId {
         let id = PowerConsumerId(self.energy_buffers.len() as u32);
@@ -81,7 +82,7 @@ impl StationPowerBuffers {
             .push(PowerConsumerType::Station(station_id));
         self.waiting_for_power.push(false);
         self.energy_remainder.push(0);
-        self.charge_rates.push(buffer_capacity / 10);
+        self.charge_rates.push(charge_rate);
         self.is_charging_online.push(false);
         id
     }
@@ -233,6 +234,7 @@ mod tests {
         let id = buffers.add_station_consumer(
             Some(PowerNetworkId(0)),
             capacity,
+            capacity / 10,
             SegmentLocalStationId(0),
         );
         (buffers, id, network)

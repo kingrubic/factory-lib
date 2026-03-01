@@ -694,6 +694,7 @@ mod tests {
         )
         .with_drones(3)
         .with_energy_buffer_capacity(10000)
+        .with_charge_rate(1000)
     }
 
     fn add_test_station(
@@ -704,6 +705,7 @@ mod tests {
         let consumer_id = power_buffers.add_station_consumer(
             Some(PowerNetworkId(0)),
             config.energy_buffer_capacity,
+            config.energy_charge_rate,
             SegmentLocalStationId(state.station_arrays.len() as u32),
         );
         state.add_station(
@@ -881,11 +883,13 @@ mod tests {
             SlotLimitConfigId(0),
         )
         .with_global_drones(DroneModeConfig::new(2))
-        .with_energy_buffer_capacity(10000);
+        .with_energy_buffer_capacity(10000)
+        .with_charge_rate(1000);
 
         let consumer_id = power_buffers.add_station_consumer(
             Some(PowerNetworkId(0)),
             config.energy_buffer_capacity,
+            config.energy_charge_rate,
             SegmentLocalStationId(0),
         );
         let local_id = state.add_station(
@@ -997,11 +1001,13 @@ mod tests {
             vec![StationSlotConfig::supply(42, 100, false)],
             SlotLimitConfigId(0),
         )
-        .with_energy_buffer_capacity(10000);
+        .with_energy_buffer_capacity(10000)
+        .with_charge_rate(1000);
 
         let consumer_id = power_buffers.add_station_consumer(
             Some(PowerNetworkId(0)),
             config.energy_buffer_capacity,
+            config.energy_charge_rate,
             SegmentLocalStationId(0),
         );
         let local_id = state.add_station(

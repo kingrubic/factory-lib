@@ -6,7 +6,7 @@
 
 use super::transport::TransportDistance;
 use factory_types::{
-    Energy, ItemType, SlotLimitConfigId, Ticks, TransportCostConfigId, TransportMode,
+    Energy, ItemType, Power, SlotLimitConfigId, Ticks, TransportCostConfigId, TransportMode,
 };
 
 // =============================================================================
@@ -191,6 +191,8 @@ pub struct StationConfig {
     pub global_drones: DroneModeConfig,
     /// Energy buffer capacity (shared between local and global drones).
     pub energy_buffer_capacity: Energy,
+    /// Power draw rate for charging the energy buffer (Watts per tick at 100% satisfaction).
+    pub energy_charge_rate: Power,
     /// Slot limit config ID for connection buffer item limits.
     pub slot_limit_config_id: SlotLimitConfigId,
 }
@@ -203,6 +205,7 @@ impl StationConfig {
             local_drones: DroneModeConfig::default(),
             global_drones: DroneModeConfig::default(),
             energy_buffer_capacity: 1000,
+            energy_charge_rate: 100,
             slot_limit_config_id,
         }
     }
@@ -228,6 +231,13 @@ impl StationConfig {
     /// Sets the energy buffer capacity.
     pub fn with_energy_buffer_capacity(mut self, capacity: Energy) -> Self {
         self.energy_buffer_capacity = capacity;
+        self
+    }
+
+    /// Sets the power draw rate for charging the energy buffer (Watts per tick
+    /// at 100% satisfaction).
+    pub fn with_charge_rate(mut self, rate: Power) -> Self {
+        self.energy_charge_rate = rate;
         self
     }
 

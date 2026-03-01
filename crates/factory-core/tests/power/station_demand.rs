@@ -124,7 +124,8 @@ fn station_demand_causes_brownout() {
         SlotLimitConfigId(0),
     )
     .with_drones(1)
-    .with_energy_buffer_capacity(10000);
+    .with_energy_buffer_capacity(10000)
+    .with_charge_rate(1000);
     segment.add_station(
         station_config,
         Coordinates::new(0.0, 0.0),
@@ -177,7 +178,8 @@ fn remove_segment_cleans_up_station_demand() {
         SlotLimitConfigId(0),
     )
     .with_drones(1)
-    .with_energy_buffer_capacity(10000);
+    .with_energy_buffer_capacity(10000)
+    .with_charge_rate(1000);
     segment.add_station(
         station_config,
         Coordinates::new(0.0, 0.0),
