@@ -1083,6 +1083,16 @@ impl World {
                     }
                 }
             }
+
+            // Report charging offline for station buffers (prevents phantom demand)
+            for (network_id, charge_rate) in segment.power_buffers().online_charging_demand() {
+                if let Some(network_arc) = self.power_networks.get(&network_id) {
+                    network_arc
+                        .read()
+                        .unwrap()
+                        .report_consumer_offline(charge_rate);
+                }
+            }
         }
 
         // Remove the segment from HashMap
@@ -1539,7 +1549,7 @@ impl World {
 
         let woken = segment
             .power_buffers_mut()
-            .fill_station_buffers(satisfactions);
+            .fill_station_buffers(satisfactions, networks);
         for consumer in woken {
             let crate::power::PowerConsumerType::Station(station_id) = consumer;
             segment.wake_station(station_id);

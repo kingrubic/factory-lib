@@ -13,5 +13,6 @@ mod power {
     mod partial_satisfaction;
     mod satisfaction_reschedule;
     mod satisfaction_sync;
+    mod station_demand;
     mod topology_with_execution;
 }

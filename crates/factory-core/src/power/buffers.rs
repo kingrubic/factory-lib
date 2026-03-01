@@ -4,7 +4,9 @@
 //! Factories use network satisfaction directly and do not use power buffers.
 
 use super::network::POWER_SCALE;
-use factory_types::{Energy, PowerConsumerId, PowerNetworkId, SegmentLocalStationId};
+use factory_types::{Energy, Power, PowerConsumerId, PowerNetworkId, SegmentLocalStationId};
+
+use super::network::PowerNetwork;
 
 /// Type of power consumer (for wake event routing).
 /// Currently only stations use power buffers; factories use network satisfaction directly.
@@ -36,6 +38,13 @@ pub struct StationPowerBuffers {
     /// truncation dead zones for small capacities or partial satisfaction.
     energy_remainder: Vec<u32>,
 
+    /// Charge rate for each station: `capacity / 10` (Power per tick at 100% satisfaction).
+    /// Precomputed at registration to avoid repeated division.
+    charge_rates: Vec<Power>,
+    /// Whether this station's charge demand is currently reported as online
+    /// on the power network. Used to avoid redundant atomic updates.
+    is_charging_online: Vec<bool>,
+
     // === WARM PATH (wake event routing) ===
     /// Station IDs for wake event routing.
     consumer_types: Vec<PowerConsumerType>,
@@ -50,6 +59,8 @@ impl StationPowerBuffers {
             consumer_types: Vec::new(),
             waiting_for_power: Vec::new(),
             energy_remainder: Vec::new(),
+            charge_rates: Vec::new(),
+            is_charging_online: Vec::new(),
         }
     }
 
@@ -70,6 +81,8 @@ impl StationPowerBuffers {
             .push(PowerConsumerType::Station(station_id));
         self.waiting_for_power.push(false);
         self.energy_remainder.push(0);
+        self.charge_rates.push(buffer_capacity / 10);
+        self.is_charging_online.push(false);
         id
     }
 
@@ -129,11 +142,17 @@ impl StationPowerBuffers {
         self.energy_buffers.get(id.0 as usize).copied().unwrap_or(0)
     }
 
-    /// Fills station buffers based on network satisfaction ratios.
+    /// Fills station buffers based on network satisfaction ratios and reports
+    /// charging demand on the power networks.
     ///
-    /// This is a bridge method for station power while factories use satisfaction directly.
     /// Stations accumulate energy proportional to satisfaction each tick.
-    pub fn fill_station_buffers(&mut self, satisfactions: &[u64]) -> Vec<PowerConsumerType> {
+    /// When a buffer is not full, the station reports its charge rate as online
+    /// consumption on the network. When a buffer becomes full, it reports offline.
+    pub fn fill_station_buffers(
+        &mut self,
+        satisfactions: &[u64],
+        networks: &[&PowerNetwork],
+    ) -> Vec<PowerConsumerType> {
         let mut woken_consumers = Vec::new();
 
         for i in 0..self.network_ids.len() {
@@ -146,24 +165,40 @@ impl StationPowerBuffers {
                 .get(network_id.0 as usize)
                 .copied()
                 .unwrap_or(0);
-            if satisfaction == 0 {
-                continue;
-            }
 
             let was_waiting = self.waiting_for_power[i];
             let was_empty = self.energy_buffers[i] == 0;
 
-            // Station accumulates capacity/10 energy per tick at 100% satisfaction.
-            // Compute in one step with fractional accumulator to avoid truncation
-            // dead zones for small capacities or partial satisfaction.
-            const DIVISOR: u64 = 10 * POWER_SCALE;
-            let energy_scaled = self.energy_capacities[i] * satisfaction;
-            let accum = self.energy_remainder[i] as u64 + energy_scaled;
-            let add_amount = accum / DIVISOR;
-            self.energy_remainder[i] = (accum % DIVISOR) as u32;
+            if satisfaction > 0 {
+                // Station accumulates capacity/10 energy per tick at 100% satisfaction.
+                // Compute in one step with fractional accumulator to avoid truncation
+                // dead zones for small capacities or partial satisfaction.
+                const DIVISOR: u64 = 10 * POWER_SCALE;
+                let energy_scaled = self.energy_capacities[i] * satisfaction;
+                let accum = self.energy_remainder[i] as u64 + energy_scaled;
+                let add_amount = accum / DIVISOR;
+                self.energy_remainder[i] = (accum % DIVISOR) as u32;
 
-            self.energy_buffers[i] =
-                (self.energy_buffers[i] + add_amount).min(self.energy_capacities[i]);
+                self.energy_buffers[i] =
+                    (self.energy_buffers[i] + add_amount).min(self.energy_capacities[i]);
+            }
+
+            // Report charging demand transitions on the network.
+            let charge_rate = self.charge_rates[i];
+            if charge_rate > 0 {
+                let is_full = self.energy_buffers[i] >= self.energy_capacities[i];
+                if !is_full && !self.is_charging_online[i] {
+                    if let Some(network) = networks.get(network_id.0 as usize) {
+                        network.report_consumer_online(charge_rate);
+                    }
+                    self.is_charging_online[i] = true;
+                } else if is_full && self.is_charging_online[i] {
+                    if let Some(network) = networks.get(network_id.0 as usize) {
+                        network.report_consumer_offline(charge_rate);
+                    }
+                    self.is_charging_online[i] = false;
+                }
+            }
 
             // Wake station if it was waiting and now has energy
             if was_waiting && was_empty && self.energy_buffers[i] > 0 {
@@ -174,29 +209,43 @@ impl StationPowerBuffers {
 
         woken_consumers
     }
+
+    /// Returns `(network_id, charge_rate)` pairs for all currently-online station buffers.
+    ///
+    /// Call this before removing a segment, then report offline on each network
+    /// to clean up phantom demand.
+    pub fn online_charging_demand(&self) -> impl Iterator<Item = (PowerNetworkId, Power)> + '_ {
+        self.is_charging_online
+            .iter()
+            .enumerate()
+            .filter(|(_, online)| **online)
+            .map(|(i, _)| (self.network_ids[i], self.charge_rates[i]))
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn make_buffers(capacity: Energy) -> (StationPowerBuffers, PowerConsumerId) {
+    fn make_buffers(capacity: Energy) -> (StationPowerBuffers, PowerConsumerId, PowerNetwork) {
         let mut buffers = StationPowerBuffers::new();
+        let network = PowerNetwork::new();
         let id = buffers.add_station_consumer(
             Some(PowerNetworkId(0)),
             capacity,
             SegmentLocalStationId(0),
         );
-        (buffers, id)
+        (buffers, id, network)
     }
 
     #[test]
     fn capacity_1_charges_over_10_ticks() {
-        let (mut buffers, id) = make_buffers(1);
+        let (mut buffers, id, network) = make_buffers(1);
         let satisfactions = [POWER_SCALE]; // 100%
+        let networks: Vec<&PowerNetwork> = vec![&network];
 
         for _ in 0..10 {
-            buffers.fill_station_buffers(&satisfactions);
+            buffers.fill_station_buffers(&satisfactions, &networks);
         }
         // capacity/10 = 0.1 per tick → 1 energy after 10 ticks
         assert_eq!(buffers.buffer_level(id), 1);
@@ -204,11 +253,12 @@ mod tests {
 
     #[test]
     fn small_capacity_charges_at_partial_satisfaction() {
-        let (mut buffers, id) = make_buffers(10);
+        let (mut buffers, id, network) = make_buffers(10);
         let satisfactions = [POWER_SCALE / 2]; // 50%
+        let networks: Vec<&PowerNetwork> = vec![&network];
 
         for _ in 0..20 {
-            buffers.fill_station_buffers(&satisfactions);
+            buffers.fill_station_buffers(&satisfactions, &networks);
         }
         // At 100%: 10/10 = 1 per tick. At 50%: 0.5 per tick → 10 after 20 ticks.
         assert_eq!(buffers.buffer_level(id), 10);
@@ -216,11 +266,12 @@ mod tests {
 
     #[test]
     fn zero_satisfaction_no_remainder_leak() {
-        let (mut buffers, id) = make_buffers(100);
+        let (mut buffers, id, network) = make_buffers(100);
         let satisfactions = [0u64];
+        let networks: Vec<&PowerNetwork> = vec![&network];
 
         for _ in 0..100 {
-            buffers.fill_station_buffers(&satisfactions);
+            buffers.fill_station_buffers(&satisfactions, &networks);
         }
         assert_eq!(buffers.buffer_level(id), 0);
         assert_eq!(buffers.energy_remainder[id.0 as usize], 0);
@@ -228,11 +279,108 @@ mod tests {
 
     #[test]
     fn large_capacity_unchanged() {
-        let (mut buffers, id) = make_buffers(10000);
+        let (mut buffers, id, network) = make_buffers(10000);
         let satisfactions = [POWER_SCALE]; // 100%
+        let networks: Vec<&PowerNetwork> = vec![&network];
 
-        buffers.fill_station_buffers(&satisfactions);
+        buffers.fill_station_buffers(&satisfactions, &networks);
         // capacity/10 = 1000 per tick at 100%
         assert_eq!(buffers.buffer_level(id), 1000);
+    }
+
+    // =========================================================================
+    // Demand Reporting Tests
+    // =========================================================================
+
+    #[test]
+    fn reports_online_when_buffer_not_full() {
+        let (mut buffers, _id, network) = make_buffers(1000);
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+
+        buffers.fill_station_buffers(&satisfactions, &networks);
+
+        // charge_rate = 1000/10 = 100, should be reported as online consumption
+        assert_eq!(network.online_consumption(), 100);
+        assert!(buffers.is_charging_online[0]);
+    }
+
+    #[test]
+    fn reports_offline_when_buffer_full() {
+        let (mut buffers, id, network) = make_buffers(1000);
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+
+        // Fill buffer completely (charge_rate = 100/tick, capacity = 1000 → 10 ticks)
+        for _ in 0..10 {
+            buffers.fill_station_buffers(&satisfactions, &networks);
+        }
+        assert_eq!(buffers.buffer_level(id), 1000);
+        assert_eq!(network.online_consumption(), 0);
+        assert!(!buffers.is_charging_online[0]);
+    }
+
+    #[test]
+    fn no_redundant_online_transitions() {
+        let (mut buffers, _id, network) = make_buffers(10000);
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+
+        // Multiple ticks while not full — should only report online once
+        for _ in 0..5 {
+            buffers.fill_station_buffers(&satisfactions, &networks);
+        }
+        // charge_rate = 1000, reported once
+        assert_eq!(network.online_consumption(), 1000);
+    }
+
+    #[test]
+    fn resumes_online_after_energy_consumed() {
+        let (mut buffers, id, network) = make_buffers(1000);
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+
+        // Fill to capacity
+        for _ in 0..10 {
+            buffers.fill_station_buffers(&satisfactions, &networks);
+        }
+        assert_eq!(buffers.buffer_level(id), 1000);
+        assert_eq!(network.online_consumption(), 0);
+
+        // Consume some energy (simulates drone dispatch)
+        buffers.consume_amount(id, 500);
+        assert_eq!(buffers.buffer_level(id), 500);
+
+        // Next tick should report back online
+        buffers.fill_station_buffers(&satisfactions, &networks);
+        assert_eq!(network.online_consumption(), 100);
+        assert!(buffers.is_charging_online[0]);
+    }
+
+    #[test]
+    fn online_charging_demand_returns_online_stations() {
+        let (mut buffers, _id, network) = make_buffers(1000);
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+
+        buffers.fill_station_buffers(&satisfactions, &networks);
+
+        let demands: Vec<_> = buffers.online_charging_demand().collect();
+        assert_eq!(demands.len(), 1);
+        assert_eq!(demands[0], (PowerNetworkId(0), 100));
+    }
+
+    #[test]
+    fn online_charging_demand_empty_when_full() {
+        let (mut buffers, _id, network) = make_buffers(1000);
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+
+        for _ in 0..10 {
+            buffers.fill_station_buffers(&satisfactions, &networks);
+        }
+
+        let demands: Vec<_> = buffers.online_charging_demand().collect();
+        assert!(demands.is_empty());
     }
 }
