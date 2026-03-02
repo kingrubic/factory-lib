@@ -194,6 +194,9 @@ pub struct ActivePowerBufferInfo {
     pub node: Option<PowerNodeId>,
     /// Network this buffer is on (derived from node), if any.
     pub network: Option<PowerNetworkId>,
+    /// Current network satisfaction ratio (0-1024, where 1024 = 100%).
+    /// Zero if unattached.
+    pub satisfaction: u64,
 }
 
 /// Statistics for a power network.

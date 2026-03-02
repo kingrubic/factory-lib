@@ -11,9 +11,11 @@ use std::collections::HashMap;
 
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::soa_lifecycle::GenerationalId;
+use factory_core::world::World;
 use factory_core::world::segment::Segment;
-use factory_types::{FactoryId, SegmentId, Ticks};
+use factory_types::{ActivePowerBufferId, FactoryId, SegmentId, Ticks};
 
+use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::buffer_cache::SegmentBufferCache;
 use crate::entity_cache::EntityCache;
@@ -45,6 +47,11 @@ pub struct ClientServices {
     /// Mirrors the factory observation set — observed factories automatically
     /// have their fluid buffers cached for sub-tick interpolation.
     fluid_buffer_caches: HashMap<SegmentId, EntityCache<FactoryId, FluidBufferCacheEntry>>,
+    /// World-level active power buffer cache with observation tracking.
+    ///
+    /// Unlike segment-level caches, this is a single cache (not per-segment)
+    /// because active power buffers are world-level entities.
+    active_power_buffer_cache: EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>,
 }
 
 impl ClientServices {
@@ -223,6 +230,73 @@ impl ClientServices {
         cache.sync_executed_bitmap(segment, tick);
     }
 
+    // === Active Power Buffer Cache Operations ===
+
+    /// Returns a reference to the active power buffer cache.
+    pub fn active_power_buffer_cache(
+        &self,
+    ) -> &EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry> {
+        &self.active_power_buffer_cache
+    }
+
+    /// Returns a mutable reference to the active power buffer cache.
+    pub fn active_power_buffer_cache_mut(
+        &mut self,
+    ) -> &mut EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry> {
+        &mut self.active_power_buffer_cache
+    }
+
+    /// Sets the active power buffers to observe (replaces current set).
+    pub fn set_observed_active_power_buffers(&mut self, ids: &[ActivePowerBufferId]) {
+        self.active_power_buffer_cache.set_observed(ids);
+    }
+
+    /// Adds an active power buffer to the observation set.
+    pub fn observe_active_power_buffer(&mut self, id: ActivePowerBufferId) {
+        self.active_power_buffer_cache.observe(id);
+    }
+
+    /// Removes an active power buffer from the observation set.
+    pub fn unobserve_active_power_buffer(&mut self, id: ActivePowerBufferId) {
+        self.active_power_buffer_cache.unobserve(id);
+    }
+
+    /// Syncs observed active power buffer caches from world state.
+    ///
+    /// Unlike segment-level caches (which sync from execution bitmaps),
+    /// active power buffers always charge every tick, so all observed
+    /// buffers are synced unconditionally.
+    pub fn sync_active_power_buffers(&mut self, world: &World, tick: Ticks) {
+        let observed: Vec<ActivePowerBufferId> = self.active_power_buffer_cache.observed().to_vec();
+        for id in observed {
+            if let Some(info) = world.active_power_buffer_info(id) {
+                let entry = self.active_power_buffer_cache.get_or_create(id);
+                entry.sync(info.capacity, info.charge, info.satisfaction, tick);
+            } else {
+                // Buffer was removed — clean up stale entry
+                self.active_power_buffer_cache.remove(id);
+            }
+        }
+    }
+
+    /// Syncs a single active power buffer's cache entry.
+    ///
+    /// Used after drain operations to reset the interpolation baseline.
+    pub fn sync_single_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+        world: &World,
+        tick: Ticks,
+    ) {
+        if !self.active_power_buffer_cache.is_observed(id) {
+            return;
+        }
+        if let Some(info) = world.active_power_buffer_info(id) {
+            let entry = self.active_power_buffer_cache.get_or_create(id);
+            entry.sync(info.capacity, info.charge, info.satisfaction, tick);
+        }
+    }
+
     // === Combined Sync ===
 
     /// Syncs all caches for entities that need updating after a tick runs.
@@ -332,6 +406,11 @@ impl ClientServices {
         if let Some(cache) = self.fluid_buffer_caches.get_mut(&segment_id) {
             cache.cleanup_stale();
         }
+    }
+
+    /// Cleans up stale entries from the active power buffer cache.
+    pub fn cleanup_active_power_buffer_cache(&mut self) {
+        self.active_power_buffer_cache.cleanup_stale();
     }
 
     /// Removes all caches for a segment_id.

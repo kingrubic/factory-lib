@@ -274,7 +274,20 @@ if let Some(cache) = services.fluid_buffer_cache(segment_id) {
 }
 ```
 
-**Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts; factory caches sync for executed factories and those with power/fluid satisfaction changes. Fluid buffer caches sync alongside factory caches for the same set of observed factories.
+**Active Power Buffer Cache** - For animating charge bars on turrets and similar entities:
+```rust
+// Register which active power buffers to observe (after frustum culling)
+client.set_observed_active_power_buffers(&[buffer_id]);
+
+// Query interpolated charge for rendering
+if let Some(entry) = client.active_power_buffer_cache().get(buffer_id) {
+    let fill = entry.fill_ratio(render_tick);     // Option<f32>, 0.0-1.0
+    let charge = entry.charge(render_tick);       // f32, Joules
+    let capacity = entry.capacity();              // Energy
+}
+```
+
+**Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts; factory caches sync for executed factories and those with power/fluid satisfaction changes. Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches sync for all observed buffers every tick.
 
 ### World Usage (Direct Simulation)
 
@@ -760,6 +773,8 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Render belt items | factory-client | `client.belt_cache_mut(seg)` |
 | Render factories | factory-client | `client.factory_cache_mut(seg)` |
 | Render fluid buffers | factory-client | `client.fluid_buffer_cache(seg)` |
+| Observe active buffers | factory-client | `client.set_observed_active_power_buffers(&[id])` |
+| Render active buffers | factory-client | `client.active_power_buffer_cache().get(id)` |
 | **Testing** | | |
 | Build test segment | factory-core | `SegmentBuilder::new()...build_with_world(&world)` |
 

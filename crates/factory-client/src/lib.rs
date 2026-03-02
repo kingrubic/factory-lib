@@ -75,6 +75,7 @@
 //! Use [`RenderTick`] for sub-tick interpolation (combines integer tick + fractional component).
 //! Caches use lazy computation - values are synced on wake events and interpolated on query.
 
+mod active_power_buffer_cache;
 mod belt_cache;
 mod buffer_cache;
 mod entity_cache;
@@ -83,6 +84,7 @@ mod fluid_buffer_cache;
 mod render_tick;
 mod services;
 
+pub use active_power_buffer_cache::ActivePowerBufferCacheEntry;
 pub use belt_cache::{BeltCacheEntry, LocalBeltCache};
 pub use entity_cache::EntityCache;
 pub use factory_cache::FactoryCacheEntry;
@@ -1149,11 +1151,18 @@ impl ClientSubsystem {
     }
 
     /// Removes an active power buffer. If attached, reports offline first.
+    ///
+    /// Also removes the buffer from the observation cache.
     pub fn remove_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
     ) -> Result<Energy, ActivePowerBufferError> {
-        self.world.remove_active_power_buffer(id)
+        let result = self.world.remove_active_power_buffer(id);
+        if result.is_ok() {
+            self.services.unobserve_active_power_buffer(id);
+            self.services.active_power_buffer_cache_mut().remove(id);
+        }
+        result
     }
 
     /// Attaches an active power buffer to a power node.
@@ -1177,13 +1186,22 @@ impl ClientSubsystem {
 
     /// Drains energy from an active power buffer.
     ///
-    /// Returns `Ok(())` if the full amount was consumed.
+    /// Returns `Ok(())` if the full amount was consumed. Re-syncs the
+    /// observation cache so interpolation starts from the new charge level.
     pub fn drain_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
         amount: Energy,
     ) -> Result<(), ActivePowerBufferError> {
-        self.world.drain_active_power_buffer(id, amount)
+        let result = self.world.drain_active_power_buffer(id, amount);
+        if result.is_ok() {
+            self.services.sync_single_active_power_buffer(
+                id,
+                &self.world,
+                self.world.current_tick(),
+            );
+        }
+        result
     }
 
     /// Returns info about an active power buffer.
@@ -1197,6 +1215,46 @@ impl ClientSubsystem {
     /// Returns the current charge of an active power buffer.
     pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<Energy> {
         self.world.active_power_buffer_charge(id)
+    }
+
+    // === Active Power Buffer Cache ===
+
+    /// Returns a reference to the active power buffer cache.
+    ///
+    /// Query entries with [`RenderTick`] for sub-tick charge interpolation:
+    /// ```ignore
+    /// if let Some(entry) = client.active_power_buffer_cache().get(buffer_id) {
+    ///     let fill = entry.fill_ratio(render_tick);  // Option<f32>, 0.0-1.0
+    ///     let charge = entry.charge(render_tick);     // f32, Joules
+    /// }
+    /// ```
+    pub fn active_power_buffer_cache(
+        &self,
+    ) -> &EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry> {
+        self.services.active_power_buffer_cache()
+    }
+
+    /// Sets the active power buffers to observe (replaces current set).
+    ///
+    /// Immediately syncs cache entries for all observed buffers.
+    pub fn set_observed_active_power_buffers(&mut self, ids: &[ActivePowerBufferId]) {
+        self.services.set_observed_active_power_buffers(ids);
+        self.services
+            .sync_active_power_buffers(&self.world, self.world.current_tick());
+    }
+
+    /// Adds an active power buffer to the observation set.
+    ///
+    /// Immediately syncs the cache entry.
+    pub fn observe_active_power_buffer(&mut self, id: ActivePowerBufferId) {
+        self.services.observe_active_power_buffer(id);
+        self.services
+            .sync_single_active_power_buffer(id, &self.world, self.world.current_tick());
+    }
+
+    /// Removes an active power buffer from the observation set.
+    pub fn unobserve_active_power_buffer(&mut self, id: ActivePowerBufferId) {
+        self.services.unobserve_active_power_buffer(id);
     }
 
     /// Syncs a single factory's cache entry with up-to-date satisfaction values.
@@ -1637,6 +1695,10 @@ impl ClientSubsystem {
                     .sync_entities(&segment, segment.current_tick());
             }
         }
+
+        // Sync world-level active power buffer cache
+        self.services
+            .sync_active_power_buffers(&self.world, self.world.current_tick());
         sync_span.exit();
 
         let tick = self.current_tick();
@@ -2420,5 +2482,173 @@ mod tests {
             0,
             "Factory B still 0% after tick"
         );
+    }
+
+    // =========================================================================
+    // Active Power Buffer Cache Tests
+    // =========================================================================
+
+    #[test]
+    fn observe_active_buffer_populates_cache() {
+        let mut client = ClientSubsystem::new_offline();
+
+        let node = client.add_power_node();
+        let network = client.world().network_for_node(node).unwrap();
+        client.add_passive_generator(network, 1000).unwrap();
+
+        let buf = client.add_active_power_buffer(10240, 100);
+        client.attach_active_power_buffer(buf, node).unwrap();
+
+        // Observe — should immediately sync
+        client.observe_active_power_buffer(buf);
+
+        let cache = client.active_power_buffer_cache();
+        let entry = cache.get(buf).unwrap();
+        assert_eq!(entry.capacity(), 10240);
+        // Before any tick runs, charge is 0
+        assert_eq!(entry.charge(RenderTick::at_tick(0)) as u64, 0);
+    }
+
+    #[test]
+    fn active_buffer_cache_syncs_on_tick() {
+        let mut client = ClientSubsystem::new_offline();
+
+        let node = client.add_power_node();
+        let network = client.world().network_for_node(node).unwrap();
+        client.add_passive_generator(network, 10000).unwrap();
+
+        let buf = client.add_active_power_buffer(10240, 100);
+        client.attach_active_power_buffer(buf, node).unwrap();
+        client.observe_active_power_buffer(buf);
+
+        // Run one tick — buffer charges
+        client.tick();
+
+        let cache = client.active_power_buffer_cache();
+        let entry = cache.get(buf).unwrap();
+        let charge = entry.charge(RenderTick::at_tick(client.current_tick()));
+        assert!(charge > 0.0, "Buffer should have charged after one tick");
+    }
+
+    #[test]
+    fn active_buffer_cache_interpolates_between_ticks() {
+        let mut client = ClientSubsystem::new_offline();
+
+        let node = client.add_power_node();
+        let network = client.world().network_for_node(node).unwrap();
+        client.add_passive_generator(network, 10000).unwrap();
+
+        let buf = client.add_active_power_buffer(10240, 100);
+        client.attach_active_power_buffer(buf, node).unwrap();
+        client.observe_active_power_buffer(buf);
+
+        client.tick();
+
+        let tick = client.current_tick();
+        let cache = client.active_power_buffer_cache();
+        let entry = cache.get(buf).unwrap();
+
+        let at_tick = entry.charge(RenderTick::at_tick(tick));
+        let mid_tick = entry.charge(RenderTick::new(tick, 0.5));
+
+        // Mid-tick should be higher than at-tick (buffer is charging)
+        assert!(
+            mid_tick > at_tick,
+            "Interpolated charge at mid-tick ({mid_tick}) should exceed charge at tick ({at_tick})"
+        );
+    }
+
+    #[test]
+    fn drain_resyncs_active_buffer_cache() {
+        let mut client = ClientSubsystem::new_offline();
+
+        let node = client.add_power_node();
+        let network = client.world().network_for_node(node).unwrap();
+        client.add_passive_generator(network, 10000).unwrap();
+
+        let buf = client.add_active_power_buffer(10240, 100);
+        client.attach_active_power_buffer(buf, node).unwrap();
+        client.observe_active_power_buffer(buf);
+
+        // Run several ticks to accumulate charge
+        for _ in 0..20 {
+            client.tick();
+        }
+
+        let tick = client.current_tick();
+        let charge_before = client
+            .active_power_buffer_cache()
+            .get(buf)
+            .unwrap()
+            .charge(RenderTick::at_tick(tick));
+        assert!(
+            charge_before > 500.0,
+            "Should have accumulated significant charge"
+        );
+
+        // Drain some energy
+        client.drain_active_power_buffer(buf, 500).unwrap();
+
+        // Cache should immediately reflect the lower charge
+        let charge_after = client
+            .active_power_buffer_cache()
+            .get(buf)
+            .unwrap()
+            .charge(RenderTick::at_tick(tick));
+        assert!(
+            charge_after < charge_before - 400.0,
+            "Cache charge ({charge_after}) should be ~500 less than before ({charge_before})"
+        );
+    }
+
+    #[test]
+    fn remove_active_buffer_cleans_up_cache() {
+        let mut client = ClientSubsystem::new_offline();
+
+        let buf = client.add_active_power_buffer(10240, 100);
+        client.observe_active_power_buffer(buf);
+
+        assert!(client.active_power_buffer_cache().get(buf).is_some());
+
+        client.remove_active_power_buffer(buf).unwrap();
+
+        assert!(client.active_power_buffer_cache().get(buf).is_none());
+        assert!(!client.active_power_buffer_cache().is_observed(buf));
+    }
+
+    #[test]
+    fn unobserved_buffer_not_in_cache() {
+        let mut client = ClientSubsystem::new_offline();
+
+        let node = client.add_power_node();
+        let network = client.world().network_for_node(node).unwrap();
+        client.add_passive_generator(network, 10000).unwrap();
+
+        let buf = client.add_active_power_buffer(10240, 100);
+        client.attach_active_power_buffer(buf, node).unwrap();
+
+        // Don't observe — run ticks
+        client.tick();
+        client.tick();
+
+        // Cache should have no entry for this buffer
+        assert!(client.active_power_buffer_cache().get(buf).is_none());
+    }
+
+    #[test]
+    fn set_observed_replaces_observation_set() {
+        let mut client = ClientSubsystem::new_offline();
+
+        let buf_a = client.add_active_power_buffer(1000, 10);
+        let buf_b = client.add_active_power_buffer(2000, 20);
+
+        client.set_observed_active_power_buffers(&[buf_a, buf_b]);
+        assert!(client.active_power_buffer_cache().is_observed(buf_a));
+        assert!(client.active_power_buffer_cache().is_observed(buf_b));
+
+        // Replace with only buf_b
+        client.set_observed_active_power_buffers(&[buf_b]);
+        assert!(!client.active_power_buffer_cache().is_observed(buf_a));
+        assert!(client.active_power_buffer_cache().is_observed(buf_b));
     }
 }

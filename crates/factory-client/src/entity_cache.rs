@@ -36,6 +36,12 @@ impl EntityId for factory_types::BeltId {
     }
 }
 
+impl EntityId for factory_types::ActivePowerBufferId {
+    fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
 /// Container for observed entities and their cached states.
 ///
 /// Manages a set of observed entity IDs and their associated cache entries.

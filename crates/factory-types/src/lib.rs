@@ -179,6 +179,8 @@ macro_rules! define_simple_id {
             Copy,
             PartialEq,
             Eq,
+            PartialOrd,
+            Ord,
             Hash,
             Default,
             Serialize,

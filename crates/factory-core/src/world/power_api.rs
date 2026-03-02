@@ -1323,12 +1323,17 @@ impl World {
         let network = state
             .node
             .and_then(|n| self.power_node_graph.network_for_node(n));
+        let satisfaction = network
+            .and_then(|nid| self.power_networks.get(&nid))
+            .map(|n| n.read().expect("network lock poisoned").satisfaction())
+            .unwrap_or(0);
         Some(ActivePowerBufferInfo {
             capacity: state.capacity,
             charge_rate: state.charge_rate,
             charge: state.charge,
             node: state.node,
             network,
+            satisfaction,
         })
     }
 
