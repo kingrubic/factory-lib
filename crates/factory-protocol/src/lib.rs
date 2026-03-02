@@ -7,7 +7,11 @@
 //!
 //! Uses rkyv for zero-copy deserialization.
 
+pub mod mutation;
+pub mod snapshot;
+
 use factory_types::{FlightId, ItemType, SegmentId, StationRef, Ticks};
+use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
 
 // =============================================================================
@@ -16,8 +20,10 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 /// Per-tick synchronization message from server to client.
 ///
-/// Contains only data the client cannot compute locally:
+/// Contains data the client cannot compute locally:
 /// - Cross-segment drone flights entering the client's segment graph
+/// - Mutations scheduled and applied this tick
+/// - Opaque game state deltas
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
     /// Current simulation tick.
@@ -25,6 +31,15 @@ pub struct ServerTick {
     /// Cross-segment drone flights that will interact with client's segments.
     /// Only includes flights originating from other clients' segments.
     pub incoming_drone_flights: Vec<DroneFlightSchedule>,
+    /// Mutations that completed (were applied) at this tick.
+    /// Contains ID mappings so clients can resolve pending IDs to actual entity IDs.
+    pub mutations_applied: Vec<AppliedMutation>,
+    /// Mutations newly accepted by the server this tick, scheduled for a future `apply_at_tick`.
+    /// Broadcast to all clients so they can queue them for deterministic application.
+    pub mutations_scheduled: Vec<MutationScheduled>,
+    /// Opaque game-layer state delta. Core protocol passes through without interpreting.
+    /// Game layer encodes/decodes positions, visuals, scores, etc.
+    pub game_state_delta: Option<Vec<u8>>,
 }
 
 /// Schedule for a drone flight crossing segment boundaries.
@@ -104,6 +119,9 @@ mod tests {
         let tick = ServerTick {
             tick: 100,
             incoming_drone_flights: vec![],
+            mutations_applied: vec![],
+            mutations_scheduled: vec![],
+            game_state_delta: None,
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&tick).unwrap();

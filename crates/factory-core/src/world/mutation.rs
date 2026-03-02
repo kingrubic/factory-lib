@@ -78,6 +78,7 @@ use factory_types::{
     PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId, SegmentLocalStationId,
     SlotLimitConfigId, StationSlotId, StorageId,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashMap;
 
 /// Default output stack size for factory outputs when created via mutation API.
@@ -88,23 +89,23 @@ const DEFAULT_OUTPUT_STACK_SIZE: u16 = 10;
 // =============================================================================
 
 /// Pending factory ID for a factory that will be created on commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingFactoryId(pub usize);
 
 /// Pending storage ID for a storage container that will be created on commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingStorageId(pub usize);
 
 /// Pending router ID for a router that will be created on commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingRouterId(pub usize);
 
 /// Pending belt ID for a belt that will be created on commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingBeltId(pub usize);
 
 /// Pending station ID for a station that will be created on commit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingStationId(pub usize);
 
 // =============================================================================
@@ -114,7 +115,7 @@ pub struct PendingStationId(pub usize);
 /// Reference to a buffered node (factory, storage, station slot).
 ///
 /// Buffered nodes have pre-allocated connection buffers that are selected by index.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum BufferedNodeRef {
     /// An existing factory in the segment.
     ExistingFactory(FactoryId),
@@ -155,7 +156,7 @@ impl From<PendingStorageId> for BufferedNodeRef {
 }
 
 /// Reference to a router, either existing or pending creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum RouterRef {
     /// An existing router in the segment.
     Existing(RouterId),
@@ -182,7 +183,7 @@ impl From<PendingRouterId> for RouterRef {
 /// - **Router**: Router connections specify the port kind (priority vs round-robin);
 ///   the direction (input/output) is determined by context. Ports are assigned
 ///   sequentially during commit for pending routers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum ConnectionTarget {
     /// Connect to a buffered node at a specific port index.
     Buffered {
@@ -289,7 +290,7 @@ impl ConnectionTarget {
 /// Each endpoint can be connected to a buffered node (factory, storage, station slot),
 /// a router port, or left dangling (unconnected). Router ports are assigned
 /// sequentially within each `(router_id, port_kind, direction)` group during commit.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingEdgeSpec {
     /// Source endpoint (where items enter the belt).
     pub from: BeltEndpointRef,
@@ -306,7 +307,7 @@ pub struct PendingEdgeSpec {
 // =============================================================================
 
 /// Reference to a belt endpoint, which may be connected or dangling.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum BeltEndpointRef {
     /// Connected to a target (buffered node or router).
     Connected(ConnectionTarget),
@@ -371,7 +372,7 @@ impl BeltEndpointRef {
 }
 
 /// Which end of a belt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum BeltEnd {
     /// The front (sink/output) end of the belt.
     Front,
@@ -546,7 +547,7 @@ impl std::error::Error for MutationError {}
 // =============================================================================
 
 /// Report of items lost during removal operations.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ItemLossReport {
     /// Items lost from removed belts.
     pub belt_items: Vec<(BeltId, Vec<MultiStack>)>,
@@ -775,7 +776,7 @@ impl CompactionResult {
 ///
 /// All fields must be set explicitly — there is no `Default` impl because
 /// `slot_limit_config_id` must reference a valid config in the registry.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FactorySpec {
     /// Items consumed per production cycle. None means no recipe (idle factory).
     pub input_requirements: Option<Vec<ItemBatch>>,
@@ -930,7 +931,7 @@ impl FactorySpec {
 }
 
 /// Specification for creating a new storage container.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StorageSpec {
     /// Maximum total item capacity.
     pub capacity: u32,
@@ -978,7 +979,7 @@ impl StorageSpec {
 /// Declares the number of ports per kind. Stack buffers are pre-allocated for each port
 /// during commit. Belts connect to router ports via `ConnectionTarget::Router` in
 /// `PendingEdgeSpec`, with ports assigned sequentially in edge order.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct RouterSpec {
     /// Number of priority input ports (processed first, in order).
     pub priority_input_count: usize,
@@ -995,7 +996,7 @@ pub struct RouterSpec {
 /// Wraps `StationConfig` with placement and network information.
 /// Belt connections to station slots can reference the pending station
 /// via `BeltEndpointRef::pending_station_slot`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationSpec {
     /// Station configuration (slots, drones, energy buffer, charge rate).
     pub config: StationConfig,

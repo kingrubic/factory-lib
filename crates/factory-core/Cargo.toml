@@ -13,6 +13,7 @@ testing = []
 
 [dependencies]
 factory-types = { workspace = true }
+rkyv = { workspace = true }
 tracing = { workspace = true }
 fixedbitset = "0.5"
 

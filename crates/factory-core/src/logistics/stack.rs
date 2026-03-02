@@ -1,11 +1,12 @@
 use factory_types::ItemType;
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Represents a single stack of homogeneous items.
 ///
 /// This is a simple stack without multiplicity - it always represents
 /// exactly one stack of items. For belt operations that need to represent
 /// multiple identical stacks efficiently, use `MultiStack` instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct Stack {
     /// Item identifier representing the type in this stack.
     pub item_type: ItemType,
@@ -33,7 +34,7 @@ impl Stack {
 /// This type is used for efficient batch representation on belts, where
 /// many identical stacks can be represented as a single `MultiStack` with
 /// a `multiplicity` field instead of storing each stack separately.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct MultiStack {
     /// Item identifier representing the type in this stack.
     pub item_type: ItemType,

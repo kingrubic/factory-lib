@@ -622,7 +622,9 @@ define_simple_id!(FluidProducerId, u32);
 ///
 /// Specifies the fluid type, volume consumed/produced per cycle,
 /// local buffer capacity, and which fluid network it connects to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvDeserialize, RkyvSerialize,
+)]
 pub struct FluidRequirement {
     pub fluid_type: FluidType,
     pub volume_per_cycle: CompactFluidVolume,
@@ -691,7 +693,19 @@ define_simple_id!(ResearchTypeId, u8);
 /// When a factory with this config completes a production cycle, the specified
 /// amount is accumulated into a segment-local counter. After all segments run,
 /// the World merges counters into a persistent accumulator that game code drains.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
 pub struct ResearchContribution {
     pub research_type: ResearchTypeId,
     pub amount: u16,

@@ -18,6 +18,7 @@ use crate::logistics::config::SlotLimitConfigRegistry;
 use crate::logistics::config::{SlotLimitConfig, StackSizeConfig};
 use crate::logistics::{MultiStack, Stack};
 use factory_types::{ItemType, SlotLimitConfigId, StorageId};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Observed storage state suitable for rendering.
 ///
@@ -38,7 +39,7 @@ pub struct ObservedStorageState {
 }
 
 /// Controls whether items are pulled from the front (FIFO) or back (LIFO) of storage.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum StorageMode {
     #[default]
     Fifo,

@@ -133,6 +133,7 @@ use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{RouterId, TICK_NEVER, Ticks};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
 // Router Port Types
@@ -142,7 +143,7 @@ use factory_types::{RouterId, TICK_NEVER, Ticks};
 ///
 /// Used at API boundaries where direction (input/output) is inferred from context,
 /// such as `NodeRef::ExistingRouter` and `connect_belt_to_router`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum RouterPortKind {
     /// Priority port (processed/filled first, in order).
     Priority,

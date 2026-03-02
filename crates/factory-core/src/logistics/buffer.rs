@@ -25,6 +25,7 @@ use crate::logistics::{MultiStack, Stack};
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{ItemType, SlotLimitConfigId, StorageId};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
 // Buffer Filter
@@ -36,7 +37,7 @@ use factory_types::{ItemType, SlotLimitConfigId, StorageId};
 /// item type (matching its recipe slot). Unused buffers reject everything.
 ///
 /// 4 bytes (Copy) vs the old `Option<Vec<ItemType>>` (24+ bytes, heap-allocated).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum BufferFilter {
     /// Accepts exactly one item type. Used for recipe-bound ports.
     Typed(ItemType),

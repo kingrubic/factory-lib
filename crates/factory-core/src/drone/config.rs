@@ -8,13 +8,14 @@ use super::transport::TransportDistance;
 use factory_types::{
     Energy, ItemType, Power, SlotLimitConfigId, Ticks, TransportCostConfigId, TransportMode,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
 // Slot Configuration
 // =============================================================================
 
 /// Mode for a station slot: supply items to the network or demand items from it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum SlotMode {
     /// Slot supplies items to the network (other stations can pull from here).
     /// If `push_enabled` is true, this station can initiate trips to demanders.
@@ -78,7 +79,7 @@ pub struct DisplacedItems {
 }
 
 /// Immutable configuration for a station slot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationSlotConfig {
     /// Item type filter. None = unconfigured (rejects all items).
     pub item_type: Option<ItemType>,
@@ -164,7 +165,7 @@ impl StationSlotConfig {
 /// Each station can have separate drone fleets for local (same global position)
 /// and global (cross-position) transport. Cost parameters (energy per distance,
 /// speed) are per-network via `TransportCostConfig`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneModeConfig {
     /// Number of drones in this fleet.
     pub drone_count: u16,
@@ -181,7 +182,7 @@ impl DroneModeConfig {
 ///
 /// Cost parameters (energy per distance, drone speed) are per-network
 /// via `TransportCostConfig`, not per-station.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationConfig {
     /// Slot configurations for this station.
     pub slots: Vec<StationSlotConfig>,

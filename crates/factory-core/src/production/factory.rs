@@ -213,13 +213,14 @@ use factory_types::{
     FluidRequirement, FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId,
     PowerRole, ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// A factory's production recipe - what it consumes and produces per cycle.
 ///
 /// This is separated from `FactoryConfig` to allow factories to exist without
 /// a recipe (idle state). Empty recipes (no inputs, no outputs) are distinct
 /// from "no recipe" - empty recipes allow factories to run freely.
-#[derive(Debug, Clone, PartialEq, Default)]
+#[derive(Debug, Clone, PartialEq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct Recipe {
     /// Items consumed per production cycle.
     pub input_requirements: Vec<ItemBatch>,
