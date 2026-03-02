@@ -15,6 +15,12 @@
 //!     segments: vec![SegmentId::new(0, 0)],
 //! });
 //!
+//! // Client sends mutation
+//! let outputs = subsystem.process(FactoryInput::ClientMutation {
+//!     client: ClientHandle(1),
+//!     request: MutationRequest { .. },
+//! });
+//!
 //! // Game loop
 //! let outputs = subsystem.try_tick(); // or force_tick()
 //! for output in outputs {
@@ -26,10 +32,14 @@
 //! }
 //! ```
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-use factory_core::world::World;
+use factory_core::world::{CommitResult, ItemLossReport, MutationError, World};
 use factory_protocol::DroneFlightSchedule;
+use factory_protocol::mutation::{
+    AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
+    MutationScheduled,
+};
 use factory_types::{SegmentId, Ticks};
 use tracing::{debug, info, warn};
 
@@ -52,6 +62,11 @@ pub enum FactoryInput {
         client: ClientHandle,
         segments: Vec<SegmentId>,
     },
+    /// Client requests a mutation on a segment.
+    ClientMutation {
+        client: ClientHandle,
+        request: MutationRequest,
+    },
 }
 
 /// Output events produced by the factory subsystem.
@@ -62,12 +77,21 @@ pub enum FactoryOutput {
         client: ClientHandle,
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
+        mutations_applied: Vec<AppliedMutation>,
+        game_state_delta: Option<Vec<u8>>,
     },
     /// Send welcome message to a newly assigned client.
     SendWelcome {
         client: ClientHandle,
         assigned_segments: Vec<SegmentId>,
         initial_tick: Ticks,
+    },
+    /// Broadcast a scheduled mutation to all clients.
+    BroadcastMutationScheduled(MutationScheduled),
+    /// Reject a mutation request (sent only to originating client).
+    RejectMutation {
+        client: ClientHandle,
+        rejection: MutationRejected,
     },
     /// A tick has completed.
     TickCompleted { tick: Ticks },
@@ -81,15 +105,38 @@ struct ClientState {
     acked_tick: Ticks,
 }
 
+/// A mutation that has been accepted and is waiting to be applied.
+#[allow(dead_code)]
+struct ScheduledMutation {
+    originator: ClientHandle,
+    request_id: u64,
+    segment_id: SegmentId,
+    operations: Vec<MutationOp>,
+    operation_metadata: Vec<Option<Vec<u8>>>,
+    accepted_at_tick: Ticks,
+    apply_at_tick: Ticks,
+}
+
+/// Default apply delay: apply on the very next tick.
+const DEFAULT_APPLY_DELAY: Ticks = 1;
+
 /// Synchronous factory simulation state machine.
 ///
 /// This is the authoritative simulation subsystem. It manages the `World` and
 /// coordinates tick advancement with connected clients via lockstep synchronization.
+///
+/// Mutations flow: client request → validate → schedule → broadcast scheduled →
+/// apply at `apply_at_tick` → include `AppliedMutation` in `SendTick`.
 pub struct FactorySubsystem {
     /// The simulation world (authoritative state).
     world: World,
     /// Connected clients and their state.
     clients: HashMap<ClientHandle, ClientState>,
+    /// Mutations queued for future application, keyed by apply tick.
+    pending_mutations: BTreeMap<Ticks, Vec<ScheduledMutation>>,
+    /// Game-configurable delay function. Returns the number of ticks to delay
+    /// before applying a mutation. Default: 1 (apply next tick).
+    apply_delay_fn: Box<dyn Fn(&MutationRequest) -> Ticks>,
 }
 
 impl FactorySubsystem {
@@ -98,12 +145,23 @@ impl FactorySubsystem {
         Self {
             world,
             clients: HashMap::new(),
+            pending_mutations: BTreeMap::new(),
+            apply_delay_fn: Box::new(|_| DEFAULT_APPLY_DELAY),
         }
     }
 
     /// Creates an empty subsystem with a new world.
     pub fn empty() -> Self {
         Self::new(World::new())
+    }
+
+    /// Sets the apply delay function for mutations.
+    ///
+    /// The function receives the mutation request and returns the number of ticks
+    /// to delay before applying. Default is 1 (apply on the next tick).
+    /// Use this to implement construction delays based on building type, size, etc.
+    pub fn set_apply_delay(&mut self, f: impl Fn(&MutationRequest) -> Ticks + 'static) {
+        self.apply_delay_fn = Box::new(f);
     }
 
     /// Returns a reference to the world.
@@ -135,6 +193,9 @@ impl FactorySubsystem {
             }
             FactoryInput::AssignClient { client, segments } => {
                 self.handle_assign_client(client, segments)
+            }
+            FactoryInput::ClientMutation { client, request } => {
+                self.handle_client_mutation(client, request)
             }
         }
     }
@@ -186,7 +247,14 @@ impl FactorySubsystem {
         self.clients.keys().copied()
     }
 
-    // === Private Implementation ===
+    /// Returns the number of mutations pending application.
+    pub fn pending_mutation_count(&self) -> usize {
+        self.pending_mutations.values().map(|v| v.len()).sum()
+    }
+
+    // =========================================================================
+    // Private Implementation
+    // =========================================================================
 
     fn handle_tick_ack(&mut self, client: ClientHandle, tick: Ticks) {
         let current = self.current_tick();
@@ -229,7 +297,85 @@ impl FactorySubsystem {
         }]
     }
 
+    fn handle_client_mutation(
+        &mut self,
+        client: ClientHandle,
+        request: MutationRequest,
+    ) -> Vec<FactoryOutput> {
+        // Check client exists and is assigned to the segment
+        let client_state = match self.clients.get(&client) {
+            Some(state) => state,
+            None => {
+                warn!(
+                    "Mutation from unknown client {:?}, request_id={}",
+                    client, request.request_id
+                );
+                return vec![];
+            }
+        };
+
+        if !client_state.assigned_segments.contains(&request.segment_id) {
+            return vec![FactoryOutput::RejectMutation {
+                client,
+                rejection: MutationRejected {
+                    request_id: request.request_id,
+                    error: MutationErrorKind::SegmentNotAssigned,
+                },
+            }];
+        }
+
+        // Check segment exists in the world
+        if self.world.segment(request.segment_id).is_none() {
+            return vec![FactoryOutput::RejectMutation {
+                client,
+                rejection: MutationRejected {
+                    request_id: request.request_id,
+                    error: MutationErrorKind::NodeNotFound {
+                        description: format!("segment {:?} not found", request.segment_id),
+                    },
+                },
+            }];
+        }
+
+        // Schedule the mutation
+        let current = self.current_tick();
+        let delay = (self.apply_delay_fn)(&request);
+        let apply_at_tick = current + delay;
+
+        let scheduled = MutationScheduled {
+            request_id: request.request_id,
+            segment_id: request.segment_id,
+            operations: request.operations.clone(),
+            operation_metadata: request.operation_metadata.clone(),
+            accepted_at_tick: current,
+            apply_at_tick,
+        };
+
+        self.pending_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(ScheduledMutation {
+                originator: client,
+                request_id: request.request_id,
+                segment_id: request.segment_id,
+                operations: request.operations,
+                operation_metadata: request.operation_metadata,
+                accepted_at_tick: current,
+                apply_at_tick,
+            });
+
+        debug!(
+            "Mutation request_id={} from {:?} scheduled for tick {} (delay={})",
+            scheduled.request_id, client, apply_at_tick, delay
+        );
+
+        vec![FactoryOutput::BroadcastMutationScheduled(scheduled)]
+    }
+
     fn execute_tick(&mut self) -> Vec<FactoryOutput> {
+        // Apply pending mutations before running the simulation
+        let applied = self.apply_pending_mutations();
+
         // Run the simulation
         self.world.run();
         let current = self.current_tick();
@@ -239,13 +385,14 @@ impl FactorySubsystem {
 
         // SendTick for each client
         for (&client, state) in &self.clients {
-            // TODO: Filter incoming flights to only those destined for this client's segments
             let incoming_flights = self.collect_incoming_flights(&state.assigned_segments);
 
             outputs.push(FactoryOutput::SendTick {
                 client,
                 tick: current,
                 incoming_flights,
+                mutations_applied: applied.clone(),
+                game_state_delta: None,
             });
         }
 
@@ -256,17 +403,247 @@ impl FactorySubsystem {
         outputs
     }
 
+    /// Apply all mutations scheduled for the current tick (before world.run()).
+    fn apply_pending_mutations(&mut self) -> Vec<AppliedMutation> {
+        // The current tick hasn't been incremented yet (world.run() does that),
+        // so we apply mutations scheduled for current_tick + 1 (the tick about
+        // to execute). Actually, world.current_tick() returns the NEXT tick to run.
+        // After world.run(), it's incremented. So we apply at current_tick().
+        let apply_tick = self.world.current_tick() + 1;
+
+        let mutations = match self.pending_mutations.remove(&apply_tick) {
+            Some(m) => m,
+            None => return vec![],
+        };
+
+        let mut applied = Vec::with_capacity(mutations.len());
+
+        for mutation in mutations {
+            let result = self.apply_single_mutation(&mutation);
+
+            match result {
+                Ok(applied_mutation) => {
+                    debug!(
+                        "Applied mutation request_id={} on segment {:?} at tick {}",
+                        mutation.request_id, mutation.segment_id, apply_tick
+                    );
+                    applied.push(applied_mutation);
+                }
+                Err(error_kind) => {
+                    // Mutation was scheduled but failed at apply time.
+                    // This shouldn't normally happen (validation should catch issues),
+                    // but can occur due to state changes between scheduling and applying.
+                    warn!(
+                        "Scheduled mutation request_id={} failed at apply time: {:?}",
+                        mutation.request_id, error_kind
+                    );
+                    // Include a failed AppliedMutation with empty mappings so clients
+                    // know the mutation didn't go through.
+                    applied.push(AppliedMutation {
+                        request_id: mutation.request_id,
+                        segment_id: mutation.segment_id,
+                        operations: vec![],
+                        operation_metadata: vec![],
+                        id_mappings: IdMappings::default(),
+                        item_loss: ItemLossReport::default(),
+                    });
+                }
+            }
+        }
+
+        applied
+    }
+
+    fn apply_single_mutation(
+        &mut self,
+        mutation: &ScheduledMutation,
+    ) -> Result<AppliedMutation, MutationErrorKind> {
+        let result = self.world.mutate_segment(mutation.segment_id, |m| {
+            apply_ops_to_mutation(m, &mutation.operations);
+        });
+
+        match result {
+            Some(Ok(commit_result)) => {
+                let id_mappings = build_id_mappings(&commit_result);
+                Ok(AppliedMutation {
+                    request_id: mutation.request_id,
+                    segment_id: mutation.segment_id,
+                    operations: mutation.operations.clone(),
+                    operation_metadata: mutation.operation_metadata.clone(),
+                    id_mappings,
+                    item_loss: commit_result.item_loss,
+                })
+            }
+            Some(Err(err)) => Err(mutation_error_to_kind(err)),
+            None => Err(MutationErrorKind::NodeNotFound {
+                description: format!("segment {:?} not found at apply time", mutation.segment_id),
+            }),
+        }
+    }
+
     fn collect_incoming_flights(&self, _segments: &[SegmentId]) -> Vec<DroneFlightSchedule> {
         // TODO: Collect cross-segment drone flights destined for these segments
-        // This requires iterating drone networks and finding flights where
-        // destination_station.segment is in the client's segment list
         vec![]
+    }
+}
+
+/// Apply a list of `MutationOp`s to a `SegmentMutation`.
+fn apply_ops_to_mutation(m: &mut factory_core::world::SegmentMutation<'_>, ops: &[MutationOp]) {
+    for op in ops {
+        match op {
+            MutationOp::AddFactory { spec } => {
+                m.add_factory(spec.clone());
+            }
+            MutationOp::AddStorage { spec } => {
+                m.add_storage(spec.clone());
+            }
+            MutationOp::AddRouter { spec } => {
+                m.add_router(spec.clone());
+            }
+            MutationOp::AddEdge { spec } => {
+                m.add_edge(spec.clone());
+            }
+            MutationOp::AddStation { spec } => {
+                m.add_station(spec.clone());
+            }
+            MutationOp::RemoveFactory { id, cascade } => {
+                if *cascade {
+                    m.remove_factory(*id);
+                } else {
+                    m.remove_factory_only(*id);
+                }
+            }
+            MutationOp::RemoveStorage { id, cascade } => {
+                if *cascade {
+                    m.remove_storage(*id);
+                } else {
+                    m.remove_storage_only(*id);
+                }
+            }
+            MutationOp::RemoveRouter { id, cascade } => {
+                if *cascade {
+                    m.remove_router(*id);
+                } else {
+                    m.remove_router_only(*id);
+                }
+            }
+            MutationOp::RemoveBelt { id } => {
+                m.remove_belt(*id);
+            }
+            MutationOp::SetFactoryRecipe {
+                factory_id,
+                recipe,
+                ticks_per_cycle,
+            } => {
+                m.set_factory_recipe(*factory_id, recipe.clone(), *ticks_per_cycle);
+            }
+            MutationOp::ClearFactoryRecipe { factory_id } => {
+                m.clear_factory_recipe(*factory_id);
+            }
+            MutationOp::ResizeFactoryBuffers {
+                factory_id,
+                target_inputs,
+                target_outputs,
+            } => {
+                m.resize_factory_buffers(*factory_id, *target_inputs, *target_outputs);
+            }
+            MutationOp::SetFactoryRecipeWithBuffers {
+                factory_id,
+                recipe,
+                ticks_per_cycle,
+            } => {
+                // Use default fluid capacities (0) — game layer should set fluid
+                // buffers separately via fluid network APIs if needed.
+                m.set_factory_recipe_with_buffers(
+                    *factory_id,
+                    recipe.clone(),
+                    *ticks_per_cycle,
+                    0,
+                    0,
+                );
+            }
+            MutationOp::ConnectBeltToRouter {
+                belt_id,
+                belt_end,
+                router_id,
+                port_kind,
+            } => {
+                m.connect_belt_to_router(*belt_id, *belt_end, *router_id, *port_kind);
+            }
+            MutationOp::DisconnectBeltEnd { belt_id, belt_end } => {
+                m.disconnect_belt_end(*belt_id, *belt_end);
+            }
+        }
+    }
+}
+
+/// Build `IdMappings` from a `CommitResult`.
+fn build_id_mappings(result: &CommitResult) -> IdMappings {
+    IdMappings {
+        factories: result
+            .factory_id_map
+            .iter()
+            .map(|(pending, actual)| (pending.0 as u32, *actual))
+            .collect(),
+        storages: result
+            .storage_id_map
+            .iter()
+            .map(|(pending, actual)| (pending.0 as u32, *actual))
+            .collect(),
+        routers: result
+            .router_id_map
+            .iter()
+            .map(|(pending, actual)| (pending.0 as u32, *actual))
+            .collect(),
+        belts: result
+            .belt_id_map
+            .iter()
+            .map(|(pending, actual)| (pending.0 as u32, *actual))
+            .collect(),
+    }
+}
+
+/// Convert a `MutationError` from factory-core into a protocol `MutationErrorKind`.
+fn mutation_error_to_kind(err: MutationError) -> MutationErrorKind {
+    MutationErrorKind::MutationFailed {
+        reason: err.to_string(),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::logistics::SlotLimitConfig;
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::StorageSpec;
+    use factory_types::SlotLimitConfigId;
+
+    fn setup_with_segment() -> (FactorySubsystem, SegmentId, SlotLimitConfigId) {
+        let mut world = World::new();
+        let power_node = world.add_power_node();
+        let network = world.network_for_node(power_node).unwrap();
+        world.add_passive_generator(network, 10000).unwrap();
+        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let segment = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_with_world(&world);
+        let segment_id = world.add_segment(segment).unwrap();
+
+        let mut subsystem = FactorySubsystem::new(world);
+
+        // Assign client 1 to this segment
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![segment_id],
+        });
+
+        (subsystem, segment_id, cfg)
+    }
+
+    // =========================================================================
+    // Existing Tests (updated for new SendTick fields)
+    // =========================================================================
 
     #[test]
     fn new_subsystem_starts_at_tick_zero() {
@@ -308,21 +685,17 @@ mod tests {
     fn try_tick_waits_for_ack() {
         let mut subsystem = FactorySubsystem::empty();
 
-        // Add a client
         subsystem.process(FactoryInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![],
         });
 
-        // First tick works (client starts acked at current tick)
         let outputs = subsystem.try_tick();
         assert!(!outputs.is_empty());
 
-        // Now client hasn't acked the new tick
         let outputs = subsystem.try_tick();
         assert!(outputs.is_empty());
 
-        // Ack and tick again
         subsystem.process(FactoryInput::ClientTickAck {
             client: ClientHandle(1),
             tick: subsystem.current_tick(),
@@ -335,16 +708,13 @@ mod tests {
     fn force_tick_ignores_acks() {
         let mut subsystem = FactorySubsystem::empty();
 
-        // Add a client that won't ack
         subsystem.process(FactoryInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![],
         });
 
-        // First tick
         subsystem.force_tick();
 
-        // Force tick works even without ack
         let outputs = subsystem.force_tick();
         assert!(!outputs.is_empty());
     }
@@ -369,7 +739,6 @@ mod tests {
     fn tick_produces_outputs_for_each_client() {
         let mut subsystem = FactorySubsystem::empty();
 
-        // Add two clients
         subsystem.process(FactoryInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![],
@@ -381,7 +750,6 @@ mod tests {
 
         let outputs = subsystem.try_tick();
 
-        // Should have 1 TickCompleted + 2 SendTick
         assert_eq!(outputs.len(), 3);
         assert!(
             outputs
@@ -431,5 +799,333 @@ mod tests {
         assert_eq!(clients.len(), 2);
         assert!(clients.contains(&ClientHandle(1)));
         assert!(clients.contains(&ClientHandle(2)));
+    }
+
+    // =========================================================================
+    // Mutation Scheduling Tests
+    // =========================================================================
+
+    #[test]
+    fn mutation_from_unknown_client_ignored() {
+        let mut subsystem = FactorySubsystem::empty();
+        let outputs = subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(99),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id: SegmentId::new(0, 0),
+                operations: vec![],
+                operation_metadata: vec![],
+            },
+        });
+        assert!(outputs.is_empty());
+    }
+
+    #[test]
+    fn mutation_on_unassigned_segment_rejected() {
+        let mut subsystem = FactorySubsystem::empty();
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![SegmentId::new(0, 0)],
+        });
+
+        let outputs = subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id: SegmentId::new(99, 0), // Not assigned
+                operations: vec![],
+                operation_metadata: vec![],
+            },
+        });
+
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            FactoryOutput::RejectMutation { client, rejection } => {
+                assert_eq!(*client, ClientHandle(1));
+                assert_eq!(rejection.request_id, 1);
+                assert!(matches!(
+                    rejection.error,
+                    MutationErrorKind::SegmentNotAssigned
+                ));
+            }
+            _ => panic!("Expected RejectMutation"),
+        }
+    }
+
+    #[test]
+    fn mutation_on_nonexistent_segment_rejected() {
+        let mut subsystem = FactorySubsystem::empty();
+        // Assign a segment that doesn't exist in the world
+        let seg = SegmentId::new(42, 0);
+        subsystem.process(FactoryInput::AssignClient {
+            client: ClientHandle(1),
+            segments: vec![seg],
+        });
+
+        let outputs = subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id: seg,
+                operations: vec![],
+                operation_metadata: vec![],
+            },
+        });
+
+        assert_eq!(outputs.len(), 1);
+        assert!(matches!(
+            &outputs[0],
+            FactoryOutput::RejectMutation { rejection, .. }
+            if matches!(rejection.error, MutationErrorKind::NodeNotFound { .. })
+        ));
+    }
+
+    #[test]
+    fn valid_mutation_produces_broadcast() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+
+        let outputs = subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 42,
+                segment_id,
+                operations: vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                operation_metadata: vec![None],
+            },
+        });
+
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            FactoryOutput::BroadcastMutationScheduled(scheduled) => {
+                assert_eq!(scheduled.request_id, 42);
+                assert_eq!(scheduled.segment_id, segment_id);
+                assert_eq!(scheduled.operations.len(), 1);
+                assert_eq!(scheduled.accepted_at_tick, subsystem.current_tick());
+                assert_eq!(
+                    scheduled.apply_at_tick,
+                    subsystem.current_tick() + DEFAULT_APPLY_DELAY
+                );
+            }
+            _ => panic!("Expected BroadcastMutationScheduled"),
+        }
+
+        assert_eq!(subsystem.pending_mutation_count(), 1);
+    }
+
+    // =========================================================================
+    // Mutation Application Tests
+    // =========================================================================
+
+    #[test]
+    fn mutation_applied_at_scheduled_tick() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+
+        // Submit mutation (will be scheduled for tick 1)
+        subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id,
+                operations: vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                operation_metadata: vec![None],
+            },
+        });
+
+        // Before tick: 1 storage exists
+        assert_eq!(
+            subsystem
+                .world()
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .storage_count(),
+            1
+        );
+
+        // Force tick — mutation should be applied
+        let outputs = subsystem.force_tick();
+
+        // After tick: 2 storages exist
+        assert_eq!(
+            subsystem
+                .world()
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .storage_count(),
+            2
+        );
+
+        // SendTick should contain the applied mutation
+        let send_tick = outputs
+            .iter()
+            .find(|o| matches!(o, FactoryOutput::SendTick { .. }))
+            .unwrap();
+        match send_tick {
+            FactoryOutput::SendTick {
+                mutations_applied, ..
+            } => {
+                assert_eq!(mutations_applied.len(), 1);
+                assert_eq!(mutations_applied[0].request_id, 1);
+                assert_eq!(mutations_applied[0].id_mappings.storages.len(), 1);
+            }
+            _ => unreachable!(),
+        }
+
+        // Pending queue should be empty
+        assert_eq!(subsystem.pending_mutation_count(), 0);
+    }
+
+    #[test]
+    fn no_mutations_applied_when_none_scheduled() {
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+
+        let outputs = subsystem.force_tick();
+        let send_tick = outputs
+            .iter()
+            .find(|o| matches!(o, FactoryOutput::SendTick { .. }))
+            .unwrap();
+        match send_tick {
+            FactoryOutput::SendTick {
+                mutations_applied, ..
+            } => {
+                assert!(mutations_applied.is_empty());
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn custom_apply_delay() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+
+        // Set a 3-tick delay
+        subsystem.set_apply_delay(|_| 3);
+
+        subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id,
+                operations: vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                operation_metadata: vec![None],
+            },
+        });
+
+        // Tick 1: no mutation applied yet
+        let outputs = subsystem.force_tick();
+        assert!(get_applied_mutations(&outputs).is_empty());
+
+        // Tick 2: still not applied
+        let outputs = subsystem.force_tick();
+        assert!(get_applied_mutations(&outputs).is_empty());
+
+        // Tick 3: mutation applied
+        let outputs = subsystem.force_tick();
+        assert_eq!(get_applied_mutations(&outputs).len(), 1);
+    }
+
+    #[test]
+    fn multiple_mutations_same_tick() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+
+        // Submit two mutations at the same tick
+        subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id,
+                operations: vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(100, cfg),
+                }],
+                operation_metadata: vec![],
+            },
+        });
+        subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 2,
+                segment_id,
+                operations: vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(200, cfg),
+                }],
+                operation_metadata: vec![],
+            },
+        });
+
+        let outputs = subsystem.force_tick();
+        let applied = get_applied_mutations(&outputs);
+        assert_eq!(applied.len(), 2);
+
+        // Both storages should have been added (started with 1)
+        assert_eq!(
+            subsystem
+                .world()
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .storage_count(),
+            3
+        );
+    }
+
+    #[test]
+    fn id_mappings_populated_for_add_ops() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+
+        subsystem.process(FactoryInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id,
+                operations: vec![
+                    MutationOp::AddStorage {
+                        spec: StorageSpec::new(100, cfg),
+                    },
+                    MutationOp::AddRouter {
+                        spec: factory_core::world::RouterSpec {
+                            priority_input_count: 1,
+                            rr_input_count: 0,
+                            priority_output_count: 0,
+                            rr_output_count: 1,
+                        },
+                    },
+                ],
+                operation_metadata: vec![],
+            },
+        });
+
+        let outputs = subsystem.force_tick();
+        let applied = get_applied_mutations(&outputs);
+        assert_eq!(applied.len(), 1);
+
+        let mappings = &applied[0].id_mappings;
+        assert_eq!(mappings.storages.len(), 1);
+        assert_eq!(mappings.routers.len(), 1);
+    }
+
+    // =========================================================================
+    // Helpers
+    // =========================================================================
+
+    fn get_applied_mutations(outputs: &[FactoryOutput]) -> &[AppliedMutation] {
+        for output in outputs {
+            if let FactoryOutput::SendTick {
+                mutations_applied, ..
+            } = output
+            {
+                return mutations_applied;
+            }
+        }
+        &[]
     }
 }

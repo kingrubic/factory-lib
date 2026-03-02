@@ -12,7 +12,7 @@
 //! 3. At `apply_at_tick`, server applies mutation → includes `AppliedMutation` in `ServerTick`
 //! 4. All clients apply the same mutation at the same tick (deterministic)
 
-use factory_core::logistics::{BufferFilter, RouterPortKind};
+use factory_core::logistics::RouterPortKind;
 use factory_core::production::Recipe;
 use factory_core::world::{
     BeltEnd, FactorySpec, ItemLossReport, PendingEdgeSpec, RouterSpec, StationSpec, StorageSpec,
@@ -79,14 +79,15 @@ pub enum MutationOp {
     /// Resize factory buffers. Maps to `SegmentMutation::resize_factory_buffers`.
     ResizeFactoryBuffers {
         factory_id: FactoryId,
-        buffer_count: usize,
+        target_inputs: usize,
+        target_outputs: usize,
     },
     /// Set recipe with buffer resize. Maps to `SegmentMutation::set_factory_recipe_with_buffers`.
+    /// Buffer counts are derived from the recipe. Fluid buffer capacities use defaults.
     SetFactoryRecipeWithBuffers {
         factory_id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: u16,
-        buffer_count: usize,
     },
     /// Connect a belt end to a router. Maps to `SegmentMutation::connect_belt_to_router`.
     ConnectBeltToRouter {
@@ -97,11 +98,6 @@ pub enum MutationOp {
     },
     /// Disconnect a belt end. Maps to `SegmentMutation::disconnect_belt_end`.
     DisconnectBeltEnd { belt_id: BeltId, belt_end: BeltEnd },
-    /// Set input filters on a factory's buffers.
-    SetInputFilters {
-        factory_id: FactoryId,
-        filters: Vec<BufferFilter>,
-    },
 }
 
 // =============================================================================
@@ -405,21 +401,6 @@ mod tests {
                 assert_eq!(port_kind, RouterPortKind::RoundRobin);
             }
             _ => panic!("expected ConnectBeltToRouter"),
-        }
-    }
-
-    #[test]
-    fn mutation_op_set_input_filters_roundtrip() {
-        let op = MutationOp::SetInputFilters {
-            factory_id: FactoryId::new(0, 0),
-            filters: vec![BufferFilter::Typed(5), BufferFilter::RejectAll],
-        };
-        let rt = roundtrip!(op, MutationOp);
-        match rt {
-            MutationOp::SetInputFilters { filters, .. } => {
-                assert_eq!(filters.len(), 2);
-            }
-            _ => panic!("expected SetInputFilters"),
         }
     }
 
