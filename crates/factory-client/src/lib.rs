@@ -1770,11 +1770,18 @@ impl ClientSubsystem {
         // Check if this is a response to one of our pending requests
         let is_ours = self.pending_requests.remove(&request_id).is_some();
 
-        // Queue for application at the scheduled tick
-        self.scheduled_mutations
-            .entry(apply_at_tick)
-            .or_default()
-            .push(scheduled);
+        // Deduplicate: if already queued (e.g. transport retransmission), skip enqueueing.
+        let already_queued = self
+            .scheduled_mutations
+            .values()
+            .any(|v| v.iter().any(|m| m.request_id == request_id));
+        if !already_queued {
+            // Queue for application at the scheduled tick
+            self.scheduled_mutations
+                .entry(apply_at_tick)
+                .or_default()
+                .push(scheduled);
+        }
 
         if is_ours {
             vec![ClientOutput::MutationAccepted {

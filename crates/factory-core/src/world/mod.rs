@@ -26,7 +26,6 @@ pub use mutation::{
     SegmentMutation, StationSpec, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, World};
-pub use power_api::{ActivePowerBufferState, EnergyBufferState, PassiveConsumerState};
 pub use segment::Segment;
 pub use snapshot::WorldSnapshot;
 pub use validation::{

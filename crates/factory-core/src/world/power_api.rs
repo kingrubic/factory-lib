@@ -24,23 +24,23 @@ use super::orchestrator::InsertError;
 
 /// Tracking state for an energy buffer.
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct EnergyBufferState {
+pub(crate) struct EnergyBufferState {
     /// Maximum capacity (Joules).
-    pub capacity: Energy,
+    pub(crate) capacity: Energy,
     /// Current charge (Joules). `Some` when unattached (buffer owns its charge),
     /// `None` when attached (charge lives in the network's pool).
-    pub charge: Option<Energy>,
+    pub(crate) charge: Option<Energy>,
     /// Power node this buffer is attached to, if any.
-    pub node: Option<PowerNodeId>,
+    pub(crate) node: Option<PowerNodeId>,
 }
 
 /// Tracking state for a passive power consumer.
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PassiveConsumerState {
+pub(crate) struct PassiveConsumerState {
     /// Current consumption rate (watts per tick).
-    pub watts: Power,
+    pub(crate) watts: Power,
     /// Power node this consumer is attached to, if any.
-    pub node: Option<PowerNodeId>,
+    pub(crate) node: Option<PowerNodeId>,
 }
 
 /// Tracking state for an active power buffer.
@@ -49,19 +49,19 @@ pub struct PassiveConsumerState {
 /// active power buffers own their charge locally and charge from network
 /// satisfaction each tick.
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct ActivePowerBufferState {
+pub(crate) struct ActivePowerBufferState {
     /// Maximum capacity (Joules).
-    pub capacity: Energy,
+    pub(crate) capacity: Energy,
     /// Charge rate (watts per tick at 100% satisfaction).
-    pub charge_rate: Power,
+    pub(crate) charge_rate: Power,
     /// Current local charge (Joules). Always owned locally.
-    pub charge: Energy,
+    pub(crate) charge: Energy,
     /// Power node this buffer is attached to, if any.
-    pub node: Option<PowerNodeId>,
+    pub(crate) node: Option<PowerNodeId>,
     /// Whether this buffer's charge demand is currently reported as online.
-    pub is_charging_online: bool,
+    pub(crate) is_charging_online: bool,
     /// Fractional energy accumulator (same pattern as StationPowerBuffers).
-    pub energy_remainder: u32,
+    pub(crate) energy_remainder: u32,
 }
 
 /// Computes a buffer's proportional share of the network pool.

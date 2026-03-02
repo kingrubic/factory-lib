@@ -138,9 +138,7 @@ struct ClientState {
 }
 
 /// A mutation that has been accepted and is waiting to be applied.
-#[allow(dead_code)]
 struct ScheduledMutation {
-    originator: ClientHandle,
     request_id: u64,
     segment_id: SegmentId,
     operations: Vec<MutationOp>,
@@ -266,9 +264,14 @@ impl FactorySubsystem {
     /// Returns whether all clients have acknowledged the current tick.
     ///
     /// Returns `true` if there are no clients (allows single-player mode).
+    ///
+    /// Clients in `AwaitingResync` state are excluded from the check: a resync snapshot
+    /// has already been sent, so the server should not stall waiting for their acks.
     pub fn all_clients_ready(&self) -> bool {
         let current = self.current_tick();
-        self.clients.values().all(|c| c.acked_tick >= current)
+        self.clients
+            .values()
+            .all(|c| c.sync_state == ClientSyncState::AwaitingResync || c.acked_tick >= current)
     }
 
     /// Returns the number of connected clients.
@@ -310,7 +313,7 @@ impl FactorySubsystem {
     fn handle_tick_ack(&mut self, client: ClientHandle, tick: Ticks) {
         let current = self.current_tick();
         if let Some(state) = self.clients.get_mut(&client) {
-            if tick >= state.acked_tick {
+            if tick > state.acked_tick && tick <= current {
                 state.acked_tick = tick;
                 debug!("Client {:?} acked tick {}", client, tick);
 
@@ -323,7 +326,7 @@ impl FactorySubsystem {
                 }
             } else {
                 warn!(
-                    "Client {:?} acked stale tick: current={}, acked={}, got={}",
+                    "Client {:?} acked out-of-range tick: current={}, last_acked={}, got={}",
                     client, current, state.acked_tick, tick
                 );
             }
@@ -354,12 +357,13 @@ impl FactorySubsystem {
         // Generate world snapshot for initial sync
         let snapshot = self.world.snapshot();
 
-        // Collect pending mutations for the client's segments
+        // Collect pending mutations for the client's segments (HashSet for O(1) lookup)
+        let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
         let pending_mutations: Vec<MutationScheduled> = self
             .pending_mutations
             .iter()
             .flat_map(|(_, mutations)| mutations.iter())
-            .filter(|m| segments.contains(&m.segment_id))
+            .filter(|m| segment_set.contains(&m.segment_id))
             .map(|m| MutationScheduled {
                 request_id: m.request_id,
                 segment_id: m.segment_id,
@@ -411,15 +415,17 @@ impl FactorySubsystem {
             }];
         }
 
-        // Check segment exists in the world
-        if self.world.segment(request.segment_id).is_none() {
+        // Validate against the projected segment state (current + in-flight mutations).
+        // This catches errors at scheduling time so clients never apply mutations
+        // that the server would reject.
+        if let Err(error) =
+            self.validate_against_projected_state(request.segment_id, &request.operations)
+        {
             return vec![FactoryOutput::RejectMutation {
                 client,
                 rejection: MutationRejected {
                     request_id: request.request_id,
-                    error: MutationErrorKind::NodeNotFound {
-                        description: format!("segment {:?} not found", request.segment_id),
-                    },
+                    error,
                 },
             }];
         }
@@ -442,7 +448,6 @@ impl FactorySubsystem {
             .entry(apply_at_tick)
             .or_default()
             .push(ScheduledMutation {
-                originator: client,
                 request_id: request.request_id,
                 segment_id: request.segment_id,
                 operations: request.operations,
@@ -496,10 +501,10 @@ impl FactorySubsystem {
 
     /// Apply all mutations scheduled for the current tick (before world.run()).
     fn apply_pending_mutations(&mut self) -> Vec<AppliedMutation> {
-        // The current tick hasn't been incremented yet (world.run() does that),
-        // so we apply mutations scheduled for current_tick + 1 (the tick about
-        // to execute). Actually, world.current_tick() returns the NEXT tick to run.
-        // After world.run(), it's incremented. So we apply at current_tick().
+        // Mutations are keyed by apply_at_tick = accepted_at_tick + delay.
+        // current_tick() is the tick *about* to run (world.run() increments it afterward).
+        // A mutation with apply_at_tick = N is applied here before world.run() completes
+        // tick N-1, taking effect before tick N runs and reported in SendTick { tick: N }.
         let apply_tick = self.world.current_tick() + 1;
 
         let mutations = match self.pending_mutations.remove(&apply_tick) {
@@ -521,11 +526,11 @@ impl FactorySubsystem {
                     applied.push(applied_mutation);
                 }
                 Err(error_kind) => {
-                    // Mutation was scheduled but failed at apply time.
-                    // This shouldn't normally happen (validation should catch issues),
-                    // but can occur due to state changes between scheduling and applying.
+                    // Should not occur after pre-scheduling validation, but handled
+                    // defensively for edge cases (e.g. segment removed between schedule
+                    // and apply). If hit, server and clients will diverge until resync.
                     warn!(
-                        "Scheduled mutation request_id={} failed at apply time: {:?}",
+                        "BUG: Scheduled mutation request_id={} failed at apply time: {:?}",
                         mutation.request_id, error_kind
                     );
                     // Include a failed AppliedMutation with empty mappings so clients
@@ -635,7 +640,23 @@ impl FactorySubsystem {
             }
         }
 
-        // Send snapshots for clients that need resync (separate pass to avoid borrow issues)
+        // Remove timed-out clients so DisconnectClient is not re-emitted each tick.
+        // The transport layer may also send ClientDisconnected (which is idempotent).
+        let timed_out: Vec<ClientHandle> = outputs
+            .iter()
+            .filter_map(|o| {
+                if let FactoryOutput::DisconnectClient { client, .. } = o {
+                    Some(*client)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for handle in timed_out {
+            self.clients.remove(&handle);
+        }
+
+        // Send snapshots for clients that need resync (separate pass to avoid borrow issues).
         let needs_resync: Vec<ClientHandle> = self
             .clients
             .iter()
@@ -643,16 +664,23 @@ impl FactorySubsystem {
             .map(|(&h, _)| h)
             .collect();
 
+        // Snapshot once — all resyncing clients share the same world state.
+        let shared_snapshot = if !needs_resync.is_empty() {
+            Some(self.world.snapshot())
+        } else {
+            None
+        };
+
         for handle in needs_resync {
             let state = self.clients.get(&handle).unwrap();
-            let segments = state.assigned_segments.clone();
+            let segment_set: std::collections::HashSet<SegmentId> =
+                state.assigned_segments.iter().copied().collect();
 
-            let snapshot = self.world.snapshot();
             let pending_mutations: Vec<MutationScheduled> = self
                 .pending_mutations
                 .iter()
                 .flat_map(|(_, mutations)| mutations.iter())
-                .filter(|m| segments.contains(&m.segment_id))
+                .filter(|m| segment_set.contains(&m.segment_id))
                 .map(|m| MutationScheduled {
                     request_id: m.request_id,
                     segment_id: m.segment_id,
@@ -665,7 +693,7 @@ impl FactorySubsystem {
 
             outputs.push(FactoryOutput::SendWorldSnapshot {
                 client: handle,
-                snapshot: Box::new(snapshot),
+                snapshot: Box::new(shared_snapshot.clone().unwrap()),
                 pending_mutations,
             });
 
@@ -675,6 +703,52 @@ impl FactorySubsystem {
         }
 
         outputs
+    }
+
+    /// Validate `new_ops` against the projected segment state after all currently-pending
+    /// mutations for the same segment have been applied (in tick order).
+    ///
+    /// Returns `Ok(())` if the mutation would succeed, `Err(kind)` if it would fail.
+    /// This is called at scheduling time so that clients never apply mutations the server
+    /// would reject at apply time.
+    fn validate_against_projected_state(
+        &self,
+        segment_id: SegmentId,
+        new_ops: &[MutationOp],
+    ) -> Result<(), MutationErrorKind> {
+        // Clone the current segment — Segment derives Clone, so this is safe and correct.
+        let segment_arc = match self.world.segment(segment_id) {
+            Some(arc) => arc,
+            None => {
+                return Err(MutationErrorKind::NodeNotFound {
+                    description: format!("segment {:?} not found", segment_id),
+                });
+            }
+        };
+        let mut segment = segment_arc.lock().expect("segment lock poisoned").clone();
+        let registry = self.world.slot_limit_registry();
+
+        // Apply all pending mutations for this segment in tick order to build the
+        // projected state that will exist when the new mutation is applied.
+        // If a pending mutation itself fails on the clone (segment unchanged), we continue
+        // — this matches what happens at apply time (atomic, all-or-nothing commit).
+        for pending in self
+            .pending_mutations
+            .values()
+            .flat_map(|v| v.iter())
+            .filter(|m| m.segment_id == segment_id)
+        {
+            let mut m = segment.begin_mutation();
+            apply_ops_to_mutation(&mut m, &pending.operations);
+            let _ = m.commit_with_registry(registry);
+        }
+
+        // Validate the new ops against the projected state.
+        let mut m = segment.begin_mutation();
+        apply_ops_to_mutation(&mut m, new_ops);
+        m.commit_with_registry(registry)
+            .map(|_| ())
+            .map_err(mutation_error_to_kind)
     }
 }
 

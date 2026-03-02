@@ -49,21 +49,21 @@ pub struct WorldSnapshot {
     /// Power node graph (topology + entity attachments).
     pub power_node_graph: PowerNodeGraph,
 
-    /// Energy buffer states.
-    pub energy_buffers: HashMap<EnergyBufferId, EnergyBufferState>,
+    /// Energy buffer states (internal — use `World::from_snapshot` to restore).
+    pub(crate) energy_buffers: HashMap<EnergyBufferId, EnergyBufferState>,
     /// Reverse index: buffers attached to each power node.
-    pub node_buffers: HashMap<PowerNodeId, Vec<EnergyBufferId>>,
-    pub next_energy_buffer_id: u32,
+    pub(crate) node_buffers: HashMap<PowerNodeId, Vec<EnergyBufferId>>,
+    pub(crate) next_energy_buffer_id: u32,
 
-    /// Passive consumer states.
-    pub passive_consumers: HashMap<PassiveConsumerId, PassiveConsumerState>,
-    pub node_passive_consumers: HashMap<PowerNodeId, Vec<PassiveConsumerId>>,
-    pub next_passive_consumer_id: u32,
+    /// Passive consumer states (internal — use `World::from_snapshot` to restore).
+    pub(crate) passive_consumers: HashMap<PassiveConsumerId, PassiveConsumerState>,
+    pub(crate) node_passive_consumers: HashMap<PowerNodeId, Vec<PassiveConsumerId>>,
+    pub(crate) next_passive_consumer_id: u32,
 
-    /// Active power buffer states.
-    pub active_power_buffers: HashMap<ActivePowerBufferId, ActivePowerBufferState>,
-    pub node_active_buffers: HashMap<PowerNodeId, Vec<ActivePowerBufferId>>,
-    pub next_active_power_buffer_id: u32,
+    /// Active power buffer states (internal — use `World::from_snapshot` to restore).
+    pub(crate) active_power_buffers: HashMap<ActivePowerBufferId, ActivePowerBufferState>,
+    pub(crate) node_active_buffers: HashMap<PowerNodeId, Vec<ActivePowerBufferId>>,
+    pub(crate) next_active_power_buffer_id: u32,
 
     /// All fluid networks with their IDs.
     pub fluid_networks: Vec<(FluidNetworkId, FluidNetwork)>,
