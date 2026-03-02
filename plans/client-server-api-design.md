@@ -38,9 +38,7 @@ impl World {
     // Drone networks are out of scope - there is refactor in process
     // TODO: drone networks later. 
 
-    // Cross-segment edges
-    pub fn connect_segments(...) -> CrossSegmentEdgeId;
-    pub fn disconnect_segments(edge_id: CrossSegmentEdgeId);
+    // Cross-segment transport: drone networks only (no cross-segment belts)
 
     // Execution
     pub fn run(&mut self);
@@ -292,99 +290,11 @@ pub enum ClientEvent {
 
 ---
 
-## Cross-Segment Edge Sync & Latency
+## Cross-Segment Transport
 
-### The Latency Problem
+Cross-segment item transport is handled exclusively by **drone networks**. There are no cross-segment belt connections.
 
-Cross-segment edges (belts connecting different segments) pose a synchronization challenge:
-
-```
-Client A (owns Segment 1)          Server              Client B (owns Segment 2)
-        │                            │                          │
-        │── items on belt ──────────►│                          │
-        │                            │── sync edge state ──────►│
-        │                            │                          │
-        ▼ latency gap                ▼                          ▼
-```
-
-**Problem**: If a cross-segment belt is fast (e.g., 100 speed) and network latency is 50ms, items could:
-- Accumulate at the edge faster than sync can propagate
-- Cause visible "teleporting" when state catches up
-- Break determinism if client simulates ahead of server
-
-### Design Constraint: Edge Types by Speed Class
-
-| Edge Type | Speed Constraint | Sync Strategy |
-|-----------|------------------|---------------|
-| **Cross-segment belts** | Must be "slow" (≤ 1 item/100ms) | Server-authoritative, 1-tick latency |
-| **Drone ports** | Inherently slow (flight time >> latency) | Server schedules, client receives arrivals |
-| **Logistics ports** | Bulk transfers, batched | Server-authoritative, async |
-
-**Recommendation**: Enforce minimum `belt_length / belt_speed` ratio for cross-segment edges at `connect_segments()` validation time.
-
-### Server-Authoritative Edge Execution
-
-For cross-segment edges, only the server simulates the edge:
-
-```rust
-// Current: Both sides simulate locally (wave-based)
-// Proposed: Server simulates edges, sends results
-
-pub struct ServerTick {
-    pub tick: Ticks,
-    pub incoming_drone_flights: Vec<DroneFlightSchedule>,
-
-    // Cross-segment edge item arrivals
-    pub edge_arrivals: Vec<EdgeArrival>,
-
-    // Game-layer state delta (opaque to core)
-    // Contains: power pole updates, decoration changes, player state, etc.
-    pub game_state_delta: Vec<u8>,
-
-    // Note: Power satisfactions are NOT included - computed locally by each client.
-    // Segment assignment is closed under power network unions.
-}
-
-pub struct EdgeArrival {
-    pub to_segment: SegmentId,
-    pub to_node: NodeId,
-    pub to_input_idx: usize,
-    pub items: Vec<Stack>,
-}
-```
-
-**Client behavior**:
-- Client does NOT simulate cross-segment edge sources (belts leaving their segment)
-- Client receives `EdgeArrival` and injects items into destination buffers
-- Items "disappear" from source and "appear" at destination with 1-tick server delay
-
-### Cross-Segment API
-
-```rust
-impl World {
-    // Existing
-    pub fn connect_segments(
-        from_segment: SegmentId,
-        from_node: BufferedNodeId,
-        from_output_idx: usize,
-        to_segment: SegmentId,
-        to_node: BufferedNodeId,
-        to_input_idx: usize,
-    ) -> Result<CrossSegmentEdgeId, CrossSegmentError>;
-
-    // Validation should enforce:
-    // - Source/dest are Factory or Storage (not Router)
-    // - Implied belt meets minimum latency requirement
-    // - No cycles in segment dependency graph
-
-    pub fn disconnect_segments(edge_id: CrossSegmentEdgeId);
-
-    // Query
-    pub fn cross_segment_edges(&self) -> impl Iterator<Item = &CrossSegmentEdge>;
-    pub fn edges_from_segment(&self, id: SegmentId) -> impl Iterator<Item = &CrossSegmentEdge>;
-    pub fn edges_to_segment(&self, id: SegmentId) -> impl Iterator<Item = &CrossSegmentEdge>;
-}
-```
+Drone flights are inherently slow (flight time >> network latency), which naturally absorbs sync delays. The server schedules flights and clients receive arrivals via `DroneFlightSchedule` messages in `ServerTick`.
 
 ---
 
@@ -647,8 +557,7 @@ pub struct FactoryId {
 1. **Optimistic mutations**: Should client apply mutations locally before server ack?
 2. **Observer segments**: Can clients observe (read-only) segments they don't own?
 3. **Reconnection**: How to resync state after disconnect (full snapshot vs delta replay)?
-4. **Minimum edge latency**: What's the right threshold for cross-segment belt speed?
-5. **Game metadata schema**: Should we define a common schema for positions/visuals, or leave fully opaque?
+4. **Game metadata schema**: Should we define a common schema for positions/visuals, or leave fully opaque?
 
 ---
 
@@ -694,7 +603,6 @@ pub struct ServerWelcome {
 pub struct ServerTick {
     pub tick: Ticks,
     pub incoming_drone_flights: Vec<DroneFlightSchedule>,
-    pub edge_arrivals: Vec<EdgeArrival>,
     pub game_state_delta: Vec<u8>,                      // Game-layer per-tick updates
     // Note: No power satisfactions - computed locally (segments closed under power networks)
 }
