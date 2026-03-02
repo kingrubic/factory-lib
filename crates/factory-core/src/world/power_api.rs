@@ -5,9 +5,10 @@
 //! queries.
 
 use crate::power::{
-    ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo, NetworkStats, PassiveConsumerInfo,
-    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
-    PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError,
+    ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
+    NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PowerAttachResult,
+    PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
+    PowerNetwork, PowerNodeError,
 };
 use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
@@ -145,7 +146,7 @@ impl World {
             let retained = network_id
                 .and_then(|nid| self.power_networks.get(&nid))
                 .map(|net| {
-                    let mut net = net.write().unwrap();
+                    let mut net = net.write().expect("network lock poisoned");
                     let charge = proportional_charge(&net, buf_capacity);
                     net.remove_buffer_energy(charge);
                     net.remove_buffer_capacity(buf_capacity);
@@ -168,7 +169,9 @@ impl World {
             if let Some(nid) = network_id
                 && let Some(net) = self.power_networks.get(&nid)
             {
-                net.write().unwrap().remove_passive_consumption(state.watts);
+                net.write()
+                    .expect("network lock poisoned")
+                    .remove_passive_consumption(state.watts);
             }
             state.node = None;
         }
@@ -226,7 +229,7 @@ impl World {
 
         // Remap all factories on the heir network (old_network → heir_network)
         for segment in self.segments.values() {
-            let mut seg = segment.lock().unwrap();
+            let mut seg = segment.lock().expect("segment lock poisoned");
             seg.factory_arrays_mut()
                 .remap_power_network(old_network, heir_network);
         }
@@ -323,7 +326,7 @@ impl World {
                     .power_networks
                     .get(&heir_network)
                     .map(|n| {
-                        let mut net = n.write().unwrap();
+                        let mut net = n.write().expect("network lock poisoned");
                         let charge = proportional_charge(&net, capacity_moving);
                         net.remove_buffer_energy(charge);
                         net.remove_buffer_capacity(capacity_moving);
@@ -332,7 +335,7 @@ impl World {
                     .unwrap_or(0);
 
                 if let Some(new_net) = self.power_networks.get(&new_network) {
-                    let mut net = new_net.write().unwrap();
+                    let mut net = new_net.write().expect("network lock poisoned");
                     net.add_buffer_capacity(capacity_moving);
                     net.add_buffer_energy(charge_moving);
                 }
@@ -354,7 +357,7 @@ impl World {
         let mut affected_factories = Vec::new();
         if let Some(absorbed_network) = result.absorbed_network {
             for segment in self.segments.values() {
-                let seg = segment.lock().unwrap();
+                let seg = segment.lock().expect("segment lock poisoned");
                 let segment_id = seg.id();
                 for fid in seg.consumer_factories_on_networks(&[absorbed_network]) {
                     affected_factories.push(FactoryRef::new(segment_id, fid));
@@ -369,11 +372,11 @@ impl World {
             let surviving_has_power = self
                 .power_networks
                 .get(&result.resulting_network)
-                .is_some_and(|n| n.read().unwrap().satisfaction() > 0);
+                .is_some_and(|n| n.read().expect("network lock poisoned").satisfaction() > 0);
             if surviving_has_power {
                 for factory_ref in &affected_factories {
                     if let Some(segment_arc) = self.segments.get(&factory_ref.segment) {
-                        let mut seg = segment_arc.lock().unwrap();
+                        let mut seg = segment_arc.lock().expect("segment lock poisoned");
                         let next_tick = seg.current_tick() + 1;
                         seg.factory_arrays_mut().wake(factory_ref.local, next_tick);
                     }
@@ -500,7 +503,7 @@ impl World {
                     .power_networks
                     .get(&result.network_a)
                     .map(|n| {
-                        let mut net = n.write().unwrap();
+                        let mut net = n.write().expect("network lock poisoned");
                         let charge = proportional_charge(&net, capacity_moving);
                         net.remove_buffer_energy(charge);
                         net.remove_buffer_capacity(capacity_moving);
@@ -513,7 +516,7 @@ impl World {
                     .entry(result.network_b)
                     .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
                 if let Some(new_net) = self.power_networks.get(&result.network_b) {
-                    let mut net = new_net.write().unwrap();
+                    let mut net = new_net.write().expect("network lock poisoned");
                     net.add_buffer_capacity(capacity_moving);
                     net.add_buffer_energy(charge_moving);
                 }
@@ -582,7 +585,10 @@ impl World {
             && self.is_factory_online(factory_ref)
             && let Some(network_arc) = self.power_networks.get(&network_id)
         {
-            network_arc.read().unwrap().report_consumer_offline(energy);
+            network_arc
+                .read()
+                .expect("network lock poisoned")
+                .report_consumer_offline(energy);
         }
 
         self.sync_factory_network(factory_ref, None);
@@ -634,7 +640,11 @@ impl World {
         let old_online_consumption = self
             .power_networks
             .get(&old_network)
-            .map(|n| n.read().unwrap().online_consumption())
+            .map(|n| {
+                n.read()
+                    .expect("network lock poisoned")
+                    .online_consumption()
+            })
             .unwrap_or(0);
 
         if old_online_consumption > 0 {
@@ -659,19 +669,19 @@ impl World {
             .power_networks
             .get(&old_network)
             .map(|n| {
-                let net = n.read().unwrap();
+                let net = n.read().expect("network lock poisoned");
                 (net.pool_level(), net.pool_capacity())
             })
             .unwrap_or((0, 0));
 
         if old_pool_capacity > 0 {
             if let Some(new_net) = self.power_networks.get(&new_network) {
-                let mut net = new_net.write().unwrap();
+                let mut net = new_net.write().expect("network lock poisoned");
                 net.add_buffer_capacity(old_pool_capacity);
                 net.add_buffer_energy(old_pool_level);
             }
             if let Some(old_net) = self.power_networks.get(&old_network) {
-                let mut net = old_net.write().unwrap();
+                let mut net = old_net.write().expect("network lock poisoned");
                 net.remove_buffer_energy(old_pool_level);
                 net.remove_buffer_capacity(old_pool_capacity);
             }
@@ -679,7 +689,7 @@ impl World {
 
         // Remap factory configs
         for segment in self.segments.values() {
-            let mut seg = segment.lock().unwrap();
+            let mut seg = segment.lock().expect("segment lock poisoned");
             seg.factory_arrays_mut()
                 .remap_power_network(old_network, new_network);
         }
@@ -706,7 +716,7 @@ impl World {
     /// Returns None if the segment or factory doesn't exist, or if it's not a consumer.
     pub(super) fn get_factory_consumption(&self, factory_ref: FactoryRef) -> Option<Power> {
         let segment = self.segments.get(&factory_ref.segment)?;
-        let segment = segment.lock().ok()?;
+        let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         match config.power_role {
             PowerRole::Consumer { watts } => Some(watts),
@@ -717,10 +727,12 @@ impl World {
     /// Returns whether a factory is currently mid-cycle (online).
     /// Returns false if the segment or factory doesn't exist.
     pub(super) fn is_factory_online(&self, factory_ref: FactoryRef) -> bool {
-        self.segments
-            .get(&factory_ref.segment)
-            .and_then(|s| s.lock().ok())
-            .is_some_and(|seg| seg.factory_arrays().is_online(factory_ref.local))
+        self.segments.get(&factory_ref.segment).is_some_and(|s| {
+            s.lock()
+                .expect("segment lock poisoned")
+                .factory_arrays()
+                .is_online(factory_ref.local)
+        })
     }
 
     /// Returns whether the factory participates in the power network.
@@ -729,7 +741,7 @@ impl World {
     /// Returns `None` if the factory/segment doesn't exist.
     fn factory_participates_in_power(&self, factory_ref: FactoryRef) -> Option<bool> {
         let segment = self.segments.get(&factory_ref.segment)?;
-        let segment = segment.lock().ok()?;
+        let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         Some(config.power_role.participates())
     }
@@ -745,7 +757,7 @@ impl World {
     pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
         self.power_networks
             .get(&network_id)
-            .map(|n| n.read().unwrap().satisfaction())
+            .map(|n| n.read().expect("network lock poisoned").satisfaction())
             .unwrap_or(0)
     }
 
@@ -753,20 +765,20 @@ impl World {
     pub fn production(&self, network_id: PowerNetworkId) -> Option<Power> {
         self.power_networks
             .get(&network_id)
-            .map(|n| n.read().unwrap().total_production())
+            .map(|n| n.read().expect("network lock poisoned").total_production())
     }
 
     /// Returns the total power consumption for a network.
     pub fn consumption(&self, network_id: PowerNetworkId) -> Option<Power> {
         self.power_networks
             .get(&network_id)
-            .map(|n| n.read().unwrap().total_consumption())
+            .map(|n| n.read().expect("network lock poisoned").total_consumption())
     }
 
     /// Returns the theoretical maximum capacity for a network (passive + theoretical fuel).
     pub fn capacity(&self, network_id: PowerNetworkId) -> Option<Power> {
         self.power_networks.get(&network_id).map(|n| {
-            let network = n.read().unwrap();
+            let network = n.read().expect("network lock poisoned");
             network.passive_supply() + network.theoretical_fuel_supply()
         })
     }
@@ -776,7 +788,7 @@ impl World {
     /// Returns `None` if the network doesn't exist.
     pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
         let network_arc = self.power_networks.get(&network_id)?;
-        let network = network_arc.read().unwrap();
+        let network = network_arc.read().expect("network lock poisoned");
 
         Some(NetworkStats {
             satisfaction: network.satisfaction(),
@@ -808,7 +820,10 @@ impl World {
         let mut satisfactions: Vec<u64> =
             vec![crate::power::POWER_SCALE; max_network_id as usize + 1];
         for (&id, network) in &self.power_networks {
-            satisfactions[id.0 as usize] = network.read().unwrap().satisfaction();
+            satisfactions[id.0 as usize] = network
+                .read()
+                .expect("network lock poisoned")
+                .satisfaction();
         }
         satisfactions
     }
@@ -818,29 +833,35 @@ impl World {
     // =========================================================================
 
     /// Adds a passive generator to a power network.
-    ///
-    /// Returns `None` if the network doesn't exist.
     pub fn add_passive_generator(
         &mut self,
         network_id: PowerNetworkId,
         output_per_tick: Power,
-    ) -> Option<()> {
-        self.power_networks
+    ) -> Result<(), PowerNodeError> {
+        let net = self
+            .power_networks
             .get(&network_id)
-            .map(|n| n.write().unwrap().add_passive_generator(output_per_tick))
+            .ok_or(PowerNodeError::NetworkNotFound(network_id))?;
+        net.write()
+            .expect("network lock poisoned")
+            .add_passive_generator(output_per_tick);
+        Ok(())
     }
 
     /// Removes a passive generator from a power network.
-    ///
-    /// Returns `None` if the network doesn't exist.
     pub fn remove_passive_generator(
         &mut self,
         network_id: PowerNetworkId,
         output_per_tick: Power,
-    ) -> Option<()> {
-        self.power_networks
+    ) -> Result<(), PowerNodeError> {
+        let net = self
+            .power_networks
             .get(&network_id)
-            .map(|n| n.write().unwrap().remove_passive_generator(output_per_tick))
+            .ok_or(PowerNodeError::NetworkNotFound(network_id))?;
+        net.write()
+            .unwrap()
+            .remove_passive_generator(output_per_tick);
+        Ok(())
     }
 
     // =========================================================================
@@ -865,10 +886,14 @@ impl World {
     }
 
     /// Removes an energy buffer. If attached, detaches from its network first.
-    ///
-    /// Returns the buffer's final state, or `None` if not found.
-    pub fn remove_energy_buffer(&mut self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
-        let state = self.energy_buffers.remove(&id)?;
+    pub fn remove_energy_buffer(
+        &mut self,
+        id: EnergyBufferId,
+    ) -> Result<EnergyBufferInfo, EnergyBufferError> {
+        let state = self
+            .energy_buffers
+            .remove(&id)
+            .ok_or(EnergyBufferError::BufferNotFound(id))?;
 
         let (charge, network) = if let Some(node_id) = state.node {
             // Remove from reverse index
@@ -879,7 +904,7 @@ impl World {
             let charge = network_id
                 .and_then(|nid| self.power_networks.get(&nid))
                 .map(|net| {
-                    let mut net = net.write().unwrap();
+                    let mut net = net.write().expect("network lock poisoned");
                     let proportional = proportional_charge(&net, state.capacity);
                     net.remove_buffer_energy(proportional);
                     net.remove_buffer_capacity(state.capacity);
@@ -891,7 +916,7 @@ impl World {
             (state.charge.unwrap_or(0), None)
         };
 
-        Some(EnergyBufferInfo {
+        Ok(EnergyBufferInfo {
             capacity: state.capacity,
             charge,
             node: state.node,
@@ -926,7 +951,7 @@ impl World {
             .power_networks
             .get(&network_id)
             .ok_or(EnergyBufferError::NodeNotFound(node))?;
-        let mut net = network_arc.write().unwrap();
+        let mut net = network_arc.write().expect("network lock poisoned");
 
         net.add_buffer_capacity(local_capacity);
         net.add_buffer_energy(local_charge);
@@ -942,16 +967,27 @@ impl World {
     /// Detaches an energy buffer from its power node.
     ///
     /// The buffer retains a proportional share of the network's pool charge.
-    /// Returns the retained charge, or `None` if the buffer doesn't exist or
-    /// isn't attached.
-    pub fn detach_energy_buffer(&mut self, id: EnergyBufferId) -> Option<Energy> {
-        let state = self.energy_buffers.get_mut(&id)?;
-        let node_id = state.node?;
+    pub fn detach_energy_buffer(
+        &mut self,
+        id: EnergyBufferId,
+    ) -> Result<Energy, EnergyBufferError> {
+        let state = self
+            .energy_buffers
+            .get_mut(&id)
+            .ok_or(EnergyBufferError::BufferNotFound(id))?;
+        let node_id = state.node.ok_or(EnergyBufferError::NotAttached)?;
         let buf_capacity = state.capacity;
 
-        let network_id = self.power_node_graph.network_for_node(node_id)?;
-        let network_arc = self.power_networks.get(&network_id)?;
-        let mut net = network_arc.write().unwrap();
+        // Network lookup is infallible if node_id is valid — assert internal consistency.
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node_id)
+            .expect("attached node should have a network");
+        let network_arc = self
+            .power_networks
+            .get(&network_id)
+            .expect("network ID from graph should exist");
+        let mut net = network_arc.write().expect("network lock poisoned");
 
         let retained = proportional_charge(&net, buf_capacity);
         net.remove_buffer_energy(retained);
@@ -967,7 +1003,7 @@ impl World {
             buf_ids.retain(|&b| b != id);
         }
 
-        Some(retained)
+        Ok(retained)
     }
 
     /// Returns info about an energy buffer.
@@ -982,7 +1018,7 @@ impl World {
             let charge = network_id
                 .and_then(|nid| self.power_networks.get(&nid))
                 .map(|net| {
-                    let net = net.read().unwrap();
+                    let net = net.read().expect("network lock poisoned");
                     proportional_charge(&net, state.capacity)
                 })
                 .unwrap_or(0);
@@ -1020,10 +1056,14 @@ impl World {
     }
 
     /// Removes a passive consumer. If attached, detaches from its network first.
-    ///
-    /// Returns the consumer's drain rate, or `None` if not found.
-    pub fn remove_passive_consumer(&mut self, id: PassiveConsumerId) -> Option<Power> {
-        let state = self.passive_consumers.remove(&id)?;
+    pub fn remove_passive_consumer(
+        &mut self,
+        id: PassiveConsumerId,
+    ) -> Result<Power, PassiveConsumerError> {
+        let state = self
+            .passive_consumers
+            .remove(&id)
+            .ok_or(PassiveConsumerError::ConsumerNotFound(id))?;
         if let Some(node_id) = state.node {
             if let Some(ids) = self.node_passive_consumers.get_mut(&node_id) {
                 ids.retain(|&c| c != id);
@@ -1031,10 +1071,12 @@ impl World {
             if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
                 && let Some(net) = self.power_networks.get(&network_id)
             {
-                net.write().unwrap().remove_passive_consumption(state.watts);
+                net.write()
+                    .expect("network lock poisoned")
+                    .remove_passive_consumption(state.watts);
             }
         }
-        Some(state.watts)
+        Ok(state.watts)
     }
 
     /// Attaches a passive consumer to a power node.
@@ -1059,7 +1101,9 @@ impl World {
             .network_for_node(node)
             .ok_or(PowerNodeError::NodeNotFound(node))?;
         if let Some(net) = self.power_networks.get(&network_id) {
-            net.write().unwrap().add_passive_consumption(watts);
+            net.write()
+                .expect("network lock poisoned")
+                .add_passive_consumption(watts);
         }
 
         let state = self.passive_consumers.get_mut(&id).unwrap();
@@ -1072,11 +1116,15 @@ impl World {
     }
 
     /// Detaches a passive consumer from its power node.
-    ///
-    /// Returns `None` if the consumer doesn't exist or isn't attached.
-    pub fn detach_passive_consumer(&mut self, id: PassiveConsumerId) -> Option<()> {
-        let state = self.passive_consumers.get_mut(&id)?;
-        let node_id = state.node.take()?;
+    pub fn detach_passive_consumer(
+        &mut self,
+        id: PassiveConsumerId,
+    ) -> Result<(), PassiveConsumerError> {
+        let state = self
+            .passive_consumers
+            .get_mut(&id)
+            .ok_or(PassiveConsumerError::ConsumerNotFound(id))?;
+        let node_id = state.node.take().ok_or(PassiveConsumerError::NotAttached)?;
 
         if let Some(ids) = self.node_passive_consumers.get_mut(&node_id) {
             ids.retain(|&c| c != id);
@@ -1084,9 +1132,11 @@ impl World {
         if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
             && let Some(net) = self.power_networks.get(&network_id)
         {
-            net.write().unwrap().remove_passive_consumption(state.watts);
+            net.write()
+                .expect("network lock poisoned")
+                .remove_passive_consumption(state.watts);
         }
-        Some(())
+        Ok(())
     }
 
     /// Updates the drain rate of a passive consumer.
@@ -1096,8 +1146,11 @@ impl World {
         &mut self,
         id: PassiveConsumerId,
         new_watts: Power,
-    ) -> Option<()> {
-        let state = self.passive_consumers.get_mut(&id)?;
+    ) -> Result<(), PassiveConsumerError> {
+        let state = self
+            .passive_consumers
+            .get_mut(&id)
+            .ok_or(PassiveConsumerError::ConsumerNotFound(id))?;
         let old_watts = state.watts;
         state.watts = new_watts;
 
@@ -1105,11 +1158,11 @@ impl World {
             && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
             && let Some(net) = self.power_networks.get(&network_id)
         {
-            let mut net = net.write().unwrap();
+            let mut net = net.write().expect("network lock poisoned");
             net.remove_passive_consumption(old_watts);
             net.add_passive_consumption(new_watts);
         }
-        Some(())
+        Ok(())
     }
 
     /// Returns info about a passive consumer.
@@ -1154,10 +1207,14 @@ impl World {
     }
 
     /// Removes an active power buffer. If attached, reports offline first.
-    ///
-    /// Returns the buffer's final charge, or `None` if not found.
-    pub fn remove_active_power_buffer(&mut self, id: ActivePowerBufferId) -> Option<Energy> {
-        let state = self.active_power_buffers.remove(&id)?;
+    pub fn remove_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+    ) -> Result<Energy, ActivePowerBufferError> {
+        let state = self
+            .active_power_buffers
+            .remove(&id)
+            .ok_or(ActivePowerBufferError::BufferNotFound(id))?;
         if let Some(node_id) = state.node {
             if let Some(ids) = self.node_active_buffers.get_mut(&node_id) {
                 ids.retain(|&b| b != id);
@@ -1171,7 +1228,7 @@ impl World {
                     .report_consumer_offline(state.charge_rate);
             }
         }
-        Some(state.charge)
+        Ok(state.charge)
     }
 
     /// Attaches an active power buffer to a power node.
@@ -1203,11 +1260,19 @@ impl World {
 
     /// Detaches an active power buffer from its power node.
     ///
-    /// The buffer retains its current local charge. Returns the retained
-    /// charge, or `None` if the buffer doesn't exist or isn't attached.
-    pub fn detach_active_power_buffer(&mut self, id: ActivePowerBufferId) -> Option<Energy> {
-        let state = self.active_power_buffers.get_mut(&id)?;
-        let node_id = state.node.take()?;
+    /// The buffer retains its current local charge.
+    pub fn detach_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+    ) -> Result<Energy, ActivePowerBufferError> {
+        let state = self
+            .active_power_buffers
+            .get_mut(&id)
+            .ok_or(ActivePowerBufferError::BufferNotFound(id))?;
+        let node_id = state
+            .node
+            .take()
+            .ok_or(ActivePowerBufferError::NotAttached)?;
         let charge = state.charge;
 
         if let Some(ids) = self.node_active_buffers.get_mut(&node_id) {
@@ -1223,24 +1288,29 @@ impl World {
             }
             state.is_charging_online = false;
         }
-        Some(charge)
+        Ok(charge)
     }
 
     /// Drains energy from an active power buffer.
     ///
-    /// Returns `Some(true)` if the full amount was consumed, `Some(false)` if
-    /// insufficient charge, or `None` if the buffer doesn't exist.
+    /// Returns `Ok(())` if the full amount was consumed.
     pub fn drain_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
         amount: Energy,
-    ) -> Option<bool> {
-        let state = self.active_power_buffers.get_mut(&id)?;
+    ) -> Result<(), ActivePowerBufferError> {
+        let state = self
+            .active_power_buffers
+            .get_mut(&id)
+            .ok_or(ActivePowerBufferError::BufferNotFound(id))?;
         if state.charge >= amount {
             state.charge -= amount;
-            Some(true)
+            Ok(())
         } else {
-            Some(false)
+            Err(ActivePowerBufferError::InsufficientCharge {
+                available: state.charge,
+                requested: amount,
+            })
         }
     }
 
@@ -1293,7 +1363,7 @@ impl World {
                 let satisfaction = self
                     .power_networks
                     .get(&network_id)
-                    .map(|n| n.read().unwrap().satisfaction())
+                    .map(|n| n.read().expect("network lock poisoned").satisfaction())
                     .unwrap_or(0);
                 Some((id, network_id, satisfaction))
             })
@@ -1346,7 +1416,7 @@ impl World {
         networks_changed: &HashSet<PowerNetworkId>,
     ) {
         for segment_arc in self.segments.values() {
-            let mut segment = segment_arc.lock().unwrap();
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
             segment.wake_and_collect_power_changed(networks_to_wake, networks_changed);
         }
     }
@@ -1365,7 +1435,10 @@ impl World {
             self.update_power_networks_parallel(current_tick);
         } else {
             for network_arc in self.power_networks.values() {
-                network_arc.write().unwrap().update(current_tick);
+                network_arc
+                    .write()
+                    .expect("network lock poisoned")
+                    .update(current_tick);
             }
         }
     }
@@ -1380,7 +1453,10 @@ impl World {
             .map(|network_arc| {
                 let network_arc = Arc::clone(network_arc);
                 move || {
-                    network_arc.write().unwrap().update(current_tick);
+                    network_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .update(current_tick);
                 }
             })
             .collect();

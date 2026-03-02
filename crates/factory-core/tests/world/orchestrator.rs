@@ -457,26 +457,26 @@ fn world_add_remove_passive_generator() {
     assert_eq!(world.production(network_id), Some(0));
 
     // Add a generator via World method
-    world.add_passive_generator(network_id, 500);
+    world.add_passive_generator(network_id, 500).unwrap();
     assert_eq!(world.production(network_id), Some(500));
 
     // Add another
-    world.add_passive_generator(network_id, 500);
+    world.add_passive_generator(network_id, 500).unwrap();
     assert_eq!(world.production(network_id), Some(1000));
 
     // Remove one
-    world.remove_passive_generator(network_id, 500);
+    world.remove_passive_generator(network_id, 500).unwrap();
     assert_eq!(world.production(network_id), Some(500));
 
     // Remove from zero saturates
-    world.remove_passive_generator(network_id, 500);
+    world.remove_passive_generator(network_id, 500).unwrap();
     assert_eq!(world.production(network_id), Some(0));
-    world.remove_passive_generator(network_id, 999);
+    world.remove_passive_generator(network_id, 999).unwrap();
     assert_eq!(world.production(network_id), Some(0));
 
     // Try on non-existent network
     let fake_network = PowerNetworkId(9999);
-    assert_eq!(world.add_passive_generator(fake_network, 100), None);
+    assert!(world.add_passive_generator(fake_network, 100).is_err());
 }
 
 #[test]
@@ -535,7 +535,7 @@ fn power_node_stats_looks_up_network() {
 
     // Add a generator to the node's network
     let network_id = world.network_for_node(node_id).unwrap();
-    world.add_passive_generator(network_id, 500);
+    world.add_passive_generator(network_id, 500).unwrap();
     // Run one tick to update satisfaction
     world.run();
 

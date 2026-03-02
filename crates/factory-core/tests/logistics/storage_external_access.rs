@@ -765,7 +765,7 @@ fn set_storage_mode_nonexistent_returns_none() {
                 StorageRef::new(segment_id, StorageId::new(0, 0)),
                 StorageMode::Lifo,
             )
-            .is_some()
+            .is_ok()
     );
 
     // Nonexistent storage
@@ -775,7 +775,7 @@ fn set_storage_mode_nonexistent_returns_none() {
                 StorageRef::new(segment_id, StorageId::new(99, 0)),
                 StorageMode::Lifo,
             )
-            .is_none()
+            .is_err()
     );
 }
 

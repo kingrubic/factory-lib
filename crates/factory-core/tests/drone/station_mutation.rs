@@ -391,8 +391,7 @@ fn remove_station_drones_decrements_count() {
 }
 
 #[test]
-#[should_panic(expected = "Cannot remove")]
-fn remove_station_drones_panics_when_exceeding_available() {
+fn remove_station_drones_returns_err_when_exceeding_available() {
     let (mut world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&world, power_node, cfg);
     let segment_id = world.add_segment(segment).unwrap();
@@ -409,8 +408,9 @@ fn remove_station_drones_panics_when_exceeding_available() {
         local: SegmentLocalStationId(0),
     };
 
-    // Try to remove 5 when only 2 available — should panic
-    world.remove_station_drones(station_ref, TransportMode::Local, 5);
+    // Try to remove 5 when only 2 available — should return Err
+    let result = world.remove_station_drones(station_ref, TransportMode::Local, 5);
+    assert!(result.is_err());
 }
 
 // =========================================================================

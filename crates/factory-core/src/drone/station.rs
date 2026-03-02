@@ -3,6 +3,7 @@
 //! Stations are world-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
+use super::DroneError;
 use super::config::{StationConfig, StationSlotConfig};
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_types::{
@@ -840,18 +841,20 @@ impl SegmentStationArrays {
         id: SegmentLocalStationId,
         mode: TransportMode,
         new_count: u16,
-    ) -> u16 {
+    ) -> Result<u16, DroneError> {
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         let idx = id.0 as usize;
         let avail = available.get(idx).copied().unwrap_or(0);
         let flying = in_flight.get(idx).copied().unwrap_or(0);
         let old_total = avail + flying;
-        assert!(
-            new_count >= flying,
-            "Cannot set drone count to {new_count}: {flying} drones are in flight"
-        );
+        if new_count < flying {
+            return Err(DroneError::InFlightDronesExceedCount {
+                in_flight: flying,
+                requested: new_count,
+            });
+        }
         available[idx] = new_count - flying;
-        old_total
+        Ok(old_total)
     }
 
     /// Dispatches a local drone (decrements available, increments in-flight).
@@ -1861,7 +1864,7 @@ mod tests {
             PowerConsumerId(0),
         );
 
-        let old = arrays.set_drone_count(id, TransportMode::Local, 5);
+        let old = arrays.set_drone_count(id, TransportMode::Local, 5).unwrap();
         assert_eq!(old, 2);
         assert_eq!(
             arrays.available_drones_for_mode(id, TransportMode::Local),
@@ -1880,7 +1883,7 @@ mod tests {
             PowerConsumerId(0),
         );
 
-        let old = arrays.set_drone_count(id, TransportMode::Local, 2);
+        let old = arrays.set_drone_count(id, TransportMode::Local, 2).unwrap();
         assert_eq!(old, 5);
         assert_eq!(
             arrays.available_drones_for_mode(id, TransportMode::Local),
@@ -1905,7 +1908,7 @@ mod tests {
         // Available: 2, in-flight: 2, total: 4
 
         // Increase total to 6: available should become 4 (6 - 2 in flight).
-        let old = arrays.set_drone_count(id, TransportMode::Local, 6);
+        let old = arrays.set_drone_count(id, TransportMode::Local, 6).unwrap();
         assert_eq!(old, 4);
         assert_eq!(
             arrays.available_drones_for_mode(id, TransportMode::Local),
@@ -1924,7 +1927,9 @@ mod tests {
             PowerConsumerId(0),
         );
 
-        let old = arrays.set_drone_count(id, TransportMode::Global, 10);
+        let old = arrays
+            .set_drone_count(id, TransportMode::Global, 10)
+            .unwrap();
         assert_eq!(old, 3);
         assert_eq!(
             arrays.available_drones_for_mode(id, TransportMode::Global),
@@ -1933,8 +1938,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "Cannot set drone count")]
-    fn segment_station_set_drone_count_below_in_flight_panics() {
+    fn segment_station_set_drone_count_below_in_flight_returns_err() {
         let mut arrays = SegmentStationArrays::new();
         let id = arrays.add(
             test_segment_id(),
@@ -1948,8 +1952,15 @@ mod tests {
         arrays.dispatch_drone_for_mode(id, TransportMode::Local);
         arrays.dispatch_drone_for_mode(id, TransportMode::Local);
 
-        // Setting count to 1 should panic since 2 are in flight.
-        arrays.set_drone_count(id, TransportMode::Local, 1);
+        // Setting count to 1 should error since 2 are in flight.
+        let result = arrays.set_drone_count(id, TransportMode::Local, 1);
+        assert_eq!(
+            result,
+            Err(super::DroneError::InFlightDronesExceedCount {
+                in_flight: 2,
+                requested: 1,
+            })
+        );
     }
 
     // ---- has_any_drone() checks both local and global ----

@@ -1236,13 +1236,12 @@ impl Segment {
     /// Sets the total drone count for a station in this segment.
     ///
     /// Adjusts available drones by the delta. Returns the previous total count.
-    /// Panics if `count` is less than the number of in-flight drones.
     pub fn set_station_drone_count(
         &mut self,
         station_id: SegmentLocalStationId,
         mode: TransportMode,
         count: u16,
-    ) -> u16 {
+    ) -> Result<u16, crate::drone::DroneError> {
         self.drone_state
             .station_arrays_mut()
             .set_drone_count(station_id, mode, count)
@@ -1366,32 +1365,35 @@ impl Segment {
         let available = arrays.available_drones_for_mode(id, mode);
         let in_flight = arrays.in_flight_drones_for_mode(id, mode);
         let new_total = available + in_flight + count;
-        arrays.set_drone_count(id, mode, new_total);
+        arrays
+            .set_drone_count(id, mode, new_total)
+            .expect("new_total >= in_flight is guaranteed when adding drones");
         arrays.wake(id);
         Some(new_total)
     }
 
     /// Decreases drone count for a station. Returns new total.
-    /// Panics if `count` exceeds available (non-in-flight) drones.
     pub fn remove_station_drones(
         &mut self,
         id: SegmentLocalStationId,
         mode: TransportMode,
         count: u16,
-    ) -> Option<u16> {
+    ) -> Result<u16, crate::drone::DroneError> {
         let arrays = self.drone_state.station_arrays_mut();
         if (id.0 as usize) >= arrays.len() {
-            return None;
+            return Err(crate::drone::DroneError::StationNotFound);
         }
         let available = arrays.available_drones_for_mode(id, mode);
         let in_flight = arrays.in_flight_drones_for_mode(id, mode);
-        assert!(
-            count <= available,
-            "Cannot remove {count} drones: only {available} available ({in_flight} in flight)"
-        );
+        if count > available {
+            return Err(crate::drone::DroneError::InsufficientAvailableDrones {
+                available,
+                requested: count,
+            });
+        }
         let new_total = available + in_flight - count;
-        arrays.set_drone_count(id, mode, new_total);
-        Some(new_total)
+        arrays.set_drone_count(id, mode, new_total)?;
+        Ok(new_total)
     }
 
     /// Clears and resizes all per-tick sync bitmaps to match current entity counts.

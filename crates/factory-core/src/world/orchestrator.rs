@@ -31,6 +31,26 @@ use super::segment::Segment;
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
 
+/// Error for operations that address entities within segments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SegmentEntityError {
+    /// The segment ID was not found.
+    SegmentNotFound(SegmentId),
+    /// The entity within the segment was not found (storage, factory, etc.).
+    EntityNotFound,
+}
+
+impl std::fmt::Display for SegmentEntityError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SegmentNotFound(id) => write!(f, "segment {:?} not found", id),
+            Self::EntityNotFound => write!(f, "entity not found within segment"),
+        }
+    }
+}
+
+impl std::error::Error for SegmentEntityError {}
+
 /// Error when inserting an entity with an ID that already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InsertError<T> {
@@ -484,22 +504,42 @@ impl World {
 
     /// Returns the number of factories in a segment.
     pub fn factory_count(&self, segment: SegmentId) -> Option<usize> {
-        Some(self.segment(segment)?.lock().ok()?.factory_count())
+        Some(
+            self.segment(segment)?
+                .lock()
+                .expect("segment lock poisoned")
+                .factory_count(),
+        )
     }
 
     /// Returns the number of alive belts in a segment.
     pub fn belt_count(&self, segment: SegmentId) -> Option<usize> {
-        Some(self.segment(segment)?.lock().ok()?.belt_count())
+        Some(
+            self.segment(segment)?
+                .lock()
+                .expect("segment lock poisoned")
+                .belt_count(),
+        )
     }
 
     /// Returns the number of storages in a segment.
     pub fn storage_count(&self, segment: SegmentId) -> Option<usize> {
-        Some(self.segment(segment)?.lock().ok()?.storage_count())
+        Some(
+            self.segment(segment)?
+                .lock()
+                .expect("segment lock poisoned")
+                .storage_count(),
+        )
     }
 
     /// Returns the number of alive routers in a segment.
     pub fn router_count(&self, segment: SegmentId) -> Option<usize> {
-        Some(self.segment(segment)?.lock().ok()?.router_count())
+        Some(
+            self.segment(segment)?
+                .lock()
+                .expect("segment lock poisoned")
+                .router_count(),
+        )
     }
 
     /// Pushes a stack into a factory's connection buffer.
@@ -516,11 +556,13 @@ impl World {
         factory: FactoryRef,
         port: FactoryBufferPort,
         stack: Stack,
-    ) -> Option<u16> {
-        self.segment(factory.segment)?
+    ) -> Result<u16, SegmentEntityError> {
+        self.segment(factory.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .factory_buffer_push(factory.local, port, stack)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     /// Pulls items from a factory's connection buffer.
@@ -534,11 +576,13 @@ impl World {
         factory: FactoryRef,
         port: FactoryBufferPort,
         count: u16,
-    ) -> Option<Option<Stack>> {
-        self.segment(factory.segment)?
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        self.segment(factory.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .factory_buffer_pull(factory.local, port, count)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     // =========================================================================
@@ -604,11 +648,13 @@ impl World {
         &self,
         storage: StorageRef,
         mode: crate::logistics::StorageMode,
-    ) -> Option<()> {
-        self.segment(storage.segment)?
+    ) -> Result<(), SegmentEntityError> {
+        self.segment(storage.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .set_storage_mode(storage.local, mode)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     /// Returns the slot limit config ID for a storage.
@@ -624,11 +670,13 @@ impl World {
         &self,
         storage: StorageRef,
         config_id: SlotLimitConfigId,
-    ) -> Option<()> {
-        self.segment(storage.segment)?
+    ) -> Result<(), SegmentEntityError> {
+        self.segment(storage.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .set_storage_slot_limit_config_id(storage.local, config_id)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     /// Places a stack at a specific slot in a storage.
@@ -642,22 +690,30 @@ impl World {
         storage: StorageRef,
         index: usize,
         stack: Stack,
-    ) -> Option<Option<Stack>> {
-        self.segment(storage.segment)?
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        self.segment(storage.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .storage_set_slot(storage.local, index, stack, &self.slot_limit_registry)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     /// Removes and returns the stack at a specific slot in a storage.
     ///
     /// Returns outer `None` if the segment or storage doesn't exist.
     /// Returns inner `None` if the slot index is empty.
-    pub fn storage_take_slot(&self, storage: StorageRef, index: usize) -> Option<Option<Stack>> {
-        self.segment(storage.segment)?
+    pub fn storage_take_slot(
+        &self,
+        storage: StorageRef,
+        index: usize,
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        self.segment(storage.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .storage_take_slot(storage.local, index)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     /// Moves a stack from one slot to another within a storage.
@@ -668,11 +724,13 @@ impl World {
         storage: StorageRef,
         from: usize,
         to: usize,
-    ) -> Option<Option<Stack>> {
-        self.segment(storage.segment)?
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        self.segment(storage.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .storage_move_stack(storage.local, from, to, &self.slot_limit_registry)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     /// Splits items from one slot into another within a storage.
@@ -684,21 +742,29 @@ impl World {
         from: usize,
         count: u16,
         to: usize,
-    ) -> Option<Option<Stack>> {
-        self.segment(storage.segment)?
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        self.segment(storage.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .storage_split_stack(storage.local, from, count, to, &self.slot_limit_registry)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     /// Pushes multiple stacks into a storage. Returns any stacks that could not fit.
     ///
     /// Returns `None` if the segment or storage doesn't exist.
-    pub fn storage_push_stacks(&self, storage: StorageRef, stacks: &[Stack]) -> Option<Vec<Stack>> {
-        self.segment(storage.segment)?
+    pub fn storage_push_stacks(
+        &self,
+        storage: StorageRef,
+        stacks: &[Stack],
+    ) -> Result<Vec<Stack>, SegmentEntityError> {
+        self.segment(storage.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
             .lock()
-            .ok()?
+            .expect("segment lock poisoned")
             .storage_push_stacks(storage.local, stacks, &self.slot_limit_registry)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     /// Pulls items from a storage as stacks.
@@ -709,12 +775,13 @@ impl World {
         storage: StorageRef,
         max_stacks: u32,
         stack_size: u16,
-    ) -> Option<Vec<MultiStack>> {
-        self.segment(storage.segment)?.lock().ok()?.storage_pull(
-            storage.local,
-            max_stacks,
-            stack_size,
-        )
+    ) -> Result<Vec<MultiStack>, SegmentEntityError> {
+        self.segment(storage.segment)
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
+            .lock()
+            .expect("segment lock poisoned")
+            .storage_pull(storage.local, max_stacks, stack_size)
+            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     // -------------------------------------------------------------------------
@@ -815,18 +882,17 @@ impl World {
     /// Sets the total drone count for a station.
     ///
     /// Adjusts available drones by the delta. Returns the previous total count.
-    /// Panics if `count` is less than the number of in-flight drones.
     pub fn set_station_drone_count(
         &mut self,
         station: StationRef,
         mode: TransportMode,
         count: u16,
-    ) -> u16 {
+    ) -> Result<u16, crate::drone::DroneError> {
         self.segments
             .get(&station.segment)
-            .expect("segment not found")
+            .ok_or(crate::drone::DroneError::StationNotFound)?
             .lock()
-            .unwrap()
+            .expect("segment lock poisoned")
             .set_station_drone_count(station.local, mode, count)
     }
 
@@ -930,17 +996,17 @@ impl World {
     }
 
     /// Decreases drone count for a station. Returns new total.
-    /// Panics if `count` exceeds available drones.
     pub fn remove_station_drones(
         &mut self,
         station: StationRef,
         mode: TransportMode,
         count: u16,
-    ) -> Option<u16> {
+    ) -> Result<u16, crate::drone::DroneError> {
         self.segments
-            .get(&station.segment)?
+            .get(&station.segment)
+            .ok_or(crate::drone::DroneError::StationNotFound)?
             .lock()
-            .unwrap()
+            .expect("segment lock poisoned")
             .remove_station_drones(station.local, mode, count)
     }
 
@@ -1047,7 +1113,7 @@ impl World {
         let _span = info_span!("wake_research_factories").entered();
         let next_tick = self.current_tick + 1;
         for segment_arc in self.segments.values() {
-            let mut segment = segment_arc.lock().unwrap();
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
             for fid in segment.factory_arrays.alive_factories().collect::<Vec<_>>() {
                 if segment
                     .factory_arrays
@@ -1139,7 +1205,7 @@ impl World {
         F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
     {
         let segment_arc = self.segments.get(&segment)?.clone();
-        let mut segment = segment_arc.lock().unwrap();
+        let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let mut mutation = segment.begin_mutation();
         f(&mut mutation);
         let result = mutation.commit_with_registry(&self.slot_limit_registry);
@@ -1157,12 +1223,18 @@ impl World {
             // Process fluid consumer/producer removals
             for &(network_id, rate) in &commit_result.fluid_consumers_offline {
                 if let Some(network_arc) = self.fluid_networks.get(&network_id) {
-                    network_arc.read().unwrap().report_consumption_offline(rate);
+                    network_arc
+                        .read()
+                        .expect("network lock poisoned")
+                        .report_consumption_offline(rate);
                 }
             }
             for &(network_id, rate) in &commit_result.fluid_producers_offline {
                 if let Some(network_arc) = self.fluid_networks.get(&network_id) {
-                    network_arc.read().unwrap().report_production_offline(rate);
+                    network_arc
+                        .read()
+                        .expect("network lock poisoned")
+                        .report_production_offline(rate);
                 }
             }
         }
@@ -1185,7 +1257,7 @@ impl World {
         // Report power offline for mid-cycle factories (both consumers and producers)
         {
             let segment_arc = self.segments.get(&segment).unwrap();
-            let segment = segment_arc.lock().unwrap();
+            let segment = segment_arc.lock().expect("segment lock poisoned");
             for i in 0..segment.factory_arrays().len() {
                 let factory_id = FactoryId::new(i as u32, 0);
                 if let Some(config) = segment.factory_arrays().config(factory_id)
@@ -1196,10 +1268,16 @@ impl World {
                     // Report offline for mid-cycle factories
                     match config.power_role {
                         PowerRole::Producer { watts } => {
-                            network_arc.read().unwrap().report_capacity_offline(watts);
+                            network_arc
+                                .read()
+                                .expect("network lock poisoned")
+                                .report_capacity_offline(watts);
                         }
                         PowerRole::Consumer { watts } => {
-                            network_arc.read().unwrap().report_consumer_offline(watts);
+                            network_arc
+                                .read()
+                                .expect("network lock poisoned")
+                                .report_consumer_offline(watts);
                         }
                         PowerRole::None => {}
                     }
@@ -1248,7 +1326,9 @@ impl World {
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
         // Must happen before the power phase, which sets satisfaction_changed bits.
         for arc in self.segments.values() {
-            arc.lock().unwrap().prepare_sync_bitmaps();
+            arc.lock()
+                .expect("segment lock poisoned")
+                .prepare_sync_bitmaps();
         }
 
         // =====================================================================
@@ -1264,14 +1344,22 @@ impl World {
             let networks_to_wake: HashSet<_> = self
                 .power_networks
                 .iter()
-                .filter(|(_, n)| n.read().unwrap().satisfaction_increased())
+                .filter(|(_, n)| {
+                    n.read()
+                        .expect("network lock poisoned")
+                        .satisfaction_increased()
+                })
                 .map(|(&id, _)| id)
                 .collect();
 
             let networks_changed: HashSet<_> = self
                 .power_networks
                 .iter()
-                .filter(|(_, n)| n.read().unwrap().satisfaction_changed())
+                .filter(|(_, n)| {
+                    n.read()
+                        .expect("network lock poisoned")
+                        .satisfaction_changed()
+                })
                 .map(|(&id, _)| id)
                 .collect();
 
@@ -1302,7 +1390,7 @@ impl World {
                 .fluid_networks
                 .iter()
                 .filter(|(_, n)| {
-                    let n = n.read().unwrap();
+                    let n = n.read().expect("network lock poisoned");
                     n.satisfaction_increased() || n.drain_rate_became_positive()
                 })
                 .map(|(&id, _)| id)
@@ -1373,7 +1461,10 @@ impl World {
         let current_tick = self.current_tick;
         let mut power_delivered: Vec<u64> = vec![0; max_network_id as usize + 1];
         for (&id, network) in &self.power_networks {
-            power_delivered[id.0 as usize] = network.write().unwrap().power_delivered(current_tick);
+            power_delivered[id.0 as usize] = network
+                .write()
+                .expect("network lock poisoned")
+                .power_delivered(current_tick);
         }
 
         // Clone Arcs for parallel access - collect in ID order for deterministic iteration
@@ -1401,7 +1492,7 @@ impl World {
                 current_tick,
                 &transport_cost_registry,
             );
-            *drone_result_clone.lock().unwrap() = Some(result);
+            *drone_result_clone.lock().expect("segment lock poisoned") = Some(result);
         }));
         drone_network_span.exit();
 
@@ -1452,7 +1543,7 @@ impl World {
 
         // 1. Drain incoming messages from drone networks
         for segment_arc in self.segments.values() {
-            let mut segment = segment_arc.lock().unwrap();
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
             segment.drain_incoming_dispatches();
             segment.drain_incoming_pickups();
             segment.drain_incoming_cargo();
@@ -1479,7 +1570,7 @@ impl World {
             let network_guards: Vec<_> = self
                 .power_networks
                 .iter()
-                .map(|(&id, n)| (id.0 as usize, n.read().unwrap()))
+                .map(|(&id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
                 .collect();
             let max_idx = satisfactions.len();
             let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
@@ -1494,7 +1585,7 @@ impl World {
             let fluid_guards: Vec<_> = self
                 .fluid_networks
                 .iter()
-                .map(|(&id, n)| (id.0 as usize, n.read().unwrap()))
+                .map(|(&id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
                 .collect();
             let fluid_max_idx = self.fluid_scratch_satisfactions.len();
             let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
@@ -1507,7 +1598,7 @@ impl World {
             let slot_limit_registry = &self.slot_limit_registry;
             for seg_id in &all_segments {
                 if let Some(segment_arc) = self.segments.get(seg_id) {
-                    let mut segment = segment_arc.lock().unwrap();
+                    let mut segment = segment_arc.lock().expect("segment lock poisoned");
                     Self::prepare_and_run_segment(
                         &mut segment,
                         satisfactions,
@@ -1528,7 +1619,7 @@ impl World {
         {
             let _span = info_span!("merge_research_counters").entered();
             for segment_arc in self.segments.values() {
-                let segment = segment_arc.lock().unwrap();
+                let segment = segment_arc.lock().expect("segment lock poisoned");
                 for (&rt, &amount) in segment.research_counters() {
                     *self.research_accumulator.entry(rt).or_insert(0) += amount;
                 }
@@ -1540,7 +1631,7 @@ impl World {
 
         // 3. Generate outgoing messages
         for segment_arc in self.segments.values() {
-            let mut segment = segment_arc.lock().unwrap();
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
             segment.generate_demand_requests();
             segment.maybe_broadcast_capacity_updates();
         }
@@ -1605,7 +1696,7 @@ impl World {
                     let dummy_power = PowerNetwork::new();
                     let network_guards: Vec<_> = networks
                         .iter()
-                        .map(|(id, arc)| (*id, arc.read().unwrap()))
+                        .map(|(id, arc)| (*id, arc.read().expect("network lock poisoned")))
                         .collect();
                     let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
                     for (id, guard) in &network_guards {
@@ -1618,7 +1709,7 @@ impl World {
                     let dummy_fluid = FluidNetwork::new(0);
                     let fluid_guards: Vec<_> = fluid_nets
                         .iter()
-                        .map(|(id, arc)| (*id, arc.read().unwrap()))
+                        .map(|(id, arc)| (*id, arc.read().expect("network lock poisoned")))
                         .collect();
                     let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
                     for (id, guard) in &fluid_guards {
@@ -1627,7 +1718,7 @@ impl World {
                         }
                     }
 
-                    let mut segment = segment_arc.lock().unwrap();
+                    let mut segment = segment_arc.lock().expect("segment lock poisoned");
                     Self::prepare_and_run_segment(
                         &mut segment,
                         &satisfactions,

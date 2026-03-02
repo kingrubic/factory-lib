@@ -23,7 +23,8 @@ pub use node_graph::{
 };
 
 use factory_types::{
-    Energy, EnergyBufferId, FactoryRef, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
+    ActivePowerBufferId, Energy, EnergyBufferId, FactoryRef, PassiveConsumerId, Power,
+    PowerNetworkId, PowerNodeId, PoweredEntityId,
 };
 
 /// Error types for energy buffer operations.
@@ -35,6 +36,8 @@ pub enum EnergyBufferError {
     NodeNotFound(PowerNodeId),
     /// The buffer is already attached to a power node.
     AlreadyAttached,
+    /// The buffer is not attached to any power node.
+    NotAttached,
 }
 
 impl std::fmt::Display for EnergyBufferError {
@@ -49,11 +52,70 @@ impl std::fmt::Display for EnergyBufferError {
             EnergyBufferError::AlreadyAttached => {
                 write!(f, "energy buffer is already attached to a power node")
             }
+            EnergyBufferError::NotAttached => {
+                write!(f, "energy buffer is not attached to any power node")
+            }
         }
     }
 }
 
 impl std::error::Error for EnergyBufferError {}
+
+/// Error types for passive consumer operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassiveConsumerError {
+    /// The consumer ID does not exist.
+    ConsumerNotFound(PassiveConsumerId),
+    /// The consumer is not attached to any power node.
+    NotAttached,
+}
+
+impl std::fmt::Display for PassiveConsumerError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ConsumerNotFound(id) => write!(f, "passive consumer {:?} not found", id),
+            Self::NotAttached => {
+                write!(f, "passive consumer is not attached to any power node")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PassiveConsumerError {}
+
+/// Error types for active power buffer operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActivePowerBufferError {
+    /// The buffer ID does not exist.
+    BufferNotFound(ActivePowerBufferId),
+    /// The buffer is not attached to any power node.
+    NotAttached,
+    /// Insufficient charge to drain the requested amount.
+    InsufficientCharge {
+        available: Energy,
+        requested: Energy,
+    },
+}
+
+impl std::fmt::Display for ActivePowerBufferError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::BufferNotFound(id) => write!(f, "active power buffer {:?} not found", id),
+            Self::NotAttached => {
+                write!(f, "active power buffer is not attached to any power node")
+            }
+            Self::InsufficientCharge {
+                available,
+                requested,
+            } => write!(
+                f,
+                "insufficient charge: {available} available, {requested} requested"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ActivePowerBufferError {}
 
 /// Result of attaching a powered entity to a power node.
 #[derive(Debug, Clone, PartialEq, Eq)]

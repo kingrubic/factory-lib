@@ -24,7 +24,7 @@ pub use mutation::{
     PendingFactoryId, PendingRouterId, PendingStorageId, RecipeChangeInfo, RouterRef, RouterSpec,
     SegmentMutation, StorageSpec,
 };
-pub use orchestrator::{AddSegmentError, InsertError, World};
+pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, World};
 pub use segment::Segment;
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,

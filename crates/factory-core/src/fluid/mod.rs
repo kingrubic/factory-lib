@@ -36,6 +36,32 @@ pub enum FluidNetworkError {
     AlreadyDetached,
 }
 
+impl std::fmt::Display for FluidNetworkError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SegmentNotFound => write!(f, "segment not found"),
+            Self::FactoryNotFound => write!(f, "factory not found"),
+            Self::PortIndexOutOfRange => write!(f, "port index out of range"),
+            Self::NetworkNotFound => write!(f, "fluid network not found"),
+            Self::FluidTypeMismatch {
+                buffer_type,
+                network_type,
+            } => {
+                write!(
+                    f,
+                    "fluid type mismatch: buffer type {buffer_type}, network type {network_type}"
+                )
+            }
+            Self::AlreadyAttached(id) => {
+                write!(f, "buffer already attached to network {:?}", id)
+            }
+            Self::AlreadyDetached => write!(f, "buffer is not attached to any network"),
+        }
+    }
+}
+
+impl std::error::Error for FluidNetworkError {}
+
 /// Result of attaching a fluid buffer to a network.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FluidAttachResult {

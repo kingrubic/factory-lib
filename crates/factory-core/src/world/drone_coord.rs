@@ -59,7 +59,7 @@ impl World {
             dispatch_failures: Vec::new(),
         };
         for segment_arc in self.segments.values() {
-            let mut segment = segment_arc.lock().unwrap();
+            let mut segment = segment_arc.lock().expect("lock poisoned");
             collected.capacity.extend(
                 segment
                     .drone_state_mut()
@@ -123,7 +123,7 @@ impl World {
                 .cloned()
                 .collect();
 
-            let mut network = network_arc.lock().unwrap();
+            let mut network = network_arc.lock().expect("lock poisoned");
 
             // Handle dispatch failures from previous tick - re-schedule failed demands
             network.handle_dispatch_failures(&network_failures);

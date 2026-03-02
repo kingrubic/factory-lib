@@ -14,6 +14,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerNodeError {
     NodeNotFound(PowerNodeId),
+    /// The power network was not found.
+    NetworkNotFound(PowerNetworkId),
     AlreadyConnected,
     NotConnected,
     EntityNotFound,
@@ -27,6 +29,7 @@ impl std::fmt::Display for PowerNodeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::NodeNotFound(id) => write!(f, "power node {} not found", id.0),
+            Self::NetworkNotFound(id) => write!(f, "power network {} not found", id.0),
             Self::AlreadyConnected => write!(f, "nodes are already connected"),
             Self::NotConnected => write!(f, "nodes are not connected"),
             Self::EntityNotFound => write!(f, "entity not found"),

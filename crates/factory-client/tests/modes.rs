@@ -2592,7 +2592,7 @@ fn factory_buffer_push_out_of_range_port() {
     // Port index 5 doesn't exist (only 1 input)
     let result =
         client.factory_buffer_push(factory_ref, FactoryBufferPort::Input(5), Stack::new(1, 1));
-    assert!(result.is_none());
+    assert!(result.is_err());
 }
 
 // =========================================================================
@@ -2771,8 +2771,8 @@ fn factory_slot_reuse_buffer_correctness() {
             Stack::new(1, 1),
         );
         assert!(
-            result.is_none(),
-            "push to stale factory ref should return None due to generation mismatch"
+            result.is_err(),
+            "push to stale factory ref should return Err due to generation mismatch"
         );
     }
 }
@@ -2857,7 +2857,7 @@ fn recipe_change_buffer_correctness() {
     assert!(
         client
             .factory_buffer_push(factory_ref, FactoryBufferPort::Input(1), Stack::new(5, 1))
-            .is_none(),
+            .is_err(),
         "old port 1 should not exist after resize"
     );
 

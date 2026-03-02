@@ -264,7 +264,7 @@ fn pull_from_output_wakes_factory_to_resume() {
 // =========================================================================
 
 #[test]
-fn push_with_wrong_factory_ref_returns_none() {
+fn push_with_wrong_factory_ref_returns_err() {
     let (world, segment_id, _) = setup_processor();
     let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99, 0));
 
@@ -273,20 +273,20 @@ fn push_with_wrong_factory_ref_returns_none() {
         FactoryBufferPort::Input(0),
         Stack::new(ITEM_A, 1),
     );
-    assert!(result.is_none());
+    assert!(result.is_err());
 }
 
 #[test]
-fn pull_with_wrong_factory_ref_returns_none() {
+fn pull_with_wrong_factory_ref_returns_err() {
     let (world, segment_id, _) = setup_processor();
     let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99, 0));
 
     let result = world.factory_buffer_pull(bogus_factory, FactoryBufferPort::Input(0), 1);
-    assert!(result.is_none());
+    assert!(result.is_err());
 }
 
 #[test]
-fn push_out_of_range_port_returns_none() {
+fn push_out_of_range_port_returns_err() {
     let (world, _, factory_ref) = setup_processor();
 
     // Factory has 1 input buffer (index 0), so index 5 is out of range
@@ -296,7 +296,7 @@ fn push_out_of_range_port_returns_none() {
         Stack::new(ITEM_A, 1),
     );
     assert!(
-        result.is_none(),
-        "should return None for out-of-range port index"
+        result.is_err(),
+        "should return Err for out-of-range port index"
     );
 }

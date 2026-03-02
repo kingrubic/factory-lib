@@ -101,6 +101,41 @@ pub mod transport;
 
 pub use station::{StationInfo, StationSlotInfo};
 
+/// Error types for drone station operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DroneError {
+    /// The station was not found.
+    StationNotFound,
+    /// Cannot set drone count below in-flight drones.
+    InFlightDronesExceedCount { in_flight: u16, requested: u16 },
+    /// Cannot remove more drones than are available (not in-flight).
+    InsufficientAvailableDrones { available: u16, requested: u16 },
+}
+
+impl std::fmt::Display for DroneError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::StationNotFound => write!(f, "station not found"),
+            Self::InFlightDronesExceedCount {
+                in_flight,
+                requested,
+            } => write!(
+                f,
+                "cannot set drone count to {requested}: {in_flight} drones are in flight"
+            ),
+            Self::InsufficientAvailableDrones {
+                available,
+                requested,
+            } => write!(
+                f,
+                "cannot remove {requested} drones: only {available} available"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DroneError {}
+
 use std::collections::HashMap;
 
 use crate::power::StationPowerBuffers;

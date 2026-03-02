@@ -95,7 +95,7 @@ pub use factory_core;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
-pub use factory_core::drone::{StationInfo, StationSlotInfo};
+pub use factory_core::drone::{DroneError, StationInfo, StationSlotInfo};
 pub use factory_core::fluid::{
     FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidDetachResult,
     FluidNetworkError, FluidNetworkStats,
@@ -105,9 +105,10 @@ pub use factory_core::logistics::{
     StackSizeConfig,
 };
 pub use factory_core::power::{
-    ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo, NetworkStats, PassiveConsumerInfo,
-    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
-    PowerDisconnectionMutationResult, PowerNodeError,
+    ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
+    NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PowerAttachResult,
+    PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
+    PowerNodeError,
 };
 pub use factory_core::production::{
     BufferSlotInfo, FactoryBufferInfo, FactoryBufferPort, FactoryStatus,
@@ -115,7 +116,7 @@ pub use factory_core::production::{
 pub use factory_core::world::mutation::{
     CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
 };
-pub use factory_core::world::{AddSegmentError, InsertError};
+pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError};
 pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::collections::HashMap;
@@ -470,7 +471,7 @@ impl ClientSubsystem {
             if !fluid_resized.is_empty()
                 && let Some(segment_arc) = self.world.segment(segment_id)
             {
-                let segment = segment_arc.lock().unwrap();
+                let segment = segment_arc.lock().expect("segment lock poisoned");
                 let tick = segment.current_tick();
                 if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id) {
                     for &factory_id in &fluid_resized {
@@ -629,7 +630,7 @@ impl ClientSubsystem {
         &mut self,
         network_id: FluidNetworkId,
         rate: FluidRate,
-    ) -> Option<()> {
+    ) -> Result<(), FluidNetworkError> {
         self.world.add_passive_fluid_source(network_id, rate)
     }
 
@@ -638,7 +639,7 @@ impl ClientSubsystem {
         &mut self,
         network_id: FluidNetworkId,
         rate: FluidRate,
-    ) -> Option<()> {
+    ) -> Result<(), FluidNetworkError> {
         self.world.remove_passive_fluid_source(network_id, rate)
     }
 
@@ -647,7 +648,7 @@ impl ClientSubsystem {
         &mut self,
         network_id: FluidNetworkId,
         capacity: FluidVolume,
-    ) -> Option<()> {
+    ) -> Result<(), FluidNetworkError> {
         self.world.add_tank_capacity(network_id, capacity)
     }
 
@@ -656,7 +657,7 @@ impl ClientSubsystem {
         &mut self,
         network_id: FluidNetworkId,
         capacity: FluidVolume,
-    ) -> Option<()> {
+    ) -> Result<(), FluidNetworkError> {
         self.world.remove_tank_capacity(network_id, capacity)
     }
 
@@ -665,7 +666,7 @@ impl ClientSubsystem {
         &mut self,
         network_id: FluidNetworkId,
         amount: FluidVolume,
-    ) -> Option<FluidVolume> {
+    ) -> Result<FluidVolume, FluidNetworkError> {
         self.world.add_fluid_to_pool(network_id, amount)
     }
 
@@ -757,7 +758,7 @@ impl ClientSubsystem {
         storage: StorageRef,
         index: usize,
         stack: Stack,
-    ) -> Option<Option<Stack>> {
+    ) -> Result<Option<Stack>, SegmentEntityError> {
         self.world.storage_set_slot(storage, index, stack)
     }
 
@@ -766,7 +767,7 @@ impl ClientSubsystem {
         &mut self,
         storage: StorageRef,
         index: usize,
-    ) -> Option<Option<Stack>> {
+    ) -> Result<Option<Stack>, SegmentEntityError> {
         self.world.storage_take_slot(storage, index)
     }
 
@@ -776,7 +777,7 @@ impl ClientSubsystem {
         storage: StorageRef,
         from: usize,
         to: usize,
-    ) -> Option<Option<Stack>> {
+    ) -> Result<Option<Stack>, SegmentEntityError> {
         self.world.storage_move_stack(storage, from, to)
     }
 
@@ -787,7 +788,7 @@ impl ClientSubsystem {
         from: usize,
         count: u16,
         to: usize,
-    ) -> Option<Option<Stack>> {
+    ) -> Result<Option<Stack>, SegmentEntityError> {
         self.world.storage_split_stack(storage, from, count, to)
     }
 
@@ -796,7 +797,7 @@ impl ClientSubsystem {
         &mut self,
         storage: StorageRef,
         stacks: &[Stack],
-    ) -> Option<Vec<Stack>> {
+    ) -> Result<Vec<Stack>, SegmentEntityError> {
         self.world.storage_push_stacks(storage, stacks)
     }
 
@@ -806,14 +807,16 @@ impl ClientSubsystem {
         storage: StorageRef,
         max_stacks: u32,
         stack_size: u16,
-    ) -> Option<Vec<MultiStack>> {
+    ) -> Result<Vec<MultiStack>, SegmentEntityError> {
         self.world.storage_pull(storage, max_stacks, stack_size)
     }
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
-    ///
-    /// Returns `None` if the segment or storage doesn't exist.
-    pub fn set_storage_mode(&mut self, storage: StorageRef, mode: StorageMode) -> Option<()> {
+    pub fn set_storage_mode(
+        &mut self,
+        storage: StorageRef,
+        mode: StorageMode,
+    ) -> Result<(), SegmentEntityError> {
         self.world.set_storage_mode(storage, mode)
     }
 
@@ -825,13 +828,11 @@ impl ClientSubsystem {
     }
 
     /// Sets the slot limit config ID for a storage.
-    ///
-    /// Returns `None` if the segment or storage doesn't exist.
     pub fn set_storage_slot_limit_config_id(
         &mut self,
         storage: StorageRef,
         config_id: SlotLimitConfigId,
-    ) -> Option<()> {
+    ) -> Result<(), SegmentEntityError> {
         self.world
             .set_storage_slot_limit_config_id(storage, config_id)
     }
@@ -850,7 +851,7 @@ impl ClientSubsystem {
             && let Some(cached) = cache.get(factory.local)
         {
             let arc = self.world.segment(factory.segment)?;
-            let seg = arc.lock().ok()?;
+            let seg = arc.lock().expect("segment lock poisoned");
             return Some(FactoryBufferInfo {
                 inputs: cached
                     .inputs
@@ -915,7 +916,7 @@ impl ClientSubsystem {
                 FactoryBufferPort::Output(idx) => *cached.outputs.get(idx)?,
             };
             let arc = self.world.segment(factory.segment)?;
-            let seg = arc.lock().ok()?;
+            let seg = arc.lock().expect("segment lock poisoned");
             return seg.buffer_slot_info(buffer_id);
         }
         // Cache miss — build full info and extract the requested slot
@@ -937,7 +938,7 @@ impl ClientSubsystem {
         factory: FactoryRef,
         port: FactoryBufferPort,
         stack: Stack,
-    ) -> Option<u16> {
+    ) -> Result<u16, SegmentEntityError> {
         self.world.factory_buffer_push(factory, port, stack)
     }
 
@@ -952,7 +953,7 @@ impl ClientSubsystem {
         factory: FactoryRef,
         port: FactoryBufferPort,
         count: u16,
-    ) -> Option<Option<Stack>> {
+    ) -> Result<Option<Stack>, SegmentEntityError> {
         self.world.factory_buffer_pull(factory, port, count)
     }
 
@@ -1018,25 +1019,21 @@ impl ClientSubsystem {
     }
 
     /// Adds a passive generator to a power network.
-    ///
-    /// Returns `None` if the network doesn't exist.
     pub fn add_passive_generator(
         &mut self,
         network_id: PowerNetworkId,
         output_per_tick: Power,
-    ) -> Option<()> {
+    ) -> Result<(), PowerNodeError> {
         self.world
             .add_passive_generator(network_id, output_per_tick)
     }
 
     /// Removes a passive generator from a power network.
-    ///
-    /// Returns `None` if the network doesn't exist.
     pub fn remove_passive_generator(
         &mut self,
         network_id: PowerNetworkId,
         output_per_tick: Power,
-    ) -> Option<()> {
+    ) -> Result<(), PowerNodeError> {
         self.world
             .remove_passive_generator(network_id, output_per_tick)
     }
@@ -1050,8 +1047,10 @@ impl ClientSubsystem {
     }
 
     /// Removes an energy buffer. If attached, detaches first.
-    /// Returns the buffer's final state, or `None` if not found.
-    pub fn remove_energy_buffer(&mut self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
+    pub fn remove_energy_buffer(
+        &mut self,
+        id: EnergyBufferId,
+    ) -> Result<EnergyBufferInfo, EnergyBufferError> {
         self.world.remove_energy_buffer(id)
     }
 
@@ -1065,8 +1064,12 @@ impl ClientSubsystem {
     }
 
     /// Detaches an energy buffer from its power node.
-    /// Returns the retained charge, or `None` if not found/not attached.
-    pub fn detach_energy_buffer(&mut self, id: EnergyBufferId) -> Option<Energy> {
+    ///
+    /// The buffer retains a proportional share of the network's pool charge.
+    pub fn detach_energy_buffer(
+        &mut self,
+        id: EnergyBufferId,
+    ) -> Result<Energy, EnergyBufferError> {
         self.world.detach_energy_buffer(id)
     }
 
@@ -1092,9 +1095,10 @@ impl ClientSubsystem {
     }
 
     /// Removes a passive consumer. If attached, detaches from its network first.
-    ///
-    /// Returns the consumer's drain rate, or `None` if not found.
-    pub fn remove_passive_consumer(&mut self, id: PassiveConsumerId) -> Option<Power> {
+    pub fn remove_passive_consumer(
+        &mut self,
+        id: PassiveConsumerId,
+    ) -> Result<Power, PassiveConsumerError> {
         self.world.remove_passive_consumer(id)
     }
 
@@ -1108,7 +1112,10 @@ impl ClientSubsystem {
     }
 
     /// Detaches a passive consumer from its power node.
-    pub fn detach_passive_consumer(&mut self, id: PassiveConsumerId) -> Option<()> {
+    pub fn detach_passive_consumer(
+        &mut self,
+        id: PassiveConsumerId,
+    ) -> Result<(), PassiveConsumerError> {
         self.world.detach_passive_consumer(id)
     }
 
@@ -1117,7 +1124,7 @@ impl ClientSubsystem {
         &mut self,
         id: PassiveConsumerId,
         watts: Power,
-    ) -> Option<()> {
+    ) -> Result<(), PassiveConsumerError> {
         self.world.set_passive_consumer_watts(id, watts)
     }
 
@@ -1142,9 +1149,10 @@ impl ClientSubsystem {
     }
 
     /// Removes an active power buffer. If attached, reports offline first.
-    ///
-    /// Returns the buffer's final charge, or `None` if not found.
-    pub fn remove_active_power_buffer(&mut self, id: ActivePowerBufferId) -> Option<Energy> {
+    pub fn remove_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+    ) -> Result<Energy, ActivePowerBufferError> {
         self.world.remove_active_power_buffer(id)
     }
 
@@ -1160,19 +1168,21 @@ impl ClientSubsystem {
     /// Detaches an active power buffer from its power node.
     ///
     /// The buffer retains its current local charge.
-    pub fn detach_active_power_buffer(&mut self, id: ActivePowerBufferId) -> Option<Energy> {
+    pub fn detach_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+    ) -> Result<Energy, ActivePowerBufferError> {
         self.world.detach_active_power_buffer(id)
     }
 
     /// Drains energy from an active power buffer.
     ///
-    /// Returns `Some(true)` if the full amount was consumed, `Some(false)` if
-    /// insufficient charge, or `None` if the buffer doesn't exist.
+    /// Returns `Ok(())` if the full amount was consumed.
     pub fn drain_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
         amount: Energy,
-    ) -> Option<bool> {
+    ) -> Result<(), ActivePowerBufferError> {
         self.world.drain_active_power_buffer(id, amount)
     }
 
@@ -1217,7 +1227,7 @@ impl ClientSubsystem {
 
         for (segment_id, factory_ids) in by_segment {
             if let Some(segment_arc) = self.world.segment(segment_id) {
-                let mut segment = segment_arc.lock().unwrap();
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 segment.set_network_satisfactions(&satisfactions);
                 for &factory_id in &factory_ids {
                     self.services.sync_factory(
@@ -1393,13 +1403,12 @@ impl ClientSubsystem {
     /// Sets the total drone count for a station.
     ///
     /// Adjusts available drones by the delta. Returns the previous total count.
-    /// Panics if `count` is less than the number of in-flight drones.
     pub fn set_station_drone_count(
         &mut self,
         station: StationRef,
         mode: TransportMode,
         count: u16,
-    ) -> u16 {
+    ) -> Result<u16, DroneError> {
         self.world.set_station_drone_count(station, mode, count)
     }
 
@@ -1464,13 +1473,12 @@ impl ClientSubsystem {
 
     /// Removes available drones from a station.
     /// Returns the new total drone count.
-    /// Panics if `count` exceeds available (non-in-flight) drones.
     pub fn remove_station_drones(
         &mut self,
         station: StationRef,
         mode: TransportMode,
         count: u16,
-    ) -> Option<u16> {
+    ) -> Result<u16, DroneError> {
         self.world.remove_station_drones(station, mode, count)
     }
 
@@ -1485,7 +1493,7 @@ impl ClientSubsystem {
         let Some(segment_arc) = self.world.segment(segment_id) else {
             return;
         };
-        let segment = segment_arc.lock().unwrap();
+        let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
 
         if let Some(cache) = self.services.factory_cache_mut(segment_id) {
@@ -1507,7 +1515,7 @@ impl ClientSubsystem {
         let Some(segment_arc) = self.world.segment(segment_id) else {
             return;
         };
-        let segment = segment_arc.lock().unwrap();
+        let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
 
         // Collect observed IDs first, then sync all caches
@@ -1624,7 +1632,7 @@ impl ClientSubsystem {
         let sync_span = tracing::info_span!("sync_entities").entered();
         for segment_id in self.world.segment_ids() {
             if let Some(segment_arc) = self.world.segment(segment_id) {
-                let segment = segment_arc.lock().unwrap();
+                let segment = segment_arc.lock().expect("segment lock poisoned");
                 self.services
                     .sync_entities(&segment, segment.current_tick());
             }

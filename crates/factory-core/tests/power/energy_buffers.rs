@@ -234,8 +234,8 @@ fn remove_unattached_buffer() {
     assert_eq!(info.charge, 0);
     assert!(info.node.is_none());
 
-    // Double remove returns None
-    assert!(world.remove_energy_buffer(buf).is_none());
+    // Double remove returns error
+    assert!(world.remove_energy_buffer(buf).is_err());
 }
 
 // =========================================================================
@@ -428,8 +428,8 @@ fn detach_unattached_returns_none() {
     let mut world = World::new_sequential();
     let buf = world.add_energy_buffer(1000);
 
-    // Not attached — detach should return None
-    assert!(world.detach_energy_buffer(buf).is_none());
+    // Not attached — detach should return error
+    assert!(world.detach_energy_buffer(buf).is_err());
 }
 
 // =========================================================================

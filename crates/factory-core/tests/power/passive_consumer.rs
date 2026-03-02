@@ -12,7 +12,7 @@ fn passive_consumer_drains_satisfaction() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100);
+    world.add_passive_generator(network, 100).unwrap();
 
     let consumer = world.add_passive_consumer(100);
     world.attach_passive_consumer(consumer, node).unwrap();
@@ -38,7 +38,7 @@ fn passive_consumer_attach_detach() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100);
+    world.add_passive_generator(network, 100).unwrap();
 
     let consumer = world.add_passive_consumer(200);
     world.attach_passive_consumer(consumer, node).unwrap();
@@ -58,7 +58,7 @@ fn passive_consumer_remove_while_attached() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100);
+    world.add_passive_generator(network, 100).unwrap();
 
     let consumer = world.add_passive_consumer(200);
     world.attach_passive_consumer(consumer, node).unwrap();
@@ -67,7 +67,7 @@ fn passive_consumer_remove_while_attached() {
 
     // Remove (should detach automatically)
     let watts = world.remove_passive_consumer(consumer);
-    assert_eq!(watts, Some(200));
+    assert_eq!(watts, Ok(200));
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 }
@@ -81,7 +81,7 @@ fn update_watts_while_attached() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100);
+    world.add_passive_generator(network, 100).unwrap();
 
     let consumer = world.add_passive_consumer(100);
     world.attach_passive_consumer(consumer, node).unwrap();
@@ -89,12 +89,12 @@ fn update_watts_while_attached() {
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 
     // Double the drain
-    world.set_passive_consumer_watts(consumer, 200);
+    world.set_passive_consumer_watts(consumer, 200).unwrap();
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
 
     // Reduce back
-    world.set_passive_consumer_watts(consumer, 50);
+    world.set_passive_consumer_watts(consumer, 50).unwrap();
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 }
@@ -104,11 +104,11 @@ fn update_watts_while_detached() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100);
+    world.add_passive_generator(network, 100).unwrap();
 
     let consumer = world.add_passive_consumer(50);
     // Update watts before attaching
-    world.set_passive_consumer_watts(consumer, 200);
+    world.set_passive_consumer_watts(consumer, 200).unwrap();
 
     world.attach_passive_consumer(consumer, node).unwrap();
     world.run();
@@ -147,7 +147,7 @@ fn passive_consumption_drains_battery_pool() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 50);
+    world.add_passive_generator(network, 50).unwrap();
 
     // Add energy buffer (battery) with some charge
     let buf = world.add_energy_buffer(10000);
@@ -171,7 +171,7 @@ fn network_stats_includes_passive_consumption() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100);
+    world.add_passive_generator(network, 100).unwrap();
 
     let consumer = world.add_passive_consumer(42);
     world.attach_passive_consumer(consumer, node).unwrap();
@@ -194,7 +194,7 @@ fn passive_consumer_on_network_split() {
     // Connect nodes into one network
     world.connect_power_nodes(node_a, node_b).unwrap();
     let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 100);
+    world.add_passive_generator(network, 100).unwrap();
 
     // Passive consumer on node_b
     let consumer = world.add_passive_consumer(100);
@@ -222,7 +222,7 @@ fn passive_consumer_on_node_removal() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100);
+    world.add_passive_generator(network, 100).unwrap();
 
     let consumer = world.add_passive_consumer(50);
     world.attach_passive_consumer(consumer, node).unwrap();

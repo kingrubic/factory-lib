@@ -108,7 +108,7 @@ impl World {
     pub fn fluid_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
         self.fluid_networks
             .get(&network_id)
-            .map(|n| n.read().unwrap().satisfaction())
+            .map(|n| n.read().expect("network lock poisoned").satisfaction())
             .unwrap_or(0)
     }
 
@@ -120,7 +120,7 @@ impl World {
         network_id: FluidNetworkId,
     ) -> Option<(FluidVolume, FluidVolume)> {
         let network_arc = self.fluid_networks.get(&network_id)?;
-        let network = network_arc.read().unwrap();
+        let network = network_arc.read().expect("network lock poisoned");
         Some((network.pool_level(), network.pool_capacity()))
     }
 
@@ -129,7 +129,7 @@ impl World {
     /// Returns `None` if the network doesn't exist.
     pub fn fluid_network_stats(&self, network_id: FluidNetworkId) -> Option<FluidNetworkStats> {
         let network_arc = self.fluid_networks.get(&network_id)?;
-        Some(network_arc.read().unwrap().stats())
+        Some(network_arc.read().expect("network lock poisoned").stats())
     }
 
     // =========================================================================
@@ -137,69 +137,85 @@ impl World {
     // =========================================================================
 
     /// Adds a passive fluid source to a network.
-    ///
-    /// Returns `None` if the network doesn't exist.
     pub fn add_passive_fluid_source(
         &mut self,
         network_id: FluidNetworkId,
         rate: FluidRate,
-    ) -> Option<()> {
-        self.fluid_networks
+    ) -> Result<(), FluidNetworkError> {
+        let net = self
+            .fluid_networks
             .get(&network_id)
-            .map(|n| n.write().unwrap().add_passive_source(rate))
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        net.write()
+            .expect("network lock poisoned")
+            .add_passive_source(rate);
+        Ok(())
     }
 
     /// Removes a passive fluid source from a network.
-    ///
-    /// Returns `None` if the network doesn't exist.
     pub fn remove_passive_fluid_source(
         &mut self,
         network_id: FluidNetworkId,
         rate: FluidRate,
-    ) -> Option<()> {
-        self.fluid_networks
+    ) -> Result<(), FluidNetworkError> {
+        let net = self
+            .fluid_networks
             .get(&network_id)
-            .map(|n| n.write().unwrap().remove_passive_source(rate))
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        net.write()
+            .expect("network lock poisoned")
+            .remove_passive_source(rate);
+        Ok(())
     }
 
     /// Adds tank capacity to a fluid network.
-    ///
-    /// Returns `None` if the network doesn't exist.
     pub fn add_tank_capacity(
         &mut self,
         network_id: FluidNetworkId,
         capacity: FluidVolume,
-    ) -> Option<()> {
-        self.fluid_networks
+    ) -> Result<(), FluidNetworkError> {
+        let net = self
+            .fluid_networks
             .get(&network_id)
-            .map(|n| n.write().unwrap().add_tank_capacity(capacity))
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        net.write()
+            .expect("network lock poisoned")
+            .add_tank_capacity(capacity);
+        Ok(())
     }
 
     /// Removes tank capacity from a fluid network.
-    ///
-    /// Returns `None` if the network doesn't exist.
     pub fn remove_tank_capacity(
         &mut self,
         network_id: FluidNetworkId,
         capacity: FluidVolume,
-    ) -> Option<()> {
-        self.fluid_networks
+    ) -> Result<(), FluidNetworkError> {
+        let net = self
+            .fluid_networks
             .get(&network_id)
-            .map(|n| n.write().unwrap().remove_tank_capacity(capacity))
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        net.write()
+            .expect("network lock poisoned")
+            .remove_tank_capacity(capacity);
+        Ok(())
     }
 
     /// Adds fluid directly to a network's pool (e.g., tank with initial contents).
     ///
-    /// Clamped to pool capacity. Returns the amount actually added,
-    /// or `None` if the network doesn't exist.
+    /// Clamped to pool capacity. Returns the amount actually added.
     pub fn add_fluid_to_pool(
         &mut self,
         network_id: FluidNetworkId,
         amount: FluidVolume,
-    ) -> Option<FluidVolume> {
-        self.fluid_networks
+    ) -> Result<FluidVolume, FluidNetworkError> {
+        let net = self
+            .fluid_networks
             .get(&network_id)
-            .map(|n| n.write().unwrap().add_fluid(amount))
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        Ok(net
+            .write()
+            .expect("network lock poisoned")
+            .add_fluid(amount))
     }
 
     // =========================================================================
@@ -234,10 +250,13 @@ impl World {
             .get(&network_id)
             .cloned()
             .ok_or(FluidNetworkError::NetworkNotFound)?;
-        let network_fluid_type = network_arc.read().unwrap().fluid_type();
+        let network_fluid_type = network_arc
+            .read()
+            .expect("network lock poisoned")
+            .fluid_type();
 
         let segment_arc = self.fluid_segment(factory.segment)?;
-        let mut segment = segment_arc.lock().unwrap();
+        let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let cid = resolve_fluid_consumer(&segment, factory.local, input_index)?;
 
         // Check buffer's fluid type matches
@@ -273,7 +292,10 @@ impl World {
                 .fluid_consumer_rate(factory.local, input_index)
             && rate > 0
         {
-            network_arc.read().unwrap().report_consumption_online(rate);
+            network_arc
+                .read()
+                .expect("network lock poisoned")
+                .report_consumption_online(rate);
         }
 
         Ok(FluidAttachResult {
@@ -291,7 +313,7 @@ impl World {
         input_index: usize,
     ) -> Result<FluidDetachResult, FluidNetworkError> {
         let segment_arc = self.fluid_segment(factory.segment)?;
-        let mut segment = segment_arc.lock().unwrap();
+        let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let cid = resolve_fluid_consumer(&segment, factory.local, input_index)?;
 
         // Detach the buffer
@@ -313,7 +335,10 @@ impl World {
             && rate > 0
             && let Some(network_arc) = self.fluid_networks.get(&old_network)
         {
-            network_arc.read().unwrap().report_consumption_offline(rate);
+            network_arc
+                .read()
+                .expect("network lock poisoned")
+                .report_consumption_offline(rate);
         }
 
         Ok(FluidDetachResult {
@@ -337,10 +362,13 @@ impl World {
             .fluid_networks
             .get(&network_id)
             .ok_or(FluidNetworkError::NetworkNotFound)?;
-        let network_fluid_type = network_arc.read().unwrap().fluid_type();
+        let network_fluid_type = network_arc
+            .read()
+            .expect("network lock poisoned")
+            .fluid_type();
 
         let segment_arc = self.fluid_segment(factory.segment)?;
-        let mut segment = segment_arc.lock().unwrap();
+        let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
 
         // Check buffer's fluid type matches
@@ -371,7 +399,10 @@ impl World {
                 .fluid_producer_rate(factory.local, output_index)
             && rate > 0
         {
-            network_arc.read().unwrap().report_production_online(rate);
+            network_arc
+                .read()
+                .expect("network lock poisoned")
+                .report_production_online(rate);
         }
 
         Ok(FluidAttachResult {
@@ -389,7 +420,7 @@ impl World {
         output_index: usize,
     ) -> Result<FluidDetachResult, FluidNetworkError> {
         let segment_arc = self.fluid_segment(factory.segment)?;
-        let mut segment = segment_arc.lock().unwrap();
+        let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
 
         // Detach the buffer
@@ -411,7 +442,10 @@ impl World {
             && rate > 0
             && let Some(network_arc) = self.fluid_networks.get(&old_network)
         {
-            network_arc.read().unwrap().report_production_offline(rate);
+            network_arc
+                .read()
+                .expect("network lock poisoned")
+                .report_production_offline(rate);
         }
 
         Ok(FluidDetachResult {
@@ -439,8 +473,10 @@ impl World {
         self.fluid_scratch_satisfactions
             .fill(crate::fluid::FLUID_SCALE);
         for (&id, network) in &self.fluid_networks {
-            self.fluid_scratch_satisfactions[id.0 as usize] =
-                network.read().unwrap().satisfaction();
+            self.fluid_scratch_satisfactions[id.0 as usize] = network
+                .read()
+                .expect("network lock poisoned")
+                .satisfaction();
         }
     }
 
@@ -459,8 +495,10 @@ impl World {
         self.fluid_scratch_delivered.resize(len, 0);
         self.fluid_scratch_delivered.fill(0);
         for (&id, network) in &self.fluid_networks {
-            self.fluid_scratch_delivered[id.0 as usize] =
-                network.read().unwrap().fluid_delivered(current_tick);
+            self.fluid_scratch_delivered[id.0 as usize] = network
+                .read()
+                .expect("network lock poisoned")
+                .fluid_delivered(current_tick);
         }
     }
 
@@ -478,8 +516,10 @@ impl World {
         self.fluid_scratch_pool_drain_rates.resize(len, 0);
         self.fluid_scratch_pool_drain_rates.fill(0);
         for (&id, network) in &self.fluid_networks {
-            self.fluid_scratch_pool_drain_rates[id.0 as usize] =
-                network.read().unwrap().pool_net_drain_rate();
+            self.fluid_scratch_pool_drain_rates[id.0 as usize] = network
+                .read()
+                .expect("network lock poisoned")
+                .pool_net_drain_rate();
         }
     }
 
@@ -494,7 +534,10 @@ impl World {
     /// threshold) will be woken. Replaces the old blanket broadcast.
     pub(super) fn targeted_fluid_wake(&self, network_id: FluidNetworkId) {
         for segment_arc in self.segments.values() {
-            segment_arc.lock().unwrap().targeted_fluid_wake(network_id);
+            segment_arc
+                .lock()
+                .expect("segment lock poisoned")
+                .targeted_fluid_wake(network_id);
         }
     }
 
@@ -512,14 +555,20 @@ impl World {
                 .map(|network_arc| {
                     let network_arc = Arc::clone(network_arc);
                     move || {
-                        network_arc.write().unwrap().update(current_tick);
+                        network_arc
+                            .write()
+                            .expect("network lock poisoned")
+                            .update(current_tick);
                     }
                 })
                 .collect();
             self.pool.execute_batch(jobs);
         } else {
             for network_arc in self.fluid_networks.values() {
-                network_arc.write().unwrap().update(current_tick);
+                network_arc
+                    .write()
+                    .expect("network lock poisoned")
+                    .update(current_tick);
             }
         }
     }
@@ -553,7 +602,7 @@ impl World {
         // Step 1: Accumulate per-network totals across all segments.
         for seg_id in &self.segment_ids_cache {
             if let Some(segment_arc) = self.segments.get(seg_id) {
-                let segment = segment_arc.lock().unwrap();
+                let segment = segment_arc.lock().expect("segment lock poisoned");
                 segment.sum_producer_levels_by_network(&mut self.fluid_drain_totals);
             }
         }
@@ -566,7 +615,7 @@ impl World {
             }
             let network_id = FluidNetworkId(nid as u32);
             if let Some(network_arc) = self.fluid_networks.get(&network_id) {
-                let network = network_arc.read().unwrap();
+                let network = network_arc.read().expect("network lock poisoned");
                 // Sum of u16 producer levels fits safely in u32 (FluidVolume).
                 let overflow = network.deposit(total as FluidVolume) as u64;
                 self.fluid_drain_accepted[nid] = total - overflow;
@@ -579,7 +628,7 @@ impl World {
         // Step 3: Proportional drain across all segments (deterministic order).
         for seg_id in &self.segment_ids_cache {
             if let Some(segment_arc) = self.segments.get(seg_id) {
-                let mut segment = segment_arc.lock().unwrap();
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 segment.apply_proportional_producer_drain(
                     &mut self.fluid_drain_accepted,
                     &mut self.fluid_drain_remaining_total,
