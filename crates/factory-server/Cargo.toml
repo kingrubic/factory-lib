@@ -10,3 +10,6 @@ factory-types = { workspace = true }
 factory-core = { workspace = true }
 factory-protocol = { workspace = true }
 tracing = { workspace = true }
+
+[dev-dependencies]
+factory-client = { path = "../factory-client" }
