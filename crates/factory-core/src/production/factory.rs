@@ -303,7 +303,7 @@ impl Recipe {
 
 /// Immutable configuration data for a factory.
 /// Separated from hot execution state for cache efficiency in SoA layouts.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FactoryConfig {
     /// The production recipe. `None` means factory is idle (no recipe set).
     /// This is distinct from an empty recipe, which allows the factory to run.
@@ -744,7 +744,7 @@ pub enum FactoryStatus {
 
 /// SoA layout for factory hot-path execution data.
 /// Indexed by FactoryId (dense indices within segment).
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FactoryArrays {
     // === TOMBSTONE TRACKING ===
     /// Whether each slot is alive (not removed). Used for validity checks.
@@ -805,6 +805,7 @@ pub struct FactoryArrays {
     // === OPTIMIZATION CACHES ===
     /// Reusable cache for grouping factories by network during fast-forward.
     /// Cleared and reused each tick to avoid repeated allocations.
+    #[rkyv(with = rkyv::with::Skip)]
     network_groups_cache: std::collections::HashMap<usize, Vec<usize>>,
 }
 

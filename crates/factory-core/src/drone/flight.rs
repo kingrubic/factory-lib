@@ -5,6 +5,7 @@
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, StationRef, StationSlotId, Ticks, TransportMode,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
 // Flight Request
@@ -30,7 +31,7 @@ pub struct FlightRequest {
 // =============================================================================
 
 /// State of a drone in flight.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum DroneFlightState {
     /// Flying to destination with cargo.
     #[default]
@@ -43,7 +44,7 @@ pub enum DroneFlightState {
 }
 
 /// Cargo carried by a drone.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneCargo {
     /// Item type being carried.
     pub item_type: ItemType,
@@ -109,7 +110,7 @@ pub struct CompletedFlight {
 
 /// SoA (Structure-of-Arrays) storage for in-flight drones.
 /// Indexed by FlightId.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FlightArrays {
     // === HOT PATH (checked every tick) ===
     /// Tick when this flight arrives at destination (outbound) or owner (returning).

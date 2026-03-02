@@ -1809,6 +1809,154 @@ impl World {
     }
 }
 
+// =========================================================================
+// World Snapshot (Serialization / Deserialization)
+// =========================================================================
+
+impl World {
+    /// Creates a serializable snapshot of the entire World state.
+    ///
+    /// Locks all `Arc<Mutex<T>>` / `Arc<RwLock<T>>` wrappers and clones
+    /// their contents into owned values. Call during a sync barrier (no
+    /// concurrent segment execution) for consistent state.
+    pub fn snapshot(&self) -> super::snapshot::WorldSnapshot {
+        let segments: Vec<_> = self
+            .segment_ids_cache
+            .iter()
+            .map(|&id| {
+                let seg = self.segments[&id].lock().unwrap().clone();
+                (id, seg)
+            })
+            .collect();
+
+        let power_networks: Vec<_> = self
+            .power_networks
+            .iter()
+            .map(|(&id, arc)| {
+                let net = arc.read().unwrap().clone();
+                (id, net)
+            })
+            .collect();
+
+        let fluid_networks: Vec<_> = self
+            .fluid_networks
+            .iter()
+            .map(|(&id, arc)| {
+                let net = arc.read().unwrap().clone();
+                (id, net)
+            })
+            .collect();
+
+        let drone_networks: Vec<_> = self
+            .drone_networks
+            .iter()
+            .map(|(&id, arc)| {
+                let net = arc.lock().unwrap().clone();
+                (id, net)
+            })
+            .collect();
+
+        super::snapshot::WorldSnapshot {
+            segments,
+            power_networks,
+            power_node_graph: self.power_node_graph.clone(),
+            energy_buffers: self.energy_buffers.clone(),
+            node_buffers: self.node_buffers.clone(),
+            next_energy_buffer_id: self.next_energy_buffer_id,
+            passive_consumers: self.passive_consumers.clone(),
+            node_passive_consumers: self.node_passive_consumers.clone(),
+            next_passive_consumer_id: self.next_passive_consumer_id,
+            active_power_buffers: self.active_power_buffers.clone(),
+            node_active_buffers: self.node_active_buffers.clone(),
+            next_active_power_buffer_id: self.next_active_power_buffer_id,
+            fluid_networks,
+            drone_networks,
+            current_tick: self.current_tick,
+            stack_size_config: self.stack_size_config.clone(),
+            slot_limit_registry: self.slot_limit_registry.clone(),
+            transport_cost_registry: self.transport_cost_registry.clone(),
+            research_accumulator: self.research_accumulator.clone(),
+            research_caps: self.research_caps.clone(),
+            research_blocked_bitmap: self.research_blocked_bitmap.clone(),
+            next_segment: self.next_segment,
+            next_power_network_id: self.next_power_network_id,
+            next_fluid_network_id: self.next_fluid_network_id,
+            next_drone_network_id: self.next_drone_network_id,
+        }
+    }
+
+    /// Reconstructs a `World` from a deserialized snapshot.
+    ///
+    /// Wraps segments in `Arc<Mutex<_>>`, networks in `Arc<RwLock<_>>` /
+    /// `Arc<Mutex<_>>`, and calls `rebuild_derived_state()` on each segment
+    /// to reconstruct scratch/cache fields that were skipped during
+    /// serialization.
+    ///
+    /// Uses sequential execution (single-threaded). Call
+    /// [`World::set_thread_count`] afterwards if parallel execution is needed.
+    pub fn from_snapshot(snapshot: super::snapshot::WorldSnapshot) -> Self {
+        let mut segments = HashMap::new();
+        let mut segment_ids_cache = BTreeSet::new();
+
+        for (id, mut segment) in snapshot.segments {
+            segment.rebuild_derived_state();
+            segments.insert(id, Arc::new(Mutex::new(segment)));
+            segment_ids_cache.insert(id);
+        }
+
+        let mut power_networks = HashMap::new();
+        for (id, network) in snapshot.power_networks {
+            power_networks.insert(id, Arc::new(RwLock::new(network)));
+        }
+
+        let mut fluid_networks = HashMap::new();
+        for (id, network) in snapshot.fluid_networks {
+            fluid_networks.insert(id, Arc::new(RwLock::new(network)));
+        }
+
+        let mut drone_networks = HashMap::new();
+        for (id, network) in snapshot.drone_networks {
+            drone_networks.insert(id, Arc::new(Mutex::new(network)));
+        }
+
+        Self {
+            segments,
+            segment_ids_cache,
+            power_networks,
+            power_node_graph: snapshot.power_node_graph,
+            energy_buffers: snapshot.energy_buffers,
+            node_buffers: snapshot.node_buffers,
+            next_energy_buffer_id: snapshot.next_energy_buffer_id,
+            passive_consumers: snapshot.passive_consumers,
+            node_passive_consumers: snapshot.node_passive_consumers,
+            next_passive_consumer_id: snapshot.next_passive_consumer_id,
+            active_power_buffers: snapshot.active_power_buffers,
+            node_active_buffers: snapshot.node_active_buffers,
+            next_active_power_buffer_id: snapshot.next_active_power_buffer_id,
+            fluid_networks,
+            drone_networks,
+            current_tick: snapshot.current_tick,
+            stack_size_config: snapshot.stack_size_config,
+            slot_limit_registry: snapshot.slot_limit_registry,
+            transport_cost_registry: snapshot.transport_cost_registry,
+            research_accumulator: snapshot.research_accumulator,
+            research_caps: snapshot.research_caps,
+            research_blocked_bitmap: snapshot.research_blocked_bitmap,
+            fluid_drain_totals: Vec::new(),
+            fluid_drain_accepted: Vec::new(),
+            fluid_drain_remaining_total: Vec::new(),
+            fluid_scratch_satisfactions: Vec::new(),
+            fluid_scratch_delivered: Vec::new(),
+            fluid_scratch_pool_drain_rates: Vec::new(),
+            next_segment: snapshot.next_segment,
+            next_power_network_id: snapshot.next_power_network_id,
+            next_fluid_network_id: snapshot.next_fluid_network_id,
+            next_drone_network_id: snapshot.next_drone_network_id,
+            pool: ThreadPool::new(1),
+        }
+    }
+}
+
 impl Default for World {
     fn default() -> Self {
         Self::new()

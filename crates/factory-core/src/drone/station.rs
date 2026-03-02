@@ -10,6 +10,7 @@ use factory_types::{
     Coordinates, DroneNetworkId, Energy, ItemType, Power, PowerConsumerId, SegmentId,
     SegmentLocalStationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
 // Station Query Types
@@ -68,7 +69,7 @@ pub struct StationSlotInfo {
 /// - Cache-efficient phase-separated reads (demand vs supply phases access different field subsets)
 /// - Single bounds check via `try_flat_idx()` instead of repeated `.get()` chains
 /// - SIMD-friendly contiguous arrays
-#[derive(Debug, Default, PartialEq, Clone)]
+#[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotStateArrays {
     /// Starting flat index for each station's slots.
     /// `station_base_offsets[station_id]` gives the first slot's index.
@@ -622,7 +623,7 @@ pub trait StationSlotOps {
 ///
 /// Stations are OWNED by segments in the parallel architecture.
 /// This enables each segment to process its stations without shared mutable state.
-#[derive(Debug, Default, PartialEq, Clone)]
+#[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentStationArrays {
     // === HOT PATH (every drone scheduling tick) ===
     /// Is this station awake (has pending work)?

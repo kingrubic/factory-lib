@@ -50,7 +50,7 @@ pub enum StorageMode {
 ///
 /// Each slot can hold one `Stack` or be empty. Supports FIFO/LIFO extraction modes,
 /// per-item-type stack limits, and player interaction APIs (move, split).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct Storage {
     capacity: u32,
     /// Fixed-size slot array. Length always equals capacity.

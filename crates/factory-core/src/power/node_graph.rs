@@ -8,6 +8,7 @@
 //! means and builds the graph accordingly (3D distance, 2D grid, hex, etc.).
 
 use factory_types::{PowerNetworkId, PowerNodeId, PoweredEntityId};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 /// Error types for power node operations.
@@ -81,7 +82,7 @@ pub struct NodeRemovalResult {
 }
 
 /// Internal node data.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 struct PowerNode {
     /// Which network this node currently belongs to
     network: PowerNetworkId,
@@ -92,6 +93,7 @@ struct PowerNode {
 }
 
 /// Power node graph managing topology and network assignments.
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PowerNodeGraph {
     /// Storage for all power nodes
     nodes: HashMap<PowerNodeId, PowerNode>,

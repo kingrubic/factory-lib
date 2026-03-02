@@ -126,8 +126,8 @@ use std::sync::{Arc, Mutex};
 
 use factory_core::logistics::StorageMode;
 use factory_core::power::PowerNetwork;
-use factory_core::world::World;
 use factory_core::world::segment::Segment;
+use factory_core::world::{World, WorldSnapshot};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
@@ -185,6 +185,13 @@ pub enum ClientInput {
     ReceiveMutationScheduled(MutationScheduled),
     /// Received a mutation rejection from server (for our request).
     ReceiveMutationRejected(MutationRejected),
+    /// Received a full world snapshot from server (initial sync or resync).
+    ReceiveWorldSnapshot {
+        snapshot: Box<WorldSnapshot>,
+        /// Mutations scheduled but not yet applied. Client queues these
+        /// for future application at their `apply_at_tick`.
+        pending_mutations: Vec<MutationScheduled>,
+    },
     /// Server disconnected.
     Disconnected,
 }
@@ -398,6 +405,10 @@ impl ClientSubsystem {
             ClientInput::ReceiveMutationRejected(rejected) => {
                 self.handle_mutation_rejected(rejected)
             }
+            ClientInput::ReceiveWorldSnapshot {
+                snapshot,
+                pending_mutations,
+            } => self.handle_world_snapshot(*snapshot, pending_mutations),
             ClientInput::Disconnected => {
                 self.state = ClientState::Disconnected;
                 vec![]
@@ -1788,6 +1799,42 @@ impl ClientSubsystem {
             // Rejection for unknown request — ignore
             vec![]
         }
+    }
+
+    fn handle_world_snapshot(
+        &mut self,
+        snapshot: WorldSnapshot,
+        pending_mutations: Vec<MutationScheduled>,
+    ) -> Vec<ClientOutput> {
+        info!(
+            "Received world snapshot at tick {} with {} segments",
+            snapshot.current_tick,
+            snapshot.segments.len()
+        );
+
+        // Replace local world with the snapshot state
+        self.world = World::from_snapshot(snapshot);
+
+        // Queue pending mutations for future application
+        self.scheduled_mutations.clear();
+        for mutation in pending_mutations {
+            self.scheduled_mutations
+                .entry(mutation.apply_at_tick)
+                .or_default()
+                .push(mutation);
+        }
+
+        // Clear in-flight requests (stale after snapshot)
+        self.pending_requests.clear();
+
+        // Clear and rebuild render caches for the new world state
+        self.services = ClientServices::new();
+
+        // Clear pending segment loads (snapshot replaces the LoadSegment flow)
+        self.pending_segments.clear();
+
+        self.state = ClientState::Running;
+        vec![ClientOutput::Ready]
     }
 
     fn handle_welcome(&mut self, assigned_segments: Vec<SegmentId>) -> Vec<ClientOutput> {

@@ -12,12 +12,13 @@ use std::collections::HashMap;
 use crate::drone::messages::CapacityUpdate;
 use crate::drone::transport::TransportDistance;
 use factory_types::{Coordinates, Energy, ItemType, StationRef, StationSlotId, Ticks};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Cached capacity information for a supplier slot.
 ///
 /// Cost parameters (energy per distance, global costs) are per-network via
 /// `TransportCostConfig`, not stored here.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CachedCapacity {
     /// Quantity available at this supplier slot.
     pub available: u16,
@@ -40,10 +41,11 @@ pub struct CachedCapacity {
 /// Owned by DroneNetwork, not segments. Updated at sync barrier from segment
 /// capacity broadcasts. The network uses this cache to match demand requests
 /// to the closest suppliers with sufficient capacity.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SupplierCache {
     /// Map: (ItemType, StationRef, SlotId) → CachedCapacity
     /// Key includes slot_id to distinguish multiple supply slots for same item type.
+    #[rkyv(with = rkyv::with::Skip)]
     entries: HashMap<(ItemType, StationRef, StationSlotId), CachedCapacity>,
 }
 

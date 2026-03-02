@@ -10,6 +10,7 @@
 //! - Clean serde (serialize config IDs, not inline config data)
 
 use factory_types::{ItemType, SlotLimitConfigId};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
 // SlotLimitConfig
@@ -25,7 +26,7 @@ use factory_types::{ItemType, SlotLimitConfigId};
 /// so the scan fits within a single cache line. At ~30 entries (120 bytes) it spans
 /// 2 cache lines, which is still acceptable. Avoid growing significantly beyond that;
 /// if you need hundreds of overrides, consider a different data structure.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotLimitConfig {
     default: u16,
     per_item: Vec<(ItemType, u16)>,
@@ -111,7 +112,7 @@ impl Default for SlotLimitConfig {
 /// so the scan fits within a single cache line.
 ///
 /// Individual entities can override this via a local `output_stack_size_override`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StackSizeConfig {
     default: u16,
     per_item: Vec<(ItemType, u16)>,
@@ -190,7 +191,7 @@ impl Default for StackSizeConfig {
 /// For serde: serialize the registry as a list of configs. Storages serialize
 /// their `SlotLimitConfigId`. On deserialization, rebuild the registry first,
 /// then storages resolve their IDs.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotLimitConfigRegistry {
     configs: Vec<SlotLimitConfig>,
 }

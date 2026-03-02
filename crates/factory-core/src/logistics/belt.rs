@@ -192,6 +192,8 @@
 //! - `BeltSleepArrays`: SoA storage for belt sleep/wake state
 //! - Integration tests in `factory-core/tests/logistics_tests.rs`
 
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
 use crate::logistics::belt_endpoints::{
     BeltAdvanceResult, BeltBasicState, BeltBatchClassification, BeltEndpoints, BeltRunResult,
     SinkEndpoint,
@@ -272,7 +274,7 @@ impl BeltStateSnapshot {
  * allows for efficient tracking and management of items on the belt in the typical cases where
  * items will be processed in groups, and most accesses are at the ends of the belt.
  */
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 struct BeltItem {
     stack: MultiStack,
     /// Distance to the next item/group on the belt.
@@ -335,7 +337,7 @@ pub struct BeltItemPosition {
 /// - **Input**: items drop onto the back of the belt whenever `empty_space_back >=
 ///   ITEM_SIZE`. New space is created by items advancing forward. For empty belts,
 ///   one immediate placement is allowed, then earned distance governs the rest.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct Belt {
     length: BeltDistance,
     speed: BeltSpeed,
@@ -361,16 +363,20 @@ pub struct Belt {
     /// Incremented on successful direct access (`add_item`, `remove_item`,
     /// `place_item_at_position`, resize methods). Cache uses this to detect when
     /// a full rescan is necessary vs. incremental update.
+    #[rkyv(with = rkyv::with::Skip)]
     direct_access_gen: u64,
     /// Incremented at the start of each execution method. Cache uses this for
     /// idempotent sync — if `run_gen` matches, deltas were already applied.
+    #[rkyv(with = rkyv::with::Skip)]
     run_gen: u64,
     /// Expanded items removed from front during last `run_with_endpoints`.
     /// Reset at start of each execution method.
+    #[rkyv(with = rkyv::with::Skip)]
     last_run_front_consumed: u16,
     /// Stacks added to back during last `run_with_endpoints`.
     /// Each entry: `(item_type, item_count, multiplicity)`.
     /// Reset at start of each execution method.
+    #[rkyv(with = rkyv::with::Skip)]
     last_run_back_added: u16,
 }
 

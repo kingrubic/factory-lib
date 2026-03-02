@@ -15,49 +15,53 @@ use factory_types::{
     ActivePowerBufferId, Energy, EnergyBufferId, FactoryRef, PassiveConsumerId, Power,
     PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, Ticks,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 
 use super::World;
 use super::orchestrator::InsertError;
 
-/// Internal tracking for an energy buffer.
-pub(super) struct EnergyBufferState {
+/// Tracking state for an energy buffer.
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct EnergyBufferState {
     /// Maximum capacity (Joules).
-    pub(super) capacity: Energy,
+    pub capacity: Energy,
     /// Current charge (Joules). `Some` when unattached (buffer owns its charge),
     /// `None` when attached (charge lives in the network's pool).
-    pub(super) charge: Option<Energy>,
+    pub charge: Option<Energy>,
     /// Power node this buffer is attached to, if any.
-    pub(super) node: Option<PowerNodeId>,
+    pub node: Option<PowerNodeId>,
 }
 
-/// Internal tracking for a passive power consumer.
-pub(super) struct PassiveConsumerState {
+/// Tracking state for a passive power consumer.
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct PassiveConsumerState {
     /// Current consumption rate (watts per tick).
-    pub(super) watts: Power,
+    pub watts: Power,
     /// Power node this consumer is attached to, if any.
-    pub(super) node: Option<PowerNodeId>,
+    pub node: Option<PowerNodeId>,
 }
 
-/// Internal tracking for an active power buffer.
+/// Tracking state for an active power buffer.
 ///
 /// Unlike energy buffers (which contribute charge to the network pool),
 /// active power buffers own their charge locally and charge from network
 /// satisfaction each tick.
-pub(super) struct ActivePowerBufferState {
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct ActivePowerBufferState {
     /// Maximum capacity (Joules).
-    pub(super) capacity: Energy,
+    pub capacity: Energy,
     /// Charge rate (watts per tick at 100% satisfaction).
-    pub(super) charge_rate: Power,
+    pub charge_rate: Power,
     /// Current local charge (Joules). Always owned locally.
-    pub(super) charge: Energy,
+    pub charge: Energy,
     /// Power node this buffer is attached to, if any.
-    pub(super) node: Option<PowerNodeId>,
+    pub node: Option<PowerNodeId>,
     /// Whether this buffer's charge demand is currently reported as online.
-    pub(super) is_charging_online: bool,
+    pub is_charging_online: bool,
     /// Fractional energy accumulator (same pattern as StationPowerBuffers).
-    pub(super) energy_remainder: u32,
+    pub energy_remainder: u32,
 }
 
 /// Computes a buffer's proportional share of the network pool.

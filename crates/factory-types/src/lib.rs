@@ -52,6 +52,7 @@ macro_rules! define_generational_id {
             RkyvDeserialize,
             RkyvSerialize,
         )]
+        #[rkyv(derive(Hash, PartialEq, Eq))]
         pub struct $name {
             /// Slot index into arrays.
             pub index: u32,
@@ -114,6 +115,7 @@ macro_rules! define_generational_id {
             RkyvDeserialize,
             RkyvSerialize,
         )]
+        #[rkyv(derive(Hash, PartialEq, Eq))]
         pub struct $name {
             /// Slot index into arrays.
             pub index: u32,
@@ -189,6 +191,7 @@ macro_rules! define_simple_id {
             RkyvDeserialize,
             RkyvSerialize,
         )]
+        #[rkyv(derive(Hash, PartialEq, Eq))]
         pub struct $name(pub $inner);
 
         impl $name {
@@ -235,6 +238,7 @@ macro_rules! define_ref_type {
             RkyvDeserialize,
             RkyvSerialize,
         )]
+        #[rkyv(derive(Hash, PartialEq, Eq))]
         pub struct $name {
             pub segment: SegmentId,
             pub local: $local,
@@ -359,6 +363,7 @@ pub struct FluidBatch {
     RkyvDeserialize,
     RkyvSerialize,
 )]
+#[rkyv(derive(Hash, PartialEq, Eq))]
 pub struct SegmentId {
     /// Slot index for segment storage.
     pub index: u16,
@@ -442,6 +447,7 @@ define_ref_type!(RouterRef, RouterId);
     RkyvDeserialize,
     RkyvSerialize,
 )]
+#[rkyv(derive(Hash, PartialEq, Eq))]
 pub enum NodeId {
     Factory(FactoryId),
     Storage(StorageId),
@@ -584,6 +590,7 @@ impl PowerRole {
     RkyvDeserialize,
     RkyvSerialize,
 )]
+#[rkyv(derive(Hash, PartialEq, Eq))]
 pub enum PoweredEntityId {
     Factory(FactoryRef),
 }

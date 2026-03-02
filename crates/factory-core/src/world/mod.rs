@@ -12,6 +12,7 @@ pub mod mutation;
 mod orchestrator;
 mod power_api;
 pub mod segment;
+pub mod snapshot;
 pub mod validation;
 
 pub use compiled_state::{
@@ -25,7 +26,9 @@ pub use mutation::{
     SegmentMutation, StationSpec, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, World};
+pub use power_api::{ActivePowerBufferState, EnergyBufferState, PassiveConsumerState};
 pub use segment::Segment;
+pub use snapshot::WorldSnapshot;
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,

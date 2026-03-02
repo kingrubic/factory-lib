@@ -15,6 +15,8 @@
 //! max supply separately from the actual online capacity.
 
 use factory_types::{Energy, Power, Ticks};
+use rkyv::with::{AtomicLoad, Relaxed};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
@@ -31,6 +33,7 @@ pub const POWER_SHIFT: u32 = 10;
 ///
 /// The network only recalculates satisfaction when production or consumption
 /// changes, making steady-state operation zero-cost.
+#[derive(Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PowerNetwork {
     /// Current simulation tick (for lazy evaluation).
     current_tick: Ticks,
@@ -72,17 +75,20 @@ pub struct PowerNetwork {
     /// Updated atomically by factories with Release ordering.
     /// Read during power phase with Acquire ordering.
     /// This allows multiple segments to update the same network concurrently.
+    #[rkyv(with = AtomicLoad<Relaxed>)]
     online_fuel_capacity: AtomicU64,
 
     // === Online Consumption (from consumer factories currently mid-cycle) ===
     /// Power consumption from consumer factories currently mid-cycle.
     /// Updated atomically by factories when they start/complete cycles.
     /// Idle factories (waiting for inputs/outputs) don't consume power.
+    #[rkyv(with = AtomicLoad<Relaxed>)]
     online_consumption: AtomicU64,
 
     /// Dirty flag: set when production or consumption changes.
     /// Atomic because report_capacity_online/offline use &self.
     /// Recalculation only happens in update() when this is set.
+    #[rkyv(with = AtomicLoad<Relaxed>)]
     dirty: AtomicBool,
 
     // === Energy Buffer Pool ===
@@ -485,6 +491,27 @@ impl PowerNetwork {
 impl Default for PowerNetwork {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Clone for PowerNetwork {
+    fn clone(&self) -> Self {
+        Self {
+            current_tick: self.current_tick,
+            passive_supply: self.passive_supply,
+            passive_consumption: self.passive_consumption,
+            theoretical_fuel_supply: self.theoretical_fuel_supply,
+            total_consumption: self.total_consumption,
+            current_satisfaction: self.current_satisfaction,
+            previous_satisfaction: self.previous_satisfaction,
+            power_delivered: self.power_delivered,
+            last_delivery_tick: self.last_delivery_tick,
+            online_fuel_capacity: AtomicU64::new(self.online_fuel_capacity.load(Ordering::Relaxed)),
+            online_consumption: AtomicU64::new(self.online_consumption.load(Ordering::Relaxed)),
+            dirty: AtomicBool::new(self.dirty.load(Ordering::Relaxed)),
+            pool_level: self.pool_level,
+            pool_capacity: self.pool_capacity,
+        }
     }
 }
 

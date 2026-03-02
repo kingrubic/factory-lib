@@ -89,7 +89,7 @@ impl Default for BeltAdvanceResult {
 }
 
 /// Result of batch belt classification.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct BeltClassificationResult {
     /// Belts that are sleeping (not awake).
     pub sleeping: Vec<BeltId>,

@@ -34,7 +34,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use factory_core::world::{CommitResult, ItemLossReport, MutationError, World};
+use factory_core::world::{CommitResult, ItemLossReport, MutationError, World, WorldSnapshot};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
@@ -88,13 +88,41 @@ pub enum FactoryOutput {
     },
     /// Broadcast a scheduled mutation to all clients.
     BroadcastMutationScheduled(MutationScheduled),
+    /// Send a full world snapshot to a client (initial sync or resync).
+    SendWorldSnapshot {
+        client: ClientHandle,
+        snapshot: Box<WorldSnapshot>,
+        /// Mutations scheduled but not yet applied. Client queues these
+        /// for future application at their `apply_at_tick`.
+        pending_mutations: Vec<MutationScheduled>,
+    },
     /// Reject a mutation request (sent only to originating client).
     RejectMutation {
         client: ClientHandle,
         rejection: MutationRejected,
     },
+    /// Disconnect a client (drift timeout exceeded).
+    DisconnectClient {
+        client: ClientHandle,
+        reason: String,
+    },
     /// A tick has completed.
     TickCompleted { tick: Ticks },
+}
+
+/// Drift detection sync state for a connected client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientSyncState {
+    /// Client is keeping up (drift ≤ DRIFT_WARNING_THRESHOLD).
+    Healthy,
+    /// Client is falling behind (drift > DRIFT_WARNING_THRESHOLD).
+    /// Logged as a warning but no action taken yet.
+    Drifting,
+    /// Client has fallen too far behind (drift > DRIFT_RESYNC_THRESHOLD).
+    /// Server will send a world snapshot to resync.
+    NeedsResync,
+    /// Resync snapshot has been sent, waiting for client to ack.
+    AwaitingResync,
 }
 
 /// Internal state for a connected client.
@@ -103,6 +131,10 @@ struct ClientState {
     assigned_segments: Vec<SegmentId>,
     /// Last tick this client acknowledged.
     acked_tick: Ticks,
+    /// Drift detection sync state.
+    sync_state: ClientSyncState,
+    /// Tick at which a resync snapshot was sent (for timeout tracking).
+    resync_sent_at: Option<Ticks>,
 }
 
 /// A mutation that has been accepted and is waiting to be applied.
@@ -119,6 +151,15 @@ struct ScheduledMutation {
 
 /// Default apply delay: apply on the very next tick.
 const DEFAULT_APPLY_DELAY: Ticks = 1;
+
+/// Drift > this threshold transitions to `Drifting` (warning logged).
+const DRIFT_WARNING_THRESHOLD: Ticks = 30;
+
+/// Drift > this threshold transitions to `NeedsResync` (snapshot sent).
+const DRIFT_RESYNC_THRESHOLD: Ticks = 300;
+
+/// Ticks to wait for resync ack before disconnecting.
+const RESYNC_TIMEOUT: Ticks = 600;
 
 /// Synchronous factory simulation state machine.
 ///
@@ -252,6 +293,16 @@ impl FactorySubsystem {
         self.pending_mutations.values().map(|v| v.len()).sum()
     }
 
+    /// Returns the sync state of a client.
+    pub fn client_sync_state(&self, client: ClientHandle) -> Option<ClientSyncState> {
+        self.clients.get(&client).map(|c| c.sync_state)
+    }
+
+    /// Returns the last acked tick for a client.
+    pub fn client_acked_tick(&self, client: ClientHandle) -> Option<Ticks> {
+        self.clients.get(&client).map(|c| c.acked_tick)
+    }
+
     // =========================================================================
     // Private Implementation
     // =========================================================================
@@ -259,13 +310,21 @@ impl FactorySubsystem {
     fn handle_tick_ack(&mut self, client: ClientHandle, tick: Ticks) {
         let current = self.current_tick();
         if let Some(state) = self.clients.get_mut(&client) {
-            if tick == current {
+            if tick >= state.acked_tick {
                 state.acked_tick = tick;
                 debug!("Client {:?} acked tick {}", client, tick);
+
+                // If awaiting resync, receiving any ack means the client
+                // has applied the snapshot and is back in sync.
+                if state.sync_state == ClientSyncState::AwaitingResync {
+                    info!("Client {:?} resynced at tick {}", client, tick);
+                    state.sync_state = ClientSyncState::Healthy;
+                    state.resync_sent_at = None;
+                }
             } else {
                 warn!(
-                    "Client {:?} acked wrong tick: expected {}, got {}",
-                    client, current, tick
+                    "Client {:?} acked stale tick: current={}, acked={}, got={}",
+                    client, current, state.acked_tick, tick
                 );
             }
         }
@@ -287,14 +346,42 @@ impl FactorySubsystem {
                 // Ready for next tick - they don't need to ack the current tick
                 // since they're joining mid-stream
                 acked_tick: current,
+                sync_state: ClientSyncState::Healthy,
+                resync_sent_at: None,
             },
         );
 
-        vec![FactoryOutput::SendWelcome {
-            client,
-            assigned_segments: segments,
-            initial_tick: current,
-        }]
+        // Generate world snapshot for initial sync
+        let snapshot = self.world.snapshot();
+
+        // Collect pending mutations for the client's segments
+        let pending_mutations: Vec<MutationScheduled> = self
+            .pending_mutations
+            .iter()
+            .flat_map(|(_, mutations)| mutations.iter())
+            .filter(|m| segments.contains(&m.segment_id))
+            .map(|m| MutationScheduled {
+                request_id: m.request_id,
+                segment_id: m.segment_id,
+                operations: m.operations.clone(),
+                operation_metadata: m.operation_metadata.clone(),
+                accepted_at_tick: m.accepted_at_tick,
+                apply_at_tick: m.apply_at_tick,
+            })
+            .collect();
+
+        vec![
+            FactoryOutput::SendWelcome {
+                client,
+                assigned_segments: segments,
+                initial_tick: current,
+            },
+            FactoryOutput::SendWorldSnapshot {
+                client,
+                snapshot: Box::new(snapshot),
+                pending_mutations,
+            },
+        ]
     }
 
     fn handle_client_mutation(
@@ -396,6 +483,10 @@ impl FactorySubsystem {
             });
         }
 
+        // Drift detection — check after building tick outputs
+        let drift_outputs = self.check_client_drift(current);
+        outputs.extend(drift_outputs);
+
         // TickCompleted event
         outputs.push(FactoryOutput::TickCompleted { tick: current });
 
@@ -484,6 +575,106 @@ impl FactorySubsystem {
     fn collect_incoming_flights(&self, _segments: &[SegmentId]) -> Vec<DroneFlightSchedule> {
         // TODO: Collect cross-segment drone flights destined for these segments
         vec![]
+    }
+
+    /// Check all clients for drift and emit resync/disconnect outputs as needed.
+    fn check_client_drift(&mut self, current: Ticks) -> Vec<FactoryOutput> {
+        let mut outputs = Vec::new();
+
+        // Collect client handles to avoid borrow conflict with &mut self
+        let client_handles: Vec<ClientHandle> = self.clients.keys().copied().collect();
+
+        for handle in client_handles {
+            let state = self.clients.get_mut(&handle).unwrap();
+            let drift = current.saturating_sub(state.acked_tick);
+
+            match state.sync_state {
+                ClientSyncState::Healthy => {
+                    if drift > DRIFT_RESYNC_THRESHOLD {
+                        warn!(
+                            "Client {:?} drift {} exceeds resync threshold, sending snapshot",
+                            handle, drift
+                        );
+                        state.sync_state = ClientSyncState::NeedsResync;
+                    } else if drift > DRIFT_WARNING_THRESHOLD {
+                        debug!("Client {:?} drifting: {} ticks behind", handle, drift);
+                        state.sync_state = ClientSyncState::Drifting;
+                    }
+                }
+                ClientSyncState::Drifting => {
+                    if drift > DRIFT_RESYNC_THRESHOLD {
+                        warn!(
+                            "Client {:?} drift {} exceeds resync threshold, sending snapshot",
+                            handle, drift
+                        );
+                        state.sync_state = ClientSyncState::NeedsResync;
+                    } else if drift <= DRIFT_WARNING_THRESHOLD {
+                        state.sync_state = ClientSyncState::Healthy;
+                    }
+                }
+                ClientSyncState::NeedsResync => {
+                    // Will send snapshot below after releasing the borrow
+                }
+                ClientSyncState::AwaitingResync => {
+                    if let Some(sent_at) = state.resync_sent_at
+                        && current.saturating_sub(sent_at) > RESYNC_TIMEOUT
+                    {
+                        warn!(
+                            "Client {:?} failed to resync within {} ticks, disconnecting",
+                            handle, RESYNC_TIMEOUT
+                        );
+                        outputs.push(FactoryOutput::DisconnectClient {
+                            client: handle,
+                            reason: format!(
+                                "resync timeout: no ack within {} ticks",
+                                RESYNC_TIMEOUT
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+
+        // Send snapshots for clients that need resync (separate pass to avoid borrow issues)
+        let needs_resync: Vec<ClientHandle> = self
+            .clients
+            .iter()
+            .filter(|(_, s)| s.sync_state == ClientSyncState::NeedsResync)
+            .map(|(&h, _)| h)
+            .collect();
+
+        for handle in needs_resync {
+            let state = self.clients.get(&handle).unwrap();
+            let segments = state.assigned_segments.clone();
+
+            let snapshot = self.world.snapshot();
+            let pending_mutations: Vec<MutationScheduled> = self
+                .pending_mutations
+                .iter()
+                .flat_map(|(_, mutations)| mutations.iter())
+                .filter(|m| segments.contains(&m.segment_id))
+                .map(|m| MutationScheduled {
+                    request_id: m.request_id,
+                    segment_id: m.segment_id,
+                    operations: m.operations.clone(),
+                    operation_metadata: m.operation_metadata.clone(),
+                    accepted_at_tick: m.accepted_at_tick,
+                    apply_at_tick: m.apply_at_tick,
+                })
+                .collect();
+
+            outputs.push(FactoryOutput::SendWorldSnapshot {
+                client: handle,
+                snapshot: Box::new(snapshot),
+                pending_mutations,
+            });
+
+            let state = self.clients.get_mut(&handle).unwrap();
+            state.sync_state = ClientSyncState::AwaitingResync;
+            state.resync_sent_at = Some(current);
+        }
+
+        outputs
     }
 }
 
@@ -659,14 +850,14 @@ mod tests {
     }
 
     #[test]
-    fn assign_client_produces_welcome() {
+    fn assign_client_produces_welcome_and_snapshot() {
         let mut subsystem = FactorySubsystem::empty();
         let outputs = subsystem.process(FactoryInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![SegmentId::new(0, 0)],
         });
 
-        assert_eq!(outputs.len(), 1);
+        assert_eq!(outputs.len(), 2);
         match &outputs[0] {
             FactoryOutput::SendWelcome {
                 client,
@@ -678,6 +869,18 @@ mod tests {
                 assert_eq!(*initial_tick, 0);
             }
             _ => panic!("Expected SendWelcome"),
+        }
+        match &outputs[1] {
+            FactoryOutput::SendWorldSnapshot {
+                client,
+                snapshot,
+                pending_mutations,
+            } => {
+                assert_eq!(*client, ClientHandle(1));
+                assert_eq!(snapshot.current_tick, 0);
+                assert!(pending_mutations.is_empty());
+            }
+            _ => panic!("Expected SendWorldSnapshot"),
         }
     }
 

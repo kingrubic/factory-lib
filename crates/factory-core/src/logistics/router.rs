@@ -152,7 +152,7 @@ pub enum RouterPortKind {
 }
 
 /// Direction of a router port: whether items flow into or out of the router.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum PortDirection {
     /// Items flow into the router through this port.
     Input,
@@ -164,7 +164,7 @@ pub enum PortDirection {
 ///
 /// Used internally by `RouterArrays` and the graph layer to identify specific port
 /// lists. Public APIs that know direction from context use `RouterPortKind` instead.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub(crate) struct RouterPort {
     pub kind: RouterPortKind,
     pub direction: PortDirection,
@@ -307,7 +307,7 @@ pub struct RouterClassificationResult {
 /// assert_eq!(input_idx, 0);
 /// assert_eq!(output_idx, 0);
 /// ```
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct RouterArrays {
     // === TOMBSTONE TRACKING ===
     /// Whether each slot is alive (not removed). Used for validity checks.

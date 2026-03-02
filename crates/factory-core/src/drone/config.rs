@@ -263,7 +263,7 @@ impl StationConfig {
 /// flight duration (the cost at zero distance). These values are important for
 /// inter-segment multiplayer latency — too low and items teleport near-instantly
 /// between nearby stations, too high and short-range logistics feel sluggish.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct TransportCostConfig {
     // Local transport (same global position only)
     /// Fixed energy cost per local trip (one-way).
@@ -399,7 +399,7 @@ impl Default for TransportCostConfig {
 /// visible to all networks using that ID on their next scheduling cycle.
 ///
 /// Follows the same pattern as `SlotLimitConfigRegistry`.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct TransportCostConfigRegistry {
     configs: Vec<TransportCostConfig>,
 }

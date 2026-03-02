@@ -22,6 +22,8 @@
 //! The counter is flushed at the old satisfaction rate before recalculation.
 
 use factory_types::{FluidRate, FluidType, FluidVolume, Ticks};
+use rkyv::with::{AtomicLoad, Relaxed};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
@@ -31,7 +33,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 pub const FLUID_SCALE: u64 = 1024;
 
 /// Satisfaction regime of a fluid network.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum FluidRegime {
     /// Pool > 0, consumption > production. Satisfaction = 100%, pool draining.
     PoolDraining,
@@ -48,6 +50,7 @@ pub enum FluidRegime {
 ///
 /// The network only recalculates satisfaction when production or consumption
 /// changes (dirty flag), making steady-state operation zero-cost.
+#[derive(Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FluidNetwork {
     /// The fluid type this network carries (set on creation, immutable).
     fluid_type: FluidType,
@@ -58,6 +61,7 @@ pub struct FluidNetwork {
     // === Pool (conserved stock) ===
     /// Current volume of fluid in the shared pool (mB).
     /// Atomic for concurrent deposit/withdraw from multiple segments.
+    #[rkyv(with = AtomicLoad<Relaxed>)]
     pool_level: AtomicU64,
 
     /// Maximum pool capacity (mB). Sum of all tank capacities on this network.
@@ -72,10 +76,12 @@ pub struct FluidNetwork {
     // === Online Tracking (atomics for concurrent segment access) ===
     /// Online production rate in scaled units (mB/tick × FLUID_SCALE).
     /// Updated atomically by factories when they start/end production cycles.
+    #[rkyv(with = AtomicLoad<Relaxed>)]
     online_production: AtomicU64,
 
     /// Online consumption rate in scaled units (mB/tick × FLUID_SCALE).
     /// Updated atomically by factories when they start/end consumption cycles.
+    #[rkyv(with = AtomicLoad<Relaxed>)]
     online_consumption: AtomicU64,
 
     /// Fractional mB accumulator for pool updates. Always in [0, FLUID_SCALE).
@@ -116,6 +122,7 @@ pub struct FluidNetwork {
     /// Set when production or consumption changes.
     /// Atomic because report_*_online/offline use &self.
     /// Recalculation only happens in update() when this is set.
+    #[rkyv(with = AtomicLoad<Relaxed>)]
     dirty: AtomicBool,
 }
 
@@ -600,6 +607,30 @@ impl FluidNetworkStats {
             return 0.0;
         }
         self.pool_level as f32 / self.pool_capacity as f32
+    }
+}
+
+impl Clone for FluidNetwork {
+    fn clone(&self) -> Self {
+        Self {
+            fluid_type: self.fluid_type,
+            current_tick: self.current_tick,
+            pool_level: AtomicU64::new(self.pool_level.load(Ordering::Relaxed)),
+            pool_capacity: self.pool_capacity,
+            passive_production: self.passive_production,
+            online_production: AtomicU64::new(self.online_production.load(Ordering::Relaxed)),
+            online_consumption: AtomicU64::new(self.online_consumption.load(Ordering::Relaxed)),
+            pool_remainder: self.pool_remainder,
+            current_satisfaction: self.current_satisfaction,
+            previous_satisfaction: self.previous_satisfaction,
+            fluid_delivered: self.fluid_delivered,
+            last_delivery_tick: self.last_delivery_tick,
+            current_regime: self.current_regime,
+            regime_transition_tick: self.regime_transition_tick,
+            previous_drain_rate: self.previous_drain_rate,
+            current_drain_rate: self.current_drain_rate,
+            dirty: AtomicBool::new(self.dirty.load(Ordering::Relaxed)),
+        }
     }
 }
 

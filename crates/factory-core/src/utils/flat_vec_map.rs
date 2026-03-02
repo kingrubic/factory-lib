@@ -1,3 +1,5 @@
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
 /// CSR-style (Compressed Sparse Row) storage replacing `Vec<Vec<T>>`.
 ///
 /// Stores all elements in a single contiguous `data` array with an `offsets`
@@ -9,7 +11,7 @@
 /// **Mutation**: O(N_total) where N_total = total elements across all entities.
 /// Mutations shift data and update offsets. This is acceptable because all
 /// mutations occur on cold topology-change paths, never during tick execution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FlatVecMap<T: Copy> {
     /// Length = entity_count + 1. Entity `i`'s data is `data[offsets[i]..offsets[i+1]]`.
     offsets: Vec<u32>,

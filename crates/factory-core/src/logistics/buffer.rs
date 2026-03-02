@@ -138,7 +138,7 @@ pub trait BeltSource {
 /// them to output buffers. Stacks always have `multiplicity=1`.
 ///
 /// Implements `BeltSink` only (receives from belts).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct InputStackBuffer {
     stack: Option<Stack>,
 }
@@ -213,7 +213,7 @@ impl BeltSink for InputStackBuffer {
 /// Stacks always have `multiplicity=1`.
 ///
 /// Implements `BeltSource` only (provides to belts).
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct OutputStackBuffer {
     stack: Option<Stack>,
 }
@@ -299,7 +299,7 @@ impl BeltSource for OutputStackBuffer {
 ///
 /// This type is `pub` because `InputItemBuffer` and `OutputItemBuffer` implement
 /// `Deref<Target = ItemBufferState>`, but all fields and methods are crate-private.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ItemBufferState {
     pub(crate) slot_limit_config_id: SlotLimitConfigId,
     pub(crate) cached_item_limit: u16,
@@ -554,7 +554,7 @@ impl ItemBufferState {
 ///
 /// Receives items from belts and accumulates them until factories
 /// pull them for production. Implements `BeltSink` only.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct InputItemBuffer {
     state: ItemBufferState,
     /// When `Some(n)`, the owning factory should be woken when buffered item count
@@ -744,7 +744,7 @@ impl InputItemBuffer {
 ///
 /// Factories push items here, and belts pull them for transport.
 /// Implements `BeltSource` only.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct OutputItemBuffer {
     state: ItemBufferState,
     /// Local override for output stack size.
@@ -1166,7 +1166,9 @@ impl OutputBatch {
 /// Unique identifier for a connection buffer in the buffer arrays.
 ///
 /// Uses generational indexing for safe slot reuse after removal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Archive, RkyvDeserialize, RkyvSerialize,
+)]
 pub struct ConnectionBufferId {
     /// Slot index into the buffer arrays.
     pub index: u32,
@@ -1190,7 +1192,7 @@ impl ConnectionBufferId {
 /// Reference to a belt endpoint buffer.
 ///
 /// Either points to the connection buffer arrays or to a Storage (special case).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum BufferRef {
     /// Buffer in the connection buffer arrays.
     Buffer(ConnectionBufferId),
@@ -1205,7 +1207,7 @@ pub enum BufferRef {
 /// - `OutputStack`: Single-stack passthrough output (BeltSource only)
 /// - `InputItem`: Batching input with item limit (BeltSink only)
 /// - `OutputItem`: Batching output with output stack size (BeltSource only)
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub(crate) enum ConnectionBuffer {
     /// Router input buffer: single-stack passthrough, BeltSink only.
     InputStack(InputStackBuffer),
@@ -1444,7 +1446,7 @@ impl BeltSource for ConnectionBuffer {
 ///
 /// Provides O(1) buffer access by ID, enabling simplified endpoint resolution
 /// and future parallel belt execution.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ConnectionBufferArrays {
     /// The actual buffer storage.
     buffers: Vec<ConnectionBuffer>,

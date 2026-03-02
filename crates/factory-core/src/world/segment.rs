@@ -21,6 +21,7 @@ use factory_types::{
     StorageId, Ticks, TransportMode,
 };
 use fixedbitset::FixedBitSet;
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashMap;
 use tracing::trace_span;
 
@@ -90,6 +91,7 @@ pub(super) struct BeltIoTopologyCacheEntry {
 }
 
 /// A segment of the factory that can execute independently given borrowed boundary buffers.
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct Segment {
     /// This segment's ID (for StationRef construction).
     id: SegmentId,
@@ -112,54 +114,72 @@ pub struct Segment {
     /// Current simulation tick (for lazy evaluation scheduling).
     pub(super) current_tick: Ticks,
 
-    // === Execution Order ===
+    // === Execution Order (derived — rebuilt on deserialization) ===
     /// Pre-computed topological execution order (sources first, sinks last).
     /// Used for building batch schedule.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) execution_order: Vec<ExecutionStep>,
     /// If true, execution_order needs to be recomputed (topology changed).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) order_dirty: bool,
 
     // === Segment-Local Drone Logistics (for parallel execution) ===
     /// Segment-local drone logistics state (stations, queues, pending requests).
     drone_state: SegmentDroneState,
 
-    // === Batch Execution ===
+    // === Batch Execution (derived — rebuilt on deserialization) ===
     /// Pre-computed batch schedule for grouping independent components.
     /// Rebuilt when topology changes (alongside execution_order).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) batch_schedule: BatchSchedule,
     /// Accumulated metrics for batch execution (reset manually or per-run).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) batch_metrics: BatchExecutionMetrics,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) factory_to_upstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed downstream belts for each factory (edges where from.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) factory_to_downstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed upstream belts for each storage (edges where to.node == Storage(id)).
     /// Indexed by StorageId.idx() for O(1) lookup, replacing O(E) edge scans.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) storage_to_upstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed downstream belts for each storage (edges where from.node == Storage(id)).
     /// Indexed by StorageId.idx() for O(1) lookup, replacing O(E) edge scans.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) storage_to_downstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed upstream belts for each router (edges where to.node == Router(id)).
     /// Indexed by RouterId.idx() for O(1) lookup, replacing O(E) edge scans.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) router_to_upstream_belts: FlatVecMap<BeltId>,
     /// Pre-computed downstream belts for each router (edges where from.node == Router(id)).
     /// Indexed by RouterId.idx() for O(1) lookup, replacing O(E) edge scans.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) router_to_downstream_belts: FlatVecMap<BeltId>,
     /// Reusable belt classification result (avoids per-tick allocation).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) belt_classification: BeltClassificationResult,
     /// Reusable buffer for belt I/O results (avoids per-tick allocation).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) belt_io_results: Vec<(BeltId, BeltRunResult)>,
     /// Reusable scratch bitset for fast-forward completed factory tracking.
     /// Avoids per-batch allocation in `execute_factory_batch`.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) ff_completed_scratch: FixedBitSet,
     /// Reusable scratch vectors for factory batch partition phase.
     /// Avoids per-batch allocation in `execute_factory_batch`.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) factory_completing_scratch: Vec<FactoryId>,
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) factory_idle_scratch: Vec<FactoryId>,
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) factory_mid_cycle_scratch: Vec<FactoryId>,
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) factory_no_power_scratch: Vec<FactoryId>,
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) factory_mid_cycle_sat_scratch: Vec<(FactoryId, u64)>,
 
     // === Power Satisfaction ===
@@ -190,10 +210,12 @@ pub struct Segment {
     /// Deferred fluid network reports from batch execution.
     /// Accumulated during `execute_factory_batch` Phase 4, processed by World
     /// in `prepare_and_run_segment` after `run()` returns.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_reports: Vec<FluidReport>,
     /// Segment-local research point accumulator for the current tick.
     /// Incremented during factory cycle completions, cleared at tick start.
     /// Read by World after segment execution to merge into global accumulator.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) research_counters: HashMap<ResearchTypeId, u64>,
     /// Bitmap of research type IDs that are currently at their cap.
     /// Set by World before each `run()` call. Factories producing a blocked
@@ -209,48 +231,61 @@ pub struct Segment {
     /// Indexed by `BeltId.idx()`. `NO_EDGE` sentinel means no edge for that belt slot.
     pub(super) belt_to_graph_edge: Vec<usize>,
     /// Maps station slot to execution order index for O(1) wake bitmap lookup.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) station_slot_to_order_index: HashMap<(SegmentLocalStationId, StationSlotId), usize>,
     /// Precomputed input belts for each station slot (belts that feed into slot).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) station_slot_input_belts:
         HashMap<(SegmentLocalStationId, StationSlotId), Vec<BeltId>>,
     /// Precomputed output belts for each station slot (belts that slot feeds into).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) station_slot_output_belts:
         HashMap<(SegmentLocalStationId, StationSlotId), Vec<BeltId>>,
 
-    // === Pre-computed Belt Endpoint Flags ===
+    // === Pre-computed Belt Endpoint Flags (derived — rebuilt on deserialization) ===
     /// Cached bitmap: belt at index `bid.idx()` has an input source.
     /// Rebuilt when topology changes (in `recompute_execution_order`).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) belt_has_input_cache: PackedBitmap,
     /// Cached bitmap: belt at index `bid.idx()` has an output sink.
     /// Rebuilt when topology changes (in `recompute_execution_order`).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) belt_has_output_cache: PackedBitmap,
     /// Cached belt I/O endpoint and wake data, indexed by `BeltId.idx()`.
     /// Rebuilt when topology changes (in `recompute_execution_order`).
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) belt_io_topology_cache: Vec<BeltIoTopologyCacheEntry>,
 
-    // === Router Belt Endpoint Overrides ===
+    // === Router Belt Endpoint Overrides (derived — rebuilt on deserialization) ===
     /// Explicit source nodes for router input belts (from router EdgeSpecs).
     /// Used when belts don't appear in regular edges.
+    #[rkyv(with = rkyv::with::Skip)]
     router_belt_sources: HashMap<BeltId, GraphNode>,
     /// Explicit destination nodes for router output belts (from router EdgeSpecs).
     /// Used when belts don't appear in regular edges.
+    #[rkyv(with = rkyv::with::Skip)]
     router_belt_destinations: HashMap<BeltId, GraphNode>,
 
-    // === Per-Tick Sync Bitmaps ===
+    // === Per-Tick Sync Bitmaps (derived — rebuilt on deserialization) ===
     /// Factories that executed this tick. Cleared at the start of each run().
     /// Read by batch_exec (for due-set filtering) and by the client caching layer.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_executed_factories: PackedBitmap,
     /// Belts that executed this tick. Cleared at the start of each run().
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_executed_belts: PackedBitmap,
     /// Routers that executed this tick. Cleared at the start of each run().
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_executed_routers: PackedBitmap,
     /// Factories whose power satisfaction changed this tick (may overlap with executed).
     /// Set by the power phase before run(), cleared at the start of each run().
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_satisfaction_changed: PackedBitmap,
 
     // === Compiled Execution State ===
     /// State for compiled (mega-factory) execution mode.
     /// When Some, segment is in compiled mode and skips intermediate factory execution.
+    #[rkyv(with = rkyv::with::Skip)]
     compiled_state: Option<super::compiled_state::CompiledSegmentState>,
 }
 
@@ -437,6 +472,30 @@ impl Segment {
             connection_buffers,
             graph_edges,
         )
+    }
+
+    /// Rebuilds all derived/cached state after deserialization.
+    ///
+    /// Skipped fields (execution order, batch schedule, topology caches, sync bitmaps,
+    /// scratch buffers) are all reconstructed from the serialized core state.
+    /// Must be called after rkyv deserialization before the segment can execute.
+    pub fn rebuild_derived_state(&mut self) {
+        let belt_count = self.belts.len();
+        let factory_count = self.factory_arrays.len();
+        let router_count = self.router_arrays.len();
+
+        // Resize sync bitmaps to match entity counts
+        self.sync_executed_factories = PackedBitmap::new(factory_count);
+        self.sync_executed_belts = PackedBitmap::new(belt_count);
+        self.sync_executed_routers = PackedBitmap::new(router_count);
+        self.sync_satisfaction_changed = PackedBitmap::new(factory_count);
+
+        // Mark topology as dirty so recompute_execution_order runs fully
+        self.order_dirty = true;
+
+        // Rebuild execution order, batch schedule, entity-to-belt indices,
+        // station slot adjacency, and belt topology caches
+        self.recompute_execution_order();
     }
 
     /// Sets explicit source/destination nodes for router belts.

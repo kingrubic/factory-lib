@@ -143,6 +143,7 @@ use factory_types::{
     DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, SegmentLocalStationId,
     StationRef, StationSlotId, Ticks, TransportMode,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use station::StationSlotOps;
 
 pub use cache::{CachedCapacity, SupplierCache};
@@ -169,13 +170,14 @@ pub use transport::TransportDistance;
 /// Contains all station and drone queue state for parallel execution.
 /// Methods that need external Segment state (like `power_buffers`) take
 /// them as parameters to avoid circular dependencies.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentDroneState {
     /// Segment-local station storage (SoA for performance).
     station_arrays: SegmentStationArrays,
     /// IPC queues for communication with drone networks.
     drone_queues: DroneQueues,
     /// Pending logistics requests for rejection handling.
+    #[rkyv(with = rkyv::with::Skip)]
     pending_requests: HashMap<RequestId, PendingRequest>,
 }
 

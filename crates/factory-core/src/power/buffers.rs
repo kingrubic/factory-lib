@@ -5,12 +5,13 @@
 
 use super::network::POWER_SCALE;
 use factory_types::{Energy, Power, PowerConsumerId, PowerNetworkId, SegmentLocalStationId};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::network::PowerNetwork;
 
 /// Type of power consumer (for wake event routing).
 /// Currently only stations use power buffers; factories use network satisfaction directly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum PowerConsumerType {
     /// Station with variable consumption (per-trip energy).
     /// Uses segment-local station ID since power buffers are segment-local.
@@ -21,7 +22,7 @@ pub enum PowerConsumerType {
 ///
 /// Stations accumulate energy based on network satisfaction and consume it per-trip.
 /// Factories no longer use power buffers; they use network satisfaction directly.
-#[derive(Default, PartialEq)]
+#[derive(Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationPowerBuffers {
     // === HOT PATH (fill_station_buffers — every tick) ===
     /// Current energy in each station's buffer (Joules).

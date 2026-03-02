@@ -10,13 +10,14 @@ use crate::logistics::router::{PortDirection, RouterPort, RouterPortKind};
 use factory_types::{
     BeltId, FactoryId, NodeId, RouterId, SegmentLocalStationId, StationSlotId, StorageId,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// A node in the segment's graph topology.
 ///
 /// This is the unified internal representation that includes routers.
 /// Unlike `NodeId` (which is for wire format), `GraphNode` includes all
 /// components that participate in the segment's topology.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum GraphNode {
     /// A factory node (produces/consumes items).
     Factory(FactoryId),
@@ -84,7 +85,7 @@ impl GraphNode {
 ///
 /// This captures both regular node connections and router-specific
 /// priority/round-robin semantics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum GraphConnectionKind {
     /// Regular input connection (for factories/storages/station slots).
     Input,
@@ -162,7 +163,7 @@ impl GraphConnectionKind {
 }
 
 /// Connection handle pointing to a specific slot on a graph node.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct GraphConnectionHandle {
     /// The node this connection belongs to.
     pub node: GraphNode,
@@ -183,7 +184,7 @@ impl GraphConnectionHandle {
 /// with its associated buffer reference.
 ///
 /// This enforces the invariant that handle and buffer are always set together.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct GraphEndpoint {
     /// The connection handle (node, kind, index).
     pub handle: GraphConnectionHandle,
@@ -225,7 +226,7 @@ impl GraphEndpoint {
 ///
 /// Each endpoint bundles the connection handle with its buffer reference,
 /// enforcing that they are always set/unset together.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct GraphEdge {
     /// The belt this edge represents.
     pub belt: BeltId,

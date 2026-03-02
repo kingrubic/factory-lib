@@ -4,13 +4,15 @@
 //! `ClientSubsystem` (client) by passing `FactoryInput`/`FactoryOutput`/
 //! `ClientInput`/`ClientOutput` directly.
 
-use factory_client::{ClientInput, ClientSubsystem};
+use factory_client::{ClientInput, ClientOutput, ClientSubsystem};
 use factory_core::logistics::SlotLimitConfig;
-use factory_core::utils::builders::SegmentBuilder;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{StorageSpec, World};
 use factory_protocol::mutation::{MutationOp, MutationRequest};
-use factory_server::{ClientHandle, FactoryInput, FactoryOutput, FactorySubsystem};
-use factory_types::{SegmentId, SlotLimitConfigId};
+use factory_server::{
+    ClientHandle, ClientSyncState, FactoryInput, FactoryOutput, FactorySubsystem,
+};
+use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
 
 /// A test harness that runs a server and multiple clients in-process.
 struct TestHarness {
@@ -67,10 +69,11 @@ impl TestHarness {
         }
     }
 
-    /// Run one tick: server force_tick → dispatch outputs to all clients → clients tick.
+    /// Run one tick: server force_tick → dispatch outputs to all clients → forward acks.
     fn tick(&mut self) {
         let server_outputs = self.server.force_tick();
-        self.dispatch_server_outputs(&server_outputs);
+        let client_outputs = self.dispatch_server_outputs(&server_outputs);
+        self.forward_client_acks(&client_outputs);
     }
 
     /// Submit a mutation from a client to the server, dispatch server responses.
@@ -96,7 +99,13 @@ impl TestHarness {
     }
 
     /// Dispatch server outputs to the appropriate clients.
-    fn dispatch_server_outputs(&mut self, outputs: &[FactoryOutput]) {
+    /// Returns `(client_handle, client_outputs)` pairs for further processing.
+    fn dispatch_server_outputs(
+        &mut self,
+        outputs: &[FactoryOutput],
+    ) -> Vec<(ClientHandle, Vec<ClientOutput>)> {
+        let mut all_client_outputs = Vec::new();
+
         for output in outputs {
             match output {
                 FactoryOutput::SendTick {
@@ -106,25 +115,58 @@ impl TestHarness {
                     mutations_applied,
                     game_state_delta: _,
                 } => {
-                    if let Some((_, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
-                        c.process(ClientInput::ReceiveTick {
+                    if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
+                        let co = c.process(ClientInput::ReceiveTick {
                             tick: *tick,
                             incoming_flights: incoming_flights.clone(),
                             mutations_applied: mutations_applied.clone(),
                         });
+                        all_client_outputs.push((*handle, co));
                     }
                 }
                 FactoryOutput::BroadcastMutationScheduled(scheduled) => {
-                    for (_, client) in &mut self.clients {
-                        client.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+                    for (handle, client) in &mut self.clients {
+                        let co = client
+                            .process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+                        all_client_outputs.push((*handle, co));
                     }
                 }
                 FactoryOutput::RejectMutation { client, rejection } => {
-                    if let Some((_, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
-                        c.process(ClientInput::ReceiveMutationRejected(rejection.clone()));
+                    if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
+                        let co = c.process(ClientInput::ReceiveMutationRejected(rejection.clone()));
+                        all_client_outputs.push((*handle, co));
+                    }
+                }
+                FactoryOutput::SendWorldSnapshot {
+                    client,
+                    snapshot,
+                    pending_mutations,
+                } => {
+                    if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
+                        let co = c.process(ClientInput::ReceiveWorldSnapshot {
+                            snapshot: snapshot.clone(),
+                            pending_mutations: pending_mutations.clone(),
+                        });
+                        all_client_outputs.push((*handle, co));
                     }
                 }
                 _ => {}
+            }
+        }
+
+        all_client_outputs
+    }
+
+    /// Forward client tick acks back to the server.
+    fn forward_client_acks(&mut self, client_outputs: &[(ClientHandle, Vec<ClientOutput>)]) {
+        for (handle, outputs) in client_outputs {
+            for output in outputs {
+                if let ClientOutput::SendTickAck { tick } = output {
+                    self.server.process(FactoryInput::ClientTickAck {
+                        client: *handle,
+                        tick: *tick,
+                    });
+                }
             }
         }
     }
@@ -313,4 +355,800 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
     assert!(server_count > 1, "expected mutations to have been applied");
     assert_eq!(h.client_storage_count(0), server_count);
     assert_eq!(h.client_storage_count(1), server_count);
+}
+
+// =============================================================================
+// Phase 6: World Snapshot Initial Sync Tests
+// =============================================================================
+
+/// Helper to create a server with a production chain that produces items.
+fn setup_production_server() -> (FactorySubsystem, SegmentId, SlotLimitConfigId) {
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(network, 100_000).unwrap();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let item_a = 1u16;
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(item_a, 2, 30).with_power_consumer(power_node, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let server = FactorySubsystem::new(world);
+    (server, segment_id, cfg)
+}
+
+/// Helper to join a client via world snapshot (the Phase 6 flow).
+fn join_client_via_snapshot(
+    server: &mut FactorySubsystem,
+    client_handle: ClientHandle,
+    segment_id: SegmentId,
+) -> ClientSubsystem {
+    let outputs = server.process(FactoryInput::AssignClient {
+        client: client_handle,
+        segments: vec![segment_id],
+    });
+
+    let mut client = ClientSubsystem::new();
+
+    // Process all server outputs (welcome + snapshot)
+    for output in &outputs {
+        match output {
+            FactoryOutput::SendWelcome {
+                assigned_segments,
+                initial_tick,
+                ..
+            } => {
+                client.process(ClientInput::ReceiveWelcome {
+                    assigned_segments: assigned_segments.clone(),
+                    initial_tick: *initial_tick,
+                });
+            }
+            FactoryOutput::SendWorldSnapshot {
+                snapshot,
+                pending_mutations,
+                ..
+            } => {
+                let client_outputs = client.process(ClientInput::ReceiveWorldSnapshot {
+                    snapshot: snapshot.clone(),
+                    pending_mutations: pending_mutations.clone(),
+                });
+                // Should emit Ready
+                assert!(
+                    client_outputs
+                        .iter()
+                        .any(|o| matches!(o, ClientOutput::Ready)),
+                    "expected Ready output after world snapshot"
+                );
+            }
+            _ => {}
+        }
+    }
+
+    client
+}
+
+#[test]
+fn late_join_client_receives_snapshot_and_matches_server() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    // Run server for 100 ticks to produce items
+    for _ in 0..100 {
+        server.force_tick();
+    }
+
+    // Verify server has produced items
+    let server_items = server
+        .world()
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
+    assert!(server_items > 0, "server should have produced items");
+
+    // Late-join client B via world snapshot
+    let client_b = join_client_via_snapshot(&mut server, ClientHandle(2), segment_id);
+
+    // Client should have same item count as server
+    let client_items = client_b
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
+    assert_eq!(
+        client_items, server_items,
+        "client snapshot should match server state"
+    );
+
+    // Client should be at the same tick
+    assert_eq!(client_b.current_tick(), server.current_tick());
+}
+
+#[test]
+fn late_join_client_runs_in_sync_after_snapshot() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    // Run server for 100 ticks with client A
+    let handle_a = ClientHandle(1);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+
+    for _ in 0..100 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    }
+
+    // Client B joins late at tick 100
+    let handle_b = ClientHandle(2);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    // Run 100 more ticks with both clients
+    for _ in 0..100 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+        dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
+    }
+
+    // All three should agree on storage contents
+    let server_items = server
+        .world()
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
+    let client_a_items = client_a
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
+    let client_b_items = client_b
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
+
+    assert_eq!(client_a_items, server_items);
+    assert_eq!(client_b_items, server_items);
+}
+
+#[test]
+fn snapshot_includes_pending_mutations() {
+    let (mut server, segment_id, cfg) = setup_production_server();
+
+    // Set a 5-tick delay
+    server.set_apply_delay(|_| 5);
+
+    // Client A joins
+    let handle_a = ClientHandle(1);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+
+    // Submit a mutation (will be scheduled for tick 0 + 5 = 5)
+    let request = MutationRequest {
+        request_id: 42,
+        segment_id,
+        operations: vec![MutationOp::AddStorage {
+            spec: StorageSpec::new(500, cfg),
+        }],
+        operation_metadata: vec![None],
+    };
+    let outputs = server.process(FactoryInput::ClientMutation {
+        client: handle_a,
+        request,
+    });
+    // Dispatch broadcast to client A
+    for output in &outputs {
+        if let FactoryOutput::BroadcastMutationScheduled(scheduled) = output {
+            client_a.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+        }
+    }
+
+    // Run 2 ticks (mutation not yet applied — apply_at_tick = 5)
+    for _ in 0..2 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    }
+
+    // Client B joins while mutation is still pending
+    let handle_b = ClientHandle(2);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    // Verify pending mutation count on client B
+    assert_eq!(
+        client_b.scheduled_mutation_count(),
+        1,
+        "client B should have received the pending mutation"
+    );
+
+    // Run until the mutation applies (tick 5)
+    for _ in 0..3 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+        dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
+    }
+
+    // All three should have the new storage
+    assert_eq!(server.world().storage_count(segment_id).unwrap(), 2);
+    assert_eq!(client_a.storage_count(segment_id).unwrap(), 2);
+    assert_eq!(client_b.storage_count(segment_id).unwrap(), 2);
+}
+
+#[test]
+fn snapshot_replaces_load_segment_flow() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    // Client joins in networked mode
+    let mut client = ClientSubsystem::new();
+    assert_eq!(client.state(), factory_client::ClientState::AwaitingWelcome);
+
+    let outputs = server.process(FactoryInput::AssignClient {
+        client: ClientHandle(1),
+        segments: vec![segment_id],
+    });
+
+    // Process welcome first
+    for output in &outputs {
+        if let FactoryOutput::SendWelcome {
+            assigned_segments,
+            initial_tick,
+            ..
+        } = output
+        {
+            client.process(ClientInput::ReceiveWelcome {
+                assigned_segments: assigned_segments.clone(),
+                initial_tick: *initial_tick,
+            });
+        }
+    }
+
+    // Client should be in LoadingSegments state
+    assert!(matches!(
+        client.state(),
+        factory_client::ClientState::LoadingSegments { .. }
+    ));
+
+    // Process the world snapshot — should transition directly to Running
+    for output in &outputs {
+        if let FactoryOutput::SendWorldSnapshot {
+            snapshot,
+            pending_mutations,
+            ..
+        } = output
+        {
+            client.process(ClientInput::ReceiveWorldSnapshot {
+                snapshot: snapshot.clone(),
+                pending_mutations: pending_mutations.clone(),
+            });
+        }
+    }
+
+    assert_eq!(client.state(), factory_client::ClientState::Running);
+
+    // Client should have the segment
+    assert!(client.storage_count(segment_id).is_some());
+}
+
+#[test]
+fn multiple_segments_snapshot_sync() {
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(network, 100_000).unwrap();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let item_a = 1u16;
+    let item_b = 2u16;
+
+    // Create two segments with different production chains
+    let segment1 = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(item_a, 2, 30).with_power_consumer(power_node, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+    let seg_id_1 = world.add_segment(segment1).unwrap();
+
+    let segment2 = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(item_b, 3, 20).with_power_consumer(power_node, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+    let seg_id_2 = world.add_segment(segment2).unwrap();
+
+    let mut server = FactorySubsystem::new(world);
+
+    // Run 200 ticks
+    for _ in 0..200 {
+        server.force_tick();
+    }
+
+    // Late-join client with both segments
+    let handle = ClientHandle(1);
+    let outputs = server.process(FactoryInput::AssignClient {
+        client: handle,
+        segments: vec![seg_id_1, seg_id_2],
+    });
+
+    let mut client = ClientSubsystem::new();
+    for output in &outputs {
+        match output {
+            FactoryOutput::SendWelcome {
+                assigned_segments,
+                initial_tick,
+                ..
+            } => {
+                client.process(ClientInput::ReceiveWelcome {
+                    assigned_segments: assigned_segments.clone(),
+                    initial_tick: *initial_tick,
+                });
+            }
+            FactoryOutput::SendWorldSnapshot {
+                snapshot,
+                pending_mutations,
+                ..
+            } => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    snapshot: snapshot.clone(),
+                    pending_mutations: pending_mutations.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+
+    // Both segments should have items
+    let s1_server = server
+        .world()
+        .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0, 0)))
+        .unwrap();
+    let s2_server = server
+        .world()
+        .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0, 0)))
+        .unwrap();
+
+    assert_eq!(
+        client
+            .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0, 0)))
+            .unwrap(),
+        s1_server
+    );
+    assert_eq!(
+        client
+            .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0, 0)))
+            .unwrap(),
+        s2_server
+    );
+
+    // Run 100 more ticks in sync
+    for _ in 0..100 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle, &mut client);
+    }
+
+    // Still in sync
+    let s1_after = server
+        .world()
+        .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0, 0)))
+        .unwrap();
+    let s2_after = server
+        .world()
+        .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0, 0)))
+        .unwrap();
+
+    assert_eq!(
+        client
+            .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0, 0)))
+            .unwrap(),
+        s1_after
+    );
+    assert_eq!(
+        client
+            .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0, 0)))
+            .unwrap(),
+        s2_after
+    );
+}
+
+#[test]
+fn snapshot_sync_after_mutations_applied() {
+    let (mut server, segment_id, cfg) = setup_production_server();
+
+    // Client A joins and adds some storages
+    let handle_a = ClientHandle(1);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+
+    // Add 3 storages via mutations
+    for i in 0..3 {
+        let request = MutationRequest {
+            request_id: i,
+            segment_id,
+            operations: vec![MutationOp::AddStorage {
+                spec: StorageSpec::new(500, cfg),
+            }],
+            operation_metadata: vec![],
+        };
+        let outputs = server.process(FactoryInput::ClientMutation {
+            client: handle_a,
+            request,
+        });
+        for output in &outputs {
+            if let FactoryOutput::BroadcastMutationScheduled(scheduled) = output {
+                client_a.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+            }
+        }
+    }
+
+    // Run enough ticks for mutations to apply
+    for _ in 0..5 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    }
+
+    // Server should have 1 + 3 = 4 storages
+    assert_eq!(server.world().storage_count(segment_id).unwrap(), 4);
+
+    // Client B joins after mutations
+    let handle_b = ClientHandle(2);
+    let client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    // Client B should see 4 storages from the snapshot
+    assert_eq!(client_b.storage_count(segment_id).unwrap(), 4);
+}
+
+/// Dispatch server outputs to a single client WITHOUT forwarding acks (simulates
+/// a client that processes ticks but whose acks are lost/delayed).
+fn dispatch_to_client_no_ack(
+    outputs: &[FactoryOutput],
+    handle: ClientHandle,
+    client: &mut ClientSubsystem,
+) {
+    for output in outputs {
+        match output {
+            FactoryOutput::SendTick {
+                client: c,
+                tick,
+                incoming_flights,
+                mutations_applied,
+                ..
+            } if *c == handle => {
+                client.process(ClientInput::ReceiveTick {
+                    tick: *tick,
+                    incoming_flights: incoming_flights.clone(),
+                    mutations_applied: mutations_applied.clone(),
+                });
+            }
+            FactoryOutput::BroadcastMutationScheduled(scheduled) => {
+                client.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+            }
+            FactoryOutput::SendWorldSnapshot {
+                client: c,
+                snapshot,
+                pending_mutations,
+            } if *c == handle => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    snapshot: snapshot.clone(),
+                    pending_mutations: pending_mutations.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Dispatch server outputs to a single client, forwarding acks back to the server.
+fn dispatch_to_client(
+    server: &mut FactorySubsystem,
+    outputs: &[FactoryOutput],
+    handle: ClientHandle,
+    client: &mut ClientSubsystem,
+) {
+    for output in outputs {
+        match output {
+            FactoryOutput::SendTick {
+                client: c,
+                tick,
+                incoming_flights,
+                mutations_applied,
+                ..
+            } if *c == handle => {
+                let client_outputs = client.process(ClientInput::ReceiveTick {
+                    tick: *tick,
+                    incoming_flights: incoming_flights.clone(),
+                    mutations_applied: mutations_applied.clone(),
+                });
+                for co in &client_outputs {
+                    if let ClientOutput::SendTickAck { tick } = co {
+                        server.process(FactoryInput::ClientTickAck {
+                            client: handle,
+                            tick: *tick,
+                        });
+                    }
+                }
+            }
+            FactoryOutput::BroadcastMutationScheduled(scheduled) => {
+                client.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+            }
+            FactoryOutput::RejectMutation {
+                client: c,
+                rejection,
+            } if *c == handle => {
+                client.process(ClientInput::ReceiveMutationRejected(rejection.clone()));
+            }
+            FactoryOutput::SendWorldSnapshot {
+                client: c,
+                snapshot,
+                pending_mutations,
+            } if *c == handle => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    snapshot: snapshot.clone(),
+                    pending_mutations: pending_mutations.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+}
+
+// =============================================================================
+// Phase 7: Drift Detection & Resync Tests
+// =============================================================================
+
+#[test]
+fn healthy_client_stays_healthy() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    let handle = ClientHandle(1);
+    let mut client = join_client_via_snapshot(&mut server, handle, segment_id);
+
+    // Run 50 ticks with acks forwarded — client should stay Healthy
+    for _ in 0..50 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle, &mut client);
+    }
+
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::Healthy)
+    );
+}
+
+#[test]
+fn client_transitions_to_drifting_after_warning_threshold() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    let handle = ClientHandle(1);
+    let _client = join_client_via_snapshot(&mut server, handle, segment_id);
+
+    // Run 31 ticks without acking (DRIFT_WARNING_THRESHOLD = 30)
+    for _ in 0..31 {
+        server.force_tick();
+    }
+
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::Drifting)
+    );
+}
+
+#[test]
+fn drifting_client_recovers_to_healthy() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    let handle = ClientHandle(1);
+    let mut client = join_client_via_snapshot(&mut server, handle, segment_id);
+
+    // Run 31 ticks without acking to enter Drifting
+    for _ in 0..31 {
+        server.force_tick();
+    }
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::Drifting)
+    );
+
+    // Manually ack the current tick to bring drift below threshold
+    let current = server.current_tick();
+    server.process(FactoryInput::ClientTickAck {
+        client: handle,
+        tick: current,
+    });
+
+    // Run one more tick with ack forwarded — drift should now be 1 (Healthy)
+    let outputs = server.force_tick();
+    dispatch_to_client(&mut server, &outputs, handle, &mut client);
+
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::Healthy)
+    );
+}
+
+#[test]
+fn client_transitions_to_needs_resync_and_receives_snapshot() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    let handle = ClientHandle(1);
+    let _client = join_client_via_snapshot(&mut server, handle, segment_id);
+
+    // Run 301 ticks without acking (DRIFT_RESYNC_THRESHOLD = 300)
+    let mut saw_snapshot = false;
+    for _ in 0..301 {
+        let outputs = server.force_tick();
+        for output in &outputs {
+            if matches!(
+                output,
+                FactoryOutput::SendWorldSnapshot {
+                    client: c,
+                    ..
+                } if *c == handle
+            ) {
+                saw_snapshot = true;
+            }
+        }
+        if saw_snapshot {
+            // Dispatch the snapshot to the client (without ack)
+            break;
+        }
+    }
+
+    assert!(saw_snapshot, "server should have sent a resync snapshot");
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::AwaitingResync)
+    );
+}
+
+#[test]
+fn resync_recovers_client_to_healthy() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    let handle = ClientHandle(1);
+    let mut client = join_client_via_snapshot(&mut server, handle, segment_id);
+
+    // Run 301 ticks without acking to trigger resync
+    for _ in 0..301 {
+        let outputs = server.force_tick();
+        // Dispatch snapshots to client but no acks
+        dispatch_to_client_no_ack(&outputs, handle, &mut client);
+    }
+
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::AwaitingResync)
+    );
+
+    // Now start acking — any ack while AwaitingResync transitions to Healthy
+    let outputs = server.force_tick();
+    dispatch_to_client(&mut server, &outputs, handle, &mut client);
+
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::Healthy)
+    );
+}
+
+#[test]
+fn resync_timeout_disconnects_client() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    let handle = ClientHandle(1);
+    let _client = join_client_via_snapshot(&mut server, handle, segment_id);
+
+    // Run past resync threshold (301 ticks) to trigger NeedsResync + snapshot
+    for _ in 0..301 {
+        server.force_tick();
+    }
+
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::AwaitingResync)
+    );
+
+    // Run 601 more ticks without acking (RESYNC_TIMEOUT = 600)
+    let mut saw_disconnect = false;
+    for _ in 0..601 {
+        let outputs = server.force_tick();
+        for output in &outputs {
+            if matches!(
+                output,
+                FactoryOutput::DisconnectClient {
+                    client: c,
+                    ..
+                } if *c == handle
+            ) {
+                saw_disconnect = true;
+            }
+        }
+        if saw_disconnect {
+            break;
+        }
+    }
+
+    assert!(
+        saw_disconnect,
+        "server should have emitted DisconnectClient after resync timeout"
+    );
+}
+
+#[test]
+fn resync_state_correctness_after_recovery() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    let handle = ClientHandle(1);
+    let mut client = join_client_via_snapshot(&mut server, handle, segment_id);
+
+    // Run 100 ticks normally (acking)
+    for _ in 0..100 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle, &mut client);
+    }
+
+    let server_items_before_drift = server
+        .world()
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
+    assert!(server_items_before_drift > 0);
+
+    // Run 301 ticks without acking to trigger resync
+    for _ in 0..301 {
+        let outputs = server.force_tick();
+        // Dispatch snapshots but no acks
+        dispatch_to_client_no_ack(&outputs, handle, &mut client);
+    }
+
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::AwaitingResync)
+    );
+
+    // Client acks to recover
+    let outputs = server.force_tick();
+    dispatch_to_client(&mut server, &outputs, handle, &mut client);
+
+    assert_eq!(
+        server.client_sync_state(handle),
+        Some(ClientSyncState::Healthy)
+    );
+
+    // Run 100 more ticks in sync
+    for _ in 0..100 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle, &mut client);
+    }
+
+    // Verify state matches
+    let server_items = server
+        .world()
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
+    let client_items = client
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .unwrap();
+
+    assert_eq!(
+        client_items, server_items,
+        "client and server should be in sync after resync recovery"
+    );
+    assert!(
+        server_items > server_items_before_drift,
+        "production should have continued during and after drift"
+    );
+}
+
+#[test]
+fn two_clients_one_drifts_other_stays_healthy() {
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    let handle_a = ClientHandle(1);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+
+    let handle_b = ClientHandle(2);
+    let _client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    // Run 35 ticks — client A acks, client B doesn't
+    for _ in 0..35 {
+        let outputs = server.force_tick();
+        dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+        // Don't dispatch to client B (no acks)
+    }
+
+    // Client A should be Healthy, client B should be Drifting
+    assert_eq!(
+        server.client_sync_state(handle_a),
+        Some(ClientSyncState::Healthy)
+    );
+    assert_eq!(
+        server.client_sync_state(handle_b),
+        Some(ClientSyncState::Drifting)
+    );
 }

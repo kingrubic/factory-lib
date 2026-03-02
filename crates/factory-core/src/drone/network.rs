@@ -22,6 +22,7 @@ use factory_types::{
     DroneNetworkId, Energy, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
     TransportCostConfigId,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Batch of cargo pickups to route to supplier segments.
 pub type CargoPickupBatch = Vec<(SegmentId, CargoPickup)>;
@@ -46,7 +47,7 @@ pub type DispatchNotificationBatch = Vec<(SegmentId, DispatchNotification)>;
 ///
 /// Transport costs are determined by a [`TransportCostConfig`] referenced by
 /// `transport_cost_config_id` from the World's `TransportCostConfigRegistry`.
-#[derive(Debug)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneNetwork {
     /// Network identifier.
     id: DroneNetworkId,

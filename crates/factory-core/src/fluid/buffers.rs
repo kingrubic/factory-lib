@@ -22,6 +22,7 @@ use factory_types::{
     CompactFluidVolume, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidType,
     FluidVolume, Ticks,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Sentinel value for "no wake threshold set". Using `u16::MAX` avoids
 /// `Option` discriminant overhead in SoA arrays (2 bytes vs 4 bytes per element).
@@ -64,7 +65,7 @@ pub struct FactoryFluidBufferInfo {
 /// Consumer buffers accumulate fluid based on network satisfaction (via the
 /// cumulative delivery counter). Producer buffers hold fluid until drained
 /// into the network pool.
-#[derive(Default, Debug, PartialEq)]
+#[derive(Default, Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FluidBufferArrays {
     // === Consumer (input) buffers — HOT PATH (flush_consumers, predict_fill_ticks) ===
     consumer_levels: Vec<CompactFluidVolume>,

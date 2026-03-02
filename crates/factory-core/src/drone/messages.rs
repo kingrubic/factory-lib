@@ -7,6 +7,7 @@ use factory_types::{
     Coordinates, DroneNetworkId, Energy, FlightId, ItemType, RequestId, StationRef, StationSlotId,
     Ticks, TransportMode,
 };
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
 // Capacity Updates (Supplier → Network → All Segments)
@@ -20,7 +21,7 @@ use factory_types::{
 /// Includes station-level drone/energy info for PUSH scheduling.
 /// Cost parameters (energy per distance) are per-network via
 /// `TransportCostConfig`, not per-station.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CapacityUpdate {
     /// The supplier station broadcasting this capacity.
     pub supplier: StationRef,
@@ -62,7 +63,7 @@ pub struct CapacityUpdate {
 /// Priority model:
 /// 1. PULL: If demander has available drones, demander dispatches
 /// 2. PUSH: If demander has no drones, push-enabled supplier dispatches
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DemandRequest {
     /// Unique identifier for tracking this request.
     pub request_id: RequestId,
@@ -98,7 +99,7 @@ pub struct DemandRequest {
 ///
 /// Sent after the network successfully matches a demand to a supplier.
 /// The dispatcher may be the demander (PULL) or supplier (PUSH).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DispatchNotification {
     /// The request this dispatch fulfills.
     pub request_id: RequestId,
@@ -136,7 +137,7 @@ pub struct DispatchNotification {
 ///
 /// Sent when a segment receives a `DispatchNotification` but cannot dispatch
 /// (no drone available or insufficient energy). Network will re-schedule.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DispatchFailure {
     /// The request that failed to dispatch.
     pub request_id: RequestId,
@@ -147,7 +148,7 @@ pub struct DispatchFailure {
 }
 
 /// Reasons why a dispatch might fail.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum DispatchFailureReason {
     /// Station has no drones available.
     NoDroneAvailable,
@@ -163,7 +164,7 @@ pub enum DispatchFailureReason {
 ///
 /// This is sent immediately when the network creates a flight to reserve items
 /// from the supplier. The supplier segment should decrement its inventory.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CargoPickup {
     /// The supplier station to pick up from.
     pub supplier: StationRef,
@@ -184,7 +185,7 @@ pub struct CargoPickup {
 /// This is separate from `DispatchNotification` because:
 /// - DispatchNotification is immediate scheduling (drone starts flying)
 /// - CargoDelivery is actual arrival after flight time (triggers item addition)
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CargoDelivery {
     /// The destination station receiving cargo.
     pub dest_station: StationRef,
@@ -204,7 +205,7 @@ pub struct CargoDelivery {
 ///
 /// Separate from cargo delivery because drones return to their owner,
 /// which may be different from the cargo destination.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneReturn {
     /// The station that owns this drone.
     pub owner_station: StationRef,

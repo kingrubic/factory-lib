@@ -4,6 +4,8 @@
 //! separate from the `Belt` data structure itself. This follows the SoA Type
 //! Placement Guidelines: SoA types belong alongside their domain entity.
 
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
 use crate::logistics::belt::Belt;
 use crate::logistics::belt_endpoints::{
     BeltAdvanceResult, BeltBatchClassification, BeltClassificationResult,
@@ -18,7 +20,7 @@ use factory_types::{BeltId, TICK_NEVER, Ticks};
 
 /// SoA storage for belt sleep/wake state.
 /// Indexed by BeltId.0 (dense indices within segment).
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct BeltSleepArrays {
     // === TOMBSTONE TRACKING ===
     /// Whether each slot is alive (not removed). Used for validity checks.

@@ -28,7 +28,7 @@ pub struct WorldSnapshot {
 ///
 /// The `data` field contains the segment serialized as opaque bytes.
 /// The format is intentionally unspecified at the protocol level to allow
-/// the serialization format to evolve (serde+bincode, rkyv, etc.).
+/// the serialization format to evolve.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct SegmentSnapshot {
     /// Which segment this snapshot represents.

@@ -6,13 +6,15 @@
 //! - Fast population count via `count_ones()` intrinsics
 //! - Efficient iteration using trailing zeros
 
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
 /// Packed bitmap for O(1) bit operations and cache-efficient clearing.
 ///
 /// Uses `Vec<u64>` instead of `Vec<bool>` for:
 /// - 8x memory reduction (1 bit vs 1 byte per component)
 /// - Fast clearing via `memset` (single cache line touch per 512 bits)
 /// - Fast population count via `popcount` intrinsics
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PackedBitmap {
     data: Vec<u64>,
     len: usize,
