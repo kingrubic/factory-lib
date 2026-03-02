@@ -514,50 +514,20 @@ impl ClientSubsystem {
         let result = self.world.mutate_segment(segment_id, f);
 
         if let Some(Ok(ref commit)) = result {
-            if !commit.removed_belts.is_empty()
-                && let Some(cache) = self.services.belt_cache_mut(segment_id)
-            {
-                for &belt_id in &commit.removed_belts {
-                    cache.remove(belt_id);
-                }
-            }
-            if !commit.removed_factories.is_empty() {
-                if let Some(cache) = self.services.factory_cache_mut(segment_id) {
-                    for &factory_id in &commit.removed_factories {
-                        cache.unobserve(factory_id);
-                    }
-                    cache.cleanup_stale();
-                }
-                if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id) {
-                    for &factory_id in &commit.removed_factories {
-                        cache.unobserve(factory_id);
-                    }
-                    cache.cleanup_stale();
-                }
-            }
-            // Selectively invalidate buffer caches for factories whose buffer
-            // IDs changed (removed factories or buffer resizes).
-            for &factory_id in &commit.removed_factories {
-                self.services
-                    .invalidate_factory_buffer_cache(segment_id, factory_id);
-            }
-            // Collect factories needing fluid buffer cache resync
-            let mut fluid_resized: Vec<FactoryId> = Vec::new();
-            for change in &commit.recipe_changes {
-                match change {
-                    RecipeChangeInfo::BufferResize { factory, .. } => {
-                        self.services
-                            .invalidate_factory_buffer_cache(segment_id, *factory);
-                    }
-                    RecipeChangeInfo::FluidBufferResize { factory, .. } => {
-                        self.services
-                            .invalidate_factory_buffer_cache(segment_id, *factory);
-                        fluid_resized.push(*factory);
-                    }
-                    _ => {}
-                }
-            }
-            // Re-sync fluid buffer cache entries whose slot counts changed
+            self.prune_caches_for_commit(segment_id, commit);
+
+            // Re-sync fluid buffer cache entries whose slot counts changed.
+            // This is only needed on the direct mutation path (game-initiated);
+            // the scheduled mutation path skips this because execute_tick()
+            // runs immediately after and syncs caches naturally.
+            let fluid_resized: Vec<FactoryId> = commit
+                .recipe_changes
+                .iter()
+                .filter_map(|change| match change {
+                    RecipeChangeInfo::FluidBufferResize { factory, .. } => Some(*factory),
+                    _ => None,
+                })
+                .collect();
             if !fluid_resized.is_empty()
                 && let Some(segment_arc) = self.world.segment(segment_id)
             {
