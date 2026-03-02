@@ -7,10 +7,12 @@
 mod common;
 
 mod power {
+    mod active_power_buffer;
     mod energy_buffers;
     mod fuel_bootstrap;
     mod node_graph_tests;
     mod partial_satisfaction;
+    mod passive_consumer;
     mod satisfaction_reschedule;
     mod satisfaction_sync;
     mod station_demand;

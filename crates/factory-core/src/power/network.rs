@@ -39,6 +39,11 @@ pub struct PowerNetwork {
     /// Total power supply from passive generators (added on registration, subtracted on removal).
     passive_supply: Power,
 
+    // === Passive Consumer Tracking ===
+    /// Total power drain from passive consumers (always-on, like turrets/lights).
+    /// Updated on registration/removal, mirroring `passive_supply`.
+    passive_consumption: Power,
+
     // === Fuel Generator Tracking (theoretical capacity) ===
     /// Total theoretical fuel supply (sum of all registered fuel generator capacities).
     /// Tracks ALL fuel generators regardless of online/offline status.
@@ -95,6 +100,7 @@ impl PowerNetwork {
         Self {
             current_tick: 0,
             passive_supply: 0,
+            passive_consumption: 0,
             theoretical_fuel_supply: 0,
             total_consumption: 0,
             current_satisfaction: 0, // 0% when empty (no production, no consumption)
@@ -124,6 +130,31 @@ impl PowerNetwork {
     pub fn remove_passive_generator(&mut self, output_per_tick: Power) {
         self.passive_supply = self.passive_supply.saturating_sub(output_per_tick);
         self.dirty.store(true, Ordering::Release);
+    }
+
+    // === Passive Consumer Management ===
+
+    /// Adds a passive consumer to the network.
+    ///
+    /// Passive consumers drain power continuously while linked (always-on).
+    /// Unlike factory consumers which report online/offline during cycles,
+    /// passive consumption is constant once registered.
+    pub fn add_passive_consumption(&mut self, consumption_per_tick: Power) {
+        self.passive_consumption += consumption_per_tick;
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Removes a passive consumer from the network.
+    pub fn remove_passive_consumption(&mut self, consumption_per_tick: Power) {
+        self.passive_consumption = self
+            .passive_consumption
+            .saturating_sub(consumption_per_tick);
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Returns the total passive consumption per tick.
+    pub fn passive_consumption(&self) -> Power {
+        self.passive_consumption
     }
 
     // === Fuel Generator Management (theoretical capacity tracking) ===
@@ -255,10 +286,11 @@ impl PowerNetwork {
 
     /// Returns the theoretical total consumption capacity per tick.
     ///
-    /// Note: This returns the registered (theoretical) consumption, not the actual
-    /// active consumption. Use `online_consumption()` for active consumption.
+    /// Includes both registered factory consumption (theoretical) and passive
+    /// consumption (always-on). Use `online_consumption()` for factory-only
+    /// active consumption.
     pub fn total_consumption(&self) -> Power {
-        self.total_consumption
+        self.total_consumption + self.passive_consumption
     }
 
     // === Online Capacity Reporting (for power-generating factories) ===
@@ -394,7 +426,8 @@ impl PowerNetwork {
 
         let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
         let total_prod = self.passive_supply + online_fuel;
-        let active_consumption = self.online_consumption.load(Ordering::Acquire);
+        let active_consumption =
+            self.online_consumption.load(Ordering::Acquire) + self.passive_consumption;
 
         if total_prod >= active_consumption {
             // Surplus: fill pool
@@ -428,8 +461,9 @@ impl PowerNetwork {
         let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
         let total_prod = self.passive_supply + online_fuel;
 
-        // Only count consumption from mid-cycle factories (idle factories don't consume)
-        let active_consumption = self.online_consumption.load(Ordering::Acquire);
+        // Active consumption = mid-cycle factories + always-on passive consumers
+        let active_consumption =
+            self.online_consumption.load(Ordering::Acquire) + self.passive_consumption;
 
         if total_prod == 0 && active_consumption == 0 {
             // Empty network: 100% if pool has energy, 0% otherwise
@@ -999,5 +1033,86 @@ mod tests {
 
         network.update(1);
         assert_eq!(network.satisfaction(), 0);
+    }
+
+    // =========================================================================
+    // Passive Consumption Tests
+    // =========================================================================
+
+    #[test]
+    fn passive_consumption_affects_satisfaction() {
+        let mut network = PowerNetwork::new();
+        network.add_passive_generator(100);
+        network.add_passive_consumption(100);
+        network.update(1);
+        // 100 prod / 100 passive cons = 100%
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+
+        network.add_passive_consumption(100);
+        network.update(2);
+        // 100 prod / 200 passive cons = 50%
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+    }
+
+    #[test]
+    fn passive_consumption_combines_with_online() {
+        let mut network = PowerNetwork::new();
+        network.add_passive_generator(100);
+        network.add_passive_consumption(50);
+        network.report_consumer_online(50);
+        network.update(1);
+        // 100 prod / (50 passive + 50 online = 100) = 100%
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+
+        network.add_passive_consumption(100);
+        network.update(2);
+        // 100 prod / (150 passive + 50 online = 200) = 50%
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+    }
+
+    #[test]
+    fn passive_consumption_drains_pool() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(10000);
+        network.add_buffer_energy(200);
+        network.add_passive_generator(50);
+        network.add_passive_consumption(100);
+
+        // Deficit = 50/tick. Pool = 200.
+        network.update(1);
+        assert_eq!(network.pool_level(), 150);
+        assert_eq!(network.satisfaction(), POWER_SCALE); // Pool covers deficit
+
+        network.update(2);
+        assert_eq!(network.pool_level(), 100);
+
+        network.update(3);
+        assert_eq!(network.pool_level(), 50);
+
+        network.update(4);
+        assert_eq!(network.pool_level(), 0);
+        // Pool just emptied → brownout
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+    }
+
+    #[test]
+    fn remove_passive_consumption_restores_satisfaction() {
+        let mut network = PowerNetwork::new();
+        network.add_passive_generator(100);
+        network.add_passive_consumption(200);
+        network.update(1);
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+
+        network.remove_passive_consumption(100);
+        network.update(2);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+    }
+
+    #[test]
+    fn total_consumption_includes_passive() {
+        let mut network = PowerNetwork::new();
+        network.register_consumer(100);
+        network.add_passive_consumption(50);
+        assert_eq!(network.total_consumption(), 150);
     }
 }

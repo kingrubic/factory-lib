@@ -5,14 +5,14 @@
 //! queries.
 
 use crate::power::{
-    EnergyBufferError, EnergyBufferInfo, NetworkStats, PowerAttachResult,
-    PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
-    PowerNetwork, PowerNodeError,
+    ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo, NetworkStats, PassiveConsumerInfo,
+    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError,
 };
 use crate::utils::soa_lifecycle::WakeableArrays;
 use factory_types::{
-    Energy, EnergyBufferId, FactoryRef, Power, PowerNetworkId, PowerNodeId, PowerRole,
-    PoweredEntityId, Ticks,
+    ActivePowerBufferId, Energy, EnergyBufferId, FactoryRef, PassiveConsumerId, Power,
+    PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, Ticks,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
@@ -29,6 +29,34 @@ pub(super) struct EnergyBufferState {
     pub(super) charge: Option<Energy>,
     /// Power node this buffer is attached to, if any.
     pub(super) node: Option<PowerNodeId>,
+}
+
+/// Internal tracking for a passive power consumer.
+pub(super) struct PassiveConsumerState {
+    /// Current consumption rate (watts per tick).
+    pub(super) watts: Power,
+    /// Power node this consumer is attached to, if any.
+    pub(super) node: Option<PowerNodeId>,
+}
+
+/// Internal tracking for an active power buffer.
+///
+/// Unlike energy buffers (which contribute charge to the network pool),
+/// active power buffers own their charge locally and charge from network
+/// satisfaction each tick.
+pub(super) struct ActivePowerBufferState {
+    /// Maximum capacity (Joules).
+    pub(super) capacity: Energy,
+    /// Charge rate (watts per tick at 100% satisfaction).
+    pub(super) charge_rate: Power,
+    /// Current local charge (Joules). Always owned locally.
+    pub(super) charge: Energy,
+    /// Power node this buffer is attached to, if any.
+    pub(super) node: Option<PowerNodeId>,
+    /// Whether this buffer's charge demand is currently reported as online.
+    pub(super) is_charging_online: bool,
+    /// Fractional energy accumulator (same pattern as StationPowerBuffers).
+    pub(super) energy_remainder: u32,
 }
 
 /// Computes a buffer's proportional share of the network pool.
@@ -130,6 +158,42 @@ impl World {
             state.node = None;
         }
 
+        // Detach passive consumers on this node before removal
+        let consumers_on_node = self
+            .node_passive_consumers
+            .remove(&node_id)
+            .unwrap_or_default();
+        for &consumer_id in &consumers_on_node {
+            let state = self.passive_consumers.get_mut(&consumer_id).unwrap();
+            if let Some(nid) = network_id
+                && let Some(net) = self.power_networks.get(&nid)
+            {
+                net.write().unwrap().remove_passive_consumption(state.watts);
+            }
+            state.node = None;
+        }
+
+        // Detach active power buffers on this node before removal
+        let active_bufs_on_node = self
+            .node_active_buffers
+            .remove(&node_id)
+            .unwrap_or_default();
+        for &buf_id in &active_bufs_on_node {
+            let state = self.active_power_buffers.get_mut(&buf_id).unwrap();
+            if state.is_charging_online {
+                if let Some(nid) = network_id
+                    && let Some(net) = self.power_networks.get(&nid)
+                {
+                    net.read()
+                        .unwrap()
+                        .report_consumer_offline(state.charge_rate);
+                }
+                state.is_charging_online = false;
+            }
+            state.node = None;
+            // Charge is retained locally
+        }
+
         let removal = self.power_node_graph.remove_node(node_id)?;
 
         // Handle network splits: recompute_networks_for_components assigns NEW IDs
@@ -191,7 +255,19 @@ impl World {
                 }
             }
 
-            // Transfer online consumption
+            // Include active buffer charging demand in online_consumption transfer
+            for node_id in &nodes_in_new {
+                if let Some(buf_ids) = self.node_active_buffers.get(node_id) {
+                    for &buf_id in buf_ids {
+                        let state = &self.active_power_buffers[&buf_id];
+                        if state.is_charging_online {
+                            online_consumption_moving += state.charge_rate;
+                        }
+                    }
+                }
+            }
+
+            // Transfer online consumption (factories + active buffers)
             if online_consumption_moving > 0 {
                 if let Some(old_net) = self.power_networks.get(&heir_network) {
                     old_net
@@ -204,6 +280,30 @@ impl World {
                         .read()
                         .unwrap()
                         .report_consumer_online(online_consumption_moving);
+                }
+            }
+
+            // Transfer passive consumption for passive consumers on moved nodes
+            let mut passive_consumption_moving: Power = 0;
+            for node_id in &nodes_in_new {
+                if let Some(consumer_ids) = self.node_passive_consumers.get(node_id) {
+                    for &consumer_id in consumer_ids {
+                        passive_consumption_moving += self.passive_consumers[&consumer_id].watts;
+                    }
+                }
+            }
+            if passive_consumption_moving > 0 {
+                if let Some(old_net) = self.power_networks.get(&heir_network) {
+                    old_net
+                        .write()
+                        .unwrap()
+                        .remove_passive_consumption(passive_consumption_moving);
+                }
+                if let Some(new_net) = self.power_networks.get(&new_network) {
+                    new_net
+                        .write()
+                        .unwrap()
+                        .add_passive_consumption(passive_consumption_moving);
                 }
             }
 
@@ -307,8 +407,8 @@ impl World {
 
             // Get all entities that are now on network_b (the new network)
             let nodes_in_new_network = self.power_node_graph.nodes_in_network(result.network_b);
-            for node_id in nodes_in_new_network {
-                let entities = self.power_node_graph.entities_on_node(node_id);
+            for node_id in &nodes_in_new_network {
+                let entities = self.power_node_graph.entities_on_node(*node_id);
                 for entity in entities {
                     let PoweredEntityId::Factory(factory_ref) = entity;
                     // Track online consumption for mid-cycle factories moving to new network
@@ -320,6 +420,18 @@ impl World {
                     }
                     self.sync_factory_network(factory_ref, Some(result.network_b));
                     affected_factories.push(factory_ref);
+                }
+            }
+
+            // Include active buffer charging demand in online_consumption transfer
+            for node_id in &nodes_in_new_network {
+                if let Some(buf_ids) = self.node_active_buffers.get(node_id) {
+                    for &buf_id in buf_ids {
+                        let state = &self.active_power_buffers[&buf_id];
+                        if state.is_charging_online {
+                            online_consumption_moving += state.charge_rate;
+                        }
+                    }
                 }
             }
 
@@ -344,12 +456,35 @@ impl World {
                 }
             }
 
+            // Transfer passive consumption for passive consumers on moved nodes
+            let mut passive_consumption_moving: Power = 0;
+            for node_id in &nodes_in_new_network {
+                if let Some(consumer_ids) = self.node_passive_consumers.get(node_id) {
+                    for &consumer_id in consumer_ids {
+                        passive_consumption_moving += self.passive_consumers[&consumer_id].watts;
+                    }
+                }
+            }
+            if passive_consumption_moving > 0 {
+                if let Some(old_net) = self.power_networks.get(&result.network_a) {
+                    old_net
+                        .write()
+                        .unwrap()
+                        .remove_passive_consumption(passive_consumption_moving);
+                }
+                self.power_networks
+                    .entry(result.network_b)
+                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+                if let Some(new_net) = self.power_networks.get(&result.network_b) {
+                    new_net
+                        .write()
+                        .unwrap()
+                        .add_passive_consumption(passive_consumption_moving);
+                }
+            }
+
             // Transfer energy buffer pool shares for buffers on nodes that moved
-            let nodes_in_new: HashSet<PowerNodeId> = self
-                .power_node_graph
-                .nodes_in_network(result.network_b)
-                .into_iter()
-                .collect();
+            let nodes_in_new: HashSet<PowerNodeId> = nodes_in_new_network.into_iter().collect();
 
             let mut capacity_moving: Energy = 0;
             for &node_id in &nodes_in_new {
@@ -647,6 +782,7 @@ impl World {
             satisfaction: network.satisfaction(),
             production: network.total_production(),
             consumption: network.total_consumption(),
+            passive_consumption: network.passive_consumption(),
             capacity: network.passive_supply() + network.theoretical_fuel_supply(),
             pool_level: network.pool_level(),
             pool_capacity: network.pool_capacity(),
@@ -866,6 +1002,333 @@ impl World {
     /// Returns the current charge of an energy buffer.
     pub fn energy_buffer_charge(&self, id: EnergyBufferId) -> Option<Energy> {
         self.energy_buffer_info(id).map(|info| info.charge)
+    }
+
+    // =========================================================================
+    // Passive Consumer Management
+    // =========================================================================
+
+    /// Creates a new passive consumer with the given drain rate.
+    ///
+    /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
+    pub fn add_passive_consumer(&mut self, watts: Power) -> PassiveConsumerId {
+        let id = PassiveConsumerId(self.next_passive_consumer_id);
+        self.next_passive_consumer_id += 1;
+        self.passive_consumers
+            .insert(id, PassiveConsumerState { watts, node: None });
+        id
+    }
+
+    /// Removes a passive consumer. If attached, detaches from its network first.
+    ///
+    /// Returns the consumer's drain rate, or `None` if not found.
+    pub fn remove_passive_consumer(&mut self, id: PassiveConsumerId) -> Option<Power> {
+        let state = self.passive_consumers.remove(&id)?;
+        if let Some(node_id) = state.node {
+            if let Some(ids) = self.node_passive_consumers.get_mut(&node_id) {
+                ids.retain(|&c| c != id);
+            }
+            if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+                && let Some(net) = self.power_networks.get(&network_id)
+            {
+                net.write().unwrap().remove_passive_consumption(state.watts);
+            }
+        }
+        Some(state.watts)
+    }
+
+    /// Attaches a passive consumer to a power node.
+    ///
+    /// The consumer's drain is immediately applied to the node's network.
+    pub fn attach_passive_consumer(
+        &mut self,
+        id: PassiveConsumerId,
+        node: PowerNodeId,
+    ) -> Result<(), PowerNodeError> {
+        let state = self
+            .passive_consumers
+            .get(&id)
+            .ok_or(PowerNodeError::EntityNotFound)?;
+        if state.node.is_some() {
+            return Err(PowerNodeError::EntityAlreadyAttached);
+        }
+        let watts = state.watts;
+
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node)
+            .ok_or(PowerNodeError::NodeNotFound(node))?;
+        if let Some(net) = self.power_networks.get(&network_id) {
+            net.write().unwrap().add_passive_consumption(watts);
+        }
+
+        let state = self.passive_consumers.get_mut(&id).unwrap();
+        state.node = Some(node);
+        self.node_passive_consumers
+            .entry(node)
+            .or_default()
+            .push(id);
+        Ok(())
+    }
+
+    /// Detaches a passive consumer from its power node.
+    ///
+    /// Returns `None` if the consumer doesn't exist or isn't attached.
+    pub fn detach_passive_consumer(&mut self, id: PassiveConsumerId) -> Option<()> {
+        let state = self.passive_consumers.get_mut(&id)?;
+        let node_id = state.node.take()?;
+
+        if let Some(ids) = self.node_passive_consumers.get_mut(&node_id) {
+            ids.retain(|&c| c != id);
+        }
+        if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+            && let Some(net) = self.power_networks.get(&network_id)
+        {
+            net.write().unwrap().remove_passive_consumption(state.watts);
+        }
+        Some(())
+    }
+
+    /// Updates the drain rate of a passive consumer.
+    ///
+    /// If attached, adjusts the network's passive consumption accordingly.
+    pub fn set_passive_consumer_watts(
+        &mut self,
+        id: PassiveConsumerId,
+        new_watts: Power,
+    ) -> Option<()> {
+        let state = self.passive_consumers.get_mut(&id)?;
+        let old_watts = state.watts;
+        state.watts = new_watts;
+
+        if let Some(node_id) = state.node
+            && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+            && let Some(net) = self.power_networks.get(&network_id)
+        {
+            let mut net = net.write().unwrap();
+            net.remove_passive_consumption(old_watts);
+            net.add_passive_consumption(new_watts);
+        }
+        Some(())
+    }
+
+    /// Returns info about a passive consumer.
+    pub fn passive_consumer_info(&self, id: PassiveConsumerId) -> Option<PassiveConsumerInfo> {
+        let state = self.passive_consumers.get(&id)?;
+        let network = state
+            .node
+            .and_then(|n| self.power_node_graph.network_for_node(n));
+        Some(PassiveConsumerInfo {
+            watts: state.watts,
+            node: state.node,
+            network,
+        })
+    }
+
+    // =========================================================================
+    // Active Power Buffer Management
+    // =========================================================================
+
+    /// Creates a new active power buffer.
+    ///
+    /// Starts empty and unattached. Attach to a power node to begin charging.
+    pub fn add_active_power_buffer(
+        &mut self,
+        capacity: Energy,
+        charge_rate: Power,
+    ) -> ActivePowerBufferId {
+        let id = ActivePowerBufferId(self.next_active_power_buffer_id);
+        self.next_active_power_buffer_id += 1;
+        self.active_power_buffers.insert(
+            id,
+            ActivePowerBufferState {
+                capacity,
+                charge_rate,
+                charge: 0,
+                node: None,
+                is_charging_online: false,
+                energy_remainder: 0,
+            },
+        );
+        id
+    }
+
+    /// Removes an active power buffer. If attached, reports offline first.
+    ///
+    /// Returns the buffer's final charge, or `None` if not found.
+    pub fn remove_active_power_buffer(&mut self, id: ActivePowerBufferId) -> Option<Energy> {
+        let state = self.active_power_buffers.remove(&id)?;
+        if let Some(node_id) = state.node {
+            if let Some(ids) = self.node_active_buffers.get_mut(&node_id) {
+                ids.retain(|&b| b != id);
+            }
+            if state.is_charging_online
+                && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+                && let Some(net) = self.power_networks.get(&network_id)
+            {
+                net.read()
+                    .unwrap()
+                    .report_consumer_offline(state.charge_rate);
+            }
+        }
+        Some(state.charge)
+    }
+
+    /// Attaches an active power buffer to a power node.
+    ///
+    /// The buffer begins charging from the node's network on the next tick.
+    /// Charge is retained from before attachment.
+    pub fn attach_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+        node: PowerNodeId,
+    ) -> Result<(), PowerNodeError> {
+        let state = self
+            .active_power_buffers
+            .get(&id)
+            .ok_or(PowerNodeError::EntityNotFound)?;
+        if state.node.is_some() {
+            return Err(PowerNodeError::EntityAlreadyAttached);
+        }
+        self.power_node_graph
+            .network_for_node(node)
+            .ok_or(PowerNodeError::NodeNotFound(node))?;
+
+        let state = self.active_power_buffers.get_mut(&id).unwrap();
+        state.node = Some(node);
+        self.node_active_buffers.entry(node).or_default().push(id);
+        // Demand reporting happens in fill_active_power_buffers phase
+        Ok(())
+    }
+
+    /// Detaches an active power buffer from its power node.
+    ///
+    /// The buffer retains its current local charge. Returns the retained
+    /// charge, or `None` if the buffer doesn't exist or isn't attached.
+    pub fn detach_active_power_buffer(&mut self, id: ActivePowerBufferId) -> Option<Energy> {
+        let state = self.active_power_buffers.get_mut(&id)?;
+        let node_id = state.node.take()?;
+        let charge = state.charge;
+
+        if let Some(ids) = self.node_active_buffers.get_mut(&node_id) {
+            ids.retain(|&b| b != id);
+        }
+        if state.is_charging_online {
+            if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+                && let Some(net) = self.power_networks.get(&network_id)
+            {
+                net.read()
+                    .unwrap()
+                    .report_consumer_offline(state.charge_rate);
+            }
+            state.is_charging_online = false;
+        }
+        Some(charge)
+    }
+
+    /// Drains energy from an active power buffer.
+    ///
+    /// Returns `Some(true)` if the full amount was consumed, `Some(false)` if
+    /// insufficient charge, or `None` if the buffer doesn't exist.
+    pub fn drain_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+        amount: Energy,
+    ) -> Option<bool> {
+        let state = self.active_power_buffers.get_mut(&id)?;
+        if state.charge >= amount {
+            state.charge -= amount;
+            Some(true)
+        } else {
+            Some(false)
+        }
+    }
+
+    /// Returns info about an active power buffer.
+    pub fn active_power_buffer_info(
+        &self,
+        id: ActivePowerBufferId,
+    ) -> Option<ActivePowerBufferInfo> {
+        let state = self.active_power_buffers.get(&id)?;
+        let network = state
+            .node
+            .and_then(|n| self.power_node_graph.network_for_node(n));
+        Some(ActivePowerBufferInfo {
+            capacity: state.capacity,
+            charge_rate: state.charge_rate,
+            charge: state.charge,
+            node: state.node,
+            network,
+        })
+    }
+
+    /// Returns the current charge of an active power buffer.
+    pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<Energy> {
+        self.active_power_buffers.get(&id).map(|s| s.charge)
+    }
+
+    // =========================================================================
+    // Active Power Buffer Fill Phase
+    // =========================================================================
+
+    /// Fills active power buffers based on network satisfaction ratios.
+    ///
+    /// Uses the same fractional accumulator pattern as `StationPowerBuffers`.
+    /// Reports charging demand online/offline on the power network.
+    ///
+    /// Called once per tick during Phase 1c, after satisfaction is computed
+    /// but before segment execution.
+    pub(super) fn fill_active_power_buffers(&mut self) {
+        use crate::power::POWER_SCALE;
+        const DIVISOR: u64 = 10 * POWER_SCALE;
+
+        // Pre-collect (id, network_id, satisfaction) to avoid borrow conflict
+        // between active_power_buffers (mut) and power_node_graph (shared).
+        let buffer_networks: Vec<(ActivePowerBufferId, PowerNetworkId, u64)> = self
+            .active_power_buffers
+            .iter()
+            .filter_map(|(&id, state)| {
+                let node_id = state.node?;
+                let network_id = self.power_node_graph.network_for_node(node_id)?;
+                let satisfaction = self
+                    .power_networks
+                    .get(&network_id)
+                    .map(|n| n.read().unwrap().satisfaction())
+                    .unwrap_or(0);
+                Some((id, network_id, satisfaction))
+            })
+            .collect();
+
+        for (id, network_id, satisfaction) in buffer_networks {
+            let state = self.active_power_buffers.get_mut(&id).unwrap();
+
+            // Charge based on satisfaction (same formula as StationPowerBuffers)
+            if satisfaction > 0 {
+                let energy_scaled = state.capacity * satisfaction;
+                let accum = state.energy_remainder as u64 + energy_scaled;
+                let add_amount = accum / DIVISOR;
+                state.energy_remainder = (accum % DIVISOR) as u32;
+                state.charge = (state.charge + add_amount).min(state.capacity);
+            }
+
+            // Report demand transitions
+            let is_full = state.charge >= state.capacity;
+            if !is_full && !state.is_charging_online {
+                if let Some(net) = self.power_networks.get(&network_id) {
+                    net.read()
+                        .unwrap()
+                        .report_consumer_online(state.charge_rate);
+                }
+                state.is_charging_online = true;
+            } else if is_full && state.is_charging_online {
+                if let Some(net) = self.power_networks.get(&network_id) {
+                    net.read()
+                        .unwrap()
+                        .report_consumer_offline(state.charge_rate);
+                }
+                state.is_charging_online = false;
+            }
+        }
     }
 
     // =========================================================================

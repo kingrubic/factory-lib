@@ -105,9 +105,9 @@ pub use factory_core::logistics::{
     StackSizeConfig,
 };
 pub use factory_core::power::{
-    EnergyBufferError, EnergyBufferInfo, NetworkStats, PowerAttachResult,
-    PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
-    PowerNodeError,
+    ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo, NetworkStats, PassiveConsumerInfo,
+    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    PowerDisconnectionMutationResult, PowerNodeError,
 };
 pub use factory_core::production::{
     BufferSlotInfo, FactoryBufferInfo, FactoryBufferPort, FactoryStatus,
@@ -127,10 +127,10 @@ use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_protocol::DroneFlightSchedule;
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId, FactoryRef, FluidNetworkId,
-    FluidRate, FluidType, FluidVolume, ItemType, Power, PowerNetworkId, PowerNodeId,
-    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId,
-    StorageRef, Ticks, TransportCostConfigId, TransportMode,
+    ActivePowerBufferId, Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId,
+    FactoryRef, FluidNetworkId, FluidRate, FluidType, FluidVolume, ItemType, PassiveConsumerId,
+    Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
+    StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
 };
 use tracing::info;
 
@@ -1078,6 +1078,115 @@ impl ClientSubsystem {
     /// Returns the current charge of an energy buffer.
     pub fn energy_buffer_charge(&self, id: EnergyBufferId) -> Option<Energy> {
         self.world.energy_buffer_charge(id)
+    }
+
+    // =========================================================================
+    // Passive Consumer Management
+    // =========================================================================
+
+    /// Creates a new passive consumer with the given drain rate.
+    ///
+    /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
+    pub fn add_passive_consumer(&mut self, watts: Power) -> PassiveConsumerId {
+        self.world.add_passive_consumer(watts)
+    }
+
+    /// Removes a passive consumer. If attached, detaches from its network first.
+    ///
+    /// Returns the consumer's drain rate, or `None` if not found.
+    pub fn remove_passive_consumer(&mut self, id: PassiveConsumerId) -> Option<Power> {
+        self.world.remove_passive_consumer(id)
+    }
+
+    /// Attaches a passive consumer to a power node.
+    pub fn attach_passive_consumer(
+        &mut self,
+        id: PassiveConsumerId,
+        node: PowerNodeId,
+    ) -> Result<(), PowerNodeError> {
+        self.world.attach_passive_consumer(id, node)
+    }
+
+    /// Detaches a passive consumer from its power node.
+    pub fn detach_passive_consumer(&mut self, id: PassiveConsumerId) -> Option<()> {
+        self.world.detach_passive_consumer(id)
+    }
+
+    /// Updates the drain rate of a passive consumer.
+    pub fn set_passive_consumer_watts(
+        &mut self,
+        id: PassiveConsumerId,
+        watts: Power,
+    ) -> Option<()> {
+        self.world.set_passive_consumer_watts(id, watts)
+    }
+
+    /// Returns info about a passive consumer.
+    pub fn passive_consumer_info(&self, id: PassiveConsumerId) -> Option<PassiveConsumerInfo> {
+        self.world.passive_consumer_info(id)
+    }
+
+    // =========================================================================
+    // Active Power Buffer Management
+    // =========================================================================
+
+    /// Creates a new active power buffer.
+    ///
+    /// Starts empty and unattached. Attach to a power node to begin charging.
+    pub fn add_active_power_buffer(
+        &mut self,
+        capacity: Energy,
+        charge_rate: Power,
+    ) -> ActivePowerBufferId {
+        self.world.add_active_power_buffer(capacity, charge_rate)
+    }
+
+    /// Removes an active power buffer. If attached, reports offline first.
+    ///
+    /// Returns the buffer's final charge, or `None` if not found.
+    pub fn remove_active_power_buffer(&mut self, id: ActivePowerBufferId) -> Option<Energy> {
+        self.world.remove_active_power_buffer(id)
+    }
+
+    /// Attaches an active power buffer to a power node.
+    pub fn attach_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+        node: PowerNodeId,
+    ) -> Result<(), PowerNodeError> {
+        self.world.attach_active_power_buffer(id, node)
+    }
+
+    /// Detaches an active power buffer from its power node.
+    ///
+    /// The buffer retains its current local charge.
+    pub fn detach_active_power_buffer(&mut self, id: ActivePowerBufferId) -> Option<Energy> {
+        self.world.detach_active_power_buffer(id)
+    }
+
+    /// Drains energy from an active power buffer.
+    ///
+    /// Returns `Some(true)` if the full amount was consumed, `Some(false)` if
+    /// insufficient charge, or `None` if the buffer doesn't exist.
+    pub fn drain_active_power_buffer(
+        &mut self,
+        id: ActivePowerBufferId,
+        amount: Energy,
+    ) -> Option<bool> {
+        self.world.drain_active_power_buffer(id, amount)
+    }
+
+    /// Returns info about an active power buffer.
+    pub fn active_power_buffer_info(
+        &self,
+        id: ActivePowerBufferId,
+    ) -> Option<ActivePowerBufferInfo> {
+        self.world.active_power_buffer_info(id)
+    }
+
+    /// Returns the current charge of an active power buffer.
+    pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<Energy> {
+        self.world.active_power_buffer_charge(id)
     }
 
     /// Syncs a single factory's cache entry with up-to-date satisfaction values.

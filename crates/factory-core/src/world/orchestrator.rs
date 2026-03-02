@@ -16,10 +16,11 @@ use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactorySt
 use crate::utils::WakeableArrays;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId,
-    FluidNetworkId, ItemType, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
-    Ticks, TransportCostConfigId, TransportMode,
+    ActivePowerBufferId, Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId,
+    FactoryRef, FluidConsumerId, FluidNetworkId, ItemType, PassiveConsumerId, PowerNetworkId,
+    PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
+    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
+    TransportMode,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -101,6 +102,18 @@ pub struct World {
     /// Kept in sync with `EnergyBufferState.node` on attach/detach.
     pub(super) node_buffers: HashMap<PowerNodeId, Vec<EnergyBufferId>>,
     pub(super) next_energy_buffer_id: u32,
+
+    // Passive consumers (always-on power drains for turrets, lights, etc.)
+    pub(super) passive_consumers:
+        HashMap<PassiveConsumerId, super::power_api::PassiveConsumerState>,
+    pub(super) node_passive_consumers: HashMap<PowerNodeId, Vec<PassiveConsumerId>>,
+    pub(super) next_passive_consumer_id: u32,
+
+    // Active power buffers (charge from satisfaction, external drain API)
+    pub(super) active_power_buffers:
+        HashMap<ActivePowerBufferId, super::power_api::ActivePowerBufferState>,
+    pub(super) node_active_buffers: HashMap<PowerNodeId, Vec<ActivePowerBufferId>>,
+    pub(super) next_active_power_buffer_id: u32,
 
     // Fluid networks
     pub(super) fluid_networks: HashMap<FluidNetworkId, Arc<RwLock<FluidNetwork>>>,
@@ -190,6 +203,12 @@ impl World {
             energy_buffers: HashMap::new(),
             node_buffers: HashMap::new(),
             next_energy_buffer_id: 0,
+            passive_consumers: HashMap::new(),
+            node_passive_consumers: HashMap::new(),
+            next_passive_consumer_id: 0,
+            active_power_buffers: HashMap::new(),
+            node_active_buffers: HashMap::new(),
+            next_active_power_buffer_id: 0,
             fluid_networks: HashMap::new(),
             drone_networks: HashMap::new(),
             current_tick: 0,
@@ -1259,6 +1278,14 @@ impl World {
             if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
                 self.wake_and_collect_power_changes(&networks_to_wake, &networks_changed);
             }
+        }
+
+        // =====================================================================
+        // PHASE 1a: Fill Active Power Buffers
+        // =====================================================================
+        if !self.active_power_buffers.is_empty() {
+            let _span = info_span!("fill_active_power_buffers").entered();
+            self.fill_active_power_buffers();
         }
 
         // =====================================================================

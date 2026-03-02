@@ -104,6 +104,36 @@ pub struct EnergyBufferInfo {
     pub network: Option<PowerNetworkId>,
 }
 
+/// Information about a passive consumer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassiveConsumerInfo {
+    /// Current consumption rate (watts per tick).
+    pub watts: Power,
+    /// Power node this consumer is attached to, if any.
+    pub node: Option<PowerNodeId>,
+    /// Network this consumer is on (derived from node), if any.
+    pub network: Option<PowerNetworkId>,
+}
+
+/// Information about an active power buffer.
+///
+/// Unlike energy buffers (which contribute charge to the network pool),
+/// active power buffers own their charge locally and charge from network
+/// satisfaction each tick. External code drains them via the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ActivePowerBufferInfo {
+    /// Maximum energy capacity (Joules).
+    pub capacity: Energy,
+    /// Charge rate (watts per tick at 100% satisfaction).
+    pub charge_rate: Power,
+    /// Current charge level (Joules).
+    pub charge: Energy,
+    /// Power node this buffer is attached to, if any.
+    pub node: Option<PowerNodeId>,
+    /// Network this buffer is on (derived from node), if any.
+    pub network: Option<PowerNetworkId>,
+}
+
 /// Statistics for a power network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NetworkStats {
@@ -111,8 +141,10 @@ pub struct NetworkStats {
     pub satisfaction: u64,
     /// Current production (passive + online fuel generators).
     pub production: Power,
-    /// Total consumption from all registered consumers.
+    /// Total consumption from all registered consumers (factory + passive).
     pub consumption: Power,
+    /// Always-on consumption from passive consumers.
+    pub passive_consumption: Power,
     /// Theoretical max capacity (passive + all fuel generator supply).
     pub capacity: Power,
     /// Current energy pool level from attached buffers (Joules).
@@ -153,6 +185,7 @@ mod tests {
             satisfaction: POWER_SCALE,
             production: 100,
             consumption: 100,
+            passive_consumption: 0,
             capacity: 100,
             pool_level: 0,
             pool_capacity: 0,
@@ -166,6 +199,7 @@ mod tests {
             satisfaction: POWER_SCALE / 2,
             production: 50,
             consumption: 100,
+            passive_consumption: 0,
             capacity: 100,
             pool_level: 0,
             pool_capacity: 0,
@@ -179,6 +213,7 @@ mod tests {
             satisfaction: POWER_SCALE,
             production: 100,
             consumption: 100,
+            passive_consumption: 0,
             capacity: 100,
             pool_level: 0,
             pool_capacity: 0,
@@ -192,6 +227,7 @@ mod tests {
             satisfaction: POWER_SCALE - 1,
             production: 99,
             consumption: 100,
+            passive_consumption: 0,
             capacity: 100,
             pool_level: 0,
             pool_capacity: 0,
@@ -205,6 +241,7 @@ mod tests {
             satisfaction: POWER_SCALE / 2,
             production: 50,
             consumption: 100,
+            passive_consumption: 0,
             capacity: 100,
             pool_level: 0,
             pool_capacity: 0,
@@ -219,6 +256,7 @@ mod tests {
             satisfaction: POWER_SCALE,
             production: 150,
             consumption: 100,
+            passive_consumption: 0,
             capacity: 200,
             pool_level: 0,
             pool_capacity: 0,
