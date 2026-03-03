@@ -10,6 +10,7 @@ mod logistics {
     mod dangling_belts;
     mod router_mutation;
     mod router_topologies;
+    mod stack_throughput;
     mod storage_buffering;
     mod storage_external_access;
 }
