@@ -96,8 +96,9 @@ const STATION_DRONES: u16 = 10;
 const STATION_ENERGY: u64 = 50_000;
 const STATION_CHARGE: u64 = 2_000;
 
-// Factories per row at full scale (scale_divisor=1)
-const FACTORIES_PER_ROW_FULL: usize = 100;
+// Factories per row at full scale (scale_divisor=1).
+// Single-row segments reach 1000 machines; dual-row segments (Segs 0 and 7) reach 2000.
+const FACTORIES_PER_ROW_FULL: usize = 1000;
 
 // =============================================================================
 // CLI Config
