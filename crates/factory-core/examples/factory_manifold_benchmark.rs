@@ -1,40 +1,40 @@
 //! Factory manifold benchmark.
 //!
-//! Models a large-scale production chain using the manifold router pattern:
-//! one dedicated router per factory port (RR-only). This enables self-balancing
-//! — when a factory's buffer is full, items flow past it to the next one.
+//! Models a large-scale production chain using fan-out/fan-in routing:
+//! one shared splitter router per input port (1 rr_in, N rr_outs) distributes
+//! supply evenly across N factories; N direct belts collect their outputs.
 //!
 //! ## Production Chain
 //!
 //! Each segment has exactly N factories (uniform across all 8 segments).
+//! The chain is a simple linear pipeline: each segment feeds exactly the next.
 //!
 //! ```text
-//! Seg 0: Sources → ITEM_1 (×4) ──drone──┬──► Seg 1: ITEM_1×2 → ITEM_C ──drone──► Seg 3
-//!                                        └──► Seg 2: ITEM_1×2 → ITEM_D ──drone──► Seg 3
-//!
-//! Seg 3: ITEM_C + ITEM_D → ITEM_E ──drone──► Seg 4 → Seg 5 → Seg 6 (linear)
-//! Seg 7: ITEM_H → FINAL_ITEM → end storage
+//! Seg 0: Sources → ITEM_1 (×1) ──drone──► Seg 1: ITEM_1 → ITEM_2 ──drone──► Seg 2
+//! Seg 2: ITEM_2 → ITEM_3 ──drone──► Seg 3: ITEM_3 → ITEM_4 ──drone──► Seg 4
+//! Seg 4: ITEM_4 → ITEM_5 ──drone──► Seg 5: ITEM_5 → ITEM_6 ──drone──► Seg 6
+//! Seg 6: ITEM_6 → ITEM_7 ──drone──► Seg 7: ITEM_7 → FINAL_ITEM → end storage
 //! ```
 //!
-//! Seg 0 output (4 ITEM_1/cycle) splits evenly between Seg 1 and Seg 2
-//! (2 ITEM_1/cycle each), keeping all segments balanced at N factories/segment.
+//! All segments are balanced at N factories each with 1:1 item ratios.
 //!
-//! ## Manifold Pattern
+//! ## Routing Pattern
 //!
 //! For N factories with one shared supply storage and one shared collection storage:
 //!
-//! **Splitter chain** (fan-out, one router per factory input):
+//! **Fan-out** (1 splitter router, N rr_outs):
 //! ```text
-//! supply ──► R_0 ──rr──► factory_0
-//!             └──rr──► R_1 ──rr──► factory_1
-//!                        └──rr──► R_2 ──rr──► factory_2
-//!                                  └──rr──► ...
+//! supply ──► R ──rr──► factory_0
+//!              ├──rr──► factory_1
+//!              ├──rr──► factory_2
+//!              └──rr──► ...
 //! ```
 //!
-//! **Merger chain** (fan-in, one router per factory output):
+//! **Fan-in** (N direct belts, no router):
 //! ```text
-//! factory_0 ──rr──► M_0 ──rr──► M_1 ──rr──► ... ──rr──► collection
-//!                    factory_1 ──rr──┘  factory_2 ──rr──┘
+//! factory_0 ──► collection
+//! factory_1 ──► collection
+//! factory_2 ──► collection
 //! ```
 //!
 //! ## Usage
@@ -53,7 +53,7 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{StationConfig, StationSlotConfig, TransportCostConfig};
 use factory_core::logistics::{SlotLimitConfig, Stack, StackSizeConfig};
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
@@ -71,14 +71,14 @@ use factory_types::{
 // Item Types
 // =============================================================================
 
-const ITEM_1: ItemType = 1; // Raw material (×4 per cycle from Seg 0)
-const ITEM_C: ItemType = 2; // From ITEM_1×2 (Seg 1)
-const ITEM_D: ItemType = 3; // From ITEM_1×2 (Seg 2, parallel to Seg 1)
-const ITEM_E: ItemType = 4; // From ITEM_C + ITEM_D (Seg 3)
-const ITEM_F: ItemType = 5; // From ITEM_E (Seg 4)
-const ITEM_G: ItemType = 6; // From ITEM_F (Seg 5)
-const ITEM_H: ItemType = 7; // From ITEM_G (Seg 6)
-const FINAL_ITEM: ItemType = 8; // From ITEM_H (Seg 7)
+const ITEM_1: ItemType = 1; // Raw material (×1 per cycle from Seg 0)
+const ITEM_2: ItemType = 2; // From ITEM_1 (Seg 1)
+const ITEM_3: ItemType = 3; // From ITEM_2 (Seg 2)
+const ITEM_4: ItemType = 4; // From ITEM_3 (Seg 3)
+const ITEM_5: ItemType = 5; // From ITEM_4 (Seg 4)
+const ITEM_6: ItemType = 6; // From ITEM_5 (Seg 5)
+const ITEM_7: ItemType = 7; // From ITEM_6 (Seg 6)
+const FINAL_ITEM: ItemType = 8; // From ITEM_7 (Seg 7)
 
 // =============================================================================
 // Belt and Cycle Constants
@@ -98,7 +98,7 @@ const STATION_CHARGE: u64 = 2_000;
 
 // Factories per segment at full scale (scale_divisor=1).
 // All 8 segments have exactly this many factories.
-const FACTORIES_PER_ROW_FULL: usize = 1000;
+const FACTORIES_PER_ROW_FULL: usize = 100;
 
 // =============================================================================
 // CLI Config
@@ -162,13 +162,13 @@ fn print_help() {
     eprintln!("    cargo run --release --example factory_manifold_benchmark -- [OPTIONS]");
     eprintln!();
     eprintln!("OPTIONS:");
-    eprintln!("    -s, --scale <N>    Scale divisor (default: 10, 1=full ~1000 factories)");
+    eprintln!("    -s, --scale <N>    Scale divisor (default: 10, 1=full 800 factories)");
     eprintln!("    -t, --ticks <N>    Simulation duration in ticks (default: 1000)");
     eprintln!("    -j, --threads <N>  Worker threads (default: 4)");
     eprintln!("    -h, --help         Print help");
     eprintln!();
     eprintln!("MANIFOLD PATTERN:");
-    eprintln!("    One dedicated router per factory port (RR-only).");
+    eprintln!("    One shared splitter router per segment (1 rr_in, N rr_outs).");
     eprintln!("    Self-balancing: blocked factories are bypassed automatically.");
 }
 
@@ -180,18 +180,17 @@ fn scaled(base: usize, divisor: usize) -> usize {
 // Manifold Edge Helpers
 // =============================================================================
 
-/// Builds edges for an input splitter chain: supply_storage → N factory input ports.
+/// Builds edges for fan-out distribution: supply_storage → N factory input ports.
 ///
-/// Router indices: `router_offset`..`router_offset+N`.
-///
-/// For N=1: storage → R_0 (1 rr_in) → factory (1 rr_out). Simple pass-through.
-/// For N>1: each router R_i has 1 rr_in and up to 2 rr_outs (factory + next router).
-fn splitter_chain_edges(
+/// Uses a single splitter router (`router_idx`) with 1 rr_in and N rr_outs.
+/// The router visits each factory in round-robin order, delivering `stack_size`
+/// items per visit. Self-balancing: blocked factories are skipped automatically.
+fn fan_out_edges(
     factory_start: usize,
     factory_port: usize,
     n: usize,
     supply_storage_idx: usize,
-    router_offset: usize,
+    router_idx: usize,
     belt_len: BeltDistance,
     belt_spd: BeltSpeed,
 ) -> Vec<EdgeSpec> {
@@ -199,33 +198,20 @@ fn splitter_chain_edges(
         return vec![];
     }
     let rr = RouterPortKind::RoundRobin;
-    let mut edges = Vec::with_capacity(2 * n);
+    let mut edges = Vec::with_capacity(n + 1);
 
-    // supply_storage → R_0 rr_in
+    // supply_storage → router rr_in
     edges.push(
-        EdgeSpec::to_router(Endpoint::storage(supply_storage_idx), router_offset, rr)
+        EdgeSpec::to_router(Endpoint::storage(supply_storage_idx), router_idx, rr)
             .with_belt(belt_len, belt_spd),
     );
-    // R_0 rr_out → factory_0
-    edges.push(
-        EdgeSpec::from_router(
-            router_offset,
-            rr,
-            Endpoint::factory_port(factory_start, factory_port),
-        )
-        .with_belt(belt_len, belt_spd),
-    );
-    // For each subsequent factory: R_i rr_out → R_{i+1} rr_in, R_{i+1} rr_out → factory_{i+1}
-    for i in 0..n - 1 {
-        edges.push(
-            EdgeSpec::router_to_router(router_offset + i, rr, router_offset + i + 1, rr)
-                .with_belt(belt_len, belt_spd),
-        );
+    // router rr_out → each factory (N outputs)
+    for i in 0..n {
         edges.push(
             EdgeSpec::from_router(
-                router_offset + i + 1,
+                router_idx,
                 rr,
-                Endpoint::factory_port(factory_start + i + 1, factory_port),
+                Endpoint::factory_port(factory_start + i, factory_port),
             )
             .with_belt(belt_len, belt_spd),
         );
@@ -233,61 +219,27 @@ fn splitter_chain_edges(
     edges
 }
 
-/// Builds edges for an output merger chain: N factory output ports → collection_storage.
+/// Builds edges for fan-in collection: N factory output ports → collection_storage.
 ///
-/// Router indices: `router_offset`..`router_offset+N`.
-///
-/// For N=1: factory → M_0 (1 rr_in) → storage (1 rr_out). Simple pass-through.
-/// For N>1: M_0 has 1 rr_in; M_1..M_{N-1} each have 2 rr_ins (chain + factory).
-fn merger_chain_edges(
+/// Each factory has its own direct belt to the shared collection storage.
+/// No router needed — storage accepts from multiple belts simultaneously.
+fn fan_in_edges(
     factory_start: usize,
     factory_port: usize,
     n: usize,
     collection_storage_idx: usize,
-    router_offset: usize,
     belt_len: BeltDistance,
     belt_spd: BeltSpeed,
 ) -> Vec<EdgeSpec> {
-    if n == 0 {
-        return vec![];
-    }
-    let rr = RouterPortKind::RoundRobin;
-    let mut edges = Vec::with_capacity(2 * n);
-
-    // factory_0 → M_0 rr_in
-    edges.push(
-        EdgeSpec::to_router(
-            Endpoint::factory_port(factory_start, factory_port),
-            router_offset,
-            rr,
-        )
-        .with_belt(belt_len, belt_spd),
-    );
-    // For each subsequent factory: M_i rr_out → M_{i+1} rr_in, factory_{i+1} → M_{i+1} rr_in
-    for i in 0..n - 1 {
-        edges.push(
-            EdgeSpec::router_to_router(router_offset + i, rr, router_offset + i + 1, rr)
-                .with_belt(belt_len, belt_spd),
-        );
-        edges.push(
-            EdgeSpec::to_router(
-                Endpoint::factory_port(factory_start + i + 1, factory_port),
-                router_offset + i + 1,
-                rr,
+    (0..n)
+        .map(|i| {
+            EdgeSpec::new(
+                Endpoint::factory_port(factory_start + i, factory_port),
+                Endpoint::storage(collection_storage_idx),
             )
-            .with_belt(belt_len, belt_spd),
-        );
-    }
-    // M_{N-1} rr_out → collection_storage
-    edges.push(
-        EdgeSpec::from_router(
-            router_offset + n - 1,
-            rr,
-            Endpoint::storage(collection_storage_idx),
-        )
-        .with_belt(belt_len, belt_spd),
-    );
-    edges
+            .with_belt(belt_len, belt_spd)
+        })
+        .collect()
 }
 
 /// Applies a list of edge specs to a SegmentBuilder.
@@ -302,10 +254,10 @@ fn apply_edges(mut builder: SegmentBuilder, edges: Vec<EdgeSpec>) -> SegmentBuil
 // Segment Builders
 // =============================================================================
 
-/// Builds Segment 0: N source factories producing ITEM_1 (×4 per cycle).
+/// Builds Segment 0: N source factories producing ITEM_1 (×1 per cycle).
 ///
 /// Storages:
-///   0 = ITEM_1 supply (exported via drone to Segs 1 and 2)
+///   0 = ITEM_1 supply (exported via drone to Seg 1)
 fn build_source_segment(
     n: usize,
     power_node: PowerNodeId,
@@ -315,14 +267,14 @@ fn build_source_segment(
     let mut builder = SegmentBuilder::new()
         .factories(
             n,
-            FactoryBuilder::source(ITEM_1, 4, CYCLE_TICKS)
+            FactoryBuilder::source(ITEM_1, 1, CYCLE_TICKS)
                 .with_power_consumer(power_node, ENERGY_PER_TICK),
         )
         // Storage 0: ITEM_1 supply (for drone export)
         .storage(200_000, cfg);
 
-    // Output merger chain: factories → storage 0 (routers 0..N-1)
-    let edges = merger_chain_edges(0, 0, n, 0, 0, INTER_BELT_LEN, BELT_SPEED);
+    // Fan-in: each factory → storage 0 (N direct belts, no router)
+    let edges = fan_in_edges(0, 0, n, 0, INTER_BELT_LEN, BELT_SPEED);
     builder = apply_edges(builder, edges);
 
     let segment = builder.build_with_world(world);
@@ -332,10 +284,8 @@ fn build_source_segment(
 /// Builds a simple single-row processor segment with manifold routing.
 ///
 /// Storages:
-///   `demand_storage_idx` = demand storage (receives items from drone)
-///   `supply_storage_idx` = supply storage (produced items exported via drone)
-///
-/// Returns the Segment and the storage indices for drone station setup.
+///   0 = demand storage (receives items from drone)
+///   1 = supply storage (produced items exported via drone)
 #[allow(clippy::too_many_arguments)]
 fn build_single_row_segment(
     n: usize,
@@ -363,12 +313,12 @@ fn build_single_row_segment(
         // Storage 1: supply storage (exports via drone)
         .storage(200_000, cfg);
 
-    // Input splitter chain: storage 0 → factories (routers 0..N-1)
-    let edges = splitter_chain_edges(0, 0, n, 0, 0, INTER_BELT_LEN, BELT_SPEED);
+    // Fan-out: storage 0 → factories via splitter router 0 (1 rr_in, N rr_outs)
+    let edges = fan_out_edges(0, 0, n, 0, 0, INTER_BELT_LEN, BELT_SPEED);
     builder = apply_edges(builder, edges);
 
-    // Output merger chain: factories → storage 1 (routers N..2N-1)
-    let edges = merger_chain_edges(0, 0, n, 1, n, INTER_BELT_LEN, BELT_SPEED);
+    // Fan-in: each factory → storage 1 (N direct belts, no router)
+    let edges = fan_in_edges(0, 0, n, 1, INTER_BELT_LEN, BELT_SPEED);
     builder = apply_edges(builder, edges);
 
     let segment = builder.build_with_world(world);
@@ -376,56 +326,6 @@ fn build_single_row_segment(
 }
 
 struct SimpleSegmentLayout {
-    segment: factory_core::world::Segment,
-}
-
-/// Builds Segment 3: dual-input processor (ITEM_C + ITEM_D → ITEM_E).
-///
-/// Storages:
-///   0 = ITEM_C demand (from Seg 1 drone)
-///   1 = ITEM_D demand (from Seg 2 drone)
-///   2 = ITEM_E supply (exported via drone to Seg 4)
-fn build_dual_input_segment(
-    n: usize,
-    power_node: PowerNodeId,
-    cfg: SlotLimitConfigId,
-    world: &World,
-) -> DualInputLayout {
-    let mut builder = SegmentBuilder::new()
-        // N processors: ITEM_C + ITEM_D → ITEM_E
-        .factories(
-            n,
-            FactoryBuilder::processor(
-                vec![(ITEM_C, 1), (ITEM_D, 1)],
-                vec![(ITEM_E, 1)],
-                CYCLE_TICKS,
-            )
-            .with_power_consumer(power_node, ENERGY_PER_TICK),
-        )
-        // Storage 0: ITEM_C demand
-        .storage(200_000, cfg)
-        // Storage 1: ITEM_D demand
-        .storage(200_000, cfg)
-        // Storage 2: ITEM_E supply
-        .storage(200_000, cfg);
-
-    // ITEM_C splitter chain: storage 0 → factory port 0 (routers 0..N-1)
-    let edges = splitter_chain_edges(0, 0, n, 0, 0, INTER_BELT_LEN, BELT_SPEED);
-    builder = apply_edges(builder, edges);
-
-    // ITEM_D splitter chain: storage 1 → factory port 1 (routers N..2N-1)
-    let edges = splitter_chain_edges(0, 1, n, 1, n, INTER_BELT_LEN, BELT_SPEED);
-    builder = apply_edges(builder, edges);
-
-    // ITEM_E merger chain: factory port 0 → storage 2 (routers 2N..3N-1)
-    let edges = merger_chain_edges(0, 0, n, 2, 2 * n, INTER_BELT_LEN, BELT_SPEED);
-    builder = apply_edges(builder, edges);
-
-    let segment = builder.build_with_world(world);
-    DualInputLayout { segment }
-}
-
-struct DualInputLayout {
     segment: factory_core::world::Segment,
 }
 
@@ -589,16 +489,37 @@ fn main() {
     eprintln!("Ticks:         {}", config.num_ticks);
     eprintln!("Threads:       {}", config.thread_count);
     eprintln!();
-    eprintln!("Manifold: one router per factory port (RR-only, self-balancing)");
+    eprintln!("Routing:       1 splitter router (N rr_outs) + N direct output belts");
+    eprintln!(
+        "Stack size:    {} (N/10 for matched belt throughput)",
+        (n / 10).max(1)
+    );
+    eprintln!("Drone travel:  1 tick one-way (fast benchmark mode)");
     eprintln!();
 
     // Build world
     let mut world = World::new_with_threads(config.thread_count);
-    // All factory outputs emit in stacks of 4 per belt trip.
-    // Processors producing fewer items (e.g. 1/cycle) are unaffected — they emit
-    // whatever is available, up to this limit.
-    world.set_stack_size_config(StackSizeConfig::new(4));
-    let drone_net = world.add_drone_network();
+
+    // Stack size scales with N so each belt carries enough items per tick to match
+    // factory demand. Each segment produces N/10 items/tick; the supply chain must sustain
+    // that rate. At N=10: stack_size=1, N=100: 10, N=1000: 100.
+    let stack_size = ((n / 10) as u16).max(1);
+    world.set_stack_size_config(StackSizeConfig::new(stack_size));
+
+    // Fast drone transport: 1-tick one-way, no distance scaling.
+    // This decouples benchmark throughput from station spacing so efficiency
+    // reflects belt/router performance rather than drone travel latency.
+    let drone_cost_id = world.add_transport_cost_config(TransportCostConfig {
+        local_static_energy: 0,
+        local_energy_per_distance: 0,
+        local_static_ticks: 1,
+        local_ticks_per_distance: 0.0,
+        global_static_energy: 0,
+        global_energy_per_distance: 0,
+        global_static_ticks: 1,
+        global_ticks_per_distance: 0.0,
+    });
+    let drone_net = world.add_drone_network_with_config(drone_cost_id);
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power networks (one per segment)
@@ -619,40 +540,37 @@ fn main() {
     // Build and add all segments
     // =========================================================================
 
-    // Segment 0: N source factories → ITEM_1 (×4 per cycle)
+    // Segment 0: N source factories → ITEM_1 (×1 per cycle)
     let seg0_layout = build_source_segment(n, power_nodes[0], cfg, &world);
     let seg0_id = world.add_segment(seg0_layout.segment).unwrap();
 
-    // Segment 1: ITEM_1×2 → ITEM_C (consumes half of Seg 0 output)
+    // Segments 1-7: linear pass-through chain (each 1:1 processor)
     let seg1_layout =
-        build_single_row_segment(n, ITEM_1, 2, ITEM_C, 1, power_nodes[1], cfg, &world);
+        build_single_row_segment(n, ITEM_1, 1, ITEM_2, 1, power_nodes[1], cfg, &world);
     let seg1_id = world.add_segment(seg1_layout.segment).unwrap();
 
-    // Segment 2: ITEM_1×2 → ITEM_D (parallel to Seg 1, consumes the other half)
     let seg2_layout =
-        build_single_row_segment(n, ITEM_1, 2, ITEM_D, 1, power_nodes[2], cfg, &world);
+        build_single_row_segment(n, ITEM_2, 1, ITEM_3, 1, power_nodes[2], cfg, &world);
     let seg2_id = world.add_segment(seg2_layout.segment).unwrap();
 
-    // Segment 3: ITEM_C + ITEM_D → ITEM_E
-    let seg3_layout = build_dual_input_segment(n, power_nodes[3], cfg, &world);
+    let seg3_layout =
+        build_single_row_segment(n, ITEM_3, 1, ITEM_4, 1, power_nodes[3], cfg, &world);
     let seg3_id = world.add_segment(seg3_layout.segment).unwrap();
 
-    // Segments 4-6: linear pass-through (ITEM_E→F, F→G, G→H)
     let seg4_layout =
-        build_single_row_segment(n, ITEM_E, 1, ITEM_F, 1, power_nodes[4], cfg, &world);
+        build_single_row_segment(n, ITEM_4, 1, ITEM_5, 1, power_nodes[4], cfg, &world);
     let seg4_id = world.add_segment(seg4_layout.segment).unwrap();
 
     let seg5_layout =
-        build_single_row_segment(n, ITEM_F, 1, ITEM_G, 1, power_nodes[5], cfg, &world);
+        build_single_row_segment(n, ITEM_5, 1, ITEM_6, 1, power_nodes[5], cfg, &world);
     let seg5_id = world.add_segment(seg5_layout.segment).unwrap();
 
     let seg6_layout =
-        build_single_row_segment(n, ITEM_G, 1, ITEM_H, 1, power_nodes[6], cfg, &world);
+        build_single_row_segment(n, ITEM_6, 1, ITEM_7, 1, power_nodes[6], cfg, &world);
     let seg6_id = world.add_segment(seg6_layout.segment).unwrap();
 
-    // Segment 7: ITEM_H → FINAL_ITEM
     let seg7_layout =
-        build_single_row_segment(n, ITEM_H, 1, FINAL_ITEM, 1, power_nodes[7], cfg, &world);
+        build_single_row_segment(n, ITEM_7, 1, FINAL_ITEM, 1, power_nodes[7], cfg, &world);
     let seg7_id = world.add_segment(seg7_layout.segment).unwrap();
 
     eprintln!("All 8 segments built and added to world.");
@@ -662,8 +580,8 @@ fn main() {
     // =========================================================================
     // Each station coord is at x = seg_idx × 300 to distinguish stations in the network.
 
-    // --- Segment 0: exports ITEM_1 (storage 0) to both Seg 1 and Seg 2 ---
-    let seg0_supply_item1 = add_supply_station(
+    // --- Segment 0: exports ITEM_1 (storage 0) to Seg 1 ---
+    let seg0_supply = add_supply_station(
         &mut world,
         seg0_id,
         ITEM_1,
@@ -673,8 +591,8 @@ fn main() {
         Coordinates::new(0.0, 0.0),
     );
 
-    // --- Segment 1: imports ITEM_1 (storage 0), exports ITEM_C (storage 1) ---
-    let _seg1_demand_item1 = add_demand_station(
+    // --- Segment 1: imports ITEM_1, exports ITEM_2 ---
+    let _seg1_demand = add_demand_station(
         &mut world,
         seg1_id,
         ITEM_1,
@@ -683,70 +601,61 @@ fn main() {
         Some(power_nets[1]),
         Coordinates::new(300.0, 0.0),
     );
-    let _seg1_supply_itemc = add_supply_station(
+    let _seg1_supply = add_supply_station(
         &mut world,
         seg1_id,
-        ITEM_C,
+        ITEM_2,
         StorageId::new(1, 0),
         drone_net,
         Some(power_nets[1]),
         Coordinates::new(310.0, 0.0),
     );
 
-    // --- Segment 2: imports ITEM_1 (storage 0), exports ITEM_D (storage 1) ---
-    let _seg2_demand_item1 = add_demand_station(
+    // --- Segment 2: imports ITEM_2, exports ITEM_3 ---
+    let _seg2_demand = add_demand_station(
         &mut world,
         seg2_id,
-        ITEM_1,
+        ITEM_2,
         StorageId::new(0, 0),
         drone_net,
         Some(power_nets[2]),
         Coordinates::new(600.0, 0.0),
     );
-    let _seg2_supply_itemd = add_supply_station(
+    let _seg2_supply = add_supply_station(
         &mut world,
         seg2_id,
-        ITEM_D,
+        ITEM_3,
         StorageId::new(1, 0),
         drone_net,
         Some(power_nets[2]),
         Coordinates::new(610.0, 0.0),
     );
 
-    // --- Segment 3: imports ITEM_C (storage 0) + ITEM_D (storage 1), exports ITEM_E (storage 2) ---
-    let _seg3_demand_itemc = add_demand_station(
+    // --- Segment 3: imports ITEM_3, exports ITEM_4 ---
+    let _seg3_demand = add_demand_station(
         &mut world,
         seg3_id,
-        ITEM_C,
+        ITEM_3,
         StorageId::new(0, 0),
         drone_net,
         Some(power_nets[3]),
         Coordinates::new(900.0, 0.0),
     );
-    let _seg3_demand_itemd = add_demand_station(
+    let _seg3_supply = add_supply_station(
         &mut world,
         seg3_id,
-        ITEM_D,
+        ITEM_4,
         StorageId::new(1, 0),
         drone_net,
         Some(power_nets[3]),
         Coordinates::new(910.0, 0.0),
     );
-    let _seg3_supply_iteme = add_supply_station(
-        &mut world,
-        seg3_id,
-        ITEM_E,
-        StorageId::new(2, 0),
-        drone_net,
-        Some(power_nets[3]),
-        Coordinates::new(920.0, 0.0),
-    );
 
-    // --- Segments 4-6: simple import/export ---
+    // --- Segment 4: imports ITEM_4, exports ITEM_5 ---
     let _seg4_demand = add_demand_station(
         &mut world,
         seg4_id,
-        ITEM_E,
+        ITEM_4,
         StorageId::new(0, 0),
         drone_net,
         Some(power_nets[4]),
@@ -755,17 +664,18 @@ fn main() {
     let _seg4_supply = add_supply_station(
         &mut world,
         seg4_id,
-        ITEM_F,
+        ITEM_5,
         StorageId::new(1, 0),
         drone_net,
         Some(power_nets[4]),
         Coordinates::new(1210.0, 0.0),
     );
 
+    // --- Segment 5: imports ITEM_5, exports ITEM_6 ---
     let _seg5_demand = add_demand_station(
         &mut world,
         seg5_id,
-        ITEM_F,
+        ITEM_5,
         StorageId::new(0, 0),
         drone_net,
         Some(power_nets[5]),
@@ -774,17 +684,18 @@ fn main() {
     let _seg5_supply = add_supply_station(
         &mut world,
         seg5_id,
-        ITEM_G,
+        ITEM_6,
         StorageId::new(1, 0),
         drone_net,
         Some(power_nets[5]),
         Coordinates::new(1510.0, 0.0),
     );
 
+    // --- Segment 6: imports ITEM_6, exports ITEM_7 ---
     let _seg6_demand = add_demand_station(
         &mut world,
         seg6_id,
-        ITEM_G,
+        ITEM_6,
         StorageId::new(0, 0),
         drone_net,
         Some(power_nets[6]),
@@ -793,18 +704,18 @@ fn main() {
     let _seg6_supply = add_supply_station(
         &mut world,
         seg6_id,
-        ITEM_H,
+        ITEM_7,
         StorageId::new(1, 0),
         drone_net,
         Some(power_nets[6]),
         Coordinates::new(1810.0, 0.0),
     );
 
-    // --- Segment 7: imports ITEM_H (storage 0), no export ---
+    // --- Segment 7: imports ITEM_7 (storage 0), no export ---
     let _seg7_demand = add_demand_station(
         &mut world,
         seg7_id,
-        ITEM_H,
+        ITEM_7,
         StorageId::new(0, 0),
         drone_net,
         Some(power_nets[7]),
@@ -816,72 +727,34 @@ fn main() {
     // =========================================================================
     // Bootstrap: pre-seed supply stations and demand storages
     // =========================================================================
-    // Pre-seed Seg 0 supply station with initial ITEM_1 so drones can start
-    // delivering immediately without waiting for cold-start production.
+    // Pre-seed Seg 0 supply station so drones can start delivering immediately.
+    // 50 items per factory gives ~50 ticks of coverage before Seg 0 self-sustains.
     let bootstrap_count = (n as u16).saturating_mul(50).min(STATION_CAPACITY);
 
-    seed_supply_station(&mut world, seg0_id, seg0_supply_item1, bootstrap_count);
+    seed_supply_station(&mut world, seg0_id, seg0_supply, bootstrap_count);
 
-    // Pre-seed all demand storages with initial items so factories start immediately.
-    // This avoids a multi-segment cold-start delay.
+    // Pre-seed all demand storages with 20 items per factory to cover
+    // drone pipeline latency so segments start producing immediately.
     let storage_bootstrap = (n as u16).saturating_mul(20);
 
-    seed_demand_storage(
-        &mut world,
-        seg1_id,
-        StorageId::new(0, 0),
-        ITEM_1,
-        storage_bootstrap,
-    );
-    seed_demand_storage(
-        &mut world,
-        seg2_id,
-        StorageId::new(0, 0),
-        ITEM_1,
-        storage_bootstrap,
-    );
-    seed_demand_storage(
-        &mut world,
-        seg3_id,
-        StorageId::new(0, 0),
-        ITEM_C,
-        storage_bootstrap,
-    );
-    seed_demand_storage(
-        &mut world,
-        seg3_id,
-        StorageId::new(1, 0),
-        ITEM_D,
-        storage_bootstrap,
-    );
-    seed_demand_storage(
-        &mut world,
-        seg4_id,
-        StorageId::new(0, 0),
-        ITEM_E,
-        storage_bootstrap,
-    );
-    seed_demand_storage(
-        &mut world,
-        seg5_id,
-        StorageId::new(0, 0),
-        ITEM_F,
-        storage_bootstrap,
-    );
-    seed_demand_storage(
-        &mut world,
-        seg6_id,
-        StorageId::new(0, 0),
-        ITEM_G,
-        storage_bootstrap,
-    );
-    seed_demand_storage(
-        &mut world,
-        seg7_id,
-        StorageId::new(0, 0),
-        ITEM_H,
-        storage_bootstrap,
-    );
+    let demand_seeds = [
+        (seg1_id, ITEM_1),
+        (seg2_id, ITEM_2),
+        (seg3_id, ITEM_3),
+        (seg4_id, ITEM_4),
+        (seg5_id, ITEM_5),
+        (seg6_id, ITEM_6),
+        (seg7_id, ITEM_7),
+    ];
+    for (seg_id, item) in demand_seeds {
+        seed_demand_storage(
+            &mut world,
+            seg_id,
+            StorageId::new(0, 0),
+            item,
+            storage_bootstrap,
+        );
+    }
 
     eprintln!("Pipeline bootstrapped with initial items.");
     eprintln!();
