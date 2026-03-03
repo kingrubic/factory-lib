@@ -10,7 +10,7 @@ use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
-use factory_types::{PowerConsumerId, RequestId, SegmentLocalStationId, Ticks};
+use factory_types::{PowerConsumerId, RequestId, SegmentLocalStationId, StationSlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Interval between capacity broadcasts (in ticks).
@@ -25,6 +25,10 @@ pub struct PendingRequest {
     pub consumer_id: PowerConsumerId,
     /// When the request was submitted.
     pub submitted_at: Ticks,
+    /// The slot this request is for.
+    pub slot_id: StationSlotId,
+    /// How many items were reserved for this request.
+    pub reserved_quantity: u16,
 }
 
 /// Segment-local queues for drone logistics IPC.

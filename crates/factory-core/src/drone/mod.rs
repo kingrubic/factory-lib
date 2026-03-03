@@ -161,6 +161,13 @@ pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use station::SegmentStationArrays;
 pub use transport::TransportDistance;
 
+/// Timeout for pending demand requests. If a request hasn't been fulfilled
+/// after this many ticks, the reservation is cleared to prevent leaks.
+pub const DEMAND_REQUEST_TIMEOUT: Ticks = 200;
+
+/// Ticks between timed retries for sub-threshold demand (space > 0 but < min_batch).
+pub const SUB_THRESHOLD_DEMAND_RETRY_TICKS: Ticks = 16;
+
 // =============================================================================
 // SegmentDroneState - Segment-local drone logistics state
 // =============================================================================
@@ -249,14 +256,9 @@ impl SegmentDroneState {
             .add(segment, config, coordinates, network_id, consumer_id)
     }
 
-    /// Generates a new unique request ID.
-    ///
-    /// Uses segment ID in high bits to ensure uniqueness across segments.
-    pub fn next_request_id(&self, segment: SegmentId) -> RequestId {
-        // Use segment in high 16 bits, counter in low 48 bits
-        let counter = self.pending_requests.len() as u64;
-        let id = ((segment.idx() as u64) << 48) | (counter & 0xFFFF_FFFF_FFFF);
-        RequestId(id)
+    /// Generates a new unique request ID via monotonic counter.
+    pub fn next_request_id(&mut self) -> RequestId {
+        self.drone_queues.next_request_id()
     }
 
     // =========================================================================
@@ -277,6 +279,23 @@ impl SegmentDroneState {
             let local_id = cargo.dest_station.local;
             self.station_arrays
                 .add_items(local_id, cargo.dest_slot, cargo.quantity);
+
+            // Remove matching pending request and clear its full reservation.
+            // Uses reserved_quantity (not cargo.quantity) to handle partial deliveries:
+            // if we reserved 50 but only 30 arrived, the full 50 reservation must clear.
+            let to_remove = self
+                .pending_requests
+                .iter()
+                .find(|(_, pr)| pr.station_id == local_id && pr.slot_id == cargo.dest_slot)
+                .map(|(&id, pr)| (id, pr.reserved_quantity));
+            if let Some((id, reserved_qty)) = to_remove {
+                self.pending_requests.remove(&id);
+                self.station_arrays.slot_clear_incoming_reservation(
+                    local_id,
+                    cargo.dest_slot,
+                    reserved_qty,
+                );
+            }
 
             // Wake station when items arrive
             self.station_arrays.wake(local_id);
@@ -418,6 +437,21 @@ impl SegmentDroneState {
         current_tick: Ticks,
         power_buffers: &StationPowerBuffers,
     ) {
+        // Sweep stale pending requests to prevent reservation leaks
+        let station_arrays = &mut self.station_arrays;
+        self.pending_requests.retain(|_, pr| {
+            if current_tick.wrapping_sub(pr.submitted_at) > DEMAND_REQUEST_TIMEOUT {
+                station_arrays.slot_clear_incoming_reservation(
+                    pr.station_id,
+                    pr.slot_id,
+                    pr.reserved_quantity,
+                );
+                false
+            } else {
+                true
+            }
+        });
+
         for station_idx in 0..self.station_arrays.len() {
             let station_id = SegmentLocalStationId(station_idx as u32);
 
@@ -430,8 +464,12 @@ impl SegmentDroneState {
                 continue;
             }
 
-            // No actionable demand → sleep immediately
+            // No actionable demand → sleep (with timed retry for sub-threshold demand)
             if !self.station_arrays.has_actionable_demand(station_id) {
+                if self.station_arrays.has_sub_threshold_demand(station_id) {
+                    self.station_arrays
+                        .schedule_wake(station_id, current_tick + SUB_THRESHOLD_DEMAND_RETRY_TICKS);
+                }
                 self.station_arrays.sleep(station_id);
                 continue;
             }
@@ -482,6 +520,15 @@ impl SegmentDroneState {
         let mut generated = false;
 
         for (slot_id, item_type, needed, min_batch) in demand_info {
+            // Skip slots that already have a pending request (one in-flight per slot)
+            let has_pending = self
+                .pending_requests
+                .values()
+                .any(|pr| pr.station_id == station_id && pr.slot_id == slot_id);
+            if has_pending {
+                continue;
+            }
+
             // Use local cache as optimization to skip obviously-doomed requests.
             // Use find_supplier_any_global_position to include cross-position suppliers
             // for global transport when no same-position supplier is available.
@@ -496,7 +543,7 @@ impl SegmentDroneState {
             }
 
             // Create demand request (NO drone dispatch, NO energy deduction)
-            let request_id = self.next_request_id(segment);
+            let request_id = self.next_request_id();
 
             let request = DemandRequest {
                 request_id,
@@ -523,8 +570,15 @@ impl SegmentDroneState {
                     station_id,
                     consumer_id,
                     submitted_at: tick,
+                    slot_id,
+                    reserved_quantity: needed,
                 },
             );
+
+            // Reserve incoming space so subsequent requests for this slot
+            // see the reduced available capacity
+            self.station_arrays
+                .slot_reserve_incoming(station_id, slot_id, needed);
 
             // Submit request to drone network
             self.drone_queues.push_demand_request(request);
@@ -554,12 +608,12 @@ impl SegmentDroneState {
             }
 
             let slot_id = StationSlotId(slot_idx as u32);
-            if let Some(needed) = self
+            if let Some(available) = self
                 .station_arrays
-                .slot_space_needed(station_id, slot_id, slot_config.capacity)
+                .slot_available_to_receive(station_id, slot_id, slot_config.capacity)
                 .filter(|&n| n > 0)
             {
-                slots.push((slot_id, item_type, needed, slot_config.min_batch_size));
+                slots.push((slot_id, item_type, available, slot_config.min_batch_size));
             }
         }
         slots
@@ -637,10 +691,7 @@ impl SegmentDroneState {
                 continue;
             }
 
-            // Dispatch successful - clear pending request tracking if demander is in this segment
-            if dispatch.demander.segment == segment {
-                self.pending_requests.remove(&dispatch.request_id);
-            }
+            // Pending request stays tracked until cargo arrives (reservation must survive)
         }
     }
 

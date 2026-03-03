@@ -397,6 +397,14 @@ impl SlotStateArrays {
         }
     }
 
+    /// Clears all incoming reservations across all slots.
+    ///
+    /// Used after deserialization to avoid orphaned reservations when
+    /// `pending_requests` is not serialized.
+    pub fn clear_all_incoming_reservations(&mut self) {
+        self.reserved_incoming.fill(0);
+    }
+
     // -------------------------------------------------------------------------
     // Transition Flags
     // -------------------------------------------------------------------------
@@ -759,9 +767,11 @@ impl SegmentStationArrays {
         }
     }
 
-    /// Returns true if any demand slot has space_needed >= min_batch_size.
+    /// Returns true if any demand slot has available_to_receive >= min_batch_size.
     ///
     /// Used for the sleep decision: stations with no actionable demand sleep immediately.
+    /// Uses `available_to_receive` (which accounts for `reserved_incoming`) to avoid
+    /// duplicate requests for slots with in-flight deliveries.
     pub fn has_actionable_demand(&self, id: SegmentLocalStationId) -> bool {
         let Some(config) = self.configs.get(id.0 as usize) else {
             return false;
@@ -771,8 +781,33 @@ impl SegmentStationArrays {
                 continue;
             }
             let slot_id = StationSlotId(slot_idx as u32);
-            if let Some(needed) = self.slot_space_needed(id, slot_id, slot_config.capacity)
-                && needed >= slot_config.min_batch_size
+            if let Some(available) =
+                self.slot_available_to_receive(id, slot_id, slot_config.capacity)
+                && available >= slot_config.min_batch_size
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns true if any demand slot has 0 < available_to_receive < min_batch_size.
+    ///
+    /// Used to schedule timed retries: the station has some space but not enough
+    /// for a full batch, so it should wake later to re-check after belts drain items.
+    pub fn has_sub_threshold_demand(&self, id: SegmentLocalStationId) -> bool {
+        let Some(config) = self.configs.get(id.0 as usize) else {
+            return false;
+        };
+        for (slot_idx, slot_config) in config.slots.iter().enumerate() {
+            if !slot_config.is_demand() {
+                continue;
+            }
+            let slot_id = StationSlotId(slot_idx as u32);
+            if let Some(available) =
+                self.slot_available_to_receive(id, slot_id, slot_config.capacity)
+                && available > 0
+                && available < slot_config.min_batch_size
             {
                 return true;
             }

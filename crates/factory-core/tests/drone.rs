@@ -7,5 +7,6 @@ mod drone {
     mod belt_station_integration;
     mod drone_coordinates;
     mod inter_segment;
+    mod sleep_scheduling;
     mod station_mutation;
 }

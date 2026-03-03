@@ -493,6 +493,13 @@ impl Segment {
         // Mark topology as dirty so recompute_execution_order runs fully
         self.order_dirty = true;
 
+        // Clear incoming reservations: pending_requests is skipped during serialization
+        // (defaults to empty), so reserved_incoming would be orphaned without this.
+        self.drone_state
+            .station_arrays_mut()
+            .slot_states_mut()
+            .clear_all_incoming_reservations();
+
         // Rebuild execution order, batch schedule, entity-to-belt indices,
         // station slot adjacency, and belt topology caches
         self.recompute_execution_order();

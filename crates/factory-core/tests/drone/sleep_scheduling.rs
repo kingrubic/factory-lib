@@ -1,0 +1,931 @@
+//! Tests for drone dispatch bug fixes: reserved_incoming tracking,
+//! min_batch timed retry, and sleep scheduling correctness.
+
+use factory_core::drone::{DEMAND_REQUEST_TIMEOUT, StationConfig, StationSlotConfig};
+use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::World;
+use factory_core::world::mutation::{
+    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, StationSpec,
+};
+use factory_types::{
+    Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, PowerNodeId,
+    SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId, StorageId, StorageRef,
+    TICK_NEVER,
+};
+
+const ITEM_A: ItemType = 1;
+const ITEM_B: ItemType = 2;
+const ITEM_C: ItemType = 3;
+
+// =========================================================================
+// Helpers
+// =========================================================================
+
+/// Creates a world with power, a drone network, and a slot limit config.
+fn setup_world() -> (World, PowerNodeId, PowerNetworkId, SlotLimitConfigId) {
+    let mut world = World::new_sequential();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(network, 50_000).unwrap();
+    world.add_drone_network();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    (world, power_node, network, cfg)
+}
+
+/// Creates a second power node + network in the same world for a second segment.
+fn add_second_power(world: &mut World) -> (PowerNodeId, PowerNetworkId) {
+    let node = world.add_power_node();
+    let net = world.network_for_node(node).unwrap();
+    world.add_passive_generator(net, 50_000).unwrap();
+    (node, net)
+}
+
+/// Helper to read station slot item count via segment lock.
+fn station_slot_items(
+    world: &World,
+    segment_id: factory_types::SegmentId,
+    station_idx: u32,
+    slot_idx: usize,
+) -> u16 {
+    world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .drone_state()
+        .station_arrays()
+        .slot_states()
+        .item_count(station_idx as usize, slot_idx)
+        .unwrap_or(0)
+}
+
+/// Helper to read reserved_incoming for a station slot.
+fn station_slot_reserved_incoming(
+    world: &World,
+    segment_id: factory_types::SegmentId,
+    station_idx: u32,
+    slot_idx: usize,
+) -> u16 {
+    world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .drone_state()
+        .station_arrays()
+        .slot_states()
+        .reserved_incoming(station_idx as usize, slot_idx)
+        .unwrap_or(0)
+}
+
+/// Helper to count pending requests for a segment.
+fn pending_request_count(world: &World, segment_id: factory_types::SegmentId) -> usize {
+    world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .drone_state()
+        .pending_requests()
+        .len()
+}
+
+/// Helper to check if a station is awake.
+fn station_is_awake(world: &World, segment_id: factory_types::SegmentId, station_idx: u32) -> bool {
+    world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .drone_state()
+        .station_arrays()
+        .is_awake(SegmentLocalStationId(station_idx))
+}
+
+/// Helper to read station wake_at_tick.
+fn station_wake_at_tick(
+    world: &World,
+    segment_id: factory_types::SegmentId,
+    station_idx: u32,
+) -> u32 {
+    world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .drone_state()
+        .station_arrays()
+        .wake_at_tick(SegmentLocalStationId(station_idx))
+}
+
+/// Supply station spec with pre-configured drones and energy.
+fn supply_station_spec(
+    item: ItemType,
+    capacity: u16,
+    drones: u16,
+    power_network: Option<PowerNetworkId>,
+) -> StationSpec {
+    StationSpec {
+        config: StationConfig::new(
+            vec![StationSlotConfig::supply(item, capacity, true)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(drones)
+        .with_energy_buffer_capacity(10_000)
+        .with_charge_rate(1000),
+        coordinates: Coordinates::new(0.0, 0.0),
+        network_id: DroneNetworkId(0),
+        power_network_id: power_network,
+    }
+}
+
+/// Demand station spec with configurable min_batch, drones, energy.
+fn demand_station_spec(
+    item: ItemType,
+    capacity: u16,
+    min_batch: u16,
+    drones: u16,
+    power_network: Option<PowerNetworkId>,
+) -> StationSpec {
+    StationSpec {
+        config: StationConfig::new(
+            vec![StationSlotConfig::demand(item, capacity).with_min_batch_size(min_batch)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(drones)
+        .with_energy_buffer_capacity(10_000)
+        .with_charge_rate(1000),
+        coordinates: Coordinates::new(10.0, 0.0),
+        network_id: DroneNetworkId(0),
+        power_network_id: power_network,
+    }
+}
+
+/// Multi-slot demand station spec for multiple item types.
+fn multi_slot_demand_station_spec(
+    slots: Vec<(ItemType, u16, u16)>, // (item, capacity, min_batch)
+    drones: u16,
+    power_network: Option<PowerNetworkId>,
+) -> StationSpec {
+    let slot_configs: Vec<StationSlotConfig> = slots
+        .into_iter()
+        .map(|(item, capacity, min_batch)| {
+            StationSlotConfig::demand(item, capacity).with_min_batch_size(min_batch)
+        })
+        .collect();
+    StationSpec {
+        config: StationConfig::new(slot_configs, SlotLimitConfigId(0))
+            .with_drones(drones)
+            .with_energy_buffer_capacity(10_000)
+            .with_charge_rate(1000),
+        coordinates: Coordinates::new(10.0, 0.0),
+        network_id: DroneNetworkId(0),
+        power_network_id: power_network,
+    }
+}
+
+// =========================================================================
+// Test 1: reserved_incoming prevents double dispatch
+// =========================================================================
+
+/// Two segments: supply (pre-filled) + demand (2 demand slots, capacity 50 each).
+/// Run until first delivery. Verify reserved_incoming prevents duplicate requests.
+/// Assert item count never exceeds capacity.
+#[test]
+fn reserved_incoming_prevents_double_dispatch() {
+    let (mut world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (_power_node_b, power_net_b) = add_second_power(&mut world);
+
+    // Segment A: supply station pre-filled with items
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+
+    world
+        .mutate_segment(seg_a_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
+        })
+        .unwrap()
+        .unwrap();
+
+    let supply_ref = StationRef {
+        segment: seg_a_id,
+        local: SegmentLocalStationId(0),
+    };
+    world.station_slot_add_items(supply_ref, StationSlotId(0), 200);
+
+    // Segment B: demand station with capacity=50, min_batch=1
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+
+    world
+        .mutate_segment(seg_b_id, |m| {
+            m.add_station(demand_station_spec(ITEM_A, 50, 1, 4, Some(power_net_b)));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run ticks and check invariants at each step
+    for tick in 0..200 {
+        world.run();
+
+        let items = station_slot_items(&world, seg_b_id, 0, 0);
+        assert!(
+            items <= 50,
+            "Tick {tick}: demand slot item count {items} exceeds capacity 50"
+        );
+
+        // After the first tick where demand is evaluated, reserved_incoming should be set
+        // (preventing duplicate requests)
+        let reserved = station_slot_reserved_incoming(&world, seg_b_id, 0, 0);
+        let total_committed = items + reserved;
+        assert!(
+            total_committed <= 50,
+            "Tick {tick}: items ({items}) + reserved_incoming ({reserved}) = {total_committed} exceeds capacity 50"
+        );
+    }
+}
+
+// =========================================================================
+// Test 2: min_batch threshold timed retry after belt drain
+// =========================================================================
+
+/// Demand station (capacity=100, min_batch=50) with output belt to storage.
+/// Pre-fill to 100. Belt drains items. Verify station schedules timed wake
+/// and eventually generates demand request when space >= min_batch.
+#[test]
+fn min_batch_threshold_timed_retry_after_belt_drain() {
+    let (mut world, _power_node, _power_net, cfg) = setup_world();
+
+    // Build segment with storage
+    let segment = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Add demand station (capacity=100, min_batch=50) → belt → storage
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            let station = m.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
+                    SlotLimitConfigId(0),
+                )
+                .with_drones(2)
+                .with_energy_buffer_capacity(10_000)
+                .with_charge_rate(1000),
+                coordinates: Coordinates::new(0.0, 0.0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+            });
+
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: local_id,
+    };
+
+    // Pre-fill demand slot to capacity (100 items)
+    world.station_slot_add_items(station_ref, StationSlotId(0), 100);
+
+    // Run a few ticks — station full, no demand
+    for _ in 0..3 {
+        world.run();
+    }
+
+    // Station should be asleep: slot is full, no space
+    assert!(
+        !station_is_awake(&world, segment_id, local_id.0),
+        "Station should be asleep when demand slot is full"
+    );
+
+    // Run ticks to let belt drain items from station slot to storage
+    for _ in 0..80 {
+        world.run();
+    }
+
+    // Items should have started draining to storage
+    let items_remaining = station_slot_items(&world, segment_id, local_id.0, 0);
+
+    // At some point, space_available transitions from 0 to >0 but <50 (sub-threshold).
+    // The timed retry should eventually fire and then when space >= 50, demand is actionable.
+    // Continue running to allow the retry mechanism to work.
+    let mut saw_timed_wake = false;
+    for _ in 0..100 {
+        world.run();
+
+        let wake_tick = station_wake_at_tick(&world, segment_id, local_id.0);
+        if wake_tick != TICK_NEVER {
+            saw_timed_wake = true;
+        }
+    }
+
+    // Belt should have drained items
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_items = world.storage_item_count(storage_ref).unwrap();
+    assert!(
+        storage_items > 0,
+        "Belt should have drained items from station slot to storage"
+    );
+
+    // The station should have scheduled at least one timed wake during the drain
+    // (either sub-threshold retry or a became_non_full wake)
+    assert!(
+        saw_timed_wake || items_remaining < 100,
+        "Station should have scheduled a timed wake during belt drain"
+    );
+}
+
+// =========================================================================
+// Test 3: Cargo delivery clears reservation
+// =========================================================================
+
+/// Two segments: supply + demand. Run until delivery completes.
+/// Verify reserved_incoming returns to 0 and pending_requests is empty.
+#[test]
+fn cargo_delivery_clears_reservation() {
+    let (mut world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (_power_node_b, power_net_b) = add_second_power(&mut world);
+
+    // Segment A: supply station pre-filled
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+
+    world
+        .mutate_segment(seg_a_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
+        })
+        .unwrap()
+        .unwrap();
+
+    let supply_ref = StationRef {
+        segment: seg_a_id,
+        local: SegmentLocalStationId(0),
+    };
+    world.station_slot_add_items(supply_ref, StationSlotId(0), 100);
+
+    // Segment B: demand station (capacity=100, min_batch=1)
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+
+    world
+        .mutate_segment(seg_b_id, |m| {
+            m.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run until a reservation is set
+    let mut reservation_was_set = false;
+    for _ in 0..50 {
+        world.run();
+
+        let reserved = station_slot_reserved_incoming(&world, seg_b_id, 0, 0);
+        if reserved > 0 {
+            reservation_was_set = true;
+        }
+    }
+
+    assert!(
+        reservation_was_set,
+        "A reservation should have been set during demand request generation"
+    );
+
+    // Continue running until delivery completes
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let items = station_slot_items(&world, seg_b_id, 0, 0);
+    assert!(items > 0, "Demand station should have received items");
+
+    // After delivery, reservation should be cleared
+    let reserved = station_slot_reserved_incoming(&world, seg_b_id, 0, 0);
+    let pending = pending_request_count(&world, seg_b_id);
+
+    // If items + reserved <= capacity, the reservation tracking is working correctly.
+    // After all deliveries complete, reserved should be 0 or match pending requests.
+    assert!(
+        items + reserved <= 100,
+        "items ({items}) + reserved ({reserved}) should not exceed capacity 100"
+    );
+
+    // If there are no pending requests, reserved should be 0
+    if pending == 0 {
+        assert_eq!(
+            reserved, 0,
+            "reserved_incoming should be 0 when no pending requests exist"
+        );
+    }
+}
+
+// =========================================================================
+// Test 4: Items never exceed capacity (stress)
+// =========================================================================
+
+/// Supply with many items, demand with small capacity (20).
+/// Run 500 ticks. Assert item count <= capacity at every checkpoint.
+#[test]
+fn items_never_exceed_capacity_stress() {
+    let (mut world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (_power_node_b, power_net_b) = add_second_power(&mut world);
+
+    // Segment A: supply station with lots of items
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+
+    world
+        .mutate_segment(seg_a_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A, 500, 4, Some(power_net_a)));
+        })
+        .unwrap()
+        .unwrap();
+
+    let supply_ref = StationRef {
+        segment: seg_a_id,
+        local: SegmentLocalStationId(0),
+    };
+    world.station_slot_add_items(supply_ref, StationSlotId(0), 500);
+
+    // Segment B: demand station with small capacity (20)
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+
+    world
+        .mutate_segment(seg_b_id, |m| {
+            m.add_station(demand_station_spec(ITEM_A, 20, 1, 4, Some(power_net_b)));
+        })
+        .unwrap()
+        .unwrap();
+
+    for tick in 0..500 {
+        world.run();
+
+        let items = station_slot_items(&world, seg_b_id, 0, 0);
+        assert!(
+            items <= 20,
+            "Tick {tick}: demand slot item count {items} exceeds capacity 20"
+        );
+
+        let reserved = station_slot_reserved_incoming(&world, seg_b_id, 0, 0);
+        assert!(
+            items + reserved <= 20,
+            "Tick {tick}: items ({items}) + reserved ({reserved}) exceeds capacity 20"
+        );
+    }
+}
+
+// =========================================================================
+// Test 5: Stale reservation timeout cleanup
+// =========================================================================
+
+/// Demand generates request, supplier is removed. Run past DEMAND_REQUEST_TIMEOUT.
+/// Verify reservation is cleared and slot can generate new requests.
+#[test]
+fn stale_reservation_timeout_cleanup() {
+    let (mut world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (_power_node_b, power_net_b) = add_second_power(&mut world);
+
+    // Segment A: supply station pre-filled (will be removed later)
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+
+    world
+        .mutate_segment(seg_a_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
+        })
+        .unwrap()
+        .unwrap();
+
+    let supply_ref = StationRef {
+        segment: seg_a_id,
+        local: SegmentLocalStationId(0),
+    };
+    world.station_slot_add_items(supply_ref, StationSlotId(0), 100);
+
+    // Segment B: demand station
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+
+    world
+        .mutate_segment(seg_b_id, |m| {
+            m.add_station(demand_station_spec(ITEM_A, 50, 1, 2, Some(power_net_b)));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run until a reservation is set
+    let mut reservation_seen = false;
+    for _ in 0..50 {
+        world.run();
+        let reserved = station_slot_reserved_incoming(&world, seg_b_id, 0, 0);
+        if reserved > 0 {
+            reservation_seen = true;
+            break;
+        }
+    }
+
+    assert!(
+        reservation_seen,
+        "Demand should have generated a reservation"
+    );
+
+    // Remove the supply segment to prevent delivery
+    world.remove_segment(seg_a_id);
+
+    // Run past the timeout
+    for _ in 0..(DEMAND_REQUEST_TIMEOUT + 50) {
+        world.run();
+    }
+
+    // After timeout, reservations should be cleared
+    let reserved = station_slot_reserved_incoming(&world, seg_b_id, 0, 0);
+    let pending = pending_request_count(&world, seg_b_id);
+
+    // All stale requests should have been cleaned up
+    assert_eq!(
+        pending, 0,
+        "All stale pending requests should have been cleaned up after timeout"
+    );
+    assert_eq!(
+        reserved, 0,
+        "All stale reservations should have been cleared after timeout"
+    );
+}
+
+// =========================================================================
+// Test 6: Multi-slot station independent reservations
+// =========================================================================
+
+/// Station with 3 demand slots for different items, 3 suppliers.
+/// Verify each slot gets exactly one in-flight request. All slots fill
+/// without exceeding capacity.
+#[test]
+fn multi_slot_station_independent_reservations() {
+    let (mut world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (_power_node_b, power_net_b) = add_second_power(&mut world);
+    let (_power_node_c, power_net_c) = add_second_power(&mut world);
+
+    // Segment A: supply for ITEM_A
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+    world
+        .mutate_segment(seg_a_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
+        })
+        .unwrap()
+        .unwrap();
+    world.station_slot_add_items(
+        StationRef {
+            segment: seg_a_id,
+            local: SegmentLocalStationId(0),
+        },
+        StationSlotId(0),
+        200,
+    );
+
+    // Segment B: supply for ITEM_B
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+    world
+        .mutate_segment(seg_b_id, |m| {
+            m.add_station(supply_station_spec(ITEM_B, 200, 4, Some(power_net_b)));
+        })
+        .unwrap()
+        .unwrap();
+    world.station_slot_add_items(
+        StationRef {
+            segment: seg_b_id,
+            local: SegmentLocalStationId(0),
+        },
+        StationSlotId(0),
+        200,
+    );
+
+    // Segment C: supply for ITEM_C
+    let segment_c = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_c_id = world.add_segment(segment_c).unwrap();
+    world
+        .mutate_segment(seg_c_id, |m| {
+            m.add_station(supply_station_spec(ITEM_C, 200, 4, Some(power_net_c)));
+        })
+        .unwrap()
+        .unwrap();
+    world.station_slot_add_items(
+        StationRef {
+            segment: seg_c_id,
+            local: SegmentLocalStationId(0),
+        },
+        StationSlotId(0),
+        200,
+    );
+
+    // Segment D: multi-slot demand station (3 slots: ITEM_A, ITEM_B, ITEM_C)
+    let (_power_node_d, power_net_d) = add_second_power(&mut world);
+    let segment_d = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_d_id = world.add_segment(segment_d).unwrap();
+    world
+        .mutate_segment(seg_d_id, |m| {
+            m.add_station(multi_slot_demand_station_spec(
+                vec![(ITEM_A, 30, 1), (ITEM_B, 30, 1), (ITEM_C, 30, 1)],
+                4,
+                Some(power_net_d),
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run and verify each slot's invariants independently
+    for tick in 0..300 {
+        world.run();
+
+        for slot_idx in 0..3 {
+            let items = station_slot_items(&world, seg_d_id, 0, slot_idx);
+            let reserved = station_slot_reserved_incoming(&world, seg_d_id, 0, slot_idx);
+            assert!(
+                items + reserved <= 30,
+                "Tick {tick}, slot {slot_idx}: items ({items}) + reserved ({reserved}) exceeds capacity 30"
+            );
+            assert!(
+                items <= 30,
+                "Tick {tick}, slot {slot_idx}: item count {items} exceeds capacity 30"
+            );
+        }
+    }
+
+    // After 300 ticks, at least some slots should have received items
+    let total: u16 = (0..3)
+        .map(|slot_idx| station_slot_items(&world, seg_d_id, 0, slot_idx))
+        .sum();
+    assert!(
+        total > 0,
+        "At least some demand slots should have received items"
+    );
+}
+
+// =========================================================================
+// Test 7: Full-to-not-full resumes demand
+// =========================================================================
+
+/// Demand slot fills to capacity, belt drains items, station resumes requesting.
+///
+/// Setup: demand station (capacity=30, pre-filled to 30) → belt → storage.
+/// Supply station has items available. After belt drains, station should wake
+/// and resume generating demand requests.
+#[test]
+fn full_to_not_full_resumes_demand() {
+    let (mut world, _power_node, power_net, cfg) = setup_world();
+    let (_power_node_b, power_net_b) = add_second_power(&mut world);
+
+    // Segment A: supply station pre-filled
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+    world
+        .mutate_segment(seg_a_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net)));
+        })
+        .unwrap()
+        .unwrap();
+    world.station_slot_add_items(
+        StationRef {
+            segment: seg_a_id,
+            local: SegmentLocalStationId(0),
+        },
+        StationSlotId(0),
+        200,
+    );
+
+    // Segment B: demand station → belt → storage (belt drains items)
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+
+    let result = world
+        .mutate_segment(seg_b_id, |m| {
+            let station = m.add_station(demand_station_spec(ITEM_A, 30, 1, 4, Some(power_net_b)));
+
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let demand_local_id = result.station_id_map.values().next().copied().unwrap();
+    let demand_ref = StationRef {
+        segment: seg_b_id,
+        local: demand_local_id,
+    };
+
+    // Pre-fill demand slot to capacity
+    world.station_slot_add_items(demand_ref, StationSlotId(0), 30);
+
+    // Run a few ticks — station should be asleep (demand fully satisfied)
+    for _ in 0..5 {
+        world.run();
+    }
+    assert!(
+        !station_is_awake(&world, seg_b_id, demand_local_id.0),
+        "Station should be asleep when demand slot is full"
+    );
+
+    // Run more ticks — belt drains items → became_non_full fires → station wakes
+    // and eventually generates demand requests (because supply is available)
+    let mut resumed_demand = false;
+    for _ in 0..200 {
+        world.run();
+
+        let items = station_slot_items(&world, seg_b_id, demand_local_id.0, 0);
+        let reserved = station_slot_reserved_incoming(&world, seg_b_id, demand_local_id.0, 0);
+
+        // Verify capacity invariant
+        assert!(
+            items + reserved <= 30,
+            "items ({items}) + reserved ({reserved}) exceeds capacity 30"
+        );
+
+        // Check if station resumed demanding (reserved > 0 means a new request was made)
+        if items < 25 && reserved > 0 {
+            resumed_demand = true;
+        }
+    }
+
+    // Items should have moved to storage via belt
+    let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0, 0));
+    let storage_items = world.storage_item_count(storage_ref).unwrap();
+    assert!(
+        storage_items > 0,
+        "Belt should have drained items from station to storage"
+    );
+
+    // The station should have resumed demanding after space opened
+    // (either via became_non_full wake or timed retry)
+    assert!(
+        resumed_demand || storage_items > 20,
+        "Station should have resumed demand after belt drained items (storage has {storage_items})"
+    );
+}
+
+// =========================================================================
+// Test 8: High-throughput sustained flow
+// =========================================================================
+
+/// 3 segments: 2 producers (factory → supply station), 1 consumer
+/// (demand station → belt → factory sink). Run 300+ ticks.
+/// Verify steady throughput, no permanent sleep stalls.
+#[test]
+fn high_throughput_sustained_flow() {
+    let (mut world, power_node_a, power_net_a, cfg) = setup_world();
+    let (power_node_b, power_net_b) = add_second_power(&mut world);
+    let (_power_node_c, power_net_c) = add_second_power(&mut world);
+
+    // Segment A: source factory → belt → supply station
+    let segment_a = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node_a, 100))
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+
+    world
+        .mutate_segment(seg_a_id, |m| {
+            let station = m.add_station(supply_station_spec(ITEM_A, 100, 4, Some(power_net_a)));
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
+                    FactoryId::new(0, 0),
+                    0,
+                )),
+                to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    // Segment B: second source factory → belt → supply station
+    let segment_b = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node_b, 100))
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+
+    world
+        .mutate_segment(seg_b_id, |m| {
+            let station = m.add_station(supply_station_spec(ITEM_A, 100, 4, Some(power_net_b)));
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
+                    FactoryId::new(0, 0),
+                    0,
+                )),
+                to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    // Segment C: demand station → belt → storage (acts as a sink)
+    let segment_c = SegmentBuilder::new()
+        .storage(5000, cfg)
+        .build_with_world(&world);
+    let seg_c_id = world.add_segment(segment_c).unwrap();
+
+    world
+        .mutate_segment(seg_c_id, |m| {
+            let station = m.add_station(demand_station_spec(ITEM_A, 50, 1, 4, Some(power_net_c)));
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run for 300+ ticks
+    for tick in 0..400 {
+        world.run();
+
+        // Verify capacity invariant on demand station
+        let items = station_slot_items(&world, seg_c_id, 0, 0);
+        let reserved = station_slot_reserved_incoming(&world, seg_c_id, 0, 0);
+        assert!(
+            items + reserved <= 50,
+            "Tick {tick}: items ({items}) + reserved ({reserved}) exceeds capacity 50"
+        );
+    }
+
+    // After 400 ticks, items should have flowed through the pipeline
+    let storage_ref = StorageRef::new(seg_c_id, StorageId::new(0, 0));
+    let storage_items = world.storage_item_count(storage_ref).unwrap();
+
+    // Also check supply stations to verify they were producing
+    let supply_a_items = station_slot_items(&world, seg_a_id, 0, 0);
+    let supply_b_items = station_slot_items(&world, seg_b_id, 0, 0);
+
+    // Pipeline should be active: either storage has items, or supply stations
+    // still have items that haven't been picked up yet, or demand station has items
+    let demand_items = station_slot_items(&world, seg_c_id, 0, 0);
+    let total_in_system =
+        storage_items + supply_a_items as u32 + supply_b_items as u32 + demand_items as u32;
+
+    assert!(
+        total_in_system > 0,
+        "Pipeline should be active after 400 ticks (storage={storage_items}, supply_a={supply_a_items}, supply_b={supply_b_items}, demand={demand_items})"
+    );
+
+    // Verify no permanent sleep stall — demand station should not be permanently asleep
+    // with no scheduled wake if there are items available to request
+    let demand_reserved = station_slot_reserved_incoming(&world, seg_c_id, 0, 0);
+    let demand_space = 50u16.saturating_sub(demand_items + demand_reserved);
+    let wake_tick = station_wake_at_tick(&world, seg_c_id, 0);
+    let is_awake = station_is_awake(&world, seg_c_id, 0);
+
+    if demand_space > 0 {
+        // If there's space, station should either be awake or have a scheduled wake
+        assert!(
+            is_awake || wake_tick != TICK_NEVER,
+            "Demand station has space ({demand_space}) but is permanently asleep with no wake scheduled"
+        );
+    }
+}

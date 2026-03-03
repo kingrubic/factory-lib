@@ -657,6 +657,23 @@ let (output_conn, input_conn) = factory_arrays.connection_pair_mut(
 );
 ```
 
+### Destructure before closure for disjoint field borrows
+Rust's borrow checker doesn't do field-level tracking through `self` inside closures. Destructure fields into separate references before the closure:
+```rust
+// BAD: borrow checker sees &mut self captured by closure
+self.map.retain(|_, v| {
+    self.other_field.do_something(v); // ERROR: cannot borrow self
+    true
+});
+
+// GOOD: destructure first, closure captures disjoint fields
+let other_field = &mut self.other_field;
+self.map.retain(|_, v| {
+    other_field.do_something(v); // OK: disjoint borrow
+    true
+});
+```
+
 ## MCP Tools Available
 
 ### Memory (Knowledge Graph)
