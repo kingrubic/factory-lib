@@ -2538,3 +2538,141 @@ fn cross_global_position_push_fails_without_global_drones() {
         supplier_items
     );
 }
+
+// ============================================================================
+// Test 21: Single Segment Receiving Parallel Inputs from Two Drone Networks
+// ============================================================================
+
+/// Tests that one segment can receive concurrent drone deliveries from two
+/// independent drone networks without corrupting reservation accounting.
+///
+/// Layout:
+/// - Network 0: Seg 0 (supply ITEM_A) → Seg 2 station 0 (demand ITEM_A)
+/// - Network 1: Seg 1 (supply ITEM_B) → Seg 2 station 1 (demand ITEM_B)
+///
+/// Seg 2 is registered on both networks. Each network dispatches independently
+/// to its own station slot. The key invariant verified each tick is:
+///   items + reserved_incoming ≤ slot_capacity
+/// for both slots simultaneously, catching any double-counting or
+/// cross-network reservation corruption.
+#[test]
+fn segment_receives_parallel_inputs_from_two_drone_networks() {
+    let mut world = World::new();
+
+    let (_power_node_0, power_net_0) = create_segment_power_network(&mut world);
+    let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
+    let (_power_node_2, power_net_2) = create_segment_power_network(&mut world);
+
+    let _drone_net_0 = world.add_drone_network();
+    let _drone_net_1 = world.add_drone_network();
+
+    const SLOT_CAPACITY: u16 = 100;
+    const INITIAL_ITEMS: u16 = 30;
+
+    // Segment 0: supply ITEM_A via network 0
+    let segment_0 = build_push_supplier_segment(
+        SegmentId::new(0, 0),
+        ITEM_A,
+        power_net_0,
+        Coordinates::new(0.0, 0.0),
+        INITIAL_ITEMS,
+        2,
+        DroneNetworkId(0),
+    );
+    let seg_0_id = world.add_segment(segment_0).unwrap();
+
+    // Segment 1: supply ITEM_B via network 1
+    let segment_1 = build_push_supplier_segment(
+        SegmentId::new(1, 0),
+        ITEM_B,
+        power_net_1,
+        Coordinates::new(0.0, 100.0),
+        INITIAL_ITEMS,
+        2,
+        DroneNetworkId(1),
+    );
+    let seg_1_id = world.add_segment(segment_1).unwrap();
+
+    // Segment 2: one demand station per network (the segment under test).
+    // Station 0 demands ITEM_A on network 0.
+    // Station 1 demands ITEM_B on network 1.
+    // Both stations are on the same segment, registered to different networks.
+    let mut seg_2 = Segment::with_id(
+        SegmentId::new(2, 0),
+        vec![],
+        FactoryArrays::new(),
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    );
+    seg_2.add_station(
+        StationConfig::new(
+            vec![StationSlotConfig::demand(ITEM_A, SLOT_CAPACITY)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(2)
+        .with_energy_buffer_capacity(1000),
+        Coordinates::new(50.0, 0.0),
+        DroneNetworkId(0),
+        Some(power_net_2),
+    );
+    seg_2.add_station(
+        StationConfig::new(
+            vec![StationSlotConfig::demand(ITEM_B, SLOT_CAPACITY)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(2)
+        .with_energy_buffer_capacity(1000),
+        Coordinates::new(50.0, 100.0),
+        DroneNetworkId(1),
+        Some(power_net_2),
+    );
+    let seg_2_id = world.add_segment(seg_2).unwrap();
+
+    // Run for enough ticks for both networks to dispatch and complete deliveries.
+    // Verify the reservation invariant every tick for both slots.
+    for tick in 0..150 {
+        world.run();
+
+        let seg_2_ref = world.segment(seg_2_id).unwrap();
+        let guard = seg_2_ref.lock().unwrap();
+        let slot_states = guard.drone_state().station_arrays().slot_states();
+
+        for station_idx in 0..2usize {
+            let items = slot_states.item_count(station_idx, 0).unwrap_or(0);
+            let reserved = slot_states.reserved_incoming(station_idx, 0).unwrap_or(0);
+            assert!(
+                items + reserved <= SLOT_CAPACITY,
+                "Tick {tick}: station {station_idx} items ({items}) + reserved ({reserved}) \
+                 exceeds capacity {SLOT_CAPACITY} — reservation accounting corrupted"
+            );
+        }
+    }
+
+    // Both demand stations must have received items from their respective networks.
+    let items_a = get_station_slot_items(&world, seg_2_id, 0, 0);
+    let items_b = get_station_slot_items(&world, seg_2_id, 1, 0);
+
+    assert!(
+        items_a > 0,
+        "Station 0 (ITEM_A, network 0) should have received items, got {items_a}"
+    );
+    assert!(
+        items_b > 0,
+        "Station 1 (ITEM_B, network 1) should have received items, got {items_b}"
+    );
+
+    // Suppliers must have dispatched items (not stuck due to cross-network confusion).
+    let remaining_a = get_station_slot_items(&world, seg_0_id, 0, 0);
+    let remaining_b = get_station_slot_items(&world, seg_1_id, 0, 0);
+
+    assert!(
+        remaining_a < INITIAL_ITEMS,
+        "Seg 0 supplier (network 0) should have dispatched ITEM_A, remaining: {remaining_a}"
+    );
+    assert!(
+        remaining_b < INITIAL_ITEMS,
+        "Seg 1 supplier (network 1) should have dispatched ITEM_B, remaining: {remaining_b}"
+    );
+}
