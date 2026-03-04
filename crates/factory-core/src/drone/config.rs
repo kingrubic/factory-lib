@@ -328,6 +328,12 @@ pub struct TransportCostConfig {
     /// Travel time per unit of Euclidean distance for global transport, in ticks per unit.
     /// For cross-position trips where distance is undefined, only static ticks apply.
     pub global_ticks_per_distance: f32,
+
+    // Cargo capacity
+    /// Maximum items a drone can carry per trip (applies to both local and global).
+    /// `0` means no limit — trip size is bounded only by per-slot `max_batch_size`
+    /// and supplier availability. Updated globally via research upgrades.
+    pub max_drone_capacity: u16,
 }
 
 impl TransportCostConfig {
@@ -345,6 +351,7 @@ impl TransportCostConfig {
             global_energy_per_distance: 0,
             global_static_ticks: 30,
             global_ticks_per_distance: 0.0,
+            max_drone_capacity: 0,
         }
     }
 
@@ -565,6 +572,7 @@ mod tests {
             global_energy_per_distance: 0,
             global_static_ticks: 10,
             global_ticks_per_distance: 0.0,
+            max_drone_capacity: 0,
         }
     }
 

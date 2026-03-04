@@ -140,6 +140,9 @@ pub struct World {
 
     // Drone logistics
     pub(super) drone_networks: HashMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
+    /// Cached mapping of drone network ID → transport cost config ID.
+    /// Updated on network add and config change, avoiding per-tick mutex locks.
+    network_config_ids: HashMap<DroneNetworkId, TransportCostConfigId>,
     pub(super) current_tick: Ticks,
 
     /// Global output stack size configuration.
@@ -231,6 +234,7 @@ impl World {
             next_active_power_buffer_id: 0,
             fluid_networks: HashMap::new(),
             drone_networks: HashMap::new(),
+            network_config_ids: HashMap::new(),
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
@@ -799,6 +803,7 @@ impl World {
             id,
             Arc::new(Mutex::new(DroneNetwork::new(id, transport_cost_config_id))),
         );
+        self.network_config_ids.insert(id, transport_cost_config_id);
         id
     }
 
@@ -858,6 +863,7 @@ impl World {
             .lock()
             .unwrap()
             .set_transport_cost_config_id(config_id);
+        self.network_config_ids.insert(network_id, config_id);
     }
 
     /// Returns a reference to the transport cost config registry.
@@ -1632,7 +1638,8 @@ impl World {
         // 3. Generate outgoing messages
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            segment.generate_demand_requests();
+            segment
+                .generate_demand_requests(&self.transport_cost_registry, &self.network_config_ids);
             segment.maybe_broadcast_capacity_updates();
         }
     }
@@ -1915,7 +1922,9 @@ impl World {
         }
 
         let mut drone_networks = HashMap::new();
+        let mut network_config_ids = HashMap::new();
         for (id, network) in snapshot.drone_networks {
+            network_config_ids.insert(id, network.transport_cost_config_id());
             drone_networks.insert(id, Arc::new(Mutex::new(network)));
         }
 
@@ -1935,6 +1944,7 @@ impl World {
             next_active_power_buffer_id: snapshot.next_active_power_buffer_id,
             fluid_networks,
             drone_networks,
+            network_config_ids,
             current_tick: snapshot.current_tick,
             stack_size_config: snapshot.stack_size_config,
             slot_limit_registry: snapshot.slot_limit_registry,

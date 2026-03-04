@@ -518,6 +518,7 @@ fn main() {
         global_energy_per_distance: 0,
         global_static_ticks: 1,
         global_ticks_per_distance: 0.0,
+        max_drone_capacity: 0,
     });
     let drone_net = world.add_drone_network_with_config(drone_cost_id);
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());

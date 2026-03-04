@@ -141,7 +141,7 @@ use std::collections::HashMap;
 use crate::power::StationPowerBuffers;
 use factory_types::{
     DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, SegmentLocalStationId,
-    StationRef, StationSlotId, Ticks, TransportMode,
+    StationRef, StationSlotId, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use station::StationSlotOps;
@@ -439,12 +439,19 @@ impl SegmentDroneState {
         segment: SegmentId,
         current_tick: Ticks,
         power_buffers: &StationPowerBuffers,
+        cost_registry: &config::TransportCostConfigRegistry,
+        network_config_ids: &HashMap<DroneNetworkId, TransportCostConfigId>,
     ) {
         // Sweep stale pending requests to prevent reservation leaks.
         // Wake affected stations so they can re-request on this tick.
         let station_arrays = &mut self.station_arrays;
-        self.pending_requests.retain(|_, pr| {
+        self.pending_requests.retain(|request_id, pr| {
             if current_tick.wrapping_sub(pr.submitted_at) > DEMAND_REQUEST_TIMEOUT {
+                debug_assert!(
+                    false,
+                    "demand request {request_id:?} timed out after {} ticks — possible pipeline message loss",
+                    current_tick.wrapping_sub(pr.submitted_at)
+                );
                 station_arrays.slot_clear_incoming_reservation(
                     pr.station_id,
                     pr.slot_id,
@@ -479,11 +486,18 @@ impl SegmentDroneState {
                 continue;
             }
 
+            let network_id = self.station_arrays.network_id(station_id);
+            let max_drone_capacity = network_config_ids
+                .get(&network_id)
+                .and_then(|&config_id| cost_registry.try_get(config_id))
+                .map_or(0, |c| c.max_drone_capacity);
+
             let generated = self.process_station_demand_requests(
                 station_id,
                 segment,
                 current_tick,
                 power_buffers,
+                max_drone_capacity,
             );
 
             // Always sleep after processing — wake on events or timed retry
@@ -506,6 +520,7 @@ impl SegmentDroneState {
         segment: SegmentId,
         tick: Ticks,
         power_buffers: &StationPowerBuffers,
+        max_drone_capacity: u16,
     ) -> bool {
         let network_id = self.station_arrays.network_id(station_id);
         let demander_coords = self.station_arrays.coordinates(station_id);
@@ -542,11 +557,14 @@ impl SegmentDroneState {
                 continue; // No potential supplier in local cache
             }
 
-            let effective_max = if info.max_batch_size == 0 {
-                info.available
+            let mut effective_max = if info.max_batch_size == 0 {
+                u16::MAX
             } else {
                 info.max_batch_size
             };
+            if max_drone_capacity > 0 {
+                effective_max = effective_max.min(max_drone_capacity);
+            }
 
             // Emit one sub-request per batch chunk (each gets its own RequestId)
             while info.available >= info.min_batch_size {
@@ -683,30 +701,22 @@ impl SegmentDroneState {
                 continue;
             }
 
-            // Execute dispatch: deduct energy and dispatch drone
-            if !power_buffers.consume_amount(consumer_id, dispatch.energy_cost) {
-                self.drone_queues.push_dispatch_failure(DispatchFailure {
-                    request_id: dispatch.request_id,
-                    network_id,
-                    reason: DispatchFailureReason::InsufficientEnergy,
-                });
-                continue;
-            }
+            // Execute dispatch: deduct energy and dispatch drone.
+            // These must succeed — we just verified availability and energy above,
+            // and nothing mutates drone counts or energy between check and use.
+            let consumed = power_buffers.consume_amount(consumer_id, dispatch.energy_cost);
+            debug_assert!(
+                consumed,
+                "consume_amount failed after buffer_level check passed"
+            );
 
-            // Dispatch the correct drone type based on transport mode
-            if !self
+            let dispatched = self
                 .station_arrays
-                .dispatch_drone_for_mode(station_id, dispatch.transport_mode)
-            {
-                // Failed to dispatch drone, refund energy
-                power_buffers.add_energy(consumer_id, dispatch.energy_cost);
-                self.drone_queues.push_dispatch_failure(DispatchFailure {
-                    request_id: dispatch.request_id,
-                    network_id,
-                    reason: DispatchFailureReason::NoDroneAvailable,
-                });
-                continue;
-            }
+                .dispatch_drone_for_mode(station_id, dispatch.transport_mode);
+            debug_assert!(
+                dispatched,
+                "dispatch_drone_for_mode failed after availability check passed"
+            );
 
             // Pending request stays tracked until cargo arrives (reservation must survive)
         }
@@ -1309,8 +1319,9 @@ mod tests {
     #[test]
     fn generate_demand_requests_splits_by_max_batch_size() {
         let (mut state, power_buffers) = setup_demand_generation_test(100, 25);
+        let (reg, ids) = empty_registry();
 
-        state.generate_demand_requests(segment_id(), 0, &power_buffers);
+        state.generate_demand_requests(segment_id(), 0, &power_buffers, &reg, &ids);
 
         state.drone_queues.swap_buffers();
         let demands: Vec<_> = state.drone_queues.drain_pending_demand_requests().collect();
@@ -1333,8 +1344,89 @@ mod tests {
     #[test]
     fn generate_demand_requests_no_max_batch_emits_single_request() {
         let (mut state, power_buffers) = setup_demand_generation_test(100, 0);
+        let (reg, ids) = empty_registry();
 
-        state.generate_demand_requests(segment_id(), 0, &power_buffers);
+        state.generate_demand_requests(segment_id(), 0, &power_buffers, &reg, &ids);
+
+        state.drone_queues.swap_buffers();
+        let demands: Vec<_> = state.drone_queues.drain_pending_demand_requests().collect();
+        assert_eq!(demands.len(), 1);
+        assert_eq!(demands[0].quantity, 100);
+    }
+
+    fn empty_registry() -> (
+        config::TransportCostConfigRegistry,
+        HashMap<DroneNetworkId, TransportCostConfigId>,
+    ) {
+        (config::TransportCostConfigRegistry::new(), HashMap::new())
+    }
+
+    fn registry_with_cap(
+        cap: u16,
+    ) -> (
+        config::TransportCostConfigRegistry,
+        HashMap<DroneNetworkId, TransportCostConfigId>,
+    ) {
+        let mut registry = config::TransportCostConfigRegistry::new();
+        let config_id = registry.add(config::TransportCostConfig {
+            max_drone_capacity: cap,
+            ..config::TransportCostConfig::default()
+        });
+        let ids = HashMap::from([(DroneNetworkId(0), config_id)]);
+        (registry, ids)
+    }
+
+    #[test]
+    fn generate_demand_requests_global_cap_splits_requests() {
+        let (mut state, power_buffers) = setup_demand_generation_test(100, 0);
+        let (reg, ids) = registry_with_cap(20);
+
+        state.generate_demand_requests(segment_id(), 0, &power_buffers, &reg, &ids);
+
+        state.drone_queues.swap_buffers();
+        let demands: Vec<_> = state.drone_queues.drain_pending_demand_requests().collect();
+        assert_eq!(demands.len(), 5);
+        for demand in &demands {
+            assert_eq!(demand.quantity, 20);
+        }
+    }
+
+    #[test]
+    fn generate_demand_requests_global_cap_tighter_than_slot_max() {
+        let (mut state, power_buffers) = setup_demand_generation_test(100, 25);
+        let (reg, ids) = registry_with_cap(10);
+
+        state.generate_demand_requests(segment_id(), 0, &power_buffers, &reg, &ids);
+
+        state.drone_queues.swap_buffers();
+        let demands: Vec<_> = state.drone_queues.drain_pending_demand_requests().collect();
+        assert_eq!(demands.len(), 10);
+        for demand in &demands {
+            assert_eq!(demand.quantity, 10);
+        }
+    }
+
+    #[test]
+    fn generate_demand_requests_slot_max_tighter_than_global_cap() {
+        let (mut state, power_buffers) = setup_demand_generation_test(100, 25);
+        let (reg, ids) = registry_with_cap(30);
+
+        state.generate_demand_requests(segment_id(), 0, &power_buffers, &reg, &ids);
+
+        state.drone_queues.swap_buffers();
+        let demands: Vec<_> = state.drone_queues.drain_pending_demand_requests().collect();
+        assert_eq!(demands.len(), 4);
+        for demand in &demands {
+            assert_eq!(demand.quantity, 25);
+        }
+    }
+
+    #[test]
+    fn generate_demand_requests_zero_global_cap_means_no_limit() {
+        let (mut state, power_buffers) = setup_demand_generation_test(100, 0);
+        let (reg, ids) = registry_with_cap(0);
+
+        state.generate_demand_requests(segment_id(), 0, &power_buffers, &reg, &ids);
 
         state.drone_queues.swap_buffers();
         let demands: Vec<_> = state.drone_queues.drain_pending_demand_requests().collect();

@@ -57,6 +57,20 @@ pub struct DroneCargo {
     pub dest_slot: StationSlotId,
 }
 
+/// Data for an active flight's outbound arrival, used by `advance_flights`.
+///
+/// Bundles all warm-path fields needed to create a cargo delivery and
+/// transition the flight to returning state.
+#[derive(Debug, Clone, Copy)]
+pub struct OutboundArrivalData {
+    pub request_id: RequestId,
+    pub dest_station: StationRef,
+    pub dest_slot: StationSlotId,
+    pub item_type: ItemType,
+    pub quantity: u16,
+    pub travel_ticks: Ticks,
+}
+
 /// Observed flight state at a specific tick, suitable for rendering.
 ///
 /// Provides position/progress information for visualizing drones in transit.
@@ -386,6 +400,90 @@ impl FlightArrays {
             .map(|(i, _)| FlightId(i as u32))
             .collect()
     }
+
+    // === Observation API (for rendering) ===
+
+    /// Returns all warm-path fields for an active flight, or `None` if inactive.
+    ///
+    /// Used by `advance_flights` to avoid 6 separate Option-returning accessors.
+    /// All fields are guaranteed populated for active flights — they are set
+    /// atomically by `start_flight()`.
+    pub fn outbound_arrival_data(&self, id: FlightId) -> Option<OutboundArrivalData> {
+        let idx = id.0 as usize;
+        if !self.is_active.get(idx).copied().unwrap_or(false) {
+            return None;
+        }
+        Some(OutboundArrivalData {
+            request_id: self.request_ids[idx],
+            dest_station: self.to_stations[idx],
+            dest_slot: self.dest_slots[idx],
+            item_type: self.item_types[idx],
+            quantity: self.quantities[idx],
+            travel_ticks: self.travel_ticks[idx],
+        })
+    }
+
+    // === Sanity Checking ===
+
+    /// Validates parallel array consistency and active flight invariants.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        let len = self.is_active.len();
+        debug_assert_eq!(
+            self.arrival_ticks.len(),
+            len,
+            "arrival_ticks length mismatch"
+        );
+        debug_assert_eq!(self.states.len(), len, "states length mismatch");
+        debug_assert_eq!(self.request_ids.len(), len, "request_ids length mismatch");
+        debug_assert_eq!(self.travel_ticks.len(), len, "travel_ticks length mismatch");
+        debug_assert_eq!(
+            self.owner_stations.len(),
+            len,
+            "owner_stations length mismatch"
+        );
+        debug_assert_eq!(
+            self.from_stations.len(),
+            len,
+            "from_stations length mismatch"
+        );
+        debug_assert_eq!(self.to_stations.len(), len, "to_stations length mismatch");
+        debug_assert_eq!(self.item_types.len(), len, "item_types length mismatch");
+        debug_assert_eq!(self.quantities.len(), len, "quantities length mismatch");
+        debug_assert_eq!(self.source_slots.len(), len, "source_slots length mismatch");
+        debug_assert_eq!(self.dest_slots.len(), len, "dest_slots length mismatch");
+        debug_assert_eq!(self.network_ids.len(), len, "network_ids length mismatch");
+        debug_assert_eq!(
+            self.transport_modes.len(),
+            len,
+            "transport_modes length mismatch"
+        );
+
+        // Free slots must reference valid inactive indices
+        for &free_id in &self.free_slots {
+            let idx = free_id.0 as usize;
+            debug_assert!(idx < len, "free slot index {idx} out of bounds (len={len})");
+            debug_assert!(
+                !self.is_active[idx],
+                "free slot index {idx} is still active"
+            );
+        }
+
+        // Active flights must have non-zero quantities
+        for i in 0..len {
+            if self.is_active[i] {
+                debug_assert!(
+                    self.quantities[i] > 0,
+                    "active flight {i} has zero quantity"
+                );
+            }
+        }
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
 
     // === Observation API (for rendering) ===
 

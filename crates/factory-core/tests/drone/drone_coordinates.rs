@@ -68,6 +68,7 @@ fn transport_cost_config_registry_via_world() {
         global_energy_per_distance: 0,
         global_static_ticks: 15,
         global_ticks_per_distance: 0.0,
+        max_drone_capacity: 0,
     });
 
     let config = world.transport_cost_registry().get(config_id);

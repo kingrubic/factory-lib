@@ -385,7 +385,10 @@ impl DroneNetwork {
         let travel_ticks = trip_cost.travel_ticks / 2;
         let arrival_tick = current_tick.wrapping_add(travel_ticks);
 
-        let quantity = request.quantity.min(capacity.available);
+        let mut quantity = request.quantity.min(capacity.available);
+        if cost_config.max_drone_capacity > 0 {
+            quantity = quantity.min(cost_config.max_drone_capacity);
+        }
         if quantity < request.min_batch {
             return None;
         }
@@ -481,40 +484,25 @@ impl DroneNetwork {
         // Process outbound arrivals (drones reaching destination)
         let arrived = self.flight_arrays.process_outbound_arrivals(current_tick);
         for flight_id in arrived {
-            let Some(request_id) = self.flight_arrays.request_id(flight_id) else {
-                continue;
-            };
-            let Some(dest_station) = self.flight_arrays.to_station(flight_id) else {
-                continue;
-            };
-            let Some(dest_slot) = self.flight_arrays.dest_slot(flight_id) else {
-                continue;
-            };
-            let Some(item_type) = self.flight_arrays.item_type(flight_id) else {
-                continue;
-            };
-            let Some(quantity) = self.flight_arrays.quantity(flight_id) else {
-                continue;
-            };
+            // All fields must exist — set atomically by start_flight().
+            let data = self
+                .flight_arrays
+                .outbound_arrival_data(flight_id)
+                .expect("active flight missing fields after outbound arrival");
 
-            // Remove from pending dispatches now that cargo is delivered
-            self.pending_dispatches.remove(&request_id);
+            self.pending_dispatches.remove(&data.request_id);
 
-            // Create cargo delivery for destination segment
             cargo_deliveries.push((
-                dest_station.segment,
+                data.dest_station.segment,
                 CargoDelivery {
-                    request_id,
-                    dest_station,
-                    dest_slot,
-                    item_type,
-                    quantity,
+                    request_id: data.request_id,
+                    dest_station: data.dest_station,
+                    dest_slot: data.dest_slot,
+                    item_type: data.item_type,
+                    quantity: data.quantity,
                 },
             ));
-
-            // Use stored travel time for return journey (same as outbound)
-            let travel_ticks = self.flight_arrays.travel_ticks(flight_id).unwrap_or(1);
-            let return_arrival = current_tick.wrapping_add(travel_ticks);
+            let return_arrival = current_tick.wrapping_add(data.travel_ticks);
 
             // Transition flight to returning state
             self.flight_arrays
@@ -872,6 +860,7 @@ mod tests {
             global_energy_per_distance: 0,
             global_static_ticks: 10,
             global_ticks_per_distance: 0.0,
+            max_drone_capacity: 0,
         };
         let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 

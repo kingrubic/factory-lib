@@ -1,4 +1,4 @@
-use crate::drone::config::StationConfig;
+use crate::drone::config::{StationConfig, TransportCostConfigRegistry};
 use crate::drone::{SegmentDroneState, StationInfo, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::FluidBufferArrays;
@@ -18,7 +18,7 @@ pub use factory_types::NodeId;
 use factory_types::{
     BeltId, Coordinates, DroneNetworkId, Energy, FactoryId, FluidNetworkId, PowerNetworkId,
     ResearchTypeId, RouterId, SegmentId, SegmentLocalStationId, StationRef, StationSlotId,
-    StorageId, Ticks, TransportMode,
+    StorageId, Ticks, TransportCostConfigId, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -912,9 +912,18 @@ impl Segment {
     }
 
     /// Generates demand requests for all demanding stations.
-    pub fn generate_demand_requests(&mut self) {
-        self.drone_state
-            .generate_demand_requests(self.id, self.current_tick, &self.power_buffers);
+    pub fn generate_demand_requests(
+        &mut self,
+        cost_registry: &TransportCostConfigRegistry,
+        network_config_ids: &HashMap<DroneNetworkId, TransportCostConfigId>,
+    ) {
+        self.drone_state.generate_demand_requests(
+            self.id,
+            self.current_tick,
+            &self.power_buffers,
+            cost_registry,
+            network_config_ids,
+        );
     }
 
     /// Broadcasts capacity updates for supply slots (periodic, every N ticks).
