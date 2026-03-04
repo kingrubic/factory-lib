@@ -171,7 +171,7 @@ macro_rules! define_generational_id {
 ///
 /// ```ignore
 /// define_simple_id!(PowerNetworkId, usize);
-/// define_simple_id!(RequestId, u64);
+/// define_simple_id!(FlightId, u32);
 /// ```
 macro_rules! define_simple_id {
     ($name:ident, $inner:ty) => {
@@ -646,7 +646,68 @@ pub struct FluidRequirement {
 define_simple_id!(StationId, u32);
 define_simple_id!(SegmentLocalStationId, u32);
 define_ref_type!(StationRef, SegmentLocalStationId);
-define_simple_id!(RequestId, u64);
+
+/// Globally unique request identifier for drone logistics.
+///
+/// Composite of `segment_index` (which segment generated the request) and
+/// `sequence` (monotonic counter within that segment). This makes the
+/// uniqueness invariant structural: two segments can never produce the same
+/// `RequestId` because their `segment_index` differs.
+///
+/// `Ord` is derived, which sorts by `segment_index` first, then `sequence`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq))]
+pub struct RequestId {
+    /// Which segment generated this request.
+    pub segment_index: u16,
+    /// Monotonic sequence number within the segment.
+    pub sequence: u32,
+}
+
+impl RequestId {
+    /// Creates a new request ID.
+    #[inline]
+    pub const fn new(segment_index: u16, sequence: u32) -> Self {
+        Self {
+            segment_index,
+            sequence,
+        }
+    }
+
+    /// Sentinel value representing "no request".
+    pub const NONE: Self = Self {
+        segment_index: u16::MAX,
+        sequence: u32::MAX,
+    };
+
+    /// Returns `true` if this is the sentinel "none" value.
+    #[inline]
+    pub const fn is_none(self) -> bool {
+        self.segment_index == u16::MAX && self.sequence == u32::MAX
+    }
+
+    /// Converts to `Option`, returning `None` for the sentinel value.
+    #[inline]
+    pub const fn to_option(self) -> Option<Self> {
+        if self.is_none() { None } else { Some(self) }
+    }
+}
+
 define_simple_id!(DroneNetworkId, u32);
 define_simple_id!(FlightId, u32);
 define_simple_id!(StationSlotId, u32);

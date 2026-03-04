@@ -187,6 +187,8 @@ pub struct CargoPickup {
 /// - CargoDelivery is actual arrival after flight time (triggers item addition)
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CargoDelivery {
+    /// The request this delivery fulfills (for matching pending requests).
+    pub request_id: RequestId,
     /// The destination station receiving cargo.
     pub dest_station: StationRef,
     /// Which slot receives the items.

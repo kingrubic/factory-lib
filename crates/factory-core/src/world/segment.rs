@@ -446,6 +446,12 @@ impl Segment {
             compiled_state: None,
         };
 
+        // Seed request ID counter with segment index to avoid collisions across segments
+        segment
+            .drone_state
+            .drone_queues_mut()
+            .seed_request_id_counter(segment.id.index);
+
         // Build the initial execution order (also computes router belt membership)
         segment.recompute_execution_order();
 

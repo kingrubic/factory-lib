@@ -40,7 +40,7 @@ pub struct PendingRequest {
 /// - At sync barrier: swap all buffers with `std::mem::swap`
 ///
 /// This design enables true parallel execution with `std::thread::scope` without any locks.
-#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneQueues {
     // === OUTGOING (Segments write current tick) ===
     /// Capacity updates to network (current tick).
@@ -84,8 +84,32 @@ pub struct DroneQueues {
     /// Ticks until next capacity broadcast.
     capacity_broadcast_countdown: Ticks,
 
-    /// Next request ID to assign.
-    next_request_id: u64,
+    /// Segment index for request ID generation.
+    segment_index: u16,
+    /// Next sequence number for request ID generation.
+    next_sequence: u32,
+}
+
+impl PartialEq for DroneQueues {
+    fn eq(&self, other: &Self) -> bool {
+        // Skip segment_index and next_sequence: seeded per-segment, not logical state.
+        self.outgoing_capacity == other.outgoing_capacity
+            && self.outgoing_demand_requests == other.outgoing_demand_requests
+            && self.outgoing_dispatch_failures == other.outgoing_dispatch_failures
+            && self.pending_capacity == other.pending_capacity
+            && self.pending_demand_requests == other.pending_demand_requests
+            && self.pending_dispatch_failures == other.pending_dispatch_failures
+            && self.incoming_pickups_write == other.incoming_pickups_write
+            && self.incoming_pickups_read == other.incoming_pickups_read
+            && self.incoming_cargo_write == other.incoming_cargo_write
+            && self.incoming_cargo_read == other.incoming_cargo_read
+            && self.incoming_drone_returns_write == other.incoming_drone_returns_write
+            && self.incoming_drone_returns_read == other.incoming_drone_returns_read
+            && self.incoming_dispatches_write == other.incoming_dispatches_write
+            && self.incoming_dispatches_read == other.incoming_dispatches_read
+            && self.supplier_cache == other.supplier_cache
+            && self.capacity_broadcast_countdown == other.capacity_broadcast_countdown
+    }
 }
 
 impl Default for DroneQueues {
@@ -107,7 +131,8 @@ impl Default for DroneQueues {
             incoming_dispatches_read: Vec::new(),
             supplier_cache: SupplierCache::default(),
             capacity_broadcast_countdown: CAPACITY_BROADCAST_INTERVAL,
-            next_request_id: 0,
+            segment_index: 0,
+            next_sequence: 0,
         }
     }
 }
@@ -116,6 +141,15 @@ impl DroneQueues {
     /// Creates a new empty drone queues structure.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Seeds the segment index for globally unique request IDs.
+    ///
+    /// Each segment encodes its index into every `RequestId` it generates,
+    /// making the uniqueness invariant structural.
+    /// Must be called before any requests are generated.
+    pub fn seed_request_id_counter(&mut self, segment_index: u16) {
+        self.segment_index = segment_index;
     }
 
     // === Outgoing queue methods (segments write) ===
@@ -256,8 +290,8 @@ impl DroneQueues {
 
     /// Generates the next request ID.
     pub fn next_request_id(&mut self) -> RequestId {
-        let id = RequestId(self.next_request_id);
-        self.next_request_id += 1;
+        let id = RequestId::new(self.segment_index, self.next_sequence);
+        self.next_sequence += 1;
         id
     }
 
@@ -309,9 +343,9 @@ mod tests {
         }
     }
 
-    fn demand_request(id: u64) -> DemandRequest {
+    fn demand_request(id: u32) -> DemandRequest {
         DemandRequest {
-            request_id: RequestId(id),
+            request_id: RequestId::new(0, id),
             network_id: DroneNetworkId(0),
             demander: station(0),
             demander_slot: StationSlotId(0),
@@ -326,9 +360,9 @@ mod tests {
         }
     }
 
-    fn dispatch_failure(id: u64) -> DispatchFailure {
+    fn dispatch_failure(id: u32) -> DispatchFailure {
         DispatchFailure {
-            request_id: RequestId(id),
+            request_id: RequestId::new(0, id),
             network_id: DroneNetworkId(0),
             reason: DispatchFailureReason::NoDroneAvailable,
         }
@@ -345,6 +379,7 @@ mod tests {
 
     fn cargo_delivery(quantity: u16) -> CargoDelivery {
         CargoDelivery {
+            request_id: RequestId::new(0, 0),
             dest_station: station(0),
             dest_slot: StationSlotId(0),
             item_type: 1,
@@ -359,9 +394,9 @@ mod tests {
         }
     }
 
-    fn dispatch_notification(id: u64) -> DispatchNotification {
+    fn dispatch_notification(id: u32) -> DispatchNotification {
         DispatchNotification {
-            request_id: RequestId(id),
+            request_id: RequestId::new(0, id),
             dispatcher: station(0),
             energy_cost: 100,
             supplier: station(1),
@@ -398,7 +433,7 @@ mod tests {
         q.swap_buffers();
         let items: Vec<_> = q.drain_pending_demand_requests().collect();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].request_id, RequestId(7));
+        assert_eq!(items[0].request_id, RequestId::new(0, 7));
     }
 
     #[test]
@@ -408,7 +443,7 @@ mod tests {
         q.swap_buffers();
         let items: Vec<_> = q.drain_pending_dispatch_failures().collect();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].request_id, RequestId(3));
+        assert_eq!(items[0].request_id, RequestId::new(0, 3));
     }
 
     #[test]
@@ -448,7 +483,7 @@ mod tests {
         q.swap_buffers();
         let items: Vec<_> = q.drain_incoming_dispatches().collect();
         assert_eq!(items.len(), 1);
-        assert_eq!(items[0].request_id, RequestId(99));
+        assert_eq!(items[0].request_id, RequestId::new(0, 99));
     }
 
     // =========================================================================
@@ -476,8 +511,8 @@ mod tests {
         q.swap_buffers();
         let items: Vec<_> = q.drain_pending_demand_requests().collect();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].request_id, RequestId(10));
-        assert_eq!(items[1].request_id, RequestId(20));
+        assert_eq!(items[0].request_id, RequestId::new(0, 10));
+        assert_eq!(items[1].request_id, RequestId::new(0, 20));
     }
 
     #[test]
@@ -488,7 +523,7 @@ mod tests {
         q.swap_buffers();
         let items: Vec<_> = q.drain_pending_dispatch_failures().collect();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[1].request_id, RequestId(6));
+        assert_eq!(items[1].request_id, RequestId::new(0, 6));
     }
 
     // =========================================================================
@@ -539,8 +574,8 @@ mod tests {
         q.swap_buffers();
         let items: Vec<_> = q.drain_incoming_dispatches().collect();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].request_id, RequestId(1));
-        assert_eq!(items[1].request_id, RequestId(2));
+        assert_eq!(items[0].request_id, RequestId::new(0, 1));
+        assert_eq!(items[1].request_id, RequestId::new(0, 2));
     }
 
     // =========================================================================
@@ -582,7 +617,7 @@ mod tests {
     #[test]
     fn next_request_id_starts_at_zero() {
         let mut q = DroneQueues::new();
-        assert_eq!(q.next_request_id(), RequestId(0));
+        assert_eq!(q.next_request_id(), RequestId::new(0, 0));
     }
 
     #[test]
@@ -591,9 +626,9 @@ mod tests {
         let a = q.next_request_id();
         let b = q.next_request_id();
         let c = q.next_request_id();
-        assert_eq!(a, RequestId(0));
-        assert_eq!(b, RequestId(1));
-        assert_eq!(c, RequestId(2));
+        assert_eq!(a, RequestId::new(0, 0));
+        assert_eq!(b, RequestId::new(0, 1));
+        assert_eq!(c, RequestId::new(0, 2));
     }
 
     // =========================================================================

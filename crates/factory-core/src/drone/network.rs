@@ -59,8 +59,8 @@ pub struct DroneNetwork {
     /// Network-local flight tracking (SoA storage for in-flight drones).
     flight_arrays: FlightArrays,
     /// Pending demand requests awaiting scheduling.
-    /// Key: (demander, slot_id) prevents duplicates for same demander/slot.
-    pending_demands: HashMap<(StationRef, StationSlotId), DemandRequest>,
+    /// Key: RequestId allows multiple concurrent requests per (demander, slot).
+    pending_demands: HashMap<RequestId, DemandRequest>,
     /// Dispatched demands awaiting confirmation or failure.
     /// Tracks demands that were dispatched but not yet confirmed delivered.
     /// On dispatch failure, moved back to pending_demands for re-scheduling.
@@ -148,15 +148,14 @@ impl DroneNetwork {
 
     /// Ingests demand requests from segments.
     ///
-    /// Adds new demands to pending_demands. Duplicate requests for the same
-    /// (demander, slot) are replaced with the newer request.
+    /// Each request is keyed by its unique `RequestId`, allowing multiple
+    /// concurrent requests per (demander, slot) pair.
     pub fn ingest_demand_requests(&mut self, requests: &[DemandRequest]) {
         for request in requests {
             if request.network_id != self.id {
                 continue; // Ignore requests for other networks
             }
-            let key = (request.demander, request.demander_slot);
-            self.pending_demands.insert(key, *request);
+            self.pending_demands.insert(request.request_id, *request);
         }
     }
 
@@ -210,13 +209,16 @@ impl DroneNetwork {
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
-        // Collect candidate keys first to avoid borrowing self.pending_demands during mutation.
-        let candidates: Vec<_> = self
+        // Collect candidate keys and sort by RequestId for deterministic processing order.
+        // This is important because supplier_cache.decrement_capacity mutates state between
+        // iterations, so processing order affects which demand matches which supplier.
+        let mut candidates: Vec<_> = self
             .pending_demands
             .iter()
             .filter(|(_, r)| r.has_available_local_drone || r.has_available_global_drone)
             .map(|(key, _)| *key)
             .collect();
+        candidates.sort_unstable();
 
         for key in candidates {
             let request = self.pending_demands[&key];
@@ -260,7 +262,7 @@ impl DroneNetwork {
                 &mut dispatches,
                 &mut pickups,
             ) {
-                fulfilled_keys.push((key, request_id));
+                fulfilled_keys.push(request_id);
             }
         }
 
@@ -291,13 +293,14 @@ impl DroneNetwork {
                 .energy_cost
         };
 
-        // Collect candidate keys first to avoid borrowing self.pending_demands during mutation.
-        let candidates: Vec<_> = self
+        // Collect candidate keys and sort by RequestId for deterministic processing order.
+        let mut candidates: Vec<_> = self
             .pending_demands
             .iter()
             .filter(|(_, r)| !r.has_available_local_drone && !r.has_available_global_drone)
             .map(|(key, _)| *key)
             .collect();
+        candidates.sort_unstable();
 
         for key in candidates {
             let request = self.pending_demands[&key];
@@ -339,7 +342,7 @@ impl DroneNetwork {
                     &mut dispatches,
                     &mut pickups,
                 ) {
-                    fulfilled_keys.push((key, request_id));
+                    fulfilled_keys.push(request_id);
                     break;
                 }
             }
@@ -388,6 +391,7 @@ impl DroneNetwork {
         }
 
         let flight_id = flight_arrays.start_flight(FlightRequest {
+            request_id: request.request_id,
             owner_station: dispatcher_and_owner,
             from_station: supplier_id,
             to_station: request.demander,
@@ -437,12 +441,12 @@ impl DroneNetwork {
 
     /// Moves fulfilled demands from pending to dispatched for failure tracking.
     fn move_fulfilled(
-        pending_demands: &mut HashMap<(StationRef, StationSlotId), DemandRequest>,
+        pending_demands: &mut HashMap<RequestId, DemandRequest>,
         pending_dispatches: &mut HashMap<RequestId, DemandRequest>,
-        fulfilled_keys: Vec<((StationRef, StationSlotId), RequestId)>,
+        fulfilled_keys: Vec<RequestId>,
     ) {
-        for (key, request_id) in fulfilled_keys {
-            if let Some(demand) = pending_demands.remove(&key) {
+        for request_id in fulfilled_keys {
+            if let Some(demand) = pending_demands.remove(&request_id) {
                 pending_dispatches.insert(request_id, demand);
             }
         }
@@ -457,8 +461,7 @@ impl DroneNetwork {
         for failure in failures {
             if let Some(demand) = self.pending_dispatches.remove(&failure.request_id) {
                 // Move back to pending_demands for re-scheduling
-                let key = (demand.demander, demand.demander_slot);
-                self.pending_demands.insert(key, demand);
+                self.pending_demands.insert(demand.request_id, demand);
             }
         }
     }
@@ -478,6 +481,9 @@ impl DroneNetwork {
         // Process outbound arrivals (drones reaching destination)
         let arrived = self.flight_arrays.process_outbound_arrivals(current_tick);
         for flight_id in arrived {
+            let Some(request_id) = self.flight_arrays.request_id(flight_id) else {
+                continue;
+            };
             let Some(dest_station) = self.flight_arrays.to_station(flight_id) else {
                 continue;
             };
@@ -491,10 +497,14 @@ impl DroneNetwork {
                 continue;
             };
 
+            // Remove from pending dispatches now that cargo is delivered
+            self.pending_dispatches.remove(&request_id);
+
             // Create cargo delivery for destination segment
             cargo_deliveries.push((
                 dest_station.segment,
                 CargoDelivery {
+                    request_id,
                     dest_station,
                     dest_slot,
                     item_type,
@@ -572,7 +582,7 @@ mod tests {
     /// Returns a `DemandRequest` with sensible defaults for testing.
     fn base_demand_request() -> DemandRequest {
         DemandRequest {
-            request_id: RequestId(0),
+            request_id: RequestId::new(0, 0),
             network_id: DroneNetworkId(0),
             demander: StationRef {
                 segment: factory_types::SegmentId::new(0, 0),
@@ -618,7 +628,7 @@ mod tests {
         };
 
         let demand = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -685,7 +695,7 @@ mod tests {
         };
 
         let demand = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -751,7 +761,7 @@ mod tests {
 
         let demands = vec![
             DemandRequest {
-                request_id: RequestId(1),
+                request_id: RequestId::new(0, 1),
                 demander: demander1,
                 item_type: 42,
                 quantity: 10,
@@ -760,7 +770,7 @@ mod tests {
                 ..base_demand_request()
             },
             DemandRequest {
-                request_id: RequestId(2),
+                request_id: RequestId::new(0, 2),
                 demander: demander2,
                 demander_coords: Coordinates::new(5.0, 0.0),
                 item_type: 42,
@@ -831,7 +841,7 @@ mod tests {
         };
 
         let demand = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -887,7 +897,7 @@ mod tests {
         };
 
         let demand = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -912,7 +922,7 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn ingest_demand_requests_duplicate_key_replaces_older() {
+    fn ingest_demand_requests_keyed_by_request_id() {
         let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
         let demander = StationRef {
@@ -922,7 +932,7 @@ mod tests {
 
         // First request for (demander, slot 0)
         let demand_v1 = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             demander,
             item_type: 42,
             quantity: 5,
@@ -931,9 +941,9 @@ mod tests {
         network.ingest_demand_requests(&[demand_v1]);
         assert_eq!(network.pending_demand_count(), 1);
 
-        // Second request for same (demander, slot 0) with different quantity
+        // Second request for same (demander, slot 0) — now both coexist
         let demand_v2 = DemandRequest {
-            request_id: RequestId(2),
+            request_id: RequestId::new(0, 2),
             demander,
             item_type: 42,
             quantity: 20,
@@ -941,13 +951,10 @@ mod tests {
         };
         network.ingest_demand_requests(&[demand_v2]);
 
-        // Still only 1 pending demand (replaced, not duplicated)
-        assert_eq!(network.pending_demand_count(), 1);
-
-        // The stored demand should be the newer one
-        let key = (demander, StationSlotId(0));
-        assert_eq!(network.pending_demands[&key].quantity, 20);
-        assert_eq!(network.pending_demands[&key].request_id, RequestId(2));
+        // Both requests coexist (keyed by RequestId, not station+slot)
+        assert_eq!(network.pending_demand_count(), 2);
+        assert_eq!(network.pending_demands[&RequestId::new(0, 1)].quantity, 5);
+        assert_eq!(network.pending_demands[&RequestId::new(0, 2)].quantity, 20);
     }
 
     #[test]
@@ -955,7 +962,7 @@ mod tests {
         let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
         let demand = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             network_id: DroneNetworkId(99), // Wrong network
             item_type: 42,
             quantity: 5,
@@ -995,7 +1002,7 @@ mod tests {
             local: SegmentLocalStationId(0),
         };
         let demand = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -1052,7 +1059,7 @@ mod tests {
             local: SegmentLocalStationId(0),
         };
         let demand = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -1107,7 +1114,7 @@ mod tests {
             local: SegmentLocalStationId(0),
         };
         let demand = DemandRequest {
-            request_id: RequestId(1),
+            request_id: RequestId::new(0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -1181,7 +1188,7 @@ mod tests {
 
         let demands = vec![
             DemandRequest {
-                request_id: RequestId(1),
+                request_id: RequestId::new(0, 1),
                 demander: demander1,
                 demander_slot: StationSlotId(0),
                 item_type: 42,
@@ -1191,7 +1198,7 @@ mod tests {
                 ..base_demand_request()
             },
             DemandRequest {
-                request_id: RequestId(2),
+                request_id: RequestId::new(0, 2),
                 demander: demander2,
                 demander_slot: StationSlotId(0),
                 item_type: 42,
@@ -1211,5 +1218,139 @@ mod tests {
 
         let total_quantity: u16 = dispatches.iter().map(|(_, d)| d.quantity).sum();
         assert_eq!(total_quantity, 15); // Should not exceed available supply
+    }
+
+    // =========================================================================
+    // Parallel Dispatch Tests (multiple sub-requests per slot)
+    // =========================================================================
+
+    #[test]
+    fn parallel_dispatch_from_multiple_suppliers() {
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        // Two suppliers, each with 5000 items
+        let supplier1 = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: SegmentLocalStationId(0),
+        };
+        let supplier2 = StationRef {
+            segment: factory_types::SegmentId::new(2, 0),
+            local: SegmentLocalStationId(0),
+        };
+
+        network.ingest_capacity_updates(&[
+            make_capacity_update(
+                supplier1,
+                StationSlotId(0),
+                42,
+                5000,
+                Coordinates::new(10.0, 0.0),
+                0,
+            ),
+            make_capacity_update(
+                supplier2,
+                StationSlotId(0),
+                42,
+                5000,
+                Coordinates::new(20.0, 0.0),
+                0,
+            ),
+        ]);
+
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
+        };
+
+        // 10 sub-requests of 1000 each (simulating what the segment would emit
+        // with max_batch_size=1000 and 10,000 demand)
+        let demands: Vec<_> = (0..10)
+            .map(|i| DemandRequest {
+                request_id: RequestId::new(0, i as u32 + 1),
+                demander,
+                item_type: 42,
+                quantity: 1000,
+                has_available_local_drone: true,
+                available_energy: 100_000,
+                ..base_demand_request()
+            })
+            .collect();
+
+        network.ingest_demand_requests(&demands);
+        assert_eq!(network.pending_demand_count(), 10);
+
+        let (dispatches, pickups) = network.schedule_trips(&cost_config);
+
+        // All 10 requests should be fulfilled (closest supplier exhausted first)
+        assert_eq!(dispatches.len(), 10);
+        assert_eq!(pickups.len(), 10);
+
+        let total_quantity: u16 = dispatches.iter().map(|(_, d)| d.quantity).sum();
+        assert_eq!(total_quantity, 10_000);
+
+        // Supplier1 (closer) should have served 5 requests, supplier2 the other 5
+        let from_supplier1 = dispatches
+            .iter()
+            .filter(|(_, d)| d.supplier == supplier1)
+            .count();
+        let from_supplier2 = dispatches
+            .iter()
+            .filter(|(_, d)| d.supplier == supplier2)
+            .count();
+        assert_eq!(from_supplier1, 5);
+        assert_eq!(from_supplier2, 5);
+
+        // All pending demands should be cleared
+        assert_eq!(network.pending_demand_count(), 0);
+        assert_eq!(network.flight_arrays().active_count(), 10);
+    }
+
+    #[test]
+    fn advance_flights_removes_from_pending_dispatches() {
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: SegmentLocalStationId(0),
+        };
+        network.ingest_capacity_updates(&[make_capacity_update(
+            supplier,
+            StationSlotId(0),
+            42,
+            100,
+            Coordinates::new(10.0, 0.0),
+            0,
+        )]);
+
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: SegmentLocalStationId(0),
+        };
+        let demand = DemandRequest {
+            request_id: RequestId::new(0, 1),
+            demander,
+            item_type: 42,
+            quantity: 10,
+            has_available_local_drone: true,
+            available_energy: 10000,
+            ..base_demand_request()
+        };
+        network.ingest_demand_requests(&[demand]);
+        let (dispatches, _) = network.schedule_trips(&cost_config);
+        assert_eq!(dispatches.len(), 1);
+
+        // pending_dispatches should have the request
+        assert_eq!(network.pending_dispatches.len(), 1);
+
+        // Advance to outbound arrival
+        let arrival_tick = dispatches[0].1.arrival_tick;
+        let (deliveries, _) = network.advance_flights(arrival_tick);
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].1.request_id, RequestId::new(0, 1));
+
+        // pending_dispatches should now be empty (cleaned up on delivery)
+        assert_eq!(network.pending_dispatches.len(), 0);
     }
 }

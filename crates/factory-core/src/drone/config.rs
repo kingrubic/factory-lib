@@ -39,6 +39,8 @@ pub struct SlotConfiguration {
     pub capacity: u16,
     /// Minimum batch size before shipping.
     pub min_batch_size: u16,
+    /// Maximum batch size per drone trip (0 = no limit, request full quantity).
+    pub max_batch_size: u16,
 }
 
 impl SlotConfiguration {
@@ -49,6 +51,7 @@ impl SlotConfiguration {
             capacity,
             mode: SlotMode::Supply { push_enabled },
             min_batch_size: 1,
+            max_batch_size: 0,
         }
     }
 
@@ -59,12 +62,29 @@ impl SlotConfiguration {
             capacity,
             mode: SlotMode::Demand,
             min_batch_size: 1,
+            max_batch_size: 0,
         }
     }
 
     /// Sets the minimum batch size.
     pub fn with_min_batch_size(mut self, min_batch_size: u16) -> Self {
+        debug_assert!(
+            self.max_batch_size == 0 || self.max_batch_size >= min_batch_size,
+            "min_batch_size ({min_batch_size}) must be <= max_batch_size ({})",
+            self.max_batch_size
+        );
         self.min_batch_size = min_batch_size;
+        self
+    }
+
+    /// Sets the maximum batch size per drone trip (0 = no limit).
+    pub fn with_max_batch_size(mut self, max_batch_size: u16) -> Self {
+        debug_assert!(
+            max_batch_size == 0 || max_batch_size >= self.min_batch_size,
+            "max_batch_size ({max_batch_size}) must be 0 or >= min_batch_size ({})",
+            self.min_batch_size
+        );
+        self.max_batch_size = max_batch_size;
         self
     }
 }
@@ -89,6 +109,8 @@ pub struct StationSlotConfig {
     pub mode: SlotMode,
     /// Minimum batch size before shipping (wait until this many items available).
     pub min_batch_size: u16,
+    /// Maximum batch size per drone trip (0 = no limit, request full quantity).
+    pub max_batch_size: u16,
 }
 
 impl StationSlotConfig {
@@ -100,6 +122,7 @@ impl StationSlotConfig {
             capacity,
             mode: SlotMode::Disabled,
             min_batch_size: 1,
+            max_batch_size: 0,
         }
     }
 
@@ -110,6 +133,7 @@ impl StationSlotConfig {
             capacity,
             mode: SlotMode::Supply { push_enabled },
             min_batch_size: 1,
+            max_batch_size: 0,
         }
     }
 
@@ -120,12 +144,29 @@ impl StationSlotConfig {
             capacity,
             mode: SlotMode::Demand,
             min_batch_size: 1,
+            max_batch_size: 0,
         }
     }
 
     /// Sets the minimum batch size for shipping.
     pub fn with_min_batch_size(mut self, min_batch_size: u16) -> Self {
+        debug_assert!(
+            self.max_batch_size == 0 || self.max_batch_size >= min_batch_size,
+            "min_batch_size ({min_batch_size}) must be <= max_batch_size ({})",
+            self.max_batch_size
+        );
         self.min_batch_size = min_batch_size;
+        self
+    }
+
+    /// Sets the maximum batch size per drone trip (0 = no limit).
+    pub fn with_max_batch_size(mut self, max_batch_size: u16) -> Self {
+        debug_assert!(
+            max_batch_size == 0 || max_batch_size >= self.min_batch_size,
+            "max_batch_size ({max_batch_size}) must be 0 or >= min_batch_size ({})",
+            self.min_batch_size
+        );
+        self.max_batch_size = max_batch_size;
         self
     }
 

@@ -3,7 +3,7 @@
 //! Tracks drones currently in transit between stations, including their cargo.
 
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, StationRef, StationSlotId, Ticks, TransportMode,
+    DroneNetworkId, FlightId, ItemType, RequestId, StationRef, StationSlotId, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -13,6 +13,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Parameters for initiating a drone flight.
 pub struct FlightRequest {
+    pub request_id: RequestId,
     pub owner_station: StationRef,
     pub from_station: StationRef,
     pub to_station: StationRef,
@@ -121,6 +122,8 @@ pub struct FlightArrays {
     states: Vec<DroneFlightState>,
 
     // === WARM PATH (on arrival) ===
+    /// Request ID that initiated this flight (for matching deliveries to pending requests).
+    request_ids: Vec<RequestId>,
     /// One-way travel time in ticks (for return journey calculation).
     travel_ticks: Vec<Ticks>,
     /// Station that owns the drone (where it returns to).
@@ -171,6 +174,7 @@ impl FlightArrays {
             self.arrival_ticks[idx] = req.arrival_tick;
             self.is_active[idx] = true;
             self.states[idx] = DroneFlightState::Outbound;
+            self.request_ids[idx] = req.request_id;
             self.travel_ticks[idx] = req.travel_ticks;
             self.owner_stations[idx] = req.owner_station;
             self.from_stations[idx] = req.from_station;
@@ -189,6 +193,7 @@ impl FlightArrays {
         self.arrival_ticks.push(req.arrival_tick);
         self.is_active.push(true);
         self.states.push(DroneFlightState::Outbound);
+        self.request_ids.push(req.request_id);
         self.travel_ticks.push(req.travel_ticks);
         self.owner_stations.push(req.owner_station);
         self.from_stations.push(req.from_station);
@@ -283,6 +288,14 @@ impl FlightArrays {
             return None;
         }
         self.quantities.get(id.0 as usize).copied()
+    }
+
+    /// Returns the request ID for this flight.
+    pub fn request_id(&self, id: FlightId) -> Option<RequestId> {
+        if !self.is_active(id) {
+            return None;
+        }
+        self.request_ids.get(id.0 as usize).copied()
     }
 
     /// Returns the transport mode for this flight.
@@ -467,7 +480,7 @@ impl FlightArrays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{SegmentId, SegmentLocalStationId};
+    use factory_types::{RequestId, SegmentId, SegmentLocalStationId};
 
     /// Helper to create a StationRef for tests.
     fn station(segment: usize, local: u32) -> StationRef {
@@ -482,6 +495,7 @@ mod tests {
         let mut flights = FlightArrays::new();
 
         let id = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 0),
@@ -510,6 +524,7 @@ mod tests {
         let mut flights = FlightArrays::new();
 
         let id1 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 0),
@@ -527,6 +542,7 @@ mod tests {
 
         // Next flight should reuse the same slot
         let id2 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 2),
             from_station: station(0, 3),
             to_station: station(0, 2),
@@ -550,6 +566,7 @@ mod tests {
 
         // Create three flights with different arrival times
         let _id1 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 0),
@@ -564,6 +581,7 @@ mod tests {
         });
 
         let _id2 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 2),
             to_station: station(0, 0),
@@ -578,6 +596,7 @@ mod tests {
         });
 
         let _id3 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 3),
             to_station: station(0, 0),
@@ -606,6 +625,7 @@ mod tests {
 
         // Create flight with specific travel_ticks
         let id = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 0),
@@ -641,6 +661,7 @@ mod tests {
 
         // Flight starts at tick 0, arrives at tick 100, travel_ticks = 100.
         let id = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 2),
@@ -675,6 +696,7 @@ mod tests {
         let mut flights = FlightArrays::new();
 
         let id = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 0),
@@ -710,6 +732,7 @@ mod tests {
         let to = station(0, 2);
 
         let id = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: owner,
             from_station: from,
             to_station: to,
@@ -750,6 +773,7 @@ mod tests {
 
         // Flight 1: Outbound, arrives at tick 5.
         let id1 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 0),
@@ -765,6 +789,7 @@ mod tests {
 
         // Flight 2: Also arrives at tick 5, but transition it to Returning.
         let id2 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 2),
             to_station: station(0, 0),
@@ -791,6 +816,7 @@ mod tests {
 
         // Flight 1: Outbound, arrives at tick 5 -- should NOT appear.
         let _id1 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 0),
@@ -806,6 +832,7 @@ mod tests {
 
         // Flight 2: Transition to Returning, arrives at tick 5.
         let id2 = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 2),
             to_station: station(0, 0),
@@ -836,6 +863,7 @@ mod tests {
 
         // Flight 0: stays Outbound.
         let _outbound = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 1),
             to_station: station(0, 0),
@@ -851,6 +879,7 @@ mod tests {
 
         // Flight 1: transition to WaitingToDeliver.
         let waiting = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 2),
             to_station: station(0, 0),
@@ -867,6 +896,7 @@ mod tests {
 
         // Flight 2: transition to Returning.
         let _returning = flights.start_flight(FlightRequest {
+            request_id: RequestId::new(0, 0),
             owner_station: station(0, 0),
             from_station: station(0, 3),
             to_station: station(0, 0),
