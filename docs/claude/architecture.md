@@ -1,0 +1,123 @@
+# Code Architecture
+
+This models factory game logistics inspired by Satisfactory's splitter-based item transport (as opposed to Factorio's inserter model).
+
+## Modules (in factory-core)
+
+- **`logistics`**: Item transport primitives (belts, connections, routers, storage)
+- **`production`**: Factory/production systems with SoA (Structure-of-Arrays) layout
+- **`power`**: Power generation and distribution between networks and segments
+- **`execution`**: Lazy evaluation (sleep/wake), parallel execution, batch scheduling
+- **`drone`**: Point-to-point drone logistics between stations (inspired by Dyson Sphere Program). Config types in `drone/config.rs`, stations in `drone/station.rs`, flights in `drone/flight.rs`, queues in `drone/queues.rs`
+- **`world`**: Segment orchestration and high-level simulation scheduling
+- **`utils`**: Utility builders and test helpers
+
+## Logistics System
+
+The logistics module models conveyor belt systems:
+
+- **`Stack`**: A batch of homogeneous items with a `multiplicity` field for representing repeated identical stacks efficiently
+- **`Belt`**: FIFO conveyor belt that tracks items with gaps between them. Items can merge when adjacent identical stacks collide. Uses `BeltItem` internally to track `next_item_dist` and `group_size` for efficient batch operations. Belts stall items at the front when there's no output endpoint.
+- **`ConnectionBufferArrays`**: Unified SoA storage for all connection buffers between belts and other components. Contains `InputItemBuffer`/`OutputItemBuffer` (for factories/stations) and `InputStackBuffer`/`OutputStackBuffer` (single-stack for routers).
+- **`Router`**: Operates on belt references, routing items from priority inputs to priority outputs first, then round-robin distribution. Borrows belts temporarily during execution.
+- **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state). Provides `router_info()` for querying connection topology (`RouterInfo`), and `append_port()`/`remove_port()` for runtime modification. `RouterPortKind` enum distinguishes priority vs round-robin; `PortDirection` distinguishes input vs output.
+- **`Storage`**: Item storage containers with configurable capacity and per-item slot limits via `SlotLimitConfigId` (referencing a shared config in the World's `SlotLimitConfigRegistry`)
+
+## Production System
+
+- **`FactoryArrays`**: SoA (Structure-of-Arrays) storage for all factory data:
+  - Hot path: `is_awake`, `wake_at_tick`, `remaining_ticks_in_cycle`, `last_computed_tick`
+  - Warm path: `ticks_per_cycle`, input/output connections
+  - Cold path: `FactoryConfig` (input requirements, output products, power config, research contribution)
+- **Factory execution**: Consumes input items per cycle, produces outputs after `ticks_per_cycle`, emits to output connections. Stalls when inputs are insufficient, outputs are full, or power is unavailable.
+- **Research accumulation**: Factories with `ResearchContribution` config accumulate research points on each completed cycle. Counters are segment-local and merged by World each tick. Game clients drain via `client.drain_research()`. Research caps (`set_research_cap()`) output-block factories when accumulated points reach the cap; factories resume when the cap is raised or points are drained.
+- **Powered factories**: Declared via `FactoryPowerParams` with energy requirements (no buffers - uses network satisfaction ratios directly).
+
+## Scheduling System (Lazy Evaluation)
+
+Components skip execution when idle using a sleep/wake system:
+
+- **Sleep state fields**: Each SoA type (`FactoryArrays`, `BeltSleepArrays`, `RouterArrays`) tracks `wake_at_tick` (timed wake) and `last_computed_tick` (for lazy observation)
+- **Wake events**: Components wake on events like items arriving, space becoming available, or power availability
+- **Deferred wakes**: All wakes are deferred to the next tick for consistent item propagation
+
+Sleep conditions:
+- **Factories**: Sleep mid-cycle until completion tick; sleep when waiting for inputs/outputs/power
+- **Belts**: Sleep when empty with no input; sleep when items blocked at front with no output
+- **Routers**: Sleep when inputs empty or outputs full
+
+## Power System
+
+- **Power networks** generate energy and distribute it to segments via satisfaction ratios.
+- **`StationPowerBuffers`** (in `power/buffers.rs`): Segment-local SoA storage for station energy buffers. Stations accumulate energy based on network satisfaction and consume it per-trip.
+- **Factory power**: Factories use network satisfaction ratios directly (no per-factory buffers). Production speed scales with satisfaction.
+- **Execution model** is explicitly three-phase in `World::run`:
+  1. Generate energy on each network.
+  2. Distribute energy from networks into segment-local station buffers.
+  3. Run segments independently using satisfaction ratios and local power buffers.
+- **Parallelism preservation**: Keeping power buffers local to segments preserves future opportunities to run segments in parallel without shared mutable state.
+
+## World and Segment Structure
+
+- **`World`**: Contains segments, power networks, and drone networks. Orchestrates three-phase execution.
+  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_passive_generator()`, `power_satisfaction()`, `storage_item_count()`, `mutate_segment()`
+  - **Segment access**: `world.segment(id)` returns `Option<Arc<Mutex<Segment>>>` - lock immediately and release quickly
+
+- **`Segment`**: Self-contained execution unit with internal SoA storage.
+  - **Key methods**: `factory_count()`, `belt_count()`, `storage_count()`, `alive_belts()`, `begin_mutation()`
+  - **Internal storage** (prefer high-level APIs over direct access):
+    - `belts: Vec<Belt>`, `storages: Vec<Storage>`
+    - `factory_arrays: FactoryArrays` (SoA factory state)
+    - `router_arrays: RouterArrays` (SoA router state)
+    - `belt_sleep_arrays: BeltSleepArrays` (SoA belt sleep/wake state)
+    - `connection_buffers: ConnectionBufferArrays` (unified buffer pool)
+    - `graph_edges: Vec<GraphEdge>` (unified graph representation)
+
+- **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `StationSlot(StationRef, StationSlotId)`, or `Router(RouterId)`
+- **`GraphEdge`**: Unified edge type connecting a belt between two `GraphConnectionHandle` endpoints
+
+## Buffer Design
+
+**Factories own internal buffers based on recipe requirements:**
+- Buffer count = `max(num_inputs/num_outputs, recipe slot count)`
+- Buffers are allocated when factories are created via `add_with_buffers()` or mutation API
+- Buffer management and recipe setting are independent operations:
+  - `resize_buffers()` allocates/deallocates buffers, returns `BufferResizeResult`
+  - `set_recipe()` validates sufficient buffers exist, updates filters, displaces incompatible items, returns `SetRecipeResult`
+  - `clear_recipe()` clears the recipe and sets all factory buffers to reject-all, returning displaced items
+- Belt connections reference existing factory buffers (at the specified port index)
+- Factory `input_buffer_ids` / `output_buffer_ids` are ordered lists matching recipe slots
+- Each buffer is typed to exactly one item type (typed ports). Buffer N maps 1:1 to recipe slot N
+- Hot-path methods (`can_start_cycle`, `consume_inputs`, `emit_outputs`) use direct indexed access
+
+**Buffer filter semantics (typed ports):**
+- `BufferFilter::Typed(ItemType)` = accepts only this item type
+- `BufferFilter::RejectAll` = accepts nothing
+
+**Buffer allocation lifecycle:**
+- **Factory creation**: Allocates buffers with recipe-based filters (or reject-all if no recipe)
+- **Belt connection**: References existing factory buffer at `from_index`/`to_index`
+- **Buffer resize**: `resize_buffers()` grows/shrinks buffer count; new buffers default to reject-all filter. Displaces items from removed buffers, disconnects graph edges referencing removed buffers
+- **Recipe set**: `set_recipe()` validates buffer counts, updates filters on used buffers to match recipe types, sets unused buffers to reject-all, displaces type-incompatible items
+- **Recipe clear**: `clear_recipe()` removes recipe, sets all buffers to reject-all, returns displaced items
+
+## SoA Type Placement Guidelines
+
+SoA (Structure-of-Arrays) types belong in their domain module, not in `world/segment.rs`:
+
+| Entity | SoA Type | Location |
+|--------|----------|----------|
+| Factory | `FactoryArrays` | `production/factory.rs` |
+| Router | `RouterArrays` | `logistics/router.rs` |
+| Belt | `BeltSleepArrays` | `logistics/belt.rs` |
+| Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
+| Station Power | `StationPowerBuffers` | `power/buffers.rs` |
+| Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
+| Slot State | `SlotStateArrays` | `drone/station.rs` |
+| Flight | `FlightArrays` | `drone/flight.rs` |
+| Drone Queues | `DroneQueues` | `drone/queues.rs` |
+| Storage | `StorageId` | `logistics/storage.rs` |
+
+**`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `world/graph.rs`.)
+
+When adding new SoA types, place them alongside their primary entity type (e.g., `FooArrays` goes in the same file as `Foo`).
