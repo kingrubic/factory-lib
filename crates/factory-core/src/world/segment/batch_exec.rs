@@ -637,7 +637,7 @@ impl Segment {
             &self.network_power_delivered,
         );
         if ff_result.processed > 0 {
-            self.batch_metrics.simd_factories_processed += ff_result.processed as u64;
+            self.batch_metrics.batch_factories_processed += ff_result.processed as u64;
         }
         fast_forward_span.exit();
 
@@ -799,13 +799,13 @@ impl Segment {
                 .factory_arrays
                 .reschedule_wakes_batch(&mid_cycle_with_sat, current_tick);
 
-            if mid_cycle_result.simd_uniform {
-                self.batch_metrics.simd_uniform_batches += 1;
-                self.batch_metrics.simd_factories_processed +=
+            if mid_cycle_result.batch_uniform {
+                self.batch_metrics.batch_uniform_count += 1;
+                self.batch_metrics.batch_factories_processed +=
                     mid_cycle_result.factories_processed as u64;
-            } else if mid_cycle_result.simd_variable {
-                self.batch_metrics.simd_variable_batches += 1;
-                self.batch_metrics.simd_factories_processed +=
+            } else if mid_cycle_result.batch_variable {
+                self.batch_metrics.batch_variable_count += 1;
+                self.batch_metrics.batch_factories_processed +=
                     mid_cycle_result.factories_processed as u64;
             } else if mid_cycle_result.factories_processed > 0 {
                 self.batch_metrics.scalar_small_batches += 1;

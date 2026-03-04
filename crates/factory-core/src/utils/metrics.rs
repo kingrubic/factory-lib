@@ -1,7 +1,7 @@
 //! Metrics printing utilities for batch execution analysis.
 //!
 //! Provides formatted output of batch execution metrics for benchmarking
-//! and SIMD viability analysis.
+//! and batch viability analysis.
 
 use crate::world::World;
 use factory_types::SegmentId;
@@ -9,16 +9,16 @@ use factory_types::SegmentId;
 /// Prints aggregated batch execution metrics from all segments.
 ///
 /// Outputs detailed metrics including:
-/// - SIMD path selection statistics
+/// - Batch path selection statistics
 /// - Factory processing and classification
-/// - Belt SIMD viability analysis
+/// - Belt batch viability analysis
 /// - Wake source distribution
 pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
     // Aggregate metrics across all segments
-    let mut total_simd_uniform = 0u64;
-    let mut total_simd_variable = 0u64;
+    let mut total_batch_uniform = 0u64;
+    let mut total_batch_variable = 0u64;
     let mut total_scalar_small = 0u64;
-    let mut total_simd_factories = 0u64;
+    let mut total_batch_factories = 0u64;
     let mut total_scalar_factories = 0u64;
     let mut total_factories_mid_cycle = 0u64;
     let mut total_factories_emitted = 0u64;
@@ -49,10 +49,10 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
             let guard = seg.lock().unwrap();
             let m = guard.batch_metrics();
 
-            total_simd_uniform += m.simd_uniform_batches;
-            total_simd_variable += m.simd_variable_batches;
+            total_batch_uniform += m.batch_uniform_count;
+            total_batch_variable += m.batch_variable_count;
             total_scalar_small += m.scalar_small_batches;
-            total_simd_factories += m.simd_factories_processed;
+            total_batch_factories += m.batch_factories_processed;
             total_scalar_factories += m.scalar_factories_processed;
             total_factories_mid_cycle += m.factories_mid_cycle;
             total_factories_emitted += m.factories_emitted;
@@ -87,9 +87,10 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
         0.0
     };
 
-    let total_mid_cycle_batches = total_simd_uniform + total_simd_variable + total_scalar_small;
-    let simd_rate = if total_mid_cycle_batches > 0 {
-        ((total_simd_uniform + total_simd_variable) as f64 / total_mid_cycle_batches as f64) * 100.0
+    let total_mid_cycle_batches = total_batch_uniform + total_batch_variable + total_scalar_small;
+    let batch_rate = if total_mid_cycle_batches > 0 {
+        ((total_batch_uniform + total_batch_variable) as f64 / total_mid_cycle_batches as f64)
+            * 100.0
     } else {
         0.0
     };
@@ -99,19 +100,19 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
         "Batch Execution Metrics (aggregated across {} segments):",
         segment_ids.len()
     );
-    eprintln!("  SIMD Path Selection:");
+    eprintln!("  Batch Path Selection:");
     eprintln!(
-        "    Uniform SIMD batches: {} (same power satisfaction)",
-        total_simd_uniform
+        "    Uniform batches: {} (same power satisfaction)",
+        total_batch_uniform
     );
     eprintln!(
-        "    Variable SIMD batches: {} (mixed power)",
-        total_simd_variable
+        "    Variable batches: {} (mixed power)",
+        total_batch_variable
     );
     eprintln!("    Scalar batches: {} (<8 factories)", total_scalar_small);
-    eprintln!("    SIMD utilization: {:.1}%", simd_rate);
+    eprintln!("    Batch utilization: {:.1}%", batch_rate);
     eprintln!("  Factory Processing:");
-    eprintln!("    Via SIMD: {} factories", total_simd_factories);
+    eprintln!("    Via batch: {} factories", total_batch_factories);
     eprintln!("    Via scalar: {} factories", total_scalar_factories);
     eprintln!("  Factory Classification:");
     eprintln!("    Mid-cycle: {}", total_factories_mid_cycle);

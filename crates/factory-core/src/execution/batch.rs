@@ -247,12 +247,12 @@ pub struct BatchExecutionMetrics {
     // Wake events
     pub wake_events_emitted: u64,
 
-    // SIMD path tracking (for mid-cycle batches)
-    pub simd_uniform_batches: u64, // Times SIMD uniform path was taken (>= 8 factories, full power)
-    pub simd_variable_batches: u64, // Times SIMD variable path was taken (>= 8 factories, any power)
-    pub scalar_small_batches: u64,  // Times scalar path was taken (< 8 factories)
-    pub simd_factories_processed: u64, // Total factories processed via SIMD path
-    pub scalar_factories_processed: u64, // Total factories processed via scalar path
+    // Batch path tracking (for mid-cycle batches)
+    pub batch_uniform_count: u64, // Uniform path (>= 8 factories, full power)
+    pub batch_variable_count: u64, // Variable path (>= 8 factories, any power)
+    pub scalar_small_batches: u64, // Scalar path (< 8 factories)
+    pub batch_factories_processed: u64, // Factories processed via batch path
+    pub scalar_factories_processed: u64, // Factories processed via scalar path
 }
 
 impl BatchExecutionMetrics {

@@ -2447,12 +2447,11 @@ pub struct FactoryClassificationResult {
 /// Result of mid-cycle batch execution (for metrics tracking).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MidCycleBatchResult {
-    /// Whether SIMD uniform path was taken (>= 8, same satisfaction, full power).
+    /// Whether uniform batch path was taken (>= 8, same satisfaction, full power).
     /// This is the fastest path - no division, just adds remaining to current_tick.
-    pub simd_uniform: bool,
-    /// Whether SIMD variable path was taken (>= 8, any satisfaction values).
-    /// Uses floating-point division for accurate wake time calculation.
-    pub simd_variable: bool,
+    pub batch_uniform: bool,
+    /// Whether variable batch path was taken (>= 8, any satisfaction values).
+    pub batch_variable: bool,
     /// Number of factories processed.
     pub factories_processed: usize,
 }
@@ -2917,7 +2916,7 @@ impl FactoryArrays {
     ///
     /// This method catches up factories that have elapsed multiple ticks since
     /// their last computation. It handles two cases:
-    /// - Powered factories: SIMD batch power accounting based on accumulated power
+    /// - Powered factories: batch power accounting based on accumulated power
     /// - Power-independent factories: simple elapsed-tick decrement
     ///
     /// **Important**: Only factories that need fast-forward (multiple ticks elapsed
@@ -2976,7 +2975,7 @@ impl FactoryArrays {
             {
                 if config.power_role.is_consumer() {
                     if let Some(network_id) = config.network_id {
-                        // Consumer with network - group by network for SIMD power accounting
+                        // Consumer with network - group by network for batch power accounting
                         self.network_groups_cache
                             .entry(network_id.0 as usize)
                             .or_default()
@@ -2994,7 +2993,7 @@ impl FactoryArrays {
             }
         }
 
-        // Process each network batch with SIMD
+        // Process each network batch
         for (network_idx, group_indices) in &self.network_groups_cache {
             let power_delivered = network_power_delivered
                 .get(*network_idx)
@@ -3008,8 +3007,8 @@ impl FactoryArrays {
                 .collect();
 
             if !factory_indices.is_empty() {
-                // Apply SIMD power accounting
-                crate::utils::simd::batch_power_accounting(
+                // Apply batch power accounting
+                crate::utils::batch_ops::batch_power_accounting(
                     &mut self.remaining_ticks_in_cycle,
                     &mut self.last_observed_power,
                     &factory_indices,
@@ -3071,7 +3070,7 @@ impl FactoryArrays {
     /// - At full power: wake_at = current_tick + remaining
     /// - At partial power: wake_at = current_tick + (remaining * POWER_SCALE / satisfaction)
     ///
-    /// Uses SIMD acceleration for large uniform-satisfaction batches at full power.
+    /// Uses batch operations for large uniform-satisfaction batches at full power.
     /// Returns information about which execution path was taken for metrics tracking.
     pub fn reschedule_wakes_batch(
         &mut self,
@@ -3093,14 +3092,14 @@ impl FactoryArrays {
         let first_satisfaction = factories[0].1;
         let uniform = factories.iter().all(|(_, sat)| *sat == first_satisfaction);
 
-        // Use SIMD for large uniform batches at full power (fastest path - no division)
+        // Use batch path for large uniform batches at full power (fastest path - no division)
         if uniform && factories.len() >= 8 && first_satisfaction >= POWER_SCALE {
             // At full power, expected_ticks == remaining
             let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.idx()).collect();
 
             {
-                let _simd_span = tracing::trace_span!("simd_wake_schedule_uniform").entered();
-                crate::utils::simd::batch_compute_wake_times(
+                let _span = tracing::trace_span!("batch_wake_schedule_uniform").entered();
+                crate::utils::batch_ops::batch_compute_wake_times(
                     &self.remaining_ticks_in_cycle,
                     &mut self.wake_at_tick,
                     &indices,
@@ -3109,18 +3108,18 @@ impl FactoryArrays {
             }
 
             MidCycleBatchResult {
-                simd_uniform: true,
-                simd_variable: false,
+                batch_uniform: true,
+                batch_variable: false,
                 factories_processed: factories.len(),
             }
         } else if factories.len() >= 8 {
-            // Variable SIMD path: handles different satisfaction values per factory
+            // Variable batch path: handles different satisfaction values per factory
             let indices: Vec<usize> = factories.iter().map(|(fid, _)| fid.idx()).collect();
             let satisfactions: Vec<u64> = factories.iter().map(|(_, sat)| *sat).collect();
 
             {
-                let _simd_span = tracing::trace_span!("simd_wake_schedule_variable").entered();
-                crate::utils::simd::batch_compute_wake_times_variable(
+                let _span = tracing::trace_span!("batch_wake_schedule_variable").entered();
+                crate::utils::batch_ops::batch_compute_wake_times_variable(
                     &self.remaining_ticks_in_cycle,
                     &mut self.wake_at_tick,
                     &indices,
@@ -3130,8 +3129,8 @@ impl FactoryArrays {
             }
 
             MidCycleBatchResult {
-                simd_uniform: false,
-                simd_variable: true,
+                batch_uniform: false,
+                batch_variable: true,
                 factories_processed: factories.len(),
             }
         } else {
@@ -3155,8 +3154,8 @@ impl FactoryArrays {
             }
 
             MidCycleBatchResult {
-                simd_uniform: false,
-                simd_variable: false,
+                batch_uniform: false,
+                batch_variable: false,
                 factories_processed: factories.len(),
             }
         }
@@ -3169,7 +3168,7 @@ impl FactoryArrays {
     /// NOTE: This function does NOT schedule wakes. The caller should immediately call
     /// `consume_start_batch` which handles wake scheduling for the new cycle.
     ///
-    /// Uses SIMD batch operations for state updates when beneficial.
+    /// Uses batch operations for state updates when beneficial.
     pub fn emit_outputs_batch(
         &mut self,
         factories: &[FactoryId],
@@ -3190,8 +3189,8 @@ impl FactoryArrays {
             }
         }
 
-        let _simd_span = tracing::trace_span!("simd_state_update").entered();
-        // Pass 2: Batch update state using SIMD
+        let _batch_span = tracing::trace_span!("batch_state_update").entered();
+        // Pass 2: Batch update state
         let indices: Vec<usize> = factories.iter().map(|fid| fid.idx()).collect();
 
         // Set remaining_ticks_in_cycle to 0 for all
@@ -3211,7 +3210,7 @@ impl FactoryArrays {
     ///
     /// Always uses full `ticks_per_cycle` for the new cycle (atomic emit+start semantics).
     ///
-    /// Uses SIMD batch operations for state updates when beneficial.
+    /// Uses batch operations for state updates when beneficial.
     pub fn consume_start_batch(
         &mut self,
         factories: &[FactoryId],
@@ -3244,15 +3243,15 @@ impl FactoryArrays {
             started_indices.push(fid.idx());
         }
 
-        // Pass 2: Clear scheduled wake for failed factories (SIMD)
+        // Pass 2: Clear scheduled wake for failed factories
         if !failed_ids.is_empty() {
             let failed_indices: Vec<usize> = failed_ids.iter().map(|fid| fid.idx()).collect();
             crate::utils::batch_fill(&mut self.wake_at_tick, &failed_indices, TICK_NEVER);
         }
 
-        // Pass 3: Schedule wake for all started factories using SIMD
+        // Pass 3: Schedule wake for all started factories
         if !started_indices.is_empty() {
-            crate::utils::simd::batch_compute_wake_times(
+            crate::utils::batch_ops::batch_compute_wake_times(
                 &self.remaining_ticks_in_cycle,
                 &mut self.wake_at_tick,
                 &started_indices,

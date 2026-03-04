@@ -4,14 +4,14 @@
 //! - `builders`: Builders for tests and examples (production code should use World APIs)
 //! - `metrics`: Batch execution metrics printing for benchmarks
 //! - `packed_bitmap`: Cache-efficient packed bitmap using `Vec<u64>`
-//! - `simd`: Portable SIMD wrappers for batch operations (AVX2 on x86_64)
+//! - `batch_ops`: Batch operations on scatter-gathered SoA arrays
 //! - `soa_lifecycle`: Traits for SoA tombstone and wake/sleep management
 
+pub mod batch_ops;
 pub mod builders;
 pub mod flat_vec_map;
 pub mod metrics;
 pub mod packed_bitmap;
-pub mod simd;
 pub mod soa_lifecycle;
 pub(crate) mod soa_macros;
 
@@ -51,7 +51,6 @@ pub use builders::{
 pub use flat_vec_map::FlatVecMap;
 pub use metrics::print_batch_metrics;
 pub use packed_bitmap::PackedBitmap;
-pub use simd::{batch_decrement_u64, batch_decrement_u64_variable};
 
 /// Batch fill values at the given indices with a constant value.
 ///
