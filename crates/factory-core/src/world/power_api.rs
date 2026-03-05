@@ -229,6 +229,8 @@ pub(crate) struct ActivePowerBufferArrays {
     // === HOT PATH (every tick in fill_active_power_buffers) ===
     /// Maximum capacity (Joules).
     pub(crate) capacity: Vec<Energy>,
+    /// Charge rate (watts per tick at 100% satisfaction).
+    pub(crate) charge_rate: Vec<Power>,
     /// Current local charge (Joules).
     pub(crate) charge: Vec<Energy>,
     /// Fractional energy accumulator (same pattern as StationPowerBuffers).
@@ -237,8 +239,6 @@ pub(crate) struct ActivePowerBufferArrays {
     pub(crate) is_charging_online: Vec<bool>,
 
     // === WARM PATH (attach/detach/info) ===
-    /// Charge rate (watts per tick at 100% satisfaction).
-    pub(crate) charge_rate: Vec<Power>,
     /// Power node this buffer is attached to. `PowerNodeId::NONE` = unattached.
     pub(crate) node: Vec<PowerNodeId>,
 }
@@ -1660,7 +1660,7 @@ impl World {
     /// but before segment execution.
     pub(super) fn fill_active_power_buffers(&mut self) {
         use crate::power::POWER_SCALE;
-        const DIVISOR: u64 = 10 * POWER_SCALE;
+        const DIVISOR: u64 = POWER_SCALE;
 
         // Phase 1: pre-collect (idx, network_id, satisfaction) with immutable borrows
         let arrays = &self.active_power_buffer_arrays;
@@ -1692,7 +1692,7 @@ impl World {
         for (idx, network_id, satisfaction) in buffer_networks {
             // Charge based on satisfaction (same formula as StationPowerBuffers)
             if satisfaction > 0 {
-                let energy_scaled = arrays.capacity[idx] * satisfaction;
+                let energy_scaled = arrays.charge_rate[idx] * satisfaction;
                 let accum = arrays.energy_remainder[idx] as u64 + energy_scaled;
                 let add_amount = accum / DIVISOR;
                 arrays.energy_remainder[idx] = (accum % DIVISOR) as u32;

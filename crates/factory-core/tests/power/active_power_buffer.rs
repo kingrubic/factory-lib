@@ -13,16 +13,15 @@ fn buffer_charges_proportional_to_satisfaction() {
     let network = world.network_for_node(node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
 
-    // capacity=10240, charge_rate=100
-    // At 100% satisfaction: energy_per_tick = 10240 * 1024 / (10 * 1024) = 1024
-    let buf = world.add_active_power_buffer(10240, 100);
+    // capacity=10000, charge_rate=200 → 200/tick at 100% satisfaction
+    let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node).unwrap();
 
     world.run();
     let charge = world.active_power_buffer_charge(buf).unwrap();
     assert_eq!(
-        charge, 1024,
-        "should charge 1024 per tick at full satisfaction"
+        charge, 200,
+        "should charge 200 per tick at full satisfaction"
     );
 
     // Run a few more ticks
@@ -30,7 +29,7 @@ fn buffer_charges_proportional_to_satisfaction() {
         world.run();
     }
     let charge = world.active_power_buffer_charge(buf).unwrap();
-    assert_eq!(charge, 5120, "5 ticks * 1024 = 5120");
+    assert_eq!(charge, 1000, "5 ticks * 200 = 1000");
 }
 
 #[test]
@@ -44,14 +43,14 @@ fn buffer_charges_at_partial_satisfaction() {
     let consumer = world.add_passive_consumer(200);
     world.attach_passive_consumer(consumer, node).unwrap();
 
-    // capacity=10240, at 50% satisfaction: 10240 * 512 / 10240 = 512
-    let buf = world.add_active_power_buffer(10240, 100);
+    // charge_rate=200, at 50% satisfaction: 200 * 512 / 1024 = 100
+    let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node).unwrap();
 
     world.run();
     let charge = world.active_power_buffer_charge(buf).unwrap();
     assert_eq!(
-        charge, 512,
+        charge, 100,
         "should charge at half rate with 50% satisfaction"
     );
 }
@@ -63,8 +62,7 @@ fn buffer_caps_at_capacity() {
     let network = world.network_for_node(node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
 
-    // Small capacity, will fill quickly
-    // energy_per_tick = 100 * 1024 / 10240 = 10 per tick
+    // charge_rate=50 → 50/tick, capacity=100 → fills in 2 ticks
     let buf = world.add_active_power_buffer(100, 50);
     world.attach_active_power_buffer(buf, node).unwrap();
 
@@ -77,48 +75,27 @@ fn buffer_caps_at_capacity() {
 }
 
 #[test]
-fn fractional_accumulator_no_energy_loss() {
-    // capacity=7 at 100%: per-tick = 7*1024/10240 = 0.7 (fractional).
-    // The accumulator must carry the remainder so that after 10 ticks
-    // the buffer is exactly full (7 energy).
+fn charge_rate_determines_speed_not_capacity() {
+    // Two buffers with same capacity but different charge rates
+    // should charge at different speeds.
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    world.add_passive_generator(network, 100_000).unwrap();
 
-    let buf = world.add_active_power_buffer(7, 100);
-    world.attach_active_power_buffer(buf, node).unwrap();
+    let fast = world.add_active_power_buffer(10000, 500);
+    let slow = world.add_active_power_buffer(10000, 50);
+    world.attach_active_power_buffer(fast, node).unwrap();
+    world.attach_active_power_buffer(slow, node).unwrap();
 
     for _ in 0..10 {
         world.run();
     }
-    assert_eq!(
-        world.active_power_buffer_charge(buf).unwrap(),
-        7,
-        "accumulator should carry fractional energy without loss"
-    );
 
-    // Verify intermediate values are consistent: drain and refill
-    world.drain_active_power_buffer(buf, 7).unwrap();
-    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 0);
-
-    // Tick-by-tick accumulation for capacity=7 at 100% satisfaction:
-    // energy_scaled = 7 * 1024 = 7168 per tick, DIVISOR = 10240
-    // tick 1: accum=7168,  add=0, rem=7168
-    // tick 2: accum=14336, add=1, rem=4096
-    // tick 3: accum=11264, add=1, rem=1024
-    // tick 4: accum=8192,  add=0, rem=8192
-    // tick 5: accum=15360, add=1, rem=5120
-    let expected_after = [0, 1, 2, 2, 3];
-    for (i, &expected) in expected_after.iter().enumerate() {
-        world.run();
-        assert_eq!(
-            world.active_power_buffer_charge(buf).unwrap(),
-            expected,
-            "charge mismatch at tick {}",
-            i + 1,
-        );
-    }
+    let fast_charge = world.active_power_buffer_charge(fast).unwrap();
+    let slow_charge = world.active_power_buffer_charge(slow).unwrap();
+    assert_eq!(fast_charge, 5000, "500/tick * 10 ticks");
+    assert_eq!(slow_charge, 500, "50/tick * 10 ticks");
 }
 
 #[test]
@@ -128,44 +105,43 @@ fn charge_accumulates_across_satisfaction_changes() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(network, 200).unwrap();
 
-    // capacity=10240, at 100% satisfaction: 1024/tick
-    let buf = world.add_active_power_buffer(10240, 100);
+    // capacity=10000, charge_rate=200 → 200/tick at 100% satisfaction
+    let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node).unwrap();
 
     // Charge 3 ticks at 100% satisfaction (no other consumers)
     for _ in 0..3 {
         world.run();
     }
-    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 3072);
+    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 600);
 
-    // Add passive consumer that halves satisfaction (takes effect 1 tick later
-    // because buffer demand was reported on tick 1).
-    // With buffer online: 100W / (100W buffer + 100W passive) = 50%
-    let consumer = world.add_passive_consumer(100);
+    // Add passive consumer that halves satisfaction.
+    // With buffer online: 200W / (200W buffer + 200W passive) = 50%
+    let consumer = world.add_passive_consumer(200);
     world.attach_passive_consumer(consumer, node).unwrap();
 
     // Tick 4: satisfaction recomputed with passive. Buffer is already online
-    // from tick 1, so now: 100/(100+100) = 50%. Charge += 512
+    // from tick 1, so now: 200/(200+200) = 50%. Charge += 100
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
-    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 3072 + 512);
+    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 600 + 100);
 
-    // Tick 5: still 50%, charge += 512
+    // Tick 5: still 50%, charge += 100
     world.run();
-    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 3072 + 1024);
+    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 600 + 200);
 
     // Remove the passive consumer — satisfaction goes back to 100%
     // (takes effect next tick since buffer is still online)
     world.remove_passive_consumer(consumer).unwrap();
 
-    // Tick 6: only buffer demand remains → 100/(100) = 100%. Charge += 1024
+    // Tick 6: only buffer demand remains → 200/(200) = 100%. Charge += 200
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
     assert_eq!(
         world.active_power_buffer_charge(buf).unwrap(),
-        3072 + 1024 + 1024
+        600 + 200 + 200
     );
 }
 
@@ -180,26 +156,27 @@ fn drain_success_and_insufficient() {
     let network = world.network_for_node(node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
 
-    let buf = world.add_active_power_buffer(10240, 100);
+    // charge_rate=200 → 200/tick at 100%
+    let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node).unwrap();
 
-    // Charge for a few ticks
+    // Charge for 5 ticks → 1000
     for _ in 0..5 {
         world.run();
     }
     let charge = world.active_power_buffer_charge(buf).unwrap();
-    assert_eq!(charge, 5120);
+    assert_eq!(charge, 1000);
 
     // Drain less than available — succeeds
-    world.drain_active_power_buffer(buf, 1000).unwrap();
-    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 4120);
+    world.drain_active_power_buffer(buf, 300).unwrap();
+    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 700);
 
     // Drain more than available — fails, charge unchanged
     assert!(world.drain_active_power_buffer(buf, 5000).is_err());
-    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 4120);
+    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 700);
 
     // Drain exactly remaining
-    world.drain_active_power_buffer(buf, 4120).unwrap();
+    world.drain_active_power_buffer(buf, 700).unwrap();
     assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 0);
 }
 
@@ -220,7 +197,7 @@ fn charging_reports_demand_on_network() {
     let consumer = world.add_passive_consumer(200);
     world.attach_passive_consumer(consumer, node).unwrap();
 
-    let buf = world.add_active_power_buffer(10240, 200);
+    let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node).unwrap();
 
     // Tick 1: satisfaction computed with only passive demand (200W/200W = 100%),
@@ -245,22 +222,21 @@ fn goes_offline_when_full_resumes_after_drain() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 50).unwrap();
+    world.add_passive_generator(network, 100).unwrap();
 
-    // Small capacity that fills quickly
-    // energy_per_tick = 100 * 1024 / 10240 = 10
-    let buf = world.add_active_power_buffer(100, 50);
+    // charge_rate=100 → 100/tick, capacity=1000 → fills in 10 ticks
+    let buf = world.add_active_power_buffer(1000, 100);
     world.attach_active_power_buffer(buf, node).unwrap();
 
     // Add passive consumer so we can observe satisfaction changes
-    let consumer = world.add_passive_consumer(50);
+    let consumer = world.add_passive_consumer(100);
     world.attach_passive_consumer(consumer, node).unwrap();
 
     // Tick 1: satisfaction computed with only passive (100%), buffer goes online
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 
-    // Tick 2: satisfaction sees buffer demand → 50W / (50+50) = 50%
+    // Tick 2: satisfaction sees buffer demand → 100W / (100+100) = 50%
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
 
@@ -268,7 +244,7 @@ fn goes_offline_when_full_resumes_after_drain() {
     for _ in 0..100 {
         world.run();
     }
-    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 100);
+    assert_eq!(world.active_power_buffer_charge(buf).unwrap(), 1000);
 
     // Buffer went offline when full. Satisfaction update takes effect next tick.
     // Run one more tick for the offline report to be reflected in satisfaction.
@@ -279,8 +255,8 @@ fn goes_offline_when_full_resumes_after_drain() {
         "full buffer should stop demanding power"
     );
 
-    // Drain some charge
-    world.drain_active_power_buffer(buf, 50).unwrap();
+    // Drain enough that refilling takes multiple ticks (charge_rate=100/tick)
+    world.drain_active_power_buffer(buf, 500).unwrap();
 
     // Tick: buffer resumes charging, reports online — takes effect next tick
     world.run();
@@ -304,7 +280,8 @@ fn detach_retains_charge_reattach_continues() {
     let network = world.network_for_node(node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
 
-    let buf = world.add_active_power_buffer(10240, 100);
+    // charge_rate=200 → 200/tick
+    let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node).unwrap();
 
     // Charge for 5 ticks
@@ -354,7 +331,7 @@ fn remove_while_charging_cleans_up() {
     let consumer = world.add_passive_consumer(100);
     world.attach_passive_consumer(consumer, node).unwrap();
 
-    let buf = world.add_active_power_buffer(10240, 100);
+    let buf = world.add_active_power_buffer(10000, 100);
     world.attach_active_power_buffer(buf, node).unwrap();
 
     // Tick 1: satisfaction sees only passive (100%), buffer goes online
@@ -397,7 +374,7 @@ fn network_split_transfers_buffer_demand() {
     world.add_passive_generator(network, 1000).unwrap();
 
     // Active buffer on node_b
-    let buf = world.add_active_power_buffer(10240, 100);
+    let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node_b).unwrap();
 
     // Run a tick so demand is reported and buffer charges
@@ -437,7 +414,7 @@ fn node_removal_detaches_buffer() {
     let network = world.network_for_node(node).unwrap();
     world.add_passive_generator(network, 1000).unwrap();
 
-    let buf = world.add_active_power_buffer(10240, 100);
+    let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node).unwrap();
 
     // Charge one tick
