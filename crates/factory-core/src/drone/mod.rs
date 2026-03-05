@@ -440,7 +440,10 @@ impl SegmentDroneState {
         current_tick: Ticks,
         power_buffers: &StationPowerBuffers,
         cost_registry: &config::TransportCostConfigRegistry,
-        network_config_ids: &HashMap<DroneNetworkId, TransportCostConfigId>,
+        network_config_ids: &crate::utils::dense_map::DenseMap<
+            DroneNetworkId,
+            TransportCostConfigId,
+        >,
     ) {
         // Sweep stale pending requests to prevent reservation leaks.
         // Wake affected stations so they can re-request on this tick.
@@ -488,7 +491,7 @@ impl SegmentDroneState {
 
             let network_id = self.station_arrays.network_id(station_id);
             let max_drone_capacity = network_config_ids
-                .get(&network_id)
+                .get(network_id)
                 .and_then(|&config_id| cost_registry.try_get(config_id))
                 .map_or(0, |c| c.max_drone_capacity);
 
@@ -1356,23 +1359,27 @@ mod tests {
 
     fn empty_registry() -> (
         config::TransportCostConfigRegistry,
-        HashMap<DroneNetworkId, TransportCostConfigId>,
+        crate::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
-        (config::TransportCostConfigRegistry::new(), HashMap::new())
+        (
+            config::TransportCostConfigRegistry::new(),
+            crate::utils::dense_map::DenseMap::new(),
+        )
     }
 
     fn registry_with_cap(
         cap: u16,
     ) -> (
         config::TransportCostConfigRegistry,
-        HashMap<DroneNetworkId, TransportCostConfigId>,
+        crate::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
         let mut registry = config::TransportCostConfigRegistry::new();
         let config_id = registry.add(config::TransportCostConfig {
             max_drone_capacity: cap,
             ..config::TransportCostConfig::default()
         });
-        let ids = HashMap::from([(DroneNetworkId(0), config_id)]);
+        let mut ids = crate::utils::dense_map::DenseMap::new();
+        ids.insert(DroneNetworkId(0), config_id);
         (registry, ids)
     }
 

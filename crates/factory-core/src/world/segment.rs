@@ -11,6 +11,7 @@ use crate::logistics::{
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
 use crate::utils::FlatVecMap;
+use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
@@ -216,7 +217,7 @@ pub struct Segment {
     /// Incremented during factory cycle completions, cleared at tick start.
     /// Read by World after segment execution to merge into global accumulator.
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) research_counters: HashMap<ResearchTypeId, u64>,
+    pub(super) research_counters: DenseMap<ResearchTypeId, u64>,
     /// Bitmap of research type IDs that are currently at their cap.
     /// Set by World before each `run()` call. Factories producing a blocked
     /// research type are treated as output-blocked.
@@ -422,7 +423,7 @@ impl Segment {
             fluid_delivered_set_by_world: false,
             fluid_pool_drain_rates: Vec::new(),
             fluid_reports: Vec::new(),
-            research_counters: HashMap::new(),
+            research_counters: DenseMap::new(),
             research_blocked: PackedBitmap::new(256),
             // Unified graph representation
             graph_edges,
@@ -536,7 +537,7 @@ impl Segment {
 
     /// Returns the research points accumulated during this tick.
     /// Cleared at the start of each `run()` call.
-    pub fn research_counters(&self) -> &HashMap<ResearchTypeId, u64> {
+    pub fn research_counters(&self) -> &DenseMap<ResearchTypeId, u64> {
         &self.research_counters
     }
 
@@ -915,7 +916,7 @@ impl Segment {
     pub fn generate_demand_requests(
         &mut self,
         cost_registry: &TransportCostConfigRegistry,
-        network_config_ids: &HashMap<DroneNetworkId, TransportCostConfigId>,
+        network_config_ids: &DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
         self.drone_state.generate_demand_requests(
             self.id,

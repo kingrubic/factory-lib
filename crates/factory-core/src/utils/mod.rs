@@ -9,6 +9,7 @@
 
 pub mod batch_ops;
 pub mod builders;
+pub mod dense_map;
 pub mod flat_vec_map;
 pub mod metrics;
 pub mod packed_bitmap;
@@ -48,6 +49,7 @@ pub use builders::{
     storage_to_sink_segment,
 };
 
+pub use dense_map::DenseMap;
 pub use flat_vec_map::FlatVecMap;
 pub use metrics::print_batch_metrics;
 pub use packed_bitmap::PackedBitmap;

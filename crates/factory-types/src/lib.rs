@@ -18,6 +18,16 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
+/// Trait for ID types that can be used as keys in dense Vec-backed maps.
+///
+/// Implemented by `define_simple_id!` types where the inner value is a dense
+/// monotonic counter (0, 1, 2, ...). The sentinel `NONE` value (inner::MAX)
+/// must never be inserted into a `DenseMap`.
+pub trait DenseId: Copy {
+    fn to_index(self) -> usize;
+    fn from_index(idx: usize) -> Self;
+}
+
 // =============================================================================
 // ID Type Macros
 // =============================================================================
@@ -208,6 +218,18 @@ macro_rules! define_simple_id {
             #[inline]
             pub const fn to_option(self) -> Option<Self> {
                 if self.is_none() { None } else { Some(self) }
+            }
+        }
+
+        impl DenseId for $name {
+            #[inline]
+            fn to_index(self) -> usize {
+                self.0 as usize
+            }
+            #[inline]
+            fn from_index(idx: usize) -> Self {
+                debug_assert!(idx <= <$inner>::MAX as usize, "DenseId index overflow");
+                Self(idx as $inner)
             }
         }
     };

@@ -129,7 +129,7 @@ fn drain_returns_points_and_resets() {
         !drained.is_empty(),
         "Drain should return accumulated points"
     );
-    let red_drained = drained.get(&RESEARCH_RED).copied().unwrap_or(0);
+    let red_drained = drained.get(RESEARCH_RED).copied().unwrap_or(0);
     assert!(red_drained > 0);
 
     // After drain, accumulator should be empty
@@ -423,7 +423,7 @@ fn drain_unblocks_capped_research() {
 
     // Drain — should unblock
     let drained = world.drain_research();
-    assert!(drained.get(&RESEARCH_RED).copied().unwrap_or(0) >= 10);
+    assert!(drained.get(RESEARCH_RED).copied().unwrap_or(0) >= 10);
     assert_eq!(world.research_points(RESEARCH_RED), 0);
 
     // Run more — should resume production

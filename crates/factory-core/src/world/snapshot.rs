@@ -21,13 +21,13 @@ use crate::drone::config::TransportCostConfigRegistry;
 use crate::fluid::FluidNetwork;
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerNetwork, PowerNodeGraph};
+use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
     ActivePowerBufferId, DroneNetworkId, EnergyBufferId, FluidNetworkId, PassiveConsumerId,
     PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use std::collections::HashMap;
 use std::fmt;
 
 use super::power_api::{ActivePowerBufferState, EnergyBufferState, PassiveConsumerState};
@@ -50,19 +50,19 @@ pub struct WorldSnapshot {
     pub power_node_graph: PowerNodeGraph,
 
     /// Energy buffer states (internal — use `World::from_snapshot` to restore).
-    pub(crate) energy_buffers: HashMap<EnergyBufferId, EnergyBufferState>,
+    pub(crate) energy_buffers: DenseMap<EnergyBufferId, EnergyBufferState>,
     /// Reverse index: buffers attached to each power node.
-    pub(crate) node_buffers: HashMap<PowerNodeId, Vec<EnergyBufferId>>,
+    pub(crate) node_buffers: DenseMap<PowerNodeId, Vec<EnergyBufferId>>,
     pub(crate) next_energy_buffer_id: u32,
 
     /// Passive consumer states (internal — use `World::from_snapshot` to restore).
-    pub(crate) passive_consumers: HashMap<PassiveConsumerId, PassiveConsumerState>,
-    pub(crate) node_passive_consumers: HashMap<PowerNodeId, Vec<PassiveConsumerId>>,
+    pub(crate) passive_consumers: DenseMap<PassiveConsumerId, PassiveConsumerState>,
+    pub(crate) node_passive_consumers: DenseMap<PowerNodeId, Vec<PassiveConsumerId>>,
     pub(crate) next_passive_consumer_id: u32,
 
     /// Active power buffer states (internal — use `World::from_snapshot` to restore).
-    pub(crate) active_power_buffers: HashMap<ActivePowerBufferId, ActivePowerBufferState>,
-    pub(crate) node_active_buffers: HashMap<PowerNodeId, Vec<ActivePowerBufferId>>,
+    pub(crate) active_power_buffers: DenseMap<ActivePowerBufferId, ActivePowerBufferState>,
+    pub(crate) node_active_buffers: DenseMap<PowerNodeId, Vec<ActivePowerBufferId>>,
     pub(crate) next_active_power_buffer_id: u32,
 
     /// All fluid networks with their IDs.
@@ -84,10 +84,10 @@ pub struct WorldSnapshot {
     pub transport_cost_registry: TransportCostConfigRegistry,
 
     /// Accumulated research points.
-    pub research_accumulator: HashMap<ResearchTypeId, u64>,
+    pub research_accumulator: DenseMap<ResearchTypeId, u64>,
 
     /// Per-research-type caps.
-    pub research_caps: HashMap<ResearchTypeId, u64>,
+    pub research_caps: DenseMap<ResearchTypeId, u64>,
 
     /// Blocked research bitmap.
     pub research_blocked_bitmap: PackedBitmap,

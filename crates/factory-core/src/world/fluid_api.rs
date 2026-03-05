@@ -77,7 +77,7 @@ impl World {
         id: FluidNetworkId,
         network: FluidNetwork,
     ) -> Result<(), InsertError<FluidNetworkId>> {
-        if self.fluid_networks.contains_key(&id) {
+        if self.fluid_networks.contains_key(id) {
             return Err(InsertError { id });
         }
         self.next_fluid_network_id = self.next_fluid_network_id.max(id.0 + 1);
@@ -90,7 +90,7 @@ impl World {
     ///
     /// Returns `true` if the network existed and was removed.
     pub fn remove_fluid_network(&mut self, id: FluidNetworkId) -> bool {
-        self.fluid_networks.remove(&id).is_some()
+        self.fluid_networks.remove(id).is_some()
     }
 
     /// Returns the number of fluid networks.
@@ -107,7 +107,7 @@ impl World {
     /// Returns 0 if the network doesn't exist.
     pub fn fluid_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
         self.fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .map(|n| n.read().expect("network lock poisoned").satisfaction())
             .unwrap_or(0)
     }
@@ -119,7 +119,7 @@ impl World {
         &self,
         network_id: FluidNetworkId,
     ) -> Option<(FluidVolume, FluidVolume)> {
-        let network_arc = self.fluid_networks.get(&network_id)?;
+        let network_arc = self.fluid_networks.get(network_id)?;
         let network = network_arc.read().expect("network lock poisoned");
         Some((network.pool_level(), network.pool_capacity()))
     }
@@ -128,7 +128,7 @@ impl World {
     ///
     /// Returns `None` if the network doesn't exist.
     pub fn fluid_network_stats(&self, network_id: FluidNetworkId) -> Option<FluidNetworkStats> {
-        let network_arc = self.fluid_networks.get(&network_id)?;
+        let network_arc = self.fluid_networks.get(network_id)?;
         Some(network_arc.read().expect("network lock poisoned").stats())
     }
 
@@ -144,7 +144,7 @@ impl World {
     ) -> Result<(), FluidNetworkError> {
         let net = self
             .fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound)?;
         net.write()
             .expect("network lock poisoned")
@@ -160,7 +160,7 @@ impl World {
     ) -> Result<(), FluidNetworkError> {
         let net = self
             .fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound)?;
         net.write()
             .expect("network lock poisoned")
@@ -176,7 +176,7 @@ impl World {
     ) -> Result<(), FluidNetworkError> {
         let net = self
             .fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound)?;
         net.write()
             .expect("network lock poisoned")
@@ -192,7 +192,7 @@ impl World {
     ) -> Result<(), FluidNetworkError> {
         let net = self
             .fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound)?;
         net.write()
             .expect("network lock poisoned")
@@ -210,7 +210,7 @@ impl World {
     ) -> Result<FluidVolume, FluidNetworkError> {
         let net = self
             .fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound)?;
         Ok(net
             .write()
@@ -247,7 +247,7 @@ impl World {
     ) -> Result<FluidAttachResult, FluidNetworkError> {
         let network_arc = self
             .fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .cloned()
             .ok_or(FluidNetworkError::NetworkNotFound)?;
         let network_fluid_type = network_arc
@@ -333,7 +333,7 @@ impl World {
                 .factory_arrays()
                 .fluid_consumer_rate(factory.local, input_index)
             && rate > 0
-            && let Some(network_arc) = self.fluid_networks.get(&old_network)
+            && let Some(network_arc) = self.fluid_networks.get(old_network)
         {
             network_arc
                 .read()
@@ -360,7 +360,7 @@ impl World {
     ) -> Result<FluidAttachResult, FluidNetworkError> {
         let network_arc = self
             .fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound)?;
         let network_fluid_type = network_arc
             .read()
@@ -440,7 +440,7 @@ impl World {
                 .factory_arrays()
                 .fluid_producer_rate(factory.local, output_index)
             && rate > 0
-            && let Some(network_arc) = self.fluid_networks.get(&old_network)
+            && let Some(network_arc) = self.fluid_networks.get(old_network)
         {
             network_arc
                 .read()
@@ -472,7 +472,7 @@ impl World {
         self.fluid_scratch_satisfactions.resize(len, 0);
         self.fluid_scratch_satisfactions
             .fill(crate::fluid::FLUID_SCALE);
-        for (&id, network) in &self.fluid_networks {
+        for (id, network) in &self.fluid_networks {
             self.fluid_scratch_satisfactions[id.0 as usize] = network
                 .read()
                 .expect("network lock poisoned")
@@ -494,7 +494,7 @@ impl World {
         let len = max_id as usize + 1;
         self.fluid_scratch_delivered.resize(len, 0);
         self.fluid_scratch_delivered.fill(0);
-        for (&id, network) in &self.fluid_networks {
+        for (id, network) in &self.fluid_networks {
             self.fluid_scratch_delivered[id.0 as usize] = network
                 .read()
                 .expect("network lock poisoned")
@@ -515,7 +515,7 @@ impl World {
         let len = max_id as usize + 1;
         self.fluid_scratch_pool_drain_rates.resize(len, 0);
         self.fluid_scratch_pool_drain_rates.fill(0);
-        for (&id, network) in &self.fluid_networks {
+        for (id, network) in &self.fluid_networks {
             self.fluid_scratch_pool_drain_rates[id.0 as usize] = network
                 .read()
                 .expect("network lock poisoned")
@@ -614,7 +614,7 @@ impl World {
                 continue;
             }
             let network_id = FluidNetworkId(nid as u32);
-            if let Some(network_arc) = self.fluid_networks.get(&network_id) {
+            if let Some(network_arc) = self.fluid_networks.get(network_id) {
                 let network = network_arc.read().expect("network lock poisoned");
                 // Sum of u16 producer levels fits safely in u32 (FluidVolume).
                 let overflow = network.deposit(total as FluidVolume) as u64;

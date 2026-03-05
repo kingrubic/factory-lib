@@ -115,6 +115,7 @@ pub use factory_core::power::{
 pub use factory_core::production::{
     BufferSlotInfo, FactoryBufferInfo, FactoryBufferPort, FactoryStatus,
 };
+pub use factory_core::utils::DenseMap;
 pub use factory_core::world::mutation::{
     CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
 };
@@ -291,12 +292,12 @@ impl ClientSubsystem {
     // -------------------------------------------------------------------------
 
     /// Drains all accumulated research points, resetting the accumulator.
-    pub fn drain_research(&mut self) -> HashMap<ResearchTypeId, u64> {
+    pub fn drain_research(&mut self) -> DenseMap<ResearchTypeId, u64> {
         self.world.drain_research()
     }
 
     /// Returns the current accumulated research points without draining.
-    pub fn research_accumulated(&self) -> &HashMap<ResearchTypeId, u64> {
+    pub fn research_accumulated(&self) -> &DenseMap<ResearchTypeId, u64> {
         self.world.research_accumulated()
     }
 
@@ -326,7 +327,7 @@ impl ClientSubsystem {
     }
 
     /// Returns all research caps.
-    pub fn research_caps(&self) -> &HashMap<ResearchTypeId, u64> {
+    pub fn research_caps(&self) -> &DenseMap<ResearchTypeId, u64> {
         self.world.research_caps()
     }
 

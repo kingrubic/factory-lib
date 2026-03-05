@@ -14,6 +14,7 @@ use crate::logistics::{
 use crate::power::{NetworkStats, PowerNetwork, PowerNodeGraph};
 use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
 use crate::utils::WakeableArrays;
+use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
     ActivePowerBufferId, Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId,
@@ -113,36 +114,36 @@ pub struct World {
     /// Cached sorted set of segment IDs (updated on add/remove).
     /// BTreeSet provides deterministic iteration order without per-tick sorting.
     pub(super) segment_ids_cache: BTreeSet<SegmentId>,
-    pub(super) power_networks: HashMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
+    pub(super) power_networks: DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
     pub(super) power_node_graph: PowerNodeGraph,
 
     // Energy buffers (batteries)
-    pub(super) energy_buffers: HashMap<EnergyBufferId, super::power_api::EnergyBufferState>,
+    pub(super) energy_buffers: DenseMap<EnergyBufferId, super::power_api::EnergyBufferState>,
     /// Reverse index: which buffers are attached to each power node.
     /// Kept in sync with `EnergyBufferState.node` on attach/detach.
-    pub(super) node_buffers: HashMap<PowerNodeId, Vec<EnergyBufferId>>,
+    pub(super) node_buffers: DenseMap<PowerNodeId, Vec<EnergyBufferId>>,
     pub(super) next_energy_buffer_id: u32,
 
     // Passive consumers (always-on power drains for turrets, lights, etc.)
     pub(super) passive_consumers:
-        HashMap<PassiveConsumerId, super::power_api::PassiveConsumerState>,
-    pub(super) node_passive_consumers: HashMap<PowerNodeId, Vec<PassiveConsumerId>>,
+        DenseMap<PassiveConsumerId, super::power_api::PassiveConsumerState>,
+    pub(super) node_passive_consumers: DenseMap<PowerNodeId, Vec<PassiveConsumerId>>,
     pub(super) next_passive_consumer_id: u32,
 
     // Active power buffers (charge from satisfaction, external drain API)
     pub(super) active_power_buffers:
-        HashMap<ActivePowerBufferId, super::power_api::ActivePowerBufferState>,
-    pub(super) node_active_buffers: HashMap<PowerNodeId, Vec<ActivePowerBufferId>>,
+        DenseMap<ActivePowerBufferId, super::power_api::ActivePowerBufferState>,
+    pub(super) node_active_buffers: DenseMap<PowerNodeId, Vec<ActivePowerBufferId>>,
     pub(super) next_active_power_buffer_id: u32,
 
     // Fluid networks
-    pub(super) fluid_networks: HashMap<FluidNetworkId, Arc<RwLock<FluidNetwork>>>,
+    pub(super) fluid_networks: DenseMap<FluidNetworkId, Arc<RwLock<FluidNetwork>>>,
 
     // Drone logistics
-    pub(super) drone_networks: HashMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
+    pub(super) drone_networks: DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
     /// Cached mapping of drone network ID → transport cost config ID.
     /// Updated on network add and config change, avoiding per-tick mutex locks.
-    network_config_ids: HashMap<DroneNetworkId, TransportCostConfigId>,
+    network_config_ids: DenseMap<DroneNetworkId, TransportCostConfigId>,
     pub(super) current_tick: Ticks,
 
     /// Global output stack size configuration.
@@ -173,12 +174,12 @@ pub struct World {
     /// Accumulated research points across all segments and ticks.
     /// Merged from segment-local counters after each tick.
     /// Game code drains this via `drain_research()`.
-    research_accumulator: HashMap<ResearchTypeId, u64>,
+    research_accumulator: DenseMap<ResearchTypeId, u64>,
 
     /// Per-research-type caps. When accumulated >= cap, factories producing
     /// that type are treated as output-blocked until the cap is raised or
     /// accumulated research is drained.
-    research_caps: HashMap<ResearchTypeId, u64>,
+    research_caps: DenseMap<ResearchTypeId, u64>,
 
     /// Bitmap of blocked research type IDs (avoids per-tick allocation).
     /// 256 bits covers the full `ResearchTypeId` (u8) range.
@@ -221,26 +222,26 @@ impl World {
         Self {
             segments: HashMap::new(),
             segment_ids_cache: BTreeSet::new(),
-            power_networks: HashMap::new(),
+            power_networks: DenseMap::new(),
             power_node_graph: PowerNodeGraph::new(),
-            energy_buffers: HashMap::new(),
-            node_buffers: HashMap::new(),
+            energy_buffers: DenseMap::new(),
+            node_buffers: DenseMap::new(),
             next_energy_buffer_id: 0,
-            passive_consumers: HashMap::new(),
-            node_passive_consumers: HashMap::new(),
+            passive_consumers: DenseMap::new(),
+            node_passive_consumers: DenseMap::new(),
             next_passive_consumer_id: 0,
-            active_power_buffers: HashMap::new(),
-            node_active_buffers: HashMap::new(),
+            active_power_buffers: DenseMap::new(),
+            node_active_buffers: DenseMap::new(),
             next_active_power_buffer_id: 0,
-            fluid_networks: HashMap::new(),
-            drone_networks: HashMap::new(),
-            network_config_ids: HashMap::new(),
+            fluid_networks: DenseMap::new(),
+            drone_networks: DenseMap::new(),
+            network_config_ids: DenseMap::new(),
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
             transport_cost_registry: TransportCostConfigRegistry::new(),
-            research_accumulator: HashMap::new(),
-            research_caps: HashMap::new(),
+            research_accumulator: DenseMap::new(),
+            research_caps: DenseMap::new(),
             research_blocked_bitmap: PackedBitmap::new(256),
             fluid_drain_totals: Vec::new(),
             fluid_drain_accepted: Vec::new(),
@@ -858,7 +859,7 @@ impl World {
         config_id: TransportCostConfigId,
     ) {
         self.drone_networks
-            .get(&network_id)
+            .get(network_id)
             .expect("drone network not found")
             .lock()
             .unwrap()
@@ -1029,11 +1030,11 @@ impl World {
     ///
     /// Returns the accumulated points per research type since the last drain.
     /// If any drained types were at cap, wakes their factories.
-    pub fn drain_research(&mut self) -> HashMap<ResearchTypeId, u64> {
+    pub fn drain_research(&mut self) -> DenseMap<ResearchTypeId, u64> {
         // Collect types that were at cap before draining
         let mut types_to_wake: Vec<ResearchTypeId> = Vec::new();
-        for (&rt, &accumulated) in &self.research_accumulator {
-            if let Some(&cap) = self.research_caps.get(&rt)
+        for (rt, &accumulated) in &self.research_accumulator {
+            if let Some(&cap) = self.research_caps.get(rt)
                 && accumulated >= cap
             {
                 types_to_wake.push(rt);
@@ -1051,14 +1052,14 @@ impl World {
     }
 
     /// Returns the current accumulated research points without draining.
-    pub fn research_accumulated(&self) -> &HashMap<ResearchTypeId, u64> {
+    pub fn research_accumulated(&self) -> &DenseMap<ResearchTypeId, u64> {
         &self.research_accumulator
     }
 
     /// Returns accumulated points for a specific research type.
     pub fn research_points(&self, research_type: ResearchTypeId) -> u64 {
         self.research_accumulator
-            .get(&research_type)
+            .get(research_type)
             .copied()
             .unwrap_or(0)
     }
@@ -1076,7 +1077,7 @@ impl World {
         let accumulated = self.research_points(rt);
         let was_blocked = self
             .research_caps
-            .get(&rt)
+            .get(rt)
             .is_some_and(|&old_cap| accumulated >= old_cap);
         self.research_caps.insert(rt, cap);
         let now_unblocked = accumulated < cap;
@@ -1089,7 +1090,7 @@ impl World {
     /// factories producing that type.
     pub fn remove_research_cap(&mut self, rt: ResearchTypeId) {
         let was_blocked = self.is_research_capped(rt);
-        self.research_caps.remove(&rt);
+        self.research_caps.remove(rt);
         if was_blocked {
             self.wake_research_factories(rt);
         }
@@ -1097,17 +1098,17 @@ impl World {
 
     /// Returns the cap for a research type, or None if uncapped.
     pub fn research_cap(&self, rt: ResearchTypeId) -> Option<u64> {
-        self.research_caps.get(&rt).copied()
+        self.research_caps.get(rt).copied()
     }
 
     /// Returns all research caps.
-    pub fn research_caps(&self) -> &HashMap<ResearchTypeId, u64> {
+    pub fn research_caps(&self) -> &DenseMap<ResearchTypeId, u64> {
         &self.research_caps
     }
 
     /// Returns true if a research type is currently at or above its cap.
     pub fn is_research_capped(&self, rt: ResearchTypeId) -> bool {
-        if let Some(&cap) = self.research_caps.get(&rt) {
+        if let Some(&cap) = self.research_caps.get(rt) {
             self.research_points(rt) >= cap
         } else {
             false
@@ -1219,7 +1220,7 @@ impl World {
         // Process power generator removals
         if let Ok(ref commit_result) = result {
             for &(network_id, power_output) in &commit_result.power_generators_offline {
-                if let Some(network_arc) = self.power_networks.get(&network_id) {
+                if let Some(network_arc) = self.power_networks.get(network_id) {
                     network_arc
                         .read()
                         .unwrap()
@@ -1228,7 +1229,7 @@ impl World {
             }
             // Process fluid consumer/producer removals
             for &(network_id, rate) in &commit_result.fluid_consumers_offline {
-                if let Some(network_arc) = self.fluid_networks.get(&network_id) {
+                if let Some(network_arc) = self.fluid_networks.get(network_id) {
                     network_arc
                         .read()
                         .expect("network lock poisoned")
@@ -1236,7 +1237,7 @@ impl World {
                 }
             }
             for &(network_id, rate) in &commit_result.fluid_producers_offline {
-                if let Some(network_arc) = self.fluid_networks.get(&network_id) {
+                if let Some(network_arc) = self.fluid_networks.get(network_id) {
                     network_arc
                         .read()
                         .expect("network lock poisoned")
@@ -1269,7 +1270,7 @@ impl World {
                 if let Some(config) = segment.factory_arrays().config(factory_id)
                     && let Some(network_id) = config.network_id
                     && segment.factory_arrays().is_online(factory_id)
-                    && let Some(network_arc) = self.power_networks.get(&network_id)
+                    && let Some(network_arc) = self.power_networks.get(network_id)
                 {
                     // Report offline for mid-cycle factories
                     match config.power_role {
@@ -1292,7 +1293,7 @@ impl World {
 
             // Report charging offline for station buffers (prevents phantom demand)
             for (network_id, charge_rate) in segment.power_buffers().online_charging_demand() {
-                if let Some(network_arc) = self.power_networks.get(&network_id) {
+                if let Some(network_arc) = self.power_networks.get(network_id) {
                     network_arc
                         .read()
                         .unwrap()
@@ -1355,7 +1356,7 @@ impl World {
                         .expect("network lock poisoned")
                         .satisfaction_increased()
                 })
-                .map(|(&id, _)| id)
+                .map(|(id, _)| id)
                 .collect();
 
             let networks_changed: HashSet<_> = self
@@ -1366,7 +1367,7 @@ impl World {
                         .expect("network lock poisoned")
                         .satisfaction_changed()
                 })
-                .map(|(&id, _)| id)
+                .map(|(id, _)| id)
                 .collect();
 
             if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
@@ -1399,7 +1400,7 @@ impl World {
                     let n = n.read().expect("network lock poisoned");
                     n.satisfaction_increased() || n.drain_rate_became_positive()
                 })
-                .map(|(&id, _)| id)
+                .map(|(id, _)| id)
                 .collect();
 
             for network_id in fluid_networks_to_wake {
@@ -1466,7 +1467,7 @@ impl World {
         // Collect cumulative power delivered for exact power accounting
         let current_tick = self.current_tick;
         let mut power_delivered: Vec<u64> = vec![0; max_network_id as usize + 1];
-        for (&id, network) in &self.power_networks {
+        for (id, network) in &self.power_networks {
             power_delivered[id.0 as usize] = network
                 .write()
                 .expect("network lock poisoned")
@@ -1529,8 +1530,8 @@ impl World {
         {
             let _span = info_span!("compute_research_blocked").entered();
             self.research_blocked_bitmap.clear();
-            for (&rt, &cap) in &self.research_caps {
-                if self.research_accumulator.get(&rt).copied().unwrap_or(0) >= cap {
+            for (rt, &cap) in &self.research_caps {
+                if self.research_accumulator.get(rt).copied().unwrap_or(0) >= cap {
                     self.research_blocked_bitmap.set(rt.0 as usize);
                 }
             }
@@ -1576,7 +1577,7 @@ impl World {
             let network_guards: Vec<_> = self
                 .power_networks
                 .iter()
-                .map(|(&id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
+                .map(|(id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
                 .collect();
             let max_idx = satisfactions.len();
             let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
@@ -1591,7 +1592,7 @@ impl World {
             let fluid_guards: Vec<_> = self
                 .fluid_networks
                 .iter()
-                .map(|(&id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
+                .map(|(id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
                 .collect();
             let fluid_max_idx = self.fluid_scratch_satisfactions.len();
             let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
@@ -1626,7 +1627,7 @@ impl World {
             let _span = info_span!("merge_research_counters").entered();
             for segment_arc in self.segments.values() {
                 let segment = segment_arc.lock().expect("segment lock poisoned");
-                for (&rt, &amount) in segment.research_counters() {
+                for (rt, &amount) in segment.research_counters() {
                     *self.research_accumulator.entry(rt).or_insert(0) += amount;
                 }
             }
@@ -1674,12 +1675,12 @@ impl World {
         let networks: Vec<_> = self
             .power_networks
             .iter()
-            .map(|(&id, arc)| (id.0 as usize, arc.clone()))
+            .map(|(id, arc)| (id.0 as usize, arc.clone()))
             .collect();
         let fluid_nets: Vec<_> = self
             .fluid_networks
             .iter()
-            .map(|(&id, arc)| (id.0 as usize, arc.clone()))
+            .map(|(id, arc)| (id.0 as usize, arc.clone()))
             .collect();
 
         let stack_size_config: Arc<StackSizeConfig> = Arc::new(self.stack_size_config.clone());
@@ -1839,7 +1840,7 @@ impl World {
         let power_networks: Vec<_> = self
             .power_networks
             .iter()
-            .map(|(&id, arc)| {
+            .map(|(id, arc)| {
                 let net = arc.read().unwrap().clone();
                 (id, net)
             })
@@ -1848,7 +1849,7 @@ impl World {
         let fluid_networks: Vec<_> = self
             .fluid_networks
             .iter()
-            .map(|(&id, arc)| {
+            .map(|(id, arc)| {
                 let net = arc.read().unwrap().clone();
                 (id, net)
             })
@@ -1857,7 +1858,7 @@ impl World {
         let drone_networks: Vec<_> = self
             .drone_networks
             .iter()
-            .map(|(&id, arc)| {
+            .map(|(id, arc)| {
                 let net = arc.lock().unwrap().clone();
                 (id, net)
             })
@@ -1911,18 +1912,18 @@ impl World {
             segment_ids_cache.insert(id);
         }
 
-        let mut power_networks = HashMap::new();
+        let mut power_networks = DenseMap::new();
         for (id, network) in snapshot.power_networks {
             power_networks.insert(id, Arc::new(RwLock::new(network)));
         }
 
-        let mut fluid_networks = HashMap::new();
+        let mut fluid_networks = DenseMap::new();
         for (id, network) in snapshot.fluid_networks {
             fluid_networks.insert(id, Arc::new(RwLock::new(network)));
         }
 
-        let mut drone_networks = HashMap::new();
-        let mut network_config_ids = HashMap::new();
+        let mut drone_networks = DenseMap::new();
+        let mut network_config_ids = DenseMap::new();
         for (id, network) in snapshot.drone_networks {
             network_config_ids.insert(id, network.transport_cost_config_id());
             drone_networks.insert(id, Arc::new(Mutex::new(network)));
