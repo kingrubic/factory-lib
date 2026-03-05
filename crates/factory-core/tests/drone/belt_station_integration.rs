@@ -1,6 +1,8 @@
 //! Integration tests for station sleep/wake behavior and belt↔drone end-to-end pipelines.
 
-use factory_core::drone::{CAPACITY_BROADCAST_INTERVAL, StationConfig, StationSlotConfig};
+use factory_core::drone::{
+    CAPACITY_BROADCAST_INTERVAL, StationConfig, StationSlotConfig, TransportCostConfig,
+};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
@@ -536,6 +538,45 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
 // Test 6: Drone delivery wakes sleeping output belt
 // =========================================================================
 
+/// Helper to read station slot reserved_incoming via segment lock.
+fn station_slot_reserved_incoming(
+    world: &World,
+    segment_id: factory_types::SegmentId,
+    station_idx: u32,
+    slot_idx: usize,
+) -> u16 {
+    world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .drone_state()
+        .station_arrays()
+        .slot_states()
+        .reserved_incoming(station_idx as usize, slot_idx)
+        .unwrap_or(0)
+}
+
+/// Creates a world with a custom drone network (max_drone_capacity set).
+fn setup_world_with_drone_capacity(
+    max_drone_capacity: u16,
+) -> (World, PowerNodeId, PowerNetworkId, SlotLimitConfigId) {
+    let mut world = World::new_sequential();
+    let power_node = world.add_power_node();
+    let network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(network, 50_000).unwrap();
+
+    let config = TransportCostConfig {
+        max_drone_capacity,
+        ..TransportCostConfig::default()
+    };
+    let config_id = world.add_transport_cost_config(config);
+    world.add_drone_network_with_config(config_id);
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    (world, power_node, network, cfg)
+}
+
 /// Drone delivers to sleeping station → belt wakes → items flow to storage.
 #[test]
 fn drone_delivery_wakes_sleeping_output_belt() {
@@ -607,5 +648,178 @@ fn drone_delivery_wakes_sleeping_output_belt() {
     assert!(
         supply_items < 50,
         "Supply station should have dispatched items, still has {supply_items}"
+    );
+}
+
+// =========================================================================
+// Test 7: Belt respects reserved_incoming during drone flight
+// =========================================================================
+
+/// Belt fills a demand slot while a drone is in-flight to the same slot.
+/// The belt must stop when `item_count + reserved_incoming >= capacity`.
+///
+/// Without the fix, the belt fills to capacity ignoring the drone reservation,
+/// and the drone delivery pushes items above capacity.
+#[test]
+fn belt_respects_reserved_incoming_during_drone_flight() {
+    // max_drone_capacity=50 so we get a predictable reservation amount
+    let (mut world, _power_node_a, power_net_a, cfg) = setup_world_with_drone_capacity(50);
+    let (_power_node_b, power_net_b) = add_second_power(&mut world);
+
+    // Segment A: supply station pre-filled with items
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+
+    world
+        .mutate_segment(seg_a_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
+        })
+        .unwrap()
+        .unwrap();
+
+    let supply_ref = StationRef {
+        segment: seg_a_id,
+        local: SegmentLocalStationId(0),
+    };
+    world.station_slot_add_items(supply_ref, StationSlotId(0), 100);
+
+    // Segment B: demand station (capacity=100) with belt input from storage.
+    // The storage feeds items into the demand slot via belt, competing with drones.
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg) // StorageId(0) — source for belt
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+
+    world
+        .mutate_segment(seg_b_id, |m| {
+            let station = m.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+
+            // storage → belt → demand station slot
+            m.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                belt_length: 1280,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    // Pre-fill storage with items (belt source)
+    let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0, 0));
+    world
+        .storage_push_stacks(
+            storage_ref,
+            &[factory_core::logistics::Stack::new(ITEM_A, 200)],
+        )
+        .unwrap();
+
+    let demand_capacity: u16 = 100;
+
+    // Run the simulation. Each tick, verify item_count never exceeds capacity.
+    // The belt fix should prevent items from entering space reserved for drone deliveries.
+    let mut saw_reservation = false;
+    for tick in 0..400 {
+        world.run();
+
+        let items = station_slot_items(&world, seg_b_id, 0, 0);
+        let reserved = station_slot_reserved_incoming(&world, seg_b_id, 0, 0);
+
+        if reserved > 0 {
+            saw_reservation = true;
+        }
+
+        // Core invariant: belt + drone should never overshoot capacity
+        assert!(
+            items <= demand_capacity,
+            "tick {tick}: item_count ({items}) exceeded capacity ({demand_capacity}), \
+             reserved_incoming={reserved}. Belt should respect reserved_incoming."
+        );
+    }
+
+    // Verify the test actually exercised the reservation system
+    let final_items = station_slot_items(&world, seg_b_id, 0, 0);
+    assert!(
+        saw_reservation || final_items > 0,
+        "Test should have triggered at least one drone reservation or delivery \
+         (saw_reservation={saw_reservation}, final_items={final_items})"
+    );
+}
+
+// =========================================================================
+// Test 8: Concurrent drone deliveries respect capacity
+// =========================================================================
+
+/// Two suppliers dispatch drones to the same demand slot concurrently.
+/// The reservation system should prevent item_count from exceeding capacity
+/// by more than one delivery batch (bounded overshoot).
+#[test]
+fn concurrent_drone_deliveries_respect_capacity() {
+    // max_drone_capacity=50 so each delivery is at most 50 items
+    let (mut world, _power_node_a, power_net_a, cfg) = setup_world_with_drone_capacity(50);
+    let (_power_node_b, power_net_b) = add_second_power(&mut world);
+
+    // Segment A: two supply stations, each pre-filled with items
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_a_id = world.add_segment(segment_a).unwrap();
+
+    world
+        .mutate_segment(seg_a_id, |m| {
+            // Supply station 0: 100 items available
+            m.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
+            // Supply station 1: 100 items available (same coordinates for simplicity)
+            m.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Pre-fill both supply stations
+    for station_local in 0..2 {
+        let supply_ref = StationRef {
+            segment: seg_a_id,
+            local: SegmentLocalStationId(station_local),
+        };
+        world.station_slot_add_items(supply_ref, StationSlotId(0), 100);
+    }
+
+    // Segment B: demand station (capacity=100) — no belt, drone-only input
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_with_world(&world);
+    let seg_b_id = world.add_segment(segment_b).unwrap();
+
+    world
+        .mutate_segment(seg_b_id, |m| {
+            m.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        })
+        .unwrap()
+        .unwrap();
+
+    let demand_capacity: u16 = 100;
+    // With bounded overshoot, items can exceed capacity by at most one delivery batch
+    let max_allowed = demand_capacity + 50;
+
+    // Run the simulation and verify bounded overshoot
+    for tick in 0..400 {
+        world.run();
+
+        let items = station_slot_items(&world, seg_b_id, 0, 0);
+
+        assert!(
+            items <= max_allowed,
+            "tick {tick}: item_count ({items}) exceeded max_allowed ({max_allowed}). \
+             Two concurrent deliveries should not cause unbounded overshoot."
+        );
+    }
+
+    // Verify items were actually delivered
+    let final_items = station_slot_items(&world, seg_b_id, 0, 0);
+    assert!(
+        final_items > 0,
+        "Demand station should have received items from concurrent suppliers"
     );
 }

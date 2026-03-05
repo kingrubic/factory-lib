@@ -39,9 +39,12 @@ impl Segment {
         // 5. Router arrays (needs connection_buffers for buffer ID validation)
         self.router_arrays.sanity_check(&self.connection_buffers);
 
+        // 6. Station arrays (drone logistics)
+        self.drone_state.station_arrays().sanity_check();
+
         // === Cross-cutting structural consistency ===
 
-        // 6. Belt sleep arrays length matches belts
+        // 7. Belt sleep arrays length matches belts
         debug_assert_eq!(
             self.belts.len(),
             self.belt_sleep_arrays.len(),
@@ -50,7 +53,7 @@ impl Segment {
             self.belt_sleep_arrays.len()
         );
 
-        // 7. Belt-to-graph-edge index length matches belts
+        // 8. Belt-to-graph-edge index length matches belts
         debug_assert_eq!(
             self.belt_to_graph_edge.len(),
             self.belts.len(),
@@ -59,7 +62,7 @@ impl Segment {
             self.belts.len()
         );
 
-        // 8. Graph edges reference valid belt indices
+        // 9. Graph edges reference valid belt indices
         for (edge_idx, edge) in self.graph_edges.iter().enumerate() {
             debug_assert!(
                 edge.belt.idx() < self.belts.len(),
@@ -70,7 +73,7 @@ impl Segment {
             );
         }
 
-        // 9. Belt endpoint cache sizes match
+        // 10. Belt endpoint cache sizes match
         debug_assert!(
             self.belt_has_input_cache.len() >= self.belts.len(),
             "belt_has_input_cache.len()={} < belts.len()={}",

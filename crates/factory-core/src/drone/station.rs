@@ -223,7 +223,7 @@ impl SlotStateArrays {
         capacity: u16,
     ) -> Option<u16> {
         let idx = self.try_flat_idx(station_idx, slot_idx)?;
-        let committed = self.item_counts[idx] + self.reserved_incoming[idx];
+        let committed = self.item_counts[idx].saturating_add(self.reserved_incoming[idx]);
         Some(capacity.saturating_sub(committed))
     }
 
@@ -248,7 +248,7 @@ impl SlotStateArrays {
     /// Returns space available to receive at a pre-validated flat index.
     #[inline]
     pub fn available_to_receive_at(&self, flat_idx: usize, capacity: u16) -> u16 {
-        let committed = self.item_counts[flat_idx] + self.reserved_incoming[flat_idx];
+        let committed = self.item_counts[flat_idx].saturating_add(self.reserved_incoming[flat_idx]);
         capacity.saturating_sub(committed)
     }
 
@@ -474,6 +474,76 @@ impl SlotStateArrays {
     pub fn output_buffer_ids_at(&self, flat_idx: usize) -> &[ConnectionBufferId] {
         &self.slot_output_buffer_ids[flat_idx]
     }
+
+    // -------------------------------------------------------------------------
+    // Sanity Checking
+    // -------------------------------------------------------------------------
+
+    /// Validates parallel array consistency and slot invariants.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        let len = self.item_counts.len();
+        debug_assert_eq!(
+            self.reserved_outgoing.len(),
+            len,
+            "reserved_outgoing length mismatch"
+        );
+        debug_assert_eq!(
+            self.reserved_incoming.len(),
+            len,
+            "reserved_incoming length mismatch"
+        );
+        debug_assert_eq!(
+            self.became_non_empty.len(),
+            len,
+            "became_non_empty length mismatch"
+        );
+        debug_assert_eq!(
+            self.became_non_full.len(),
+            len,
+            "became_non_full length mismatch"
+        );
+        debug_assert_eq!(
+            self.slot_input_buffer_ids.len(),
+            len,
+            "slot_input_buffer_ids length mismatch"
+        );
+        debug_assert_eq!(
+            self.slot_output_buffer_ids.len(),
+            len,
+            "slot_output_buffer_ids length mismatch"
+        );
+
+        // station_base_offsets must be monotonically non-decreasing and in bounds
+        for i in 0..self.station_base_offsets.len() {
+            let base = self.station_base_offsets[i];
+            debug_assert!(
+                base <= len,
+                "station_base_offsets[{i}] = {base} out of bounds (len={len})"
+            );
+            if i > 0 {
+                debug_assert!(
+                    base >= self.station_base_offsets[i - 1],
+                    "station_base_offsets not monotonically non-decreasing at index {i}"
+                );
+            }
+        }
+
+        // Per-slot invariants
+        for i in 0..len {
+            debug_assert!(
+                self.reserved_outgoing[i] <= self.item_counts[i],
+                "slot {i}: reserved_outgoing ({}) > item_counts ({})",
+                self.reserved_outgoing[i],
+                self.item_counts[i]
+            );
+        }
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
 }
 
 // =============================================================================
@@ -1198,7 +1268,8 @@ impl SegmentStationArrays {
 
         for i in 0..self.slot_states.input_buffer_ids_at(flat_idx).len() {
             let current_count = self.slot_states.item_count_at(flat_idx);
-            let space = capacity.saturating_sub(current_count);
+            let reserved = self.slot_states.reserved_incoming_at(flat_idx);
+            let space = capacity.saturating_sub(current_count.saturating_add(reserved));
             if space == 0 {
                 break;
             }
@@ -1261,6 +1332,73 @@ impl SegmentStationArrays {
             }
         }
     }
+
+    // -------------------------------------------------------------------------
+    // Sanity Checking
+    // -------------------------------------------------------------------------
+
+    /// Validates parallel array consistency and drone bookkeeping invariants.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        let len = self.is_awake.len();
+        debug_assert_eq!(self.wake_at_tick.len(), len, "wake_at_tick length mismatch");
+        debug_assert_eq!(
+            self.available_local_drones.len(),
+            len,
+            "available_local_drones length mismatch"
+        );
+        debug_assert_eq!(
+            self.in_flight_local_drones.len(),
+            len,
+            "in_flight_local_drones length mismatch"
+        );
+        debug_assert_eq!(
+            self.available_global_drones.len(),
+            len,
+            "available_global_drones length mismatch"
+        );
+        debug_assert_eq!(
+            self.in_flight_global_drones.len(),
+            len,
+            "in_flight_global_drones length mismatch"
+        );
+        debug_assert_eq!(self.coordinates.len(), len, "coordinates length mismatch");
+        debug_assert_eq!(self.network_ids.len(), len, "network_ids length mismatch");
+        debug_assert_eq!(
+            self.power_consumer_ids.len(),
+            len,
+            "power_consumer_ids length mismatch"
+        );
+        debug_assert_eq!(self.configs.len(), len, "configs length mismatch");
+        debug_assert_eq!(self.global_ids.len(), len, "global_ids length mismatch");
+
+        // Per-station drone bookkeeping: available + in_flight == config total
+        for i in 0..len {
+            let local_total = self.available_local_drones[i] + self.in_flight_local_drones[i];
+            let config_local = self.configs[i].local_drones.drone_count;
+            debug_assert_eq!(
+                local_total, config_local,
+                "station {i}: local drones available ({}) + in_flight ({}) != config ({})",
+                self.available_local_drones[i], self.in_flight_local_drones[i], config_local
+            );
+
+            let global_total = self.available_global_drones[i] + self.in_flight_global_drones[i];
+            let config_global = self.configs[i].global_drones.drone_count;
+            debug_assert_eq!(
+                global_total, config_global,
+                "station {i}: global drones available ({}) + in_flight ({}) != config ({})",
+                self.available_global_drones[i], self.in_flight_global_drones[i], config_global
+            );
+        }
+
+        // Delegate to slot state sanity check
+        self.slot_states.sanity_check();
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check(&self) {}
 }
 
 // =============================================================================

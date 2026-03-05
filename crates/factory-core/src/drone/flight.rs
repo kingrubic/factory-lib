@@ -37,8 +37,6 @@ pub enum DroneFlightState {
     /// Flying to destination with cargo.
     #[default]
     Outbound,
-    /// At destination, waiting for space to deliver.
-    WaitingToDeliver,
     /// Returning to owner station.
     /// Arrival tick is stored in the `arrival_ticks` array, not here.
     Returning,
@@ -391,16 +389,6 @@ impl FlightArrays {
             .collect()
     }
 
-    /// Returns all flights in WaitingToDeliver state.
-    pub fn waiting_to_deliver(&self) -> Vec<FlightId> {
-        self.is_active
-            .iter()
-            .enumerate()
-            .filter(|(i, active)| **active && self.states[*i] == DroneFlightState::WaitingToDeliver)
-            .map(|(i, _)| FlightId(i as u32))
-            .collect()
-    }
-
     // === Observation API (for rendering) ===
 
     /// Returns all warm-path fields for an active flight, or `None` if inactive.
@@ -519,9 +507,7 @@ impl FlightArrays {
 
         // Determine origin and destination based on flight state
         let (origin, destination) = match state {
-            DroneFlightState::Outbound | DroneFlightState::WaitingToDeliver => {
-                (self.from_stations[idx], self.to_stations[idx])
-            }
+            DroneFlightState::Outbound => (self.from_stations[idx], self.to_stations[idx]),
             DroneFlightState::Returning => (self.to_stations[idx], self.owner_stations[idx]),
         };
 
@@ -949,69 +935,5 @@ mod tests {
         let completed = flights.process_return_arrivals(10);
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].flight_id, id2);
-    }
-
-    // =========================================================================
-    // WaitingToDeliver Filter Tests
-    // =========================================================================
-
-    #[test]
-    fn waiting_to_deliver_returns_only_waiting_flights() {
-        let mut flights = FlightArrays::new();
-
-        // Flight 0: stays Outbound.
-        let _outbound = flights.start_flight(FlightRequest {
-            request_id: RequestId::new(0, 0),
-            owner_station: station(0, 0),
-            from_station: station(0, 1),
-            to_station: station(0, 0),
-            item_type: 1,
-            quantity: 10,
-            source_slot: StationSlotId(0),
-            dest_slot: StationSlotId(1),
-            arrival_tick: 100,
-            travel_ticks: 100,
-            network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Local,
-        });
-
-        // Flight 1: transition to WaitingToDeliver.
-        let waiting = flights.start_flight(FlightRequest {
-            request_id: RequestId::new(0, 0),
-            owner_station: station(0, 0),
-            from_station: station(0, 2),
-            to_station: station(0, 0),
-            item_type: 2,
-            quantity: 20,
-            source_slot: StationSlotId(0),
-            dest_slot: StationSlotId(1),
-            arrival_tick: 10,
-            travel_ticks: 10,
-            network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Local,
-        });
-        flights.set_state(waiting, DroneFlightState::WaitingToDeliver);
-
-        // Flight 2: transition to Returning.
-        let _returning = flights.start_flight(FlightRequest {
-            request_id: RequestId::new(0, 0),
-            owner_station: station(0, 0),
-            from_station: station(0, 3),
-            to_station: station(0, 0),
-            item_type: 3,
-            quantity: 30,
-            source_slot: StationSlotId(0),
-            dest_slot: StationSlotId(1),
-            arrival_tick: 50,
-            travel_ticks: 50,
-            network_id: DroneNetworkId(0),
-            transport_mode: TransportMode::Local,
-        });
-        flights.set_state(_returning, DroneFlightState::Returning);
-
-        // Only the WaitingToDeliver flight should be returned.
-        let result = flights.waiting_to_deliver();
-        assert_eq!(result.len(), 1);
-        assert_eq!(result[0], waiting);
     }
 }
