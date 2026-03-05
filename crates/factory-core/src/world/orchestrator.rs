@@ -16,6 +16,7 @@ use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactorySt
 use crate::utils::WakeableArrays;
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
+use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId,
     FactoryRef, FluidConsumerId, FluidNetworkId, ItemType, PassiveConsumerId, PowerNetworkId,
@@ -117,24 +118,18 @@ pub struct World {
     pub(super) power_networks: DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
     pub(super) power_node_graph: PowerNodeGraph,
 
-    // Energy buffers (batteries)
-    pub(super) energy_buffers: DenseMap<EnergyBufferId, super::power_api::EnergyBufferState>,
+    // Energy buffers (batteries) — SoA with tombstoning
+    pub(super) energy_buffer_arrays: super::power_api::EnergyBufferArrays,
     /// Reverse index: which buffers are attached to each power node.
-    /// Kept in sync with `EnergyBufferState.node` on attach/detach.
     pub(super) node_buffers: DenseMap<PowerNodeId, Vec<EnergyBufferId>>,
-    pub(super) next_energy_buffer_id: u32,
 
-    // Passive consumers (always-on power drains for turrets, lights, etc.)
-    pub(super) passive_consumers:
-        DenseMap<PassiveConsumerId, super::power_api::PassiveConsumerState>,
+    // Passive consumers (always-on power drains for turrets, lights, etc.) — SoA with tombstoning
+    pub(super) passive_consumer_arrays: super::power_api::PassiveConsumerArrays,
     pub(super) node_passive_consumers: DenseMap<PowerNodeId, Vec<PassiveConsumerId>>,
-    pub(super) next_passive_consumer_id: u32,
 
-    // Active power buffers (charge from satisfaction, external drain API)
-    pub(super) active_power_buffers:
-        DenseMap<ActivePowerBufferId, super::power_api::ActivePowerBufferState>,
+    // Active power buffers (charge from satisfaction, external drain API) — SoA with tombstoning
+    pub(super) active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays,
     pub(super) node_active_buffers: DenseMap<PowerNodeId, Vec<ActivePowerBufferId>>,
-    pub(super) next_active_power_buffer_id: u32,
 
     // Fluid networks
     pub(super) fluid_networks: DenseMap<FluidNetworkId, Arc<RwLock<FluidNetwork>>>,
@@ -224,15 +219,12 @@ impl World {
             segment_ids_cache: BTreeSet::new(),
             power_networks: DenseMap::new(),
             power_node_graph: PowerNodeGraph::new(),
-            energy_buffers: DenseMap::new(),
+            energy_buffer_arrays: super::power_api::EnergyBufferArrays::new(),
             node_buffers: DenseMap::new(),
-            next_energy_buffer_id: 0,
-            passive_consumers: DenseMap::new(),
+            passive_consumer_arrays: super::power_api::PassiveConsumerArrays::new(),
             node_passive_consumers: DenseMap::new(),
-            next_passive_consumer_id: 0,
-            active_power_buffers: DenseMap::new(),
+            active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays::new(),
             node_active_buffers: DenseMap::new(),
-            next_active_power_buffer_id: 0,
             fluid_networks: DenseMap::new(),
             drone_networks: DenseMap::new(),
             network_config_ids: DenseMap::new(),
@@ -1378,10 +1370,11 @@ impl World {
         // =====================================================================
         // PHASE 1a: Fill Active Power Buffers
         // =====================================================================
-        if !self.active_power_buffers.is_empty() {
+        if self.active_power_buffer_arrays.alive_count() > 0 {
             let _span = info_span!("fill_active_power_buffers").entered();
             self.fill_active_power_buffers();
         }
+        self.sanity_check_power();
 
         // =====================================================================
         // PHASE 1b: Fluid Network Update & Satisfaction Calculation
@@ -1868,15 +1861,12 @@ impl World {
             segments,
             power_networks,
             power_node_graph: self.power_node_graph.clone(),
-            energy_buffers: self.energy_buffers.clone(),
+            energy_buffer_arrays: self.energy_buffer_arrays.clone(),
             node_buffers: self.node_buffers.clone(),
-            next_energy_buffer_id: self.next_energy_buffer_id,
-            passive_consumers: self.passive_consumers.clone(),
+            passive_consumer_arrays: self.passive_consumer_arrays.clone(),
             node_passive_consumers: self.node_passive_consumers.clone(),
-            next_passive_consumer_id: self.next_passive_consumer_id,
-            active_power_buffers: self.active_power_buffers.clone(),
+            active_power_buffer_arrays: self.active_power_buffer_arrays.clone(),
             node_active_buffers: self.node_active_buffers.clone(),
-            next_active_power_buffer_id: self.next_active_power_buffer_id,
             fluid_networks,
             drone_networks,
             current_tick: self.current_tick,
@@ -1934,15 +1924,12 @@ impl World {
             segment_ids_cache,
             power_networks,
             power_node_graph: snapshot.power_node_graph,
-            energy_buffers: snapshot.energy_buffers,
+            energy_buffer_arrays: snapshot.energy_buffer_arrays,
             node_buffers: snapshot.node_buffers,
-            next_energy_buffer_id: snapshot.next_energy_buffer_id,
-            passive_consumers: snapshot.passive_consumers,
+            passive_consumer_arrays: snapshot.passive_consumer_arrays,
             node_passive_consumers: snapshot.node_passive_consumers,
-            next_passive_consumer_id: snapshot.next_passive_consumer_id,
-            active_power_buffers: snapshot.active_power_buffers,
+            active_power_buffer_arrays: snapshot.active_power_buffer_arrays,
             node_active_buffers: snapshot.node_active_buffers,
-            next_active_power_buffer_id: snapshot.next_active_power_buffer_id,
             fluid_networks,
             drone_networks,
             network_config_ids,

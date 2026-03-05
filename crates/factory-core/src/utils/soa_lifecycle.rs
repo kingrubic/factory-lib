@@ -283,3 +283,54 @@ impl GenerationalId for crate::logistics::ConnectionBufferId {
         Self::new(index, generation)
     }
 }
+
+impl GenerationalId for factory_types::EnergyBufferId {
+    #[inline]
+    fn idx(&self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    #[inline]
+    fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+}
+
+impl GenerationalId for factory_types::PassiveConsumerId {
+    #[inline]
+    fn idx(&self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    #[inline]
+    fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+}
+
+impl GenerationalId for factory_types::ActivePowerBufferId {
+    #[inline]
+    fn idx(&self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    #[inline]
+    fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+}

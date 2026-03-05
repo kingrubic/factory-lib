@@ -10,7 +10,9 @@ use crate::power::{
     PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
     PowerNetwork, PowerNodeError,
 };
-use crate::utils::soa_lifecycle::WakeableArrays;
+use crate::utils::packed_bitmap::PackedBitmap;
+use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
+use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
     ActivePowerBufferId, Energy, EnergyBufferId, FactoryRef, PassiveConsumerId, Power,
     PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, Ticks,
@@ -22,47 +24,309 @@ use std::sync::{Arc, RwLock};
 use super::World;
 use super::orchestrator::InsertError;
 
-/// Tracking state for an energy buffer.
-#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub(crate) struct EnergyBufferState {
-    /// Maximum capacity (Joules).
-    pub(crate) capacity: Energy,
-    /// Current charge (Joules). `Some` when unattached (buffer owns its charge),
-    /// `None` when attached (charge lives in the network's pool).
-    pub(crate) charge: Option<Energy>,
-    /// Power node this buffer is attached to, if any.
-    pub(crate) node: Option<PowerNodeId>,
-}
+/// Sentinel: charge is pooled in the network (not locally owned).
+pub(crate) const CHARGE_POOLED: Energy = Energy::MAX;
 
-/// Tracking state for a passive power consumer.
-#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub(crate) struct PassiveConsumerState {
-    /// Current consumption rate (watts per tick).
-    pub(crate) watts: Power,
-    /// Power node this consumer is attached to, if any.
-    pub(crate) node: Option<PowerNodeId>,
-}
+// =============================================================================
+// Energy Buffer SoA
+// =============================================================================
 
-/// Tracking state for an active power buffer.
+/// SoA storage for energy buffers (batteries).
 ///
-/// Unlike energy buffers (which contribute charge to the network pool),
-/// active power buffers own their charge locally and charge from network
-/// satisfaction each tick.
-#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub(crate) struct ActivePowerBufferState {
+/// Energy buffers contribute their capacity and charge to the network pool
+/// when attached. When detached, they retain a proportional share.
+#[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
+pub(crate) struct EnergyBufferArrays {
+    // === TOMBSTONE TRACKING ===
+    pub(crate) is_alive: PackedBitmap,
+    pub(crate) generations: Vec<u32>,
+    pub(crate) dead_count: usize,
+    pub(crate) free_list: Vec<u32>,
+
+    // === DATA ===
     /// Maximum capacity (Joules).
-    pub(crate) capacity: Energy,
-    /// Charge rate (watts per tick at 100% satisfaction).
-    pub(crate) charge_rate: Power,
-    /// Current local charge (Joules). Always owned locally.
-    pub(crate) charge: Energy,
-    /// Power node this buffer is attached to, if any.
-    pub(crate) node: Option<PowerNodeId>,
-    /// Whether this buffer's charge demand is currently reported as online.
-    pub(crate) is_charging_online: bool,
-    /// Fractional energy accumulator (same pattern as StationPowerBuffers).
-    pub(crate) energy_remainder: u32,
+    pub(crate) capacity: Vec<Energy>,
+    /// Current charge (Joules). `CHARGE_POOLED` when attached to network pool.
+    pub(crate) charge: Vec<Energy>,
+    /// Power node this buffer is attached to. `PowerNodeId::NONE` = unattached.
+    pub(crate) node: Vec<PowerNodeId>,
 }
+
+impl EnergyBufferArrays {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add(&mut self, capacity: Energy) -> EnergyBufferId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.capacity[idx] = capacity;
+            self.charge[idx] = 0;
+            self.node[idx] = PowerNodeId::NONE;
+            self.dead_count -= 1;
+            EnergyBufferId::new(reuse_idx, generation)
+        } else {
+            let idx = self.capacity.len();
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.capacity.push(capacity);
+            self.charge.push(0);
+            self.node.push(PowerNodeId::NONE);
+            EnergyBufferId::new(idx as u32, 0)
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: EnergyBufferId) -> bool {
+        self.mark_removed(id)
+    }
+
+    #[cfg(feature = "sanity-check")]
+    pub(crate) fn sanity_check(&self) {
+        let len = self.capacity.len();
+
+        // 1. Parallel array lengths
+        debug_assert_eq!(self.charge.len(), len);
+        debug_assert_eq!(self.node.len(), len);
+        debug_assert_eq!(self.generations.len(), len);
+
+        // 2. Bitmap capacity
+        debug_assert!(self.is_alive.len() >= len);
+
+        // 3. Free list validity
+        for &idx in &self.free_list {
+            let i = idx as usize;
+            debug_assert!(
+                i < len,
+                "free_list index {} out of bounds (len={})",
+                idx,
+                len
+            );
+            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
+        }
+
+        // 4. Alive count consistency
+        let actual_alive = self.is_alive.iter_set_bits().count();
+        let expected_alive = len - self.dead_count;
+        debug_assert_eq!(actual_alive, expected_alive);
+
+        // 5. Per-alive invariants
+        for idx in self.is_alive.iter_set_bits() {
+            debug_assert!(
+                self.charge[idx] <= self.capacity[idx] || self.charge[idx] == CHARGE_POOLED,
+                "buffer[{}]: charge={} > capacity={} and not CHARGE_POOLED",
+                idx,
+                self.charge[idx],
+                self.capacity[idx]
+            );
+        }
+    }
+}
+
+impl_tombstoned_arrays!(EnergyBufferArrays, EnergyBufferId);
+
+// =============================================================================
+// Passive Consumer SoA
+// =============================================================================
+
+/// SoA storage for passive power consumers (always-on drains).
+#[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
+pub(crate) struct PassiveConsumerArrays {
+    // === TOMBSTONE TRACKING ===
+    pub(crate) is_alive: PackedBitmap,
+    pub(crate) generations: Vec<u32>,
+    pub(crate) dead_count: usize,
+    pub(crate) free_list: Vec<u32>,
+
+    // === DATA ===
+    /// Consumption rate (watts per tick).
+    pub(crate) watts: Vec<Power>,
+    /// Power node this consumer is attached to. `PowerNodeId::NONE` = unattached.
+    pub(crate) node: Vec<PowerNodeId>,
+}
+
+impl PassiveConsumerArrays {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add(&mut self, watts: Power) -> PassiveConsumerId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.watts[idx] = watts;
+            self.node[idx] = PowerNodeId::NONE;
+            self.dead_count -= 1;
+            PassiveConsumerId::new(reuse_idx, generation)
+        } else {
+            let idx = self.watts.len();
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.watts.push(watts);
+            self.node.push(PowerNodeId::NONE);
+            PassiveConsumerId::new(idx as u32, 0)
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: PassiveConsumerId) -> bool {
+        self.mark_removed(id)
+    }
+
+    #[cfg(feature = "sanity-check")]
+    pub(crate) fn sanity_check(&self) {
+        let len = self.watts.len();
+
+        // 1. Parallel array lengths
+        debug_assert_eq!(self.node.len(), len);
+        debug_assert_eq!(self.generations.len(), len);
+
+        // 2. Bitmap capacity
+        debug_assert!(self.is_alive.len() >= len);
+
+        // 3. Free list validity
+        for &idx in &self.free_list {
+            let i = idx as usize;
+            debug_assert!(
+                i < len,
+                "free_list index {} out of bounds (len={})",
+                idx,
+                len
+            );
+            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
+        }
+
+        // 4. Alive count consistency
+        let actual_alive = self.is_alive.iter_set_bits().count();
+        let expected_alive = len - self.dead_count;
+        debug_assert_eq!(actual_alive, expected_alive);
+    }
+}
+
+impl_tombstoned_arrays!(PassiveConsumerArrays, PassiveConsumerId);
+
+// =============================================================================
+// Active Power Buffer SoA
+// =============================================================================
+
+/// SoA storage for active power buffers (chargeable, externally drainable).
+///
+/// Active power buffers own their charge locally and charge from network
+/// satisfaction each tick. Used for drone batteries, vehicle charges, etc.
+#[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
+pub(crate) struct ActivePowerBufferArrays {
+    // === TOMBSTONE TRACKING ===
+    pub(crate) is_alive: PackedBitmap,
+    pub(crate) generations: Vec<u32>,
+    pub(crate) dead_count: usize,
+    pub(crate) free_list: Vec<u32>,
+
+    // === HOT PATH (every tick in fill_active_power_buffers) ===
+    /// Maximum capacity (Joules).
+    pub(crate) capacity: Vec<Energy>,
+    /// Current local charge (Joules).
+    pub(crate) charge: Vec<Energy>,
+    /// Fractional energy accumulator (same pattern as StationPowerBuffers).
+    pub(crate) energy_remainder: Vec<u32>,
+    /// Whether this buffer's charge demand is currently reported as online.
+    pub(crate) is_charging_online: Vec<bool>,
+
+    // === WARM PATH (attach/detach/info) ===
+    /// Charge rate (watts per tick at 100% satisfaction).
+    pub(crate) charge_rate: Vec<Power>,
+    /// Power node this buffer is attached to. `PowerNodeId::NONE` = unattached.
+    pub(crate) node: Vec<PowerNodeId>,
+}
+
+impl ActivePowerBufferArrays {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add(&mut self, capacity: Energy, charge_rate: Power) -> ActivePowerBufferId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.capacity[idx] = capacity;
+            self.charge[idx] = 0;
+            self.energy_remainder[idx] = 0;
+            self.is_charging_online[idx] = false;
+            self.charge_rate[idx] = charge_rate;
+            self.node[idx] = PowerNodeId::NONE;
+            self.dead_count -= 1;
+            ActivePowerBufferId::new(reuse_idx, generation)
+        } else {
+            let idx = self.capacity.len();
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.capacity.push(capacity);
+            self.charge.push(0);
+            self.energy_remainder.push(0);
+            self.is_charging_online.push(false);
+            self.charge_rate.push(charge_rate);
+            self.node.push(PowerNodeId::NONE);
+            ActivePowerBufferId::new(idx as u32, 0)
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: ActivePowerBufferId) -> bool {
+        self.mark_removed(id)
+    }
+
+    #[cfg(feature = "sanity-check")]
+    pub(crate) fn sanity_check(&self) {
+        let len = self.capacity.len();
+
+        // 1. Parallel array lengths
+        debug_assert_eq!(self.charge.len(), len);
+        debug_assert_eq!(self.energy_remainder.len(), len);
+        debug_assert_eq!(self.is_charging_online.len(), len);
+        debug_assert_eq!(self.charge_rate.len(), len);
+        debug_assert_eq!(self.node.len(), len);
+        debug_assert_eq!(self.generations.len(), len);
+
+        // 2. Bitmap capacity
+        debug_assert!(self.is_alive.len() >= len);
+
+        // 3. Free list validity
+        for &idx in &self.free_list {
+            let i = idx as usize;
+            debug_assert!(
+                i < len,
+                "free_list index {} out of bounds (len={})",
+                idx,
+                len
+            );
+            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
+        }
+
+        // 4. Alive count consistency
+        let actual_alive = self.is_alive.iter_set_bits().count();
+        let expected_alive = len - self.dead_count;
+        debug_assert_eq!(actual_alive, expected_alive);
+
+        // 5. Per-alive invariants
+        for idx in self.is_alive.iter_set_bits() {
+            debug_assert!(
+                self.charge[idx] <= self.capacity[idx],
+                "active_buffer[{}]: charge={} > capacity={}",
+                idx,
+                self.charge[idx],
+                self.capacity[idx]
+            );
+        }
+    }
+}
+
+impl_tombstoned_arrays!(ActivePowerBufferArrays, ActivePowerBufferId);
 
 /// Computes a buffer's proportional share of the network pool.
 ///
@@ -77,6 +341,23 @@ fn proportional_charge(network: &PowerNetwork, buffer_capacity: Energy) -> Energ
 }
 
 impl World {
+    // =========================================================================
+    // Sanity Checks
+    // =========================================================================
+
+    /// Verifies invariants of all power entity SoA arrays.
+    #[cfg(feature = "sanity-check")]
+    pub(super) fn sanity_check_power(&self) {
+        self.energy_buffer_arrays.sanity_check();
+        self.passive_consumer_arrays.sanity_check();
+        self.active_power_buffer_arrays.sanity_check();
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub(super) fn sanity_check_power(&self) {}
+
     // =========================================================================
     // Power Network CRUD
     // =========================================================================
@@ -144,8 +425,9 @@ impl World {
         let buffers_on_node = self.node_buffers.remove(node_id).unwrap_or_default();
 
         for &buf_id in &buffers_on_node {
-            let state = self.energy_buffers.get(buf_id).unwrap();
-            let buf_capacity = state.capacity;
+            debug_assert!(self.energy_buffer_arrays.is_valid(buf_id));
+            let idx = buf_id.idx();
+            let buf_capacity = self.energy_buffer_arrays.capacity[idx];
 
             let retained = network_id
                 .and_then(|nid| self.power_networks.get(nid))
@@ -158,9 +440,8 @@ impl World {
                 })
                 .unwrap_or(0);
 
-            let state = self.energy_buffers.get_mut(buf_id).unwrap();
-            state.charge = Some(retained);
-            state.node = None;
+            self.energy_buffer_arrays.charge[idx] = retained;
+            self.energy_buffer_arrays.node[idx] = PowerNodeId::NONE;
         }
 
         // Detach passive consumers on this node before removal
@@ -169,32 +450,34 @@ impl World {
             .remove(node_id)
             .unwrap_or_default();
         for &consumer_id in &consumers_on_node {
-            let state = self.passive_consumers.get_mut(consumer_id).unwrap();
+            debug_assert!(self.passive_consumer_arrays.is_valid(consumer_id));
+            let idx = consumer_id.idx();
             if let Some(nid) = network_id
                 && let Some(net) = self.power_networks.get(nid)
             {
                 net.write()
                     .expect("network lock poisoned")
-                    .remove_passive_consumption(state.watts);
+                    .remove_passive_consumption(self.passive_consumer_arrays.watts[idx]);
             }
-            state.node = None;
+            self.passive_consumer_arrays.node[idx] = PowerNodeId::NONE;
         }
 
         // Detach active power buffers on this node before removal
         let active_bufs_on_node = self.node_active_buffers.remove(node_id).unwrap_or_default();
         for &buf_id in &active_bufs_on_node {
-            let state = self.active_power_buffers.get_mut(buf_id).unwrap();
-            if state.is_charging_online {
+            debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
+            let idx = buf_id.idx();
+            if self.active_power_buffer_arrays.is_charging_online[idx] {
                 if let Some(nid) = network_id
                     && let Some(net) = self.power_networks.get(nid)
                 {
                     net.read()
                         .unwrap()
-                        .report_consumer_offline(state.charge_rate);
+                        .report_consumer_offline(self.active_power_buffer_arrays.charge_rate[idx]);
                 }
-                state.is_charging_online = false;
+                self.active_power_buffer_arrays.is_charging_online[idx] = false;
             }
-            state.node = None;
+            self.active_power_buffer_arrays.node[idx] = PowerNodeId::NONE;
             // Charge is retained locally
         }
 
@@ -263,9 +546,11 @@ impl World {
             for &node_id in &nodes_in_new {
                 if let Some(buf_ids) = self.node_active_buffers.get(node_id) {
                     for &buf_id in buf_ids {
-                        let state = &self.active_power_buffers[buf_id];
-                        if state.is_charging_online {
-                            online_consumption_moving += state.charge_rate;
+                        debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
+                        let idx = buf_id.idx();
+                        if self.active_power_buffer_arrays.is_charging_online[idx] {
+                            online_consumption_moving +=
+                                self.active_power_buffer_arrays.charge_rate[idx];
                         }
                     }
                 }
@@ -292,7 +577,9 @@ impl World {
             for &node_id in &nodes_in_new {
                 if let Some(consumer_ids) = self.node_passive_consumers.get(node_id) {
                     for &consumer_id in consumer_ids {
-                        passive_consumption_moving += self.passive_consumers[consumer_id].watts;
+                        debug_assert!(self.passive_consumer_arrays.is_valid(consumer_id));
+                        passive_consumption_moving +=
+                            self.passive_consumer_arrays.watts[consumer_id.idx()];
                     }
                 }
             }
@@ -317,7 +604,8 @@ impl World {
             for &node_id in &nodes_set {
                 if let Some(buf_ids) = self.node_buffers.get(node_id) {
                     for &buf_id in buf_ids {
-                        capacity_moving += self.energy_buffers[buf_id].capacity;
+                        debug_assert!(self.energy_buffer_arrays.is_valid(buf_id));
+                        capacity_moving += self.energy_buffer_arrays.capacity[buf_id.idx()];
                     }
                 }
             }
@@ -431,9 +719,11 @@ impl World {
             for &node_id in &nodes_in_new_network {
                 if let Some(buf_ids) = self.node_active_buffers.get(node_id) {
                     for &buf_id in buf_ids {
-                        let state = &self.active_power_buffers[buf_id];
-                        if state.is_charging_online {
-                            online_consumption_moving += state.charge_rate;
+                        debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
+                        let idx = buf_id.idx();
+                        if self.active_power_buffer_arrays.is_charging_online[idx] {
+                            online_consumption_moving +=
+                                self.active_power_buffer_arrays.charge_rate[idx];
                         }
                     }
                 }
@@ -465,7 +755,9 @@ impl World {
             for &node_id in &nodes_in_new_network {
                 if let Some(consumer_ids) = self.node_passive_consumers.get(node_id) {
                     for &consumer_id in consumer_ids {
-                        passive_consumption_moving += self.passive_consumers[consumer_id].watts;
+                        debug_assert!(self.passive_consumer_arrays.is_valid(consumer_id));
+                        passive_consumption_moving +=
+                            self.passive_consumer_arrays.watts[consumer_id.idx()];
                     }
                 }
             }
@@ -494,7 +786,8 @@ impl World {
             for &node_id in &nodes_in_new {
                 if let Some(buf_ids) = self.node_buffers.get(node_id) {
                     for &buf_id in buf_ids {
-                        capacity_moving += self.energy_buffers[buf_id].capacity;
+                        debug_assert!(self.energy_buffer_arrays.is_valid(buf_id));
+                        capacity_moving += self.energy_buffer_arrays.capacity[buf_id.idx()];
                     }
                 }
             }
@@ -873,17 +1166,7 @@ impl World {
     ///
     /// The buffer starts empty (charge = 0) and unattached to any network.
     pub fn add_energy_buffer(&mut self, capacity: Energy) -> EnergyBufferId {
-        let id = EnergyBufferId(self.next_energy_buffer_id);
-        self.next_energy_buffer_id += 1;
-        self.energy_buffers.insert(
-            id,
-            EnergyBufferState {
-                capacity,
-                charge: Some(0),
-                node: None,
-            },
-        );
-        id
+        self.energy_buffer_arrays.add(capacity)
     }
 
     /// Removes an energy buffer. If attached, detaches from its network first.
@@ -891,12 +1174,14 @@ impl World {
         &mut self,
         id: EnergyBufferId,
     ) -> Result<EnergyBufferInfo, EnergyBufferError> {
-        let state = self
-            .energy_buffers
-            .remove(id)
-            .ok_or(EnergyBufferError::BufferNotFound(id))?;
+        if !self.energy_buffer_arrays.is_valid(id) {
+            return Err(EnergyBufferError::BufferNotFound(id));
+        }
+        let idx = id.idx();
+        let node_id = self.energy_buffer_arrays.node[idx];
+        let buf_capacity = self.energy_buffer_arrays.capacity[idx];
 
-        let (charge, network) = if let Some(node_id) = state.node {
+        let (charge, network) = if !node_id.is_none() {
             // Remove from reverse index
             if let Some(buf_ids) = self.node_buffers.get_mut(node_id) {
                 buf_ids.retain(|&b| b != id);
@@ -906,21 +1191,23 @@ impl World {
                 .and_then(|nid| self.power_networks.get(nid))
                 .map(|net| {
                     let mut net = net.write().expect("network lock poisoned");
-                    let proportional = proportional_charge(&net, state.capacity);
+                    let proportional = proportional_charge(&net, buf_capacity);
                     net.remove_buffer_energy(proportional);
-                    net.remove_buffer_capacity(state.capacity);
+                    net.remove_buffer_capacity(buf_capacity);
                     proportional
                 })
                 .unwrap_or(0);
             (charge, network_id)
         } else {
-            (state.charge.unwrap_or(0), None)
+            (self.energy_buffer_arrays.charge[idx], None)
         };
 
+        self.energy_buffer_arrays.remove(id);
+
         Ok(EnergyBufferInfo {
-            capacity: state.capacity,
+            capacity: buf_capacity,
             charge,
-            node: state.node,
+            node: node_id.to_option(),
             network,
         })
     }
@@ -934,15 +1221,15 @@ impl World {
         id: EnergyBufferId,
         node: PowerNodeId,
     ) -> Result<(), EnergyBufferError> {
-        let state = self
-            .energy_buffers
-            .get(id)
-            .ok_or(EnergyBufferError::BufferNotFound(id))?;
-        if state.node.is_some() {
+        if !self.energy_buffer_arrays.is_valid(id) {
+            return Err(EnergyBufferError::BufferNotFound(id));
+        }
+        let idx = id.idx();
+        if !self.energy_buffer_arrays.node[idx].is_none() {
             return Err(EnergyBufferError::AlreadyAttached);
         }
-        let local_charge = state.charge.unwrap_or(0);
-        let local_capacity = state.capacity;
+        let local_charge = self.energy_buffer_arrays.charge[idx];
+        let local_capacity = self.energy_buffer_arrays.capacity[idx];
 
         let network_id = self
             .power_node_graph
@@ -958,9 +1245,8 @@ impl World {
         net.add_buffer_energy(local_charge);
         drop(net);
 
-        let state = self.energy_buffers.get_mut(id).unwrap();
-        state.charge = None; // Charge now lives in the network pool
-        state.node = Some(node);
+        self.energy_buffer_arrays.charge[idx] = CHARGE_POOLED;
+        self.energy_buffer_arrays.node[idx] = node;
         self.node_buffers.entry(node).or_default().push(id);
         Ok(())
     }
@@ -972,12 +1258,15 @@ impl World {
         &mut self,
         id: EnergyBufferId,
     ) -> Result<Energy, EnergyBufferError> {
-        let state = self
-            .energy_buffers
-            .get_mut(id)
-            .ok_or(EnergyBufferError::BufferNotFound(id))?;
-        let node_id = state.node.ok_or(EnergyBufferError::NotAttached)?;
-        let buf_capacity = state.capacity;
+        if !self.energy_buffer_arrays.is_valid(id) {
+            return Err(EnergyBufferError::BufferNotFound(id));
+        }
+        let idx = id.idx();
+        let node_id = self.energy_buffer_arrays.node[idx];
+        if node_id.is_none() {
+            return Err(EnergyBufferError::NotAttached);
+        }
+        let buf_capacity = self.energy_buffer_arrays.capacity[idx];
 
         // Network lookup is infallible if node_id is valid — assert internal consistency.
         let network_id = self
@@ -995,9 +1284,8 @@ impl World {
         net.remove_buffer_capacity(buf_capacity);
         drop(net);
 
-        let state = self.energy_buffers.get_mut(id).unwrap();
-        state.charge = Some(retained);
-        state.node = None;
+        self.energy_buffer_arrays.charge[idx] = retained;
+        self.energy_buffer_arrays.node[idx] = PowerNodeId::NONE;
 
         // Remove from reverse index
         if let Some(buf_ids) = self.node_buffers.get_mut(node_id) {
@@ -1012,26 +1300,31 @@ impl World {
     /// If attached, charge is computed as the buffer's proportional share
     /// of the network's pool.
     pub fn energy_buffer_info(&self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
-        let state = self.energy_buffers.get(id)?;
+        if !self.energy_buffer_arrays.is_valid(id) {
+            return None;
+        }
+        let idx = id.idx();
+        let node_id = self.energy_buffer_arrays.node[idx];
+        let buf_capacity = self.energy_buffer_arrays.capacity[idx];
 
-        let (charge, network) = if let Some(node_id) = state.node {
+        let (charge, network) = if !node_id.is_none() {
             let network_id = self.power_node_graph.network_for_node(node_id);
             let charge = network_id
                 .and_then(|nid| self.power_networks.get(nid))
                 .map(|net| {
                     let net = net.read().expect("network lock poisoned");
-                    proportional_charge(&net, state.capacity)
+                    proportional_charge(&net, buf_capacity)
                 })
                 .unwrap_or(0);
             (charge, network_id)
         } else {
-            (state.charge.unwrap_or(0), None)
+            (self.energy_buffer_arrays.charge[idx], None)
         };
 
         Some(EnergyBufferInfo {
-            capacity: state.capacity,
+            capacity: buf_capacity,
             charge,
-            node: state.node,
+            node: node_id.to_option(),
             network,
         })
     }
@@ -1049,11 +1342,7 @@ impl World {
     ///
     /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
     pub fn add_passive_consumer(&mut self, watts: Power) -> PassiveConsumerId {
-        let id = PassiveConsumerId(self.next_passive_consumer_id);
-        self.next_passive_consumer_id += 1;
-        self.passive_consumers
-            .insert(id, PassiveConsumerState { watts, node: None });
-        id
+        self.passive_consumer_arrays.add(watts)
     }
 
     /// Removes a passive consumer. If attached, detaches from its network first.
@@ -1061,11 +1350,14 @@ impl World {
         &mut self,
         id: PassiveConsumerId,
     ) -> Result<Power, PassiveConsumerError> {
-        let state = self
-            .passive_consumers
-            .remove(id)
-            .ok_or(PassiveConsumerError::ConsumerNotFound(id))?;
-        if let Some(node_id) = state.node {
+        if !self.passive_consumer_arrays.is_valid(id) {
+            return Err(PassiveConsumerError::ConsumerNotFound(id));
+        }
+        let idx = id.idx();
+        let watts = self.passive_consumer_arrays.watts[idx];
+        let node_id = self.passive_consumer_arrays.node[idx];
+
+        if !node_id.is_none() {
             if let Some(ids) = self.node_passive_consumers.get_mut(node_id) {
                 ids.retain(|&c| c != id);
             }
@@ -1074,10 +1366,12 @@ impl World {
             {
                 net.write()
                     .expect("network lock poisoned")
-                    .remove_passive_consumption(state.watts);
+                    .remove_passive_consumption(watts);
             }
         }
-        Ok(state.watts)
+
+        self.passive_consumer_arrays.remove(id);
+        Ok(watts)
     }
 
     /// Attaches a passive consumer to a power node.
@@ -1088,14 +1382,14 @@ impl World {
         id: PassiveConsumerId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
-        let state = self
-            .passive_consumers
-            .get(id)
-            .ok_or(PowerNodeError::EntityNotFound)?;
-        if state.node.is_some() {
+        if !self.passive_consumer_arrays.is_valid(id) {
+            return Err(PowerNodeError::EntityNotFound);
+        }
+        let idx = id.idx();
+        if !self.passive_consumer_arrays.node[idx].is_none() {
             return Err(PowerNodeError::EntityAlreadyAttached);
         }
-        let watts = state.watts;
+        let watts = self.passive_consumer_arrays.watts[idx];
 
         let network_id = self
             .power_node_graph
@@ -1107,8 +1401,7 @@ impl World {
                 .add_passive_consumption(watts);
         }
 
-        let state = self.passive_consumers.get_mut(id).unwrap();
-        state.node = Some(node);
+        self.passive_consumer_arrays.node[idx] = node;
         self.node_passive_consumers
             .entry(node)
             .or_default()
@@ -1121,11 +1414,17 @@ impl World {
         &mut self,
         id: PassiveConsumerId,
     ) -> Result<(), PassiveConsumerError> {
-        let state = self
-            .passive_consumers
-            .get_mut(id)
-            .ok_or(PassiveConsumerError::ConsumerNotFound(id))?;
-        let node_id = state.node.take().ok_or(PassiveConsumerError::NotAttached)?;
+        if !self.passive_consumer_arrays.is_valid(id) {
+            return Err(PassiveConsumerError::ConsumerNotFound(id));
+        }
+        let idx = id.idx();
+        let node_id = self.passive_consumer_arrays.node[idx];
+        if node_id.is_none() {
+            return Err(PassiveConsumerError::NotAttached);
+        }
+        let watts = self.passive_consumer_arrays.watts[idx];
+
+        self.passive_consumer_arrays.node[idx] = PowerNodeId::NONE;
 
         if let Some(ids) = self.node_passive_consumers.get_mut(node_id) {
             ids.retain(|&c| c != id);
@@ -1135,7 +1434,7 @@ impl World {
         {
             net.write()
                 .expect("network lock poisoned")
-                .remove_passive_consumption(state.watts);
+                .remove_passive_consumption(watts);
         }
         Ok(())
     }
@@ -1148,14 +1447,15 @@ impl World {
         id: PassiveConsumerId,
         new_watts: Power,
     ) -> Result<(), PassiveConsumerError> {
-        let state = self
-            .passive_consumers
-            .get_mut(id)
-            .ok_or(PassiveConsumerError::ConsumerNotFound(id))?;
-        let old_watts = state.watts;
-        state.watts = new_watts;
+        if !self.passive_consumer_arrays.is_valid(id) {
+            return Err(PassiveConsumerError::ConsumerNotFound(id));
+        }
+        let idx = id.idx();
+        let old_watts = self.passive_consumer_arrays.watts[idx];
+        self.passive_consumer_arrays.watts[idx] = new_watts;
 
-        if let Some(node_id) = state.node
+        let node_id = self.passive_consumer_arrays.node[idx];
+        if !node_id.is_none()
             && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
             && let Some(net) = self.power_networks.get(network_id)
         {
@@ -1168,13 +1468,17 @@ impl World {
 
     /// Returns info about a passive consumer.
     pub fn passive_consumer_info(&self, id: PassiveConsumerId) -> Option<PassiveConsumerInfo> {
-        let state = self.passive_consumers.get(id)?;
-        let network = state
-            .node
+        if !self.passive_consumer_arrays.is_valid(id) {
+            return None;
+        }
+        let idx = id.idx();
+        let node_id = self.passive_consumer_arrays.node[idx];
+        let network = node_id
+            .to_option()
             .and_then(|n| self.power_node_graph.network_for_node(n));
         Some(PassiveConsumerInfo {
-            watts: state.watts,
-            node: state.node,
+            watts: self.passive_consumer_arrays.watts[idx],
+            node: node_id.to_option(),
             network,
         })
     }
@@ -1191,20 +1495,7 @@ impl World {
         capacity: Energy,
         charge_rate: Power,
     ) -> ActivePowerBufferId {
-        let id = ActivePowerBufferId(self.next_active_power_buffer_id);
-        self.next_active_power_buffer_id += 1;
-        self.active_power_buffers.insert(
-            id,
-            ActivePowerBufferState {
-                capacity,
-                charge_rate,
-                charge: 0,
-                node: None,
-                is_charging_online: false,
-                energy_remainder: 0,
-            },
-        );
-        id
+        self.active_power_buffer_arrays.add(capacity, charge_rate)
     }
 
     /// Removes an active power buffer. If attached, reports offline first.
@@ -1212,24 +1503,29 @@ impl World {
         &mut self,
         id: ActivePowerBufferId,
     ) -> Result<Energy, ActivePowerBufferError> {
-        let state = self
-            .active_power_buffers
-            .remove(id)
-            .ok_or(ActivePowerBufferError::BufferNotFound(id))?;
-        if let Some(node_id) = state.node {
+        if !self.active_power_buffer_arrays.is_valid(id) {
+            return Err(ActivePowerBufferError::BufferNotFound(id));
+        }
+        let idx = id.idx();
+        let charge = self.active_power_buffer_arrays.charge[idx];
+        let node_id = self.active_power_buffer_arrays.node[idx];
+
+        if !node_id.is_none() {
             if let Some(ids) = self.node_active_buffers.get_mut(node_id) {
                 ids.retain(|&b| b != id);
             }
-            if state.is_charging_online
+            if self.active_power_buffer_arrays.is_charging_online[idx]
                 && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
                 && let Some(net) = self.power_networks.get(network_id)
             {
                 net.read()
                     .unwrap()
-                    .report_consumer_offline(state.charge_rate);
+                    .report_consumer_offline(self.active_power_buffer_arrays.charge_rate[idx]);
             }
         }
-        Ok(state.charge)
+
+        self.active_power_buffer_arrays.remove(id);
+        Ok(charge)
     }
 
     /// Attaches an active power buffer to a power node.
@@ -1241,19 +1537,18 @@ impl World {
         id: ActivePowerBufferId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
-        let state = self
-            .active_power_buffers
-            .get(id)
-            .ok_or(PowerNodeError::EntityNotFound)?;
-        if state.node.is_some() {
+        if !self.active_power_buffer_arrays.is_valid(id) {
+            return Err(PowerNodeError::EntityNotFound);
+        }
+        let idx = id.idx();
+        if !self.active_power_buffer_arrays.node[idx].is_none() {
             return Err(PowerNodeError::EntityAlreadyAttached);
         }
         self.power_node_graph
             .network_for_node(node)
             .ok_or(PowerNodeError::NodeNotFound(node))?;
 
-        let state = self.active_power_buffers.get_mut(id).unwrap();
-        state.node = Some(node);
+        self.active_power_buffer_arrays.node[idx] = node;
         self.node_active_buffers.entry(node).or_default().push(id);
         // Demand reporting happens in fill_active_power_buffers phase
         Ok(())
@@ -1266,28 +1561,30 @@ impl World {
         &mut self,
         id: ActivePowerBufferId,
     ) -> Result<Energy, ActivePowerBufferError> {
-        let state = self
-            .active_power_buffers
-            .get_mut(id)
-            .ok_or(ActivePowerBufferError::BufferNotFound(id))?;
-        let node_id = state
-            .node
-            .take()
-            .ok_or(ActivePowerBufferError::NotAttached)?;
-        let charge = state.charge;
+        if !self.active_power_buffer_arrays.is_valid(id) {
+            return Err(ActivePowerBufferError::BufferNotFound(id));
+        }
+        let idx = id.idx();
+        let node_id = self.active_power_buffer_arrays.node[idx];
+        if node_id.is_none() {
+            return Err(ActivePowerBufferError::NotAttached);
+        }
+        let charge = self.active_power_buffer_arrays.charge[idx];
+
+        self.active_power_buffer_arrays.node[idx] = PowerNodeId::NONE;
 
         if let Some(ids) = self.node_active_buffers.get_mut(node_id) {
             ids.retain(|&b| b != id);
         }
-        if state.is_charging_online {
+        if self.active_power_buffer_arrays.is_charging_online[idx] {
             if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
                 && let Some(net) = self.power_networks.get(network_id)
             {
                 net.read()
                     .unwrap()
-                    .report_consumer_offline(state.charge_rate);
+                    .report_consumer_offline(self.active_power_buffer_arrays.charge_rate[idx]);
             }
-            state.is_charging_online = false;
+            self.active_power_buffer_arrays.is_charging_online[idx] = false;
         }
         Ok(charge)
     }
@@ -1300,16 +1597,16 @@ impl World {
         id: ActivePowerBufferId,
         amount: Energy,
     ) -> Result<(), ActivePowerBufferError> {
-        let state = self
-            .active_power_buffers
-            .get_mut(id)
-            .ok_or(ActivePowerBufferError::BufferNotFound(id))?;
-        if state.charge >= amount {
-            state.charge -= amount;
+        if !self.active_power_buffer_arrays.is_valid(id) {
+            return Err(ActivePowerBufferError::BufferNotFound(id));
+        }
+        let idx = id.idx();
+        if self.active_power_buffer_arrays.charge[idx] >= amount {
+            self.active_power_buffer_arrays.charge[idx] -= amount;
             Ok(())
         } else {
             Err(ActivePowerBufferError::InsufficientCharge {
-                available: state.charge,
+                available: self.active_power_buffer_arrays.charge[idx],
                 requested: amount,
             })
         }
@@ -1320,19 +1617,23 @@ impl World {
         &self,
         id: ActivePowerBufferId,
     ) -> Option<ActivePowerBufferInfo> {
-        let state = self.active_power_buffers.get(id)?;
-        let network = state
-            .node
+        if !self.active_power_buffer_arrays.is_valid(id) {
+            return None;
+        }
+        let idx = id.idx();
+        let node_id = self.active_power_buffer_arrays.node[idx];
+        let network = node_id
+            .to_option()
             .and_then(|n| self.power_node_graph.network_for_node(n));
         let satisfaction = network
             .and_then(|nid| self.power_networks.get(nid))
             .map(|n| n.read().expect("network lock poisoned").satisfaction())
             .unwrap_or(0);
         Some(ActivePowerBufferInfo {
-            capacity: state.capacity,
-            charge_rate: state.charge_rate,
-            charge: state.charge,
-            node: state.node,
+            capacity: self.active_power_buffer_arrays.capacity[idx],
+            charge_rate: self.active_power_buffer_arrays.charge_rate[idx],
+            charge: self.active_power_buffer_arrays.charge[idx],
+            node: node_id.to_option(),
             network,
             satisfaction,
         })
@@ -1340,7 +1641,10 @@ impl World {
 
     /// Returns the current charge of an active power buffer.
     pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<Energy> {
-        self.active_power_buffers.get(id).map(|s| s.charge)
+        if !self.active_power_buffer_arrays.is_valid(id) {
+            return None;
+        }
+        Some(self.active_power_buffer_arrays.charge[id.idx()])
     }
 
     // =========================================================================
@@ -1358,51 +1662,62 @@ impl World {
         use crate::power::POWER_SCALE;
         const DIVISOR: u64 = 10 * POWER_SCALE;
 
-        // Pre-collect (id, network_id, satisfaction) to avoid borrow conflict
-        // between active_power_buffers (mut) and power_node_graph (shared).
-        let buffer_networks: Vec<(ActivePowerBufferId, PowerNetworkId, u64)> = self
-            .active_power_buffers
-            .iter()
-            .filter_map(|(id, state)| {
-                let node_id = state.node?;
-                let network_id = self.power_node_graph.network_for_node(node_id)?;
-                let satisfaction = self
-                    .power_networks
+        // Phase 1: pre-collect (idx, network_id, satisfaction) with immutable borrows
+        let arrays = &self.active_power_buffer_arrays;
+        let graph = &self.power_node_graph;
+        let nets = &self.power_networks;
+
+        let buffer_networks: Vec<(usize, PowerNetworkId, u64)> = arrays
+            .is_alive
+            .iter_set_bits()
+            .filter_map(|idx| {
+                let node_id = arrays.node[idx];
+                if node_id.is_none() {
+                    return None;
+                }
+                let network_id = graph.network_for_node(node_id)?;
+                let satisfaction = nets
                     .get(network_id)
                     .map(|n| n.read().expect("network lock poisoned").satisfaction())
                     .unwrap_or(0);
-                Some((id, network_id, satisfaction))
+                Some((idx, network_id, satisfaction))
             })
             .collect();
 
-        for (id, network_id, satisfaction) in buffer_networks {
-            let state = self.active_power_buffers.get_mut(id).unwrap();
+        // Phase 2: charge buffers (mutable access to arrays only)
+        // Collect demand transitions to apply after to avoid borrow conflict
+        let mut demand_changes: Vec<(PowerNetworkId, Power, bool)> = Vec::new();
+        let arrays = &mut self.active_power_buffer_arrays;
 
+        for (idx, network_id, satisfaction) in buffer_networks {
             // Charge based on satisfaction (same formula as StationPowerBuffers)
             if satisfaction > 0 {
-                let energy_scaled = state.capacity * satisfaction;
-                let accum = state.energy_remainder as u64 + energy_scaled;
+                let energy_scaled = arrays.capacity[idx] * satisfaction;
+                let accum = arrays.energy_remainder[idx] as u64 + energy_scaled;
                 let add_amount = accum / DIVISOR;
-                state.energy_remainder = (accum % DIVISOR) as u32;
-                state.charge = (state.charge + add_amount).min(state.capacity);
+                arrays.energy_remainder[idx] = (accum % DIVISOR) as u32;
+                arrays.charge[idx] = (arrays.charge[idx] + add_amount).min(arrays.capacity[idx]);
             }
 
             // Report demand transitions
-            let is_full = state.charge >= state.capacity;
-            if !is_full && !state.is_charging_online {
-                if let Some(net) = self.power_networks.get(network_id) {
-                    net.read()
-                        .unwrap()
-                        .report_consumer_online(state.charge_rate);
+            let is_full = arrays.charge[idx] >= arrays.capacity[idx];
+            if !is_full && !arrays.is_charging_online[idx] {
+                demand_changes.push((network_id, arrays.charge_rate[idx], true));
+                arrays.is_charging_online[idx] = true;
+            } else if is_full && arrays.is_charging_online[idx] {
+                demand_changes.push((network_id, arrays.charge_rate[idx], false));
+                arrays.is_charging_online[idx] = false;
+            }
+        }
+
+        // Phase 3: apply demand transitions to power networks
+        for (network_id, rate, online) in demand_changes {
+            if let Some(net) = self.power_networks.get(network_id) {
+                if online {
+                    net.read().unwrap().report_consumer_online(rate);
+                } else {
+                    net.read().unwrap().report_consumer_offline(rate);
                 }
-                state.is_charging_online = true;
-            } else if is_full && state.is_charging_online {
-                if let Some(net) = self.power_networks.get(network_id) {
-                    net.read()
-                        .unwrap()
-                        .report_consumer_offline(state.charge_rate);
-                }
-                state.is_charging_online = false;
             }
         }
     }
