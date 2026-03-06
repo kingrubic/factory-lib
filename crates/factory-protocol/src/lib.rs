@@ -8,7 +8,6 @@
 //! Uses rkyv for zero-copy deserialization.
 
 pub mod mutation;
-pub mod snapshot;
 
 use factory_types::{FlightId, ItemType, SegmentId, StationRef, Ticks};
 use mutation::{AppliedMutation, MutationScheduled};
@@ -66,17 +65,14 @@ pub struct DroneFlightSchedule {
 
 /// Welcome message sent after successful connection.
 ///
-/// Contains the client's assigned segment graph and initial state.
+/// Contains the client's assigned segment graph and initial tick.
+/// Full world state follows as a separate `WorldSnapshot` message.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerWelcome {
     /// Segments assigned to this client (connected graph via belt edges).
     pub assigned_segments: Vec<SegmentId>,
     /// Current tick when client joins.
     pub initial_tick: Ticks,
-    // TODO: Add these when implementing full state sync:
-    // pub initial_states: Vec<SegmentSnapshot>,
-    // pub power_networks: Vec<PowerNetworkSnapshot>,
-    // pub drone_networks: Vec<DroneNetworkSnapshot>,
 }
 
 // =============================================================================
