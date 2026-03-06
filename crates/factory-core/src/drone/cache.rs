@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use crate::drone::messages::CapacityUpdate;
 use crate::drone::transport::TransportDistance;
-use factory_types::{Coordinates, Energy, ItemType, StationRef, StationSlotId, Ticks};
+use factory_types::{CompactEnergy, Coordinates, ItemType, StationRef, StationSlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Cached capacity information for a supplier slot.
@@ -33,7 +33,7 @@ pub struct CachedCapacity {
     /// Number of global drones available at this station.
     pub available_global_drones: u16,
     /// Energy available at this station (shared between modes).
-    pub available_energy: Energy,
+    pub available_energy: CompactEnergy,
 }
 
 /// Per-network cache of supplier capacities.
@@ -197,7 +197,7 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: Coordinates,
-        min_energy_needed: impl Fn(TransportDistance) -> Energy,
+        min_energy_needed: impl Fn(TransportDistance) -> CompactEnergy,
     ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
         let mut results: Vec<_> = self
             .entries
@@ -244,7 +244,7 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: Coordinates,
-        min_energy_needed: impl Fn(TransportDistance) -> Energy,
+        min_energy_needed: impl Fn(TransportDistance) -> CompactEnergy,
     ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
         // First, get same-global-position suppliers (existing behavior)
         let mut results =
@@ -853,9 +853,9 @@ mod tests {
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: TransportDistance| -> Energy {
+        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
             match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
                 TransportDistance::Global(_) => 200,
             }
         };
@@ -887,9 +887,9 @@ mod tests {
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: TransportDistance| -> Energy {
+        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
             match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
                 TransportDistance::Global(_) => 200,
             }
         };
@@ -925,9 +925,9 @@ mod tests {
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: TransportDistance| -> Energy {
+        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
             match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
                 TransportDistance::Global(_) => 200,
             }
         };
@@ -961,9 +961,9 @@ mod tests {
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: TransportDistance| -> Energy {
+        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
             match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
                 TransportDistance::Global(_) => 200,
             }
         };
@@ -1009,9 +1009,9 @@ mod tests {
 
         cache.apply_updates(&updates, 0);
 
-        let round_trip_energy = |distance: TransportDistance| -> Energy {
+        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
             match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as Energy,
+                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
                 TransportDistance::Global(_) => 200,
             }
         };

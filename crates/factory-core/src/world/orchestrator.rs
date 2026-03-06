@@ -18,7 +18,7 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
-    ActivePowerBufferId, Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId,
+    ActivePowerBufferId, CompactEnergy, Coordinates, DroneNetworkId, EnergyBufferId, FactoryId,
     FactoryRef, FluidConsumerId, FluidNetworkId, ItemType, PassiveConsumerId, PowerNetworkId,
     PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
     SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
@@ -929,7 +929,7 @@ impl World {
     }
 
     /// Returns the current energy buffer level for a station.
-    pub fn station_energy_level(&self, station: StationRef) -> Option<Energy> {
+    pub fn station_energy_level(&self, station: StationRef) -> Option<CompactEnergy> {
         self.segments
             .get(&station.segment)?
             .lock()

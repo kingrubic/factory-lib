@@ -19,7 +19,7 @@ use crate::drone::messages::{
 };
 use crate::drone::transport::TransportDistance;
 use factory_types::{
-    DroneNetworkId, Energy, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
+    CompactEnergy, DroneNetworkId, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
     TransportCostConfigId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -286,7 +286,7 @@ impl DroneNetwork {
         let mut pickups = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
-        let min_energy_needed = |distance: TransportDistance| -> Energy {
+        let min_energy_needed = |distance: TransportDistance| -> CompactEnergy {
             cost_config
                 .cost_for_distance(distance)
                 .round_trip()

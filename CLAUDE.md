@@ -100,9 +100,9 @@ factory-lib/
 
 ```rust
 // Simulation primitives
-pub type Ticks = u32;              // Simulation time (~4.29B ticks, ~2.27 years at 60 TPS)
-pub type Energy = u64;             // Joules
-pub type Power = u64;              // Watts (Joules per tick)
+pub type Ticks = u32;              // Simulation time (~4.29B ticks, ~4.25 years at 32 TPS)
+pub type Energy = u64;             // Joules (J)
+pub type Power = u64;              // Joules per tick (J/tick); display watts = power * TPS
 pub const ITEM_SIZE: u32 = 128;    // Size of one item slot on a belt
 pub const TICK_NEVER: Ticks = Ticks::MAX;  // Sentinel: no wake scheduled
 

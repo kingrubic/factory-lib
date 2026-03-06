@@ -4,7 +4,10 @@
 //! Factories use network satisfaction directly and do not use power buffers.
 
 use super::network::POWER_SCALE;
-use factory_types::{Energy, Power, PowerConsumerId, PowerNetworkId, SegmentLocalStationId};
+use factory_types::{
+    CompactEnergy, CompactPower, Power, PowerConsumerId, PowerNetworkId, PowerRemainder,
+    SegmentLocalStationId,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::network::PowerNetwork;
@@ -26,22 +29,21 @@ pub enum PowerConsumerType {
 pub struct StationPowerBuffers {
     // === HOT PATH (fill_station_buffers — every tick) ===
     /// Current energy in each station's buffer (Joules).
-    energy_buffers: Vec<Energy>,
+    energy_buffers: Vec<CompactEnergy>,
     /// Maximum capacity per station.
-    energy_capacities: Vec<Energy>,
+    energy_capacities: Vec<CompactEnergy>,
     /// Which power network each station belongs to.
     /// Uses `PowerNetworkId::NONE` for stations with no power.
     network_ids: Vec<PowerNetworkId>,
     /// Tracks which stations are waiting for power (couldn't consume last tick).
     waiting_for_power: Vec<bool>,
     /// Fractional energy accumulator for each station. Tracks sub-unit remainder
-    /// from `capacity * satisfaction / (10 * POWER_SCALE)` across ticks, preventing
-    /// truncation dead zones for small capacities or partial satisfaction.
-    energy_remainder: Vec<u32>,
+    /// from `charge_rate * satisfaction / POWER_SCALE` across ticks, preventing
+    /// truncation dead zones for small charge rates or partial satisfaction.
+    energy_remainder: Vec<PowerRemainder>,
 
-    /// Charge rate for each station: `capacity / 10` (Power per tick at 100% satisfaction).
-    /// Precomputed at registration to avoid repeated division.
-    charge_rates: Vec<Power>,
+    /// Charge rate for each station (Power per tick at 100% satisfaction).
+    charge_rates: Vec<CompactPower>,
     /// Whether this station's charge demand is currently reported as online
     /// on the power network. Used to avoid redundant atomic updates.
     is_charging_online: Vec<bool>,
@@ -70,8 +72,8 @@ impl StationPowerBuffers {
     pub fn add_station_consumer(
         &mut self,
         network_id: Option<PowerNetworkId>,
-        buffer_capacity: Energy,
-        charge_rate: Power,
+        buffer_capacity: CompactEnergy,
+        charge_rate: CompactPower,
         station_id: SegmentLocalStationId,
     ) -> PowerConsumerId {
         let id = PowerConsumerId(self.energy_buffers.len() as u32);
@@ -105,7 +107,7 @@ impl StationPowerBuffers {
 
     /// Consume a variable amount of energy from a consumer's buffer.
     /// Used for station trip costs. Returns true if successful.
-    pub fn consume_amount(&mut self, id: PowerConsumerId, amount: Energy) -> bool {
+    pub fn consume_amount(&mut self, id: PowerConsumerId, amount: CompactEnergy) -> bool {
         let idx = id.0 as usize;
         if idx >= self.energy_buffers.len() {
             return false;
@@ -120,7 +122,7 @@ impl StationPowerBuffers {
     }
 
     /// Add energy to a consumer's buffer (for direct charging).
-    pub fn add_energy(&mut self, id: PowerConsumerId, amount: Energy) {
+    pub fn add_energy(&mut self, id: PowerConsumerId, amount: CompactEnergy) {
         let idx = id.0 as usize;
         if idx >= self.energy_buffers.len() {
             return;
@@ -140,7 +142,7 @@ impl StationPowerBuffers {
     }
 
     /// Returns the current buffer level for a consumer.
-    pub fn buffer_level(&self, id: PowerConsumerId) -> Energy {
+    pub fn buffer_level(&self, id: PowerConsumerId) -> CompactEnergy {
         self.energy_buffers.get(id.0 as usize).copied().unwrap_or(0)
     }
 
@@ -176,17 +178,18 @@ impl StationPowerBuffers {
                 // Compute in one step with fractional accumulator to avoid truncation
                 // dead zones for small charge rates or partial satisfaction.
                 const DIVISOR: u64 = POWER_SCALE;
-                let energy_scaled = self.charge_rates[i] * satisfaction;
+                let energy_scaled = self.charge_rates[i] as u64 * satisfaction;
                 let accum = self.energy_remainder[i] as u64 + energy_scaled;
                 let add_amount = accum / DIVISOR;
-                self.energy_remainder[i] = (accum % DIVISOR) as u32;
+                self.energy_remainder[i] = (accum % DIVISOR) as PowerRemainder;
 
-                self.energy_buffers[i] =
-                    (self.energy_buffers[i] + add_amount).min(self.energy_capacities[i]);
+                let new_energy = (self.energy_buffers[i] as u64 + add_amount)
+                    .min(self.energy_capacities[i] as u64);
+                self.energy_buffers[i] = new_energy as CompactEnergy;
             }
 
             // Report charging demand transitions on the network.
-            let charge_rate = self.charge_rates[i];
+            let charge_rate = self.charge_rates[i] as Power;
             if charge_rate > 0 {
                 let is_full = self.energy_buffers[i] >= self.energy_capacities[i];
                 if !is_full && !self.is_charging_online[i] {
@@ -221,7 +224,7 @@ impl StationPowerBuffers {
             .iter()
             .enumerate()
             .filter(|(_, online)| **online)
-            .map(|(i, _)| (self.network_ids[i], self.charge_rates[i]))
+            .map(|(i, _)| (self.network_ids[i], self.charge_rates[i] as Power))
     }
 }
 
@@ -230,8 +233,8 @@ mod tests {
     use super::*;
 
     fn make_buffers(
-        capacity: Energy,
-        charge_rate: Power,
+        capacity: CompactEnergy,
+        charge_rate: CompactPower,
     ) -> (StationPowerBuffers, PowerConsumerId, PowerNetwork) {
         let mut buffers = StationPowerBuffers::new();
         let network = PowerNetwork::new();

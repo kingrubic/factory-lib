@@ -283,15 +283,47 @@ macro_rules! define_ref_type {
 /// An item type is represented by a simple integer identifier.
 pub type ItemType = u16;
 
-/// Energy measured in Joules (J).
+/// Energy in Joules (J).
+///
+/// Internal unit: 1 energy = 1 Joule. A [`Power`] value of `P` adds `P` Joules
+/// per tick, so at 32 TPS a power of 1 delivers 32 J/s (= 32 SI Watts).
+///
+/// Used for network-level aggregation where per-entity values may sum beyond u32::MAX.
+/// See [`CompactEnergy`] for per-entity storage.
 pub type Energy = u64;
 
-/// Power measured in Watts (W).
+/// Compact energy for per-entity SoA arrays (Joules, u32).
+///
+/// Same unit as [`Energy`] but uses u32 for cache efficiency in
+/// per-entity SoA arrays. Max ~4.29 billion J per entity.
+/// The wider [`Energy`] (u64) is used for network-level operations
+/// where individual values can sum beyond u32::MAX.
+pub type CompactEnergy = u32;
+
+/// Power in Joules per tick (J/tick).
+///
+/// Internal unit: 1 power = 1 J/tick. To convert to SI Watts for display:
+/// `watts = power * ticks_per_second`. Used for network-level aggregation;
+/// see [`CompactPower`] for per-entity storage.
 pub type Power = u64;
+
+/// Compact power for per-entity SoA arrays (J/tick, u32).
+///
+/// Same unit as [`Power`] but uses u32 for cache efficiency in
+/// per-entity SoA arrays. Max ~4.29 billion J/tick per entity.
+/// The wider [`Power`] (u64) is used for network-level operations.
+pub type CompactPower = u32;
+
+/// Fractional energy accumulator for power charging (always in `[0, POWER_SCALE)`).
+///
+/// Tracks sub-unit remainder from `charge_rate * satisfaction / POWER_SCALE`
+/// across ticks, preventing truncation dead zones. Since `POWER_SCALE` = 1024,
+/// the maximum remainder is 1023 which fits comfortably in u16.
+pub type PowerRemainder = u16;
 
 /// Number of simulation ticks.
 ///
-/// u32 supports ~4.29 billion ticks = ~2.27 years at 60 TPS.
+/// u32 supports ~4.29 billion ticks = ~4.25 years at 32 TPS.
 pub type Ticks = u32;
 
 /// Sentinel value indicating no wake is scheduled.
@@ -510,9 +542,9 @@ define_generational_id!(ActivePowerBufferId, ord);
 ///
 /// - `None`: Factory does not participate in power (unpowered).
 /// - `Consumer`: Factory consumes power from the network while running.
-///   Registered once when added; watts count toward network's `total_consumption`.
+///   Registered once when added; rate counts toward network's `total_consumption`.
 /// - `Producer`: Factory produces power for the network while running (fuel generator).
-///   Reports watts online/offline during cycles; affects `online_fuel_capacity`.
+///   Reports rate online/offline during cycles; affects `online_fuel_capacity`.
 ///
 /// # Network Calculation
 ///
@@ -541,7 +573,7 @@ pub enum PowerRole {
     /// The `watts` value is registered once when the factory is added to a segment.
     /// It counts toward the network's `total_consumption` for satisfaction calculation.
     Consumer {
-        /// Power consumption rate in watts.
+        /// Power consumption rate (J/tick).
         watts: Power,
     },
     /// Factory produces power for the network while running (fuel generator).
@@ -549,7 +581,7 @@ pub enum PowerRole {
     /// The `watts` value is reported online when a cycle starts and offline when
     /// the factory stalls or goes idle. Only online capacity contributes to satisfaction.
     Producer {
-        /// Power production rate in watts.
+        /// Power production rate (J/tick).
         watts: Power,
     },
 }
@@ -573,7 +605,7 @@ impl PowerRole {
         !matches!(self, PowerRole::None)
     }
 
-    /// Returns the watts value for consumers or producers, or 0 for unpowered.
+    /// Returns the power rate (J/tick) for consumers or producers, or 0 for unpowered.
     #[inline]
     pub const fn watts(&self) -> Power {
         match self {

@@ -7,7 +7,7 @@ use super::DroneError;
 use super::config::{StationConfig, StationSlotConfig};
 use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, ItemType, Power, PowerConsumerId, SegmentId,
+    CompactEnergy, CompactPower, Coordinates, DroneNetworkId, ItemType, PowerConsumerId, SegmentId,
     SegmentLocalStationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -26,11 +26,11 @@ pub struct StationInfo {
     /// Drone network ID.
     pub network_id: DroneNetworkId,
     /// Current energy buffer level (Joules).
-    pub energy_level: Energy,
+    pub energy_level: CompactEnergy,
     /// Energy buffer capacity (Joules).
-    pub energy_capacity: Energy,
-    /// Energy charge rate (Watts per tick at 100% satisfaction).
-    pub energy_charge_rate: Power,
+    pub energy_capacity: CompactEnergy,
+    /// Energy charge rate (J/tick at 100% satisfaction).
+    pub energy_charge_rate: CompactPower,
     /// Per-slot state.
     pub slots: Vec<StationSlotInfo>,
     /// Available local drones.

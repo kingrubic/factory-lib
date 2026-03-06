@@ -135,10 +135,11 @@ use factory_protocol::mutation::{
     MutationScheduled,
 };
 use factory_types::{
-    ActivePowerBufferId, Coordinates, DroneNetworkId, Energy, EnergyBufferId, FactoryId,
-    FactoryRef, FluidNetworkId, FluidRate, FluidType, FluidVolume, ItemType, PassiveConsumerId,
-    Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
-    StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
+    ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
+    FactoryId, FactoryRef, FluidNetworkId, FluidRate, FluidType, FluidVolume, ItemType,
+    PassiveConsumerId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId,
+    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
+    TransportMode,
 };
 use tracing::info;
 
@@ -1114,7 +1115,7 @@ impl ClientSubsystem {
 
     /// Creates a new energy buffer with the given capacity (Joules).
     /// Starts empty and unattached.
-    pub fn add_energy_buffer(&mut self, capacity: Energy) -> EnergyBufferId {
+    pub fn add_energy_buffer(&mut self, capacity: CompactEnergy) -> EnergyBufferId {
         self.world.add_energy_buffer(capacity)
     }
 
@@ -1141,7 +1142,7 @@ impl ClientSubsystem {
     pub fn detach_energy_buffer(
         &mut self,
         id: EnergyBufferId,
-    ) -> Result<Energy, EnergyBufferError> {
+    ) -> Result<CompactEnergy, EnergyBufferError> {
         self.world.detach_energy_buffer(id)
     }
 
@@ -1151,7 +1152,7 @@ impl ClientSubsystem {
     }
 
     /// Returns the current charge of an energy buffer.
-    pub fn energy_buffer_charge(&self, id: EnergyBufferId) -> Option<Energy> {
+    pub fn energy_buffer_charge(&self, id: EnergyBufferId) -> Option<CompactEnergy> {
         self.world.energy_buffer_charge(id)
     }
 
@@ -1162,7 +1163,7 @@ impl ClientSubsystem {
     /// Creates a new passive consumer with the given drain rate.
     ///
     /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
-    pub fn add_passive_consumer(&mut self, watts: Power) -> PassiveConsumerId {
+    pub fn add_passive_consumer(&mut self, watts: CompactPower) -> PassiveConsumerId {
         self.world.add_passive_consumer(watts)
     }
 
@@ -1170,7 +1171,7 @@ impl ClientSubsystem {
     pub fn remove_passive_consumer(
         &mut self,
         id: PassiveConsumerId,
-    ) -> Result<Power, PassiveConsumerError> {
+    ) -> Result<CompactPower, PassiveConsumerError> {
         self.world.remove_passive_consumer(id)
     }
 
@@ -1195,7 +1196,7 @@ impl ClientSubsystem {
     pub fn set_passive_consumer_watts(
         &mut self,
         id: PassiveConsumerId,
-        watts: Power,
+        watts: CompactPower,
     ) -> Result<(), PassiveConsumerError> {
         self.world.set_passive_consumer_watts(id, watts)
     }
@@ -1214,8 +1215,8 @@ impl ClientSubsystem {
     /// Starts empty and unattached. Attach to a power node to begin charging.
     pub fn add_active_power_buffer(
         &mut self,
-        capacity: Energy,
-        charge_rate: Power,
+        capacity: CompactEnergy,
+        charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
         self.world.add_active_power_buffer(capacity, charge_rate)
     }
@@ -1226,7 +1227,7 @@ impl ClientSubsystem {
     pub fn remove_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
-    ) -> Result<Energy, ActivePowerBufferError> {
+    ) -> Result<CompactEnergy, ActivePowerBufferError> {
         let result = self.world.remove_active_power_buffer(id);
         if result.is_ok() {
             self.services.unobserve_active_power_buffer(id);
@@ -1250,7 +1251,7 @@ impl ClientSubsystem {
     pub fn detach_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
-    ) -> Result<Energy, ActivePowerBufferError> {
+    ) -> Result<CompactEnergy, ActivePowerBufferError> {
         self.world.detach_active_power_buffer(id)
     }
 
@@ -1261,7 +1262,7 @@ impl ClientSubsystem {
     pub fn drain_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
-        amount: Energy,
+        amount: CompactEnergy,
     ) -> Result<(), ActivePowerBufferError> {
         let result = self.world.drain_active_power_buffer(id, amount);
         if result.is_ok() {
@@ -1283,7 +1284,7 @@ impl ClientSubsystem {
     }
 
     /// Returns the current charge of an active power buffer.
-    pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<Energy> {
+    pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<CompactEnergy> {
         self.world.active_power_buffer_charge(id)
     }
 
@@ -1552,7 +1553,7 @@ impl ClientSubsystem {
     }
 
     /// Returns the current energy level of a station's power buffer.
-    pub fn station_energy_level(&self, station: StationRef) -> Option<Energy> {
+    pub fn station_energy_level(&self, station: StationRef) -> Option<CompactEnergy> {
         self.world.station_energy_level(station)
     }
 

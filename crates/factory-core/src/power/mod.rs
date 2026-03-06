@@ -23,8 +23,8 @@ pub use node_graph::{
 };
 
 use factory_types::{
-    ActivePowerBufferId, Energy, EnergyBufferId, FactoryRef, PassiveConsumerId, Power,
-    PowerNetworkId, PowerNodeId, PoweredEntityId,
+    ActivePowerBufferId, CompactEnergy, CompactPower, Energy, EnergyBufferId, FactoryRef,
+    PassiveConsumerId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
 };
 
 /// Error types for energy buffer operations.
@@ -92,8 +92,8 @@ pub enum ActivePowerBufferError {
     NotAttached,
     /// Insufficient charge to drain the requested amount.
     InsufficientCharge {
-        available: Energy,
-        requested: Energy,
+        available: CompactEnergy,
+        requested: CompactEnergy,
     },
 }
 
@@ -157,9 +157,9 @@ pub struct PowerDisconnectionMutationResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EnergyBufferInfo {
     /// Maximum energy capacity (Joules).
-    pub capacity: Energy,
+    pub capacity: CompactEnergy,
     /// Current charge level (Joules).
-    pub charge: Energy,
+    pub charge: CompactEnergy,
     /// Power node this buffer is attached to, if any.
     pub node: Option<PowerNodeId>,
     /// Network this buffer is on (derived from node), if any.
@@ -169,8 +169,8 @@ pub struct EnergyBufferInfo {
 /// Information about a passive consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PassiveConsumerInfo {
-    /// Current consumption rate (watts per tick).
-    pub watts: Power,
+    /// Current consumption rate (J/tick).
+    pub watts: CompactPower,
     /// Power node this consumer is attached to, if any.
     pub node: Option<PowerNodeId>,
     /// Network this consumer is on (derived from node), if any.
@@ -185,11 +185,11 @@ pub struct PassiveConsumerInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivePowerBufferInfo {
     /// Maximum energy capacity (Joules).
-    pub capacity: Energy,
-    /// Charge rate (watts per tick at 100% satisfaction).
-    pub charge_rate: Power,
+    pub capacity: CompactEnergy,
+    /// Charge rate (J/tick at 100% satisfaction).
+    pub charge_rate: CompactPower,
     /// Current charge level (Joules).
-    pub charge: Energy,
+    pub charge: CompactEnergy,
     /// Power node this buffer is attached to, if any.
     pub node: Option<PowerNodeId>,
     /// Network this buffer is on (derived from node), if any.

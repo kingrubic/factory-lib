@@ -6,7 +6,8 @@
 
 use super::transport::TransportDistance;
 use factory_types::{
-    Energy, ItemType, Power, SlotLimitConfigId, Ticks, TransportCostConfigId, TransportMode,
+    CompactEnergy, CompactPower, ItemType, SlotLimitConfigId, Ticks, TransportCostConfigId,
+    TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -232,9 +233,9 @@ pub struct StationConfig {
     /// Global drone configuration (cross-position transport).
     pub global_drones: DroneModeConfig,
     /// Energy buffer capacity (shared between local and global drones).
-    pub energy_buffer_capacity: Energy,
-    /// Power draw rate for charging the energy buffer (Watts per tick at 100% satisfaction).
-    pub energy_charge_rate: Power,
+    pub energy_buffer_capacity: CompactEnergy,
+    /// Power draw rate for charging the energy buffer (J/tick at 100% satisfaction).
+    pub energy_charge_rate: CompactPower,
     /// Slot limit config ID for connection buffer item limits.
     pub slot_limit_config_id: SlotLimitConfigId,
 }
@@ -271,14 +272,14 @@ impl StationConfig {
     }
 
     /// Sets the energy buffer capacity.
-    pub fn with_energy_buffer_capacity(mut self, capacity: Energy) -> Self {
+    pub fn with_energy_buffer_capacity(mut self, capacity: CompactEnergy) -> Self {
         self.energy_buffer_capacity = capacity;
         self
     }
 
-    /// Sets the power draw rate for charging the energy buffer (Watts per tick
-    /// at 100% satisfaction).
-    pub fn with_charge_rate(mut self, rate: Power) -> Self {
+    /// Sets the power draw rate for charging the energy buffer (J/tick at 100%
+    /// satisfaction).
+    pub fn with_charge_rate(mut self, rate: CompactPower) -> Self {
         self.energy_charge_rate = rate;
         self
     }
@@ -308,9 +309,9 @@ impl StationConfig {
 pub struct TransportCostConfig {
     // Local transport (same global position only)
     /// Fixed energy cost per local trip (one-way).
-    pub local_static_energy: Energy,
+    pub local_static_energy: CompactEnergy,
     /// Energy cost per unit of Euclidean distance (one-way).
-    pub local_energy_per_distance: Energy,
+    pub local_energy_per_distance: CompactEnergy,
     /// Fixed travel time per local trip (one-way), in ticks.
     pub local_static_ticks: Ticks,
     /// Travel time per unit of Euclidean distance, in ticks per unit.
@@ -319,10 +320,10 @@ pub struct TransportCostConfig {
 
     // Global transport (any global position)
     /// Fixed energy cost per global trip (one-way).
-    pub global_static_energy: Energy,
+    pub global_static_energy: CompactEnergy,
     /// Energy cost per unit of Euclidean distance for global transport (one-way).
     /// For cross-position trips where distance is undefined, only static cost applies.
-    pub global_energy_per_distance: Energy,
+    pub global_energy_per_distance: CompactEnergy,
     /// Fixed travel time per global trip (one-way), in ticks.
     pub global_static_ticks: Ticks,
     /// Travel time per unit of Euclidean distance for global transport, in ticks per unit.
@@ -364,7 +365,7 @@ impl TransportCostConfig {
         };
 
         let energy_cost = self.local_static_energy
-            + (distance * self.local_energy_per_distance as f32).ceil() as Energy;
+            + (distance * self.local_energy_per_distance as f32).ceil() as CompactEnergy;
         let travel_ticks =
             self.local_static_ticks + (distance * self.local_ticks_per_distance).ceil() as Ticks;
 
@@ -377,7 +378,7 @@ impl TransportCostConfig {
     /// Stations at the same global position have `global_distance = 0.0`.
     pub fn global_cost(&self, global_distance: f32) -> TripCost {
         let energy_cost = self.global_static_energy
-            + (global_distance * self.global_energy_per_distance as f32).ceil() as Energy;
+            + (global_distance * self.global_energy_per_distance as f32).ceil() as CompactEnergy;
         let travel_ticks = self.global_static_ticks
             + (global_distance * self.global_ticks_per_distance).ceil() as Ticks;
 
@@ -405,7 +406,7 @@ impl TransportCostConfig {
         distance: TransportDistance,
         has_local_drone: bool,
         has_global_drone: bool,
-        available_energy: Energy,
+        available_energy: CompactEnergy,
     ) -> Option<TransportMode> {
         match distance {
             TransportDistance::Local(d) => {
@@ -521,14 +522,14 @@ impl TransportCostConfigRegistry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TripCost {
     /// Energy required for the trip.
-    pub energy_cost: Energy,
+    pub energy_cost: CompactEnergy,
     /// Travel time in ticks.
     pub travel_ticks: Ticks,
 }
 
 impl TripCost {
     /// Creates a new trip cost.
-    pub fn new(energy_cost: Energy, travel_ticks: Ticks) -> Self {
+    pub fn new(energy_cost: CompactEnergy, travel_ticks: Ticks) -> Self {
         Self {
             energy_cost,
             travel_ticks,
@@ -538,14 +539,14 @@ impl TripCost {
     /// Returns a trip cost representing an impossible/invalid trip.
     pub fn impossible() -> Self {
         Self {
-            energy_cost: Energy::MAX,
+            energy_cost: CompactEnergy::MAX,
             travel_ticks: Ticks::MAX,
         }
     }
 
     /// Returns true if this represents an impossible trip.
     pub fn is_impossible(&self) -> bool {
-        self.energy_cost == Energy::MAX || self.travel_ticks == Ticks::MAX
+        self.energy_cost == CompactEnergy::MAX || self.travel_ticks == Ticks::MAX
     }
 
     /// Returns the total round-trip cost (doubles both energy and travel time).

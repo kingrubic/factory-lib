@@ -4,8 +4,8 @@
 //! by decoupling communication through MPMC queues.
 
 use factory_types::{
-    Coordinates, DroneNetworkId, Energy, FlightId, ItemType, RequestId, StationRef, StationSlotId,
-    Ticks, TransportMode,
+    CompactEnergy, Coordinates, DroneNetworkId, FlightId, ItemType, RequestId, StationRef,
+    StationSlotId, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -44,7 +44,7 @@ pub struct CapacityUpdate {
     /// Number of global drones available at this station.
     pub available_global_drones: u16,
     /// Energy available in this station's buffer (shared across all modes).
-    pub available_energy: Energy,
+    pub available_energy: CompactEnergy,
 }
 
 // =============================================================================
@@ -88,7 +88,7 @@ pub struct DemandRequest {
     /// Whether demander has available global drones.
     pub has_available_global_drone: bool,
     /// Available energy in demander's power buffer.
-    pub available_energy: Energy,
+    pub available_energy: CompactEnergy,
 }
 
 // =============================================================================
@@ -106,7 +106,7 @@ pub struct DispatchNotification {
     /// Which station should dispatch the drone.
     pub dispatcher: StationRef,
     /// Exact energy cost for the round trip.
-    pub energy_cost: Energy,
+    pub energy_cost: CompactEnergy,
     /// The supplier station (pickup location).
     pub supplier: StationRef,
     /// Which slot to pick up from.

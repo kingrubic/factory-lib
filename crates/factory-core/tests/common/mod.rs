@@ -55,7 +55,7 @@ pub const ITEM_D: ItemType = 4;
 
 /// Default production cycle duration in ticks.
 pub const DEFAULT_CYCLE_TICKS: u64 = 60;
-/// Default power generation in watts.
+/// Default power generation rate (J/tick).
 pub const DEFAULT_GENERATOR_WATTS: Power = 10_000;
 
 // =============================================================================

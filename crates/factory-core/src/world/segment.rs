@@ -17,7 +17,7 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, Coordinates, DroneNetworkId, Energy, FactoryId, FluidNetworkId, PowerNetworkId,
+    BeltId, CompactEnergy, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId,
     ResearchTypeId, RouterId, SegmentId, SegmentLocalStationId, StationRef, StationSlotId,
     StorageId, Ticks, TransportCostConfigId, TransportMode,
 };
@@ -1374,7 +1374,7 @@ impl Segment {
     }
 
     /// Returns the current energy buffer level for a station.
-    pub fn station_energy_level(&self, id: SegmentLocalStationId) -> Option<Energy> {
+    pub fn station_energy_level(&self, id: SegmentLocalStationId) -> Option<CompactEnergy> {
         let arrays = self.drone_state.station_arrays();
         if (id.0 as usize) >= arrays.len() {
             return None;

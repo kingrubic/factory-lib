@@ -271,7 +271,13 @@ impl ClientServices {
         for id in observed {
             if let Some(info) = world.active_power_buffer_info(id) {
                 let entry = self.active_power_buffer_cache.get_or_create(id);
-                entry.sync(info.capacity, info.charge, info.satisfaction, tick);
+                entry.sync(
+                    info.capacity,
+                    info.charge,
+                    info.charge_rate,
+                    info.satisfaction,
+                    tick,
+                );
             } else {
                 // Buffer was removed — clean up stale entry
                 self.active_power_buffer_cache.remove(id);
@@ -293,7 +299,13 @@ impl ClientServices {
         }
         if let Some(info) = world.active_power_buffer_info(id) {
             let entry = self.active_power_buffer_cache.get_or_create(id);
-            entry.sync(info.capacity, info.charge, info.satisfaction, tick);
+            entry.sync(
+                info.capacity,
+                info.charge,
+                info.charge_rate,
+                info.satisfaction,
+                tick,
+            );
         }
     }
 

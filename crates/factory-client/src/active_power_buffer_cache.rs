@@ -11,7 +11,7 @@
 //! - **Lazy interpolation**: Charge levels computed on query using [`RenderTick`]
 //! - **Satisfaction-scaled charge rate**: `fill_rate = capacity * satisfaction / 10240`
 
-use factory_types::{Energy, Ticks};
+use factory_types::{CompactEnergy, CompactPower, Ticks};
 
 use crate::RenderTick;
 
@@ -53,15 +53,23 @@ impl ActivePowerBufferCacheEntry {
     ///
     /// * `capacity` - Buffer capacity in Joules
     /// * `charge` - Current charge in Joules
+    /// * `charge_rate` - Charge rate in J/tick at 100% satisfaction
     /// * `satisfaction` - Network satisfaction ratio (0-1024, where 1024 = 100%)
     /// * `tick` - Current simulation tick
-    pub fn sync(&mut self, capacity: Energy, charge: Energy, satisfaction: u64, tick: Ticks) {
+    pub fn sync(
+        &mut self,
+        capacity: CompactEnergy,
+        charge: CompactEnergy,
+        charge_rate: CompactPower,
+        satisfaction: u64,
+        tick: Ticks,
+    ) {
         self.sync_tick = tick;
         self.charge = charge as f32;
         self.capacity = capacity as f32;
         // Same formula as fill_active_power_buffers:
-        // effective_charge_per_tick = capacity * satisfaction / (10 * POWER_SCALE)
-        self.fill_rate = (capacity as f64 * satisfaction as f64 / 10240.0) as f32;
+        // effective_charge_per_tick = charge_rate * satisfaction / POWER_SCALE
+        self.fill_rate = (charge_rate as f64 * satisfaction as f64 / 1024.0) as f32;
     }
 
     /// Returns the sync tick (when this entry was last synced).
@@ -70,8 +78,8 @@ impl ActivePowerBufferCacheEntry {
     }
 
     /// Returns the buffer capacity in Joules.
-    pub fn capacity(&self) -> Energy {
-        self.capacity as Energy
+    pub fn capacity(&self) -> CompactEnergy {
+        self.capacity as CompactEnergy
     }
 
     /// Returns the interpolated fill ratio at the given render tick.
@@ -187,21 +195,21 @@ mod tests {
     #[test]
     fn sync_computes_fill_rate() {
         let mut entry = ActivePowerBufferCacheEntry::default();
-        // capacity=10240, satisfaction=1024 (100%)
-        // fill_rate = 10240 * 1024 / 10240 = 1024 J/tick
-        entry.sync(10240, 0, 1024, 100);
-        assert!(approx_eq(entry.fill_rate, 1024.0));
+        // capacity=10000, charge_rate=200, satisfaction=1024 (100%)
+        // fill_rate = 200 * 1024 / 1024 = 200 J/tick
+        entry.sync(10000, 0, 200, 1024, 100);
+        assert!(approx_eq(entry.fill_rate, 200.0));
         assert_eq!(entry.sync_tick(), 100);
-        assert_eq!(entry.capacity(), 10240);
+        assert_eq!(entry.capacity(), 10000);
     }
 
     #[test]
     fn sync_partial_satisfaction() {
         let mut entry = ActivePowerBufferCacheEntry::default();
-        // capacity=10240, satisfaction=512 (50%)
-        // fill_rate = 10240 * 512 / 10240 = 512 J/tick
-        entry.sync(10240, 5000, 512, 50);
-        assert!(approx_eq(entry.fill_rate, 512.0));
+        // capacity=10000, charge_rate=200, satisfaction=512 (50%)
+        // fill_rate = 200 * 512 / 1024 = 100 J/tick
+        entry.sync(10000, 5000, 200, 512, 50);
+        assert!(approx_eq(entry.fill_rate, 100.0));
         assert!(approx_eq(entry.charge(RenderTick::at_tick(50)), 5000.0));
     }
 
@@ -217,14 +225,14 @@ mod tests {
     fn drain_resync_resets_baseline() {
         let mut entry = ActivePowerBufferCacheEntry::default();
         // Initial: fully charged
-        entry.sync(10000, 10000, 1024, 100);
+        entry.sync(10000, 10000, 200, 1024, 100);
         assert!(approx_eq(
             entry.fill_ratio(RenderTick::at_tick(100)).unwrap(),
             1.0
         ));
 
         // After drain: charge drops to 3000
-        entry.sync(10000, 3000, 1024, 100);
+        entry.sync(10000, 3000, 200, 1024, 100);
         assert!(approx_eq(
             entry.fill_ratio(RenderTick::at_tick(100)).unwrap(),
             0.3

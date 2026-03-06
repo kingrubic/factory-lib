@@ -423,8 +423,8 @@ impl PowerNetwork {
 
     /// Advances pool level by the net production/consumption rate.
     ///
-    /// Power rates are integer watts (Joules per tick), so no fractional
-    /// accumulator is needed (unlike FluidNetwork which uses scaled rates).
+    /// Power rates are integer J/tick, so no fractional accumulator is needed
+    /// (unlike FluidNetwork which uses scaled rates).
     fn update_pool(&mut self) {
         if self.pool_capacity == 0 {
             return;

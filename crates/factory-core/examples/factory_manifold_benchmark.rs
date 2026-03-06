@@ -93,8 +93,8 @@ const SUPPLY_BELT_LEN: BeltDistance = 1280; // 10-slot buffer for supply/demand 
 // Station configuration
 const STATION_CAPACITY: u16 = 2000;
 const STATION_DRONES: u16 = 10;
-const STATION_ENERGY: u64 = 50_000;
-const STATION_CHARGE: u64 = 2_000;
+const STATION_ENERGY: u32 = 50_000;
+const STATION_CHARGE: u32 = 2_000;
 
 // Factories per segment at full scale (scale_divisor=1).
 // All 8 segments have exactly this many factories.
