@@ -667,27 +667,29 @@ impl RouterArrays {
     // === Buffer-based Execution Helpers ===
 
     /// Returns true if any input buffer has an item.
+    ///
+    /// Uses fast-path buffer access (skips generation check).
     pub fn any_input_buffer_has_item(&self, id: RouterId, pool: &ConnectionBufferArrays) -> bool {
-        let check_conn = |conn_id: &ConnectionBufferId| -> bool {
-            pool.get(*conn_id)
-                .map(|b| b.as_input_stack().is_some_and(|r| r.has_item()))
-                .unwrap_or(false)
-        };
-
-        self.priority_input_connections(id).iter().any(check_conn)
-            || self.rr_input_connections(id).iter().any(check_conn)
+        self.priority_input_connections(id)
+            .iter()
+            .any(|c| pool.input_stack_has_item(*c))
+            || self
+                .rr_input_connections(id)
+                .iter()
+                .any(|c| pool.input_stack_has_item(*c))
     }
 
     /// Returns true if any output buffer has space (is empty).
+    ///
+    /// Uses fast-path buffer access (skips generation check).
     pub fn any_output_buffer_has_space(&self, id: RouterId, pool: &ConnectionBufferArrays) -> bool {
-        let check_conn = |conn_id: &ConnectionBufferId| -> bool {
-            pool.get(*conn_id)
-                .map(|b| b.as_output_stack().is_some_and(|r| r.is_empty()))
-                .unwrap_or(false)
-        };
-
-        self.priority_output_connections(id).iter().any(check_conn)
-            || self.rr_output_connections(id).iter().any(check_conn)
+        self.priority_output_connections(id)
+            .iter()
+            .any(|c| pool.output_stack_is_empty(*c))
+            || self
+                .rr_output_connections(id)
+                .iter()
+                .any(|c| pool.output_stack_is_empty(*c))
     }
 
     // === Batch Classification Methods ===
@@ -864,48 +866,42 @@ impl RouterArrays {
     }
 
     /// Takes a stack from an input stack buffer in the pool.
+    ///
+    /// Uses fast-path buffer access (skips generation check).
     fn take_from_input_buffer(
         pool: &mut ConnectionBufferArrays,
         conn_id: ConnectionBufferId,
     ) -> Option<MultiStack> {
-        pool.get_mut(conn_id)
-            .and_then(|b| b.as_input_stack_mut())
-            .and_then(|r| r.take())
-            .map(|s| s.into())
+        pool.take_input_stack(conn_id).map(|s| s.into())
     }
 
     /// Puts a stack into an input stack buffer in the pool (for putting back on routing failure).
+    ///
+    /// Uses fast-path buffer access (skips generation check).
     fn put_to_input_buffer(
         pool: &mut ConnectionBufferArrays,
         conn_id: ConnectionBufferId,
         stack: MultiStack,
     ) -> bool {
-        let simple_stack = stack.to_stack();
-        pool.get_mut(conn_id)
-            .and_then(|b| b.as_input_stack_mut())
-            .map(|r| r.put(simple_stack))
-            .unwrap_or(false)
+        pool.put_input_stack(conn_id, stack.to_stack())
     }
 
     /// Puts a stack into an output stack buffer in the pool.
+    ///
+    /// Uses fast-path buffer access (skips generation check).
     fn put_to_output_buffer(
         pool: &mut ConnectionBufferArrays,
         conn_id: ConnectionBufferId,
         stack: MultiStack,
     ) -> bool {
-        let simple_stack = stack.to_stack();
-        pool.get_mut(conn_id)
-            .and_then(|b| b.as_output_stack_mut())
-            .map(|r| r.put(simple_stack))
-            .unwrap_or(false)
+        pool.put_output_stack(conn_id, stack.to_stack())
     }
 
     /// Checks if an output stack buffer in the pool is empty.
+    ///
+    /// Uses fast-path buffer access (skips generation check).
     fn is_output_buffer_empty(pool: &ConnectionBufferArrays, conn_id: ConnectionBufferId) -> bool {
-        pool.get(conn_id)
-            .and_then(|b| b.as_output_stack())
-            .map(|r| r.is_empty())
-            .unwrap_or(true)
+        pool.output_stack_is_empty(conn_id)
     }
 
     /// Try to assign a stack to priority output buffers first, then RR output buffers.

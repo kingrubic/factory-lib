@@ -1330,6 +1330,7 @@ impl ConnectionBuffer {
     }
 
     /// Returns the inner input stack buffer if this is the InputStack variant.
+    #[cfg(test)]
     pub fn as_input_stack(&self) -> Option<&InputStackBuffer> {
         match self {
             Self::InputStack(b) => Some(b),
@@ -1338,6 +1339,7 @@ impl ConnectionBuffer {
     }
 
     /// Returns the inner input stack buffer mutably if this is the InputStack variant.
+    #[cfg(test)]
     pub fn as_input_stack_mut(&mut self) -> Option<&mut InputStackBuffer> {
         match self {
             Self::InputStack(b) => Some(b),
@@ -1346,6 +1348,7 @@ impl ConnectionBuffer {
     }
 
     /// Returns the inner output stack buffer if this is the OutputStack variant.
+    #[cfg(test)]
     pub fn as_output_stack(&self) -> Option<&OutputStackBuffer> {
         match self {
             Self::OutputStack(b) => Some(b),
@@ -1354,6 +1357,7 @@ impl ConnectionBuffer {
     }
 
     /// Returns the inner output stack buffer mutably if this is the OutputStack variant.
+    #[cfg(test)]
     pub fn as_output_stack_mut(&mut self) -> Option<&mut OutputStackBuffer> {
         match self {
             Self::OutputStack(b) => Some(b),
@@ -1587,6 +1591,69 @@ impl ConnectionBufferArrays {
     }
 
     // Note: is_valid() is provided by TombstonedArrays trait
+
+    // === Fast-path accessors for router hot loop ===
+    //
+    // These skip the generational `is_valid()` check and operate directly on the
+    // buffer Vec by index. Safe to use when the caller holds ConnectionBufferIds
+    // from RouterArrays FlatVecMaps, which are always kept in sync with the pool
+    // by topology management. Avoids ~4 indirections per access (bitmap lookup,
+    // generation compare, Option wrapping, enum re-match).
+
+    /// Returns true if the input stack buffer at `id` contains an item.
+    ///
+    /// Fast path: skips generation check. Caller must ensure `id` is valid.
+    #[inline]
+    pub(crate) fn input_stack_has_item(&self, id: ConnectionBufferId) -> bool {
+        match self.buffers.get(id.idx()) {
+            Some(ConnectionBuffer::InputStack(b)) => b.has_item(),
+            _ => false,
+        }
+    }
+
+    /// Returns true if the output stack buffer at `id` is empty (has space).
+    ///
+    /// Fast path: skips generation check. Caller must ensure `id` is valid.
+    #[inline]
+    pub(crate) fn output_stack_is_empty(&self, id: ConnectionBufferId) -> bool {
+        match self.buffers.get(id.idx()) {
+            Some(ConnectionBuffer::OutputStack(b)) => b.is_empty(),
+            _ => true,
+        }
+    }
+
+    /// Takes the stack from an input stack buffer, returning it if present.
+    ///
+    /// Fast path: skips generation check. Caller must ensure `id` is valid.
+    #[inline]
+    pub(crate) fn take_input_stack(&mut self, id: ConnectionBufferId) -> Option<Stack> {
+        match self.buffers.get_mut(id.idx()) {
+            Some(ConnectionBuffer::InputStack(b)) => b.take(),
+            _ => None,
+        }
+    }
+
+    /// Puts a stack into an output stack buffer. Returns true if accepted.
+    ///
+    /// Fast path: skips generation check. Caller must ensure `id` is valid.
+    #[inline]
+    pub(crate) fn put_output_stack(&mut self, id: ConnectionBufferId, stack: Stack) -> bool {
+        match self.buffers.get_mut(id.idx()) {
+            Some(ConnectionBuffer::OutputStack(b)) => b.put(stack),
+            _ => false,
+        }
+    }
+
+    /// Puts a stack into an input stack buffer. Returns true if accepted.
+    ///
+    /// Fast path: skips generation check. Caller must ensure `id` is valid.
+    #[inline]
+    pub(crate) fn put_input_stack(&mut self, id: ConnectionBufferId, stack: Stack) -> bool {
+        match self.buffers.get_mut(id.idx()) {
+            Some(ConnectionBuffer::InputStack(b)) => b.put(stack),
+            _ => false,
+        }
+    }
 
     /// Gets an immutable reference to a buffer by ID.
     pub(crate) fn get(&self, id: ConnectionBufferId) -> Option<&ConnectionBuffer> {

@@ -1154,61 +1154,48 @@ impl Segment {
         due_router_set: &PackedBitmap,
     ) {
         let _span = tracing::trace_span!("execute_router_batch").entered();
+        let next_tick = current_tick + 1;
 
-        // Filter to only due routers (from drain_due_routers at tick start)
-        // Note: drain_due_routers already cleared wake_at_tick, so we check set membership
-        let filter_due_span = tracing::trace_span!("filter_due_routers").entered();
-        let due_routers: Vec<RouterId> = batch
-            .ids
-            .iter()
-            .copied()
-            .filter(|rid| due_router_set.get(rid.idx()))
-            .collect();
-        filter_due_span.exit();
-
-        if due_routers.is_empty() {
-            return;
-        }
-
-        // Note: wake_at_tick was already cleared by drain_due_routers
-
-        // === Phase 1: Classify using RouterArrays::classify_batch() ===
-        let classify_routers_span = tracing::trace_span!("classify_routers").entered();
-        let classified = self.router_arrays.classify_batch(
-            &due_routers,
-            |_rid| true, // All routers in a batch are batchable by definition
-            &self.connection_buffers,
-        );
-        classify_routers_span.exit();
-
-        // Record metrics
-        self.batch_metrics.routers_has_work += classified.has_work.len() as u64;
-        self.batch_metrics.routers_no_work += classified.no_work.len() as u64;
-        self.batch_metrics.routers_scalar += classified.needs_scalar.len() as u64;
-
-        let batch_size = classified.has_work.len();
-        if batch_size > 0 {
-            self.batch_metrics.batches_executed += 1;
-            self.batch_metrics.total_batch_size += batch_size as u64;
-            self.batch_metrics.max_batch_size = self.batch_metrics.max_batch_size.max(batch_size);
-            if batch_size == 1 {
-                self.batch_metrics.single_element_batches += 1;
+        // Fused filter → classify → execute in a single pass.
+        // Eliminates intermediate Vec allocations and redundant buffer scanning.
+        for &rid in &batch.ids {
+            if !due_router_set.get(rid.idx()) {
+                continue;
             }
-        }
-        self.batch_metrics.components_executed += due_routers.len() as u64;
 
-        // === Phase 2: Execute by classification ===
-        // (No special handling for no_work - wake already cleared above)
+            self.batch_metrics.components_executed += 1;
 
-        // 2. Has work → should be empty (all routers classify as NoWork or NeedsScalar)
-        debug_assert!(
-            classified.has_work.is_empty(),
-            "has_work should be empty (routers only classify as NoWork or NeedsScalar)"
-        );
+            // Inline classification: check buffer state directly
+            let has_input = self
+                .router_arrays
+                .any_input_buffer_has_item(rid, &self.connection_buffers);
+            let has_output_space = self
+                .router_arrays
+                .any_output_buffer_has_space(rid, &self.connection_buffers);
 
-        // 3. Needs scalar → run buffer-based routing
-        for &rid in &classified.needs_scalar {
-            self.run_router_scalar(rid, 0, current_tick);
+            if !has_input || !has_output_space {
+                self.batch_metrics.routers_no_work += 1;
+                continue;
+            }
+
+            self.batch_metrics.routers_scalar += 1;
+
+            // Execute routing directly (skip redundant guard check in run_router_buffer_scalar)
+            let routed = self
+                .router_arrays
+                .execute_buffer_routing(rid, &mut self.connection_buffers);
+
+            if routed {
+                let rid_idx = rid.idx();
+                for &belt_id in self.router_to_downstream_belts.get(rid_idx) {
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
+                for &belt_id in self.router_to_upstream_belts.get(rid_idx) {
+                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    self.batch_metrics.belts_event_wakes += 1;
+                }
+            }
         }
     }
 
