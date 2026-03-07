@@ -20,7 +20,7 @@ use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
 use crate::fluid::FluidNetwork;
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
-use crate::power::{PowerNetwork, PowerNodeGraph};
+use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
@@ -88,6 +88,9 @@ pub struct WorldSnapshot {
 
     /// Blocked research bitmap.
     pub research_blocked_bitmap: PackedBitmap,
+
+    /// Registered power cycles (solar, wind, etc.).
+    pub power_cycles: Vec<PowerCycle>,
 
     /// ID generation counters.
     pub next_segment: usize,

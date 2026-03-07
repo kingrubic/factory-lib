@@ -19,6 +19,8 @@ use rkyv::with::{AtomicLoad, Relaxed};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
+use super::cycle::PowerCycleId;
+
 /// Scale factor for satisfaction ratio (1024 = 100%).
 pub const POWER_SCALE: u64 = 1024;
 
@@ -91,6 +93,13 @@ pub struct PowerNetwork {
     #[rkyv(with = AtomicLoad<Relaxed>)]
     dirty: AtomicBool,
 
+    // === Cyclic Generator Tracking ===
+    /// Per-cycle peak supply from cyclic generators (solar, wind, etc.).
+    /// Each entry maps a `PowerCycleId` to the sum of peak power for all
+    /// generators on this network driven by that cycle.
+    /// Expected to be very small (0-3 entries).
+    cyclic_supplies: Vec<(PowerCycleId, Power)>,
+
     // === Energy Buffer Pool ===
     /// Current energy stored in the pool (Joules).
     /// Surplus production fills this; deficit consumption drains it.
@@ -116,6 +125,7 @@ impl PowerNetwork {
             online_fuel_capacity: AtomicU64::new(0),
             online_consumption: AtomicU64::new(0),
             dirty: AtomicBool::new(true), // Start dirty to ensure first update() recalculates
+            cyclic_supplies: Vec::new(),
             pool_level: 0,
             pool_capacity: 0,
         }
@@ -136,6 +146,78 @@ impl PowerNetwork {
     pub fn remove_passive_generator(&mut self, output_per_tick: Power) {
         self.passive_supply = self.passive_supply.saturating_sub(output_per_tick);
         self.dirty.store(true, Ordering::Release);
+    }
+
+    // === Cyclic Generator Management ===
+
+    /// Adds a cyclic generator to the network.
+    ///
+    /// Cyclic generators produce power modulated by a [`PowerCycle`](super::cycle::PowerCycle).
+    /// Their peak output is registered here; effective output each tick is
+    /// `peak_power × cycle_multiplier / POWER_SCALE`.
+    pub fn add_cyclic_generator(&mut self, cycle_id: PowerCycleId, peak_power: Power) {
+        if let Some(entry) = self
+            .cyclic_supplies
+            .iter_mut()
+            .find(|(id, _)| *id == cycle_id)
+        {
+            entry.1 += peak_power;
+        } else {
+            self.cyclic_supplies.push((cycle_id, peak_power));
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Removes a cyclic generator from the network.
+    pub fn remove_cyclic_generator(&mut self, cycle_id: PowerCycleId, peak_power: Power) {
+        if let Some(entry) = self
+            .cyclic_supplies
+            .iter_mut()
+            .find(|(id, _)| *id == cycle_id)
+        {
+            entry.1 = entry.1.saturating_sub(peak_power);
+            if entry.1 == 0 {
+                self.cyclic_supplies.retain(|(id, _)| *id != cycle_id);
+            }
+        }
+        self.dirty.store(true, Ordering::Release);
+    }
+
+    /// Returns the peak cyclic supply for a given cycle, or 0 if none.
+    pub fn cyclic_supply(&self, cycle_id: PowerCycleId) -> Power {
+        self.cyclic_supplies
+            .iter()
+            .find(|(id, _)| *id == cycle_id)
+            .map(|(_, power)| *power)
+            .unwrap_or(0)
+    }
+
+    /// Returns true if this network has any cyclic generators.
+    pub fn has_cyclic_supply(&self) -> bool {
+        !self.cyclic_supplies.is_empty()
+    }
+
+    /// Returns the cyclic supplies slice (for merge/split transfer).
+    pub fn cyclic_supplies(&self) -> &[(PowerCycleId, Power)] {
+        &self.cyclic_supplies
+    }
+
+    /// Transfers all cyclic supplies from another network into this one.
+    pub fn merge_cyclic_supplies(&mut self, other: &[(PowerCycleId, Power)]) {
+        for &(cycle_id, peak_power) in other {
+            if let Some(entry) = self
+                .cyclic_supplies
+                .iter_mut()
+                .find(|(id, _)| *id == cycle_id)
+            {
+                entry.1 += peak_power;
+            } else {
+                self.cyclic_supplies.push((cycle_id, peak_power));
+            }
+        }
+        if !other.is_empty() {
+            self.dirty.store(true, Ordering::Release);
+        }
     }
 
     // === Passive Consumer Management ===
@@ -187,8 +269,11 @@ impl PowerNetwork {
     /// then recalculates satisfaction if dirty or if the pool crossed a boundary
     /// (empty ↔ non-empty) that changes the satisfaction regime.
     ///
+    /// `cyclic_multipliers` is indexed by `PowerCycleId.0`; pass `&[]` when
+    /// no power cycles are registered.
+    ///
     /// Call this once per tick during the power phase.
-    pub fn update(&mut self, current_tick: Ticks) {
+    pub fn update(&mut self, current_tick: Ticks, cyclic_multipliers: &[u32]) {
         // Clear transition state from previous tick.
         // If recalculate_satisfaction runs, it will set previous to the pre-change value.
         // If not dirty, previous stays equal to current, so no transition detected.
@@ -200,14 +285,14 @@ impl PowerNetwork {
         let pool_was_empty = self.pool_level == 0;
 
         // Advance pool by net surplus/deficit
-        self.update_pool();
+        self.update_pool(cyclic_multipliers);
 
         // Check if pool crossed a boundary that changes satisfaction regime
         let pool_is_empty = self.pool_level == 0;
         let pool_boundary_crossed = pool_was_empty != pool_is_empty;
 
         if self.dirty.load(Ordering::Acquire) || pool_boundary_crossed {
-            self.recalculate_satisfaction();
+            self.recalculate_satisfaction(cyclic_multipliers);
             self.dirty.store(false, Ordering::Release);
         }
     }
@@ -286,8 +371,18 @@ impl PowerNetwork {
     }
 
     /// Returns the total production capacity per tick (passive + online fuel).
+    ///
+    /// Does not include cyclic supply (which varies with the cycle multiplier).
     pub fn total_production(&self) -> Power {
         self.passive_supply + self.online_fuel_capacity.load(Ordering::Acquire)
+    }
+
+    /// Marks the network dirty so satisfaction is recalculated on the next `update()`.
+    ///
+    /// Takes `&self` (not `&mut self`) because the dirty flag is atomic.
+    /// Used by the orchestrator when cyclic multipliers change.
+    pub fn mark_dirty(&self) {
+        self.dirty.store(true, Ordering::Release);
     }
 
     /// Returns the theoretical total consumption capacity per tick.
@@ -421,17 +516,30 @@ impl PowerNetwork {
 
     // === Internal ===
 
+    /// Computes total production including cyclic supply at current multipliers.
+    fn total_production_with_cyclic(&self, cyclic_multipliers: &[u32]) -> Power {
+        let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
+        let cyclic_effective: u64 = self
+            .cyclic_supplies
+            .iter()
+            .map(|(id, peak)| {
+                let mult = cyclic_multipliers.get(id.0 as usize).copied().unwrap_or(0);
+                ((*peak as u128 * mult as u128) >> POWER_SHIFT) as u64
+            })
+            .sum();
+        self.passive_supply + online_fuel + cyclic_effective
+    }
+
     /// Advances pool level by the net production/consumption rate.
     ///
     /// Power rates are integer J/tick, so no fractional accumulator is needed
     /// (unlike FluidNetwork which uses scaled rates).
-    fn update_pool(&mut self) {
+    fn update_pool(&mut self, cyclic_multipliers: &[u32]) {
         if self.pool_capacity == 0 {
             return;
         }
 
-        let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
-        let total_prod = self.passive_supply + online_fuel;
+        let total_prod = self.total_production_with_cyclic(cyclic_multipliers);
         let active_consumption =
             self.online_consumption.load(Ordering::Acquire) + self.passive_consumption;
 
@@ -451,9 +559,10 @@ impl PowerNetwork {
     /// Before changing satisfaction, flushes pending power at the old rate.
     /// This ensures exact power accounting for lazy factory evaluation.
     ///
-    /// Total production includes both passive generators and online fuel capacity.
+    /// Total production includes passive generators, online fuel capacity,
+    /// and cyclic generators at their current multipliers.
     /// Consumption uses only online_consumption (mid-cycle factories), not total_consumption.
-    fn recalculate_satisfaction(&mut self) {
+    fn recalculate_satisfaction(&mut self, cyclic_multipliers: &[u32]) {
         // Flush pending power at OLD rate before changing satisfaction
         let elapsed = self.current_tick.saturating_sub(self.last_delivery_tick);
         if elapsed > 0 {
@@ -463,9 +572,7 @@ impl PowerNetwork {
 
         self.previous_satisfaction = self.current_satisfaction;
 
-        // Total production = passive generators + online fuel generators
-        let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
-        let total_prod = self.passive_supply + online_fuel;
+        let total_prod = self.total_production_with_cyclic(cyclic_multipliers);
 
         // Active consumption = mid-cycle factories + always-on passive consumers
         let active_consumption =
@@ -509,6 +616,7 @@ impl Clone for PowerNetwork {
             online_fuel_capacity: AtomicU64::new(self.online_fuel_capacity.load(Ordering::Relaxed)),
             online_consumption: AtomicU64::new(self.online_consumption.load(Ordering::Relaxed)),
             dirty: AtomicBool::new(self.dirty.load(Ordering::Relaxed)),
+            cyclic_supplies: self.cyclic_supplies.clone(),
             pool_level: self.pool_level,
             pool_capacity: self.pool_capacity,
         }
@@ -522,7 +630,7 @@ mod tests {
     #[test]
     fn empty_network_has_zero_satisfaction() {
         let mut network = PowerNetwork::new();
-        network.update(10);
+        network.update(10, &[]);
         // No production, no consumption = 0% satisfaction (empty infrastructure)
         assert_eq!(network.satisfaction(), 0);
         assert_eq!(network.total_production(), 0);
@@ -532,7 +640,7 @@ mod tests {
     fn production_only_network_has_full_satisfaction() {
         let mut network = PowerNetwork::new();
         network.add_passive_generator(100);
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.total_production(), 100);
         // Has production but no consumers = 100% satisfaction
         assert_eq!(network.satisfaction(), POWER_SCALE);
@@ -542,7 +650,7 @@ mod tests {
     fn passive_generator_adds_to_production() {
         let mut network = PowerNetwork::new();
         network.add_passive_generator(100);
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.total_production(), 100);
         // Has production, no consumers = 100% satisfaction
         assert_eq!(network.satisfaction(), POWER_SCALE);
@@ -552,17 +660,17 @@ mod tests {
     fn satisfaction_ratio_calculation() {
         let mut network = PowerNetwork::new();
         network.add_passive_generator(100);
-        network.update(1);
+        network.update(1, &[]);
 
         // Report a consumer coming online (mid-cycle) with 100 power/tick consumption
         network.report_consumer_online(100);
-        network.update(2);
+        network.update(2, &[]);
         // production = 100, consumption = 100 -> 100% satisfaction
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Report another consumer coming online with 100 power/tick
         network.report_consumer_online(100);
-        network.update(3);
+        network.update(3, &[]);
         // production = 100, consumption = 200 -> 50% satisfaction
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
     }
@@ -572,7 +680,7 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_passive_generator(1000);
         network.report_consumer_online(100);
-        network.update(1);
+        network.update(1, &[]);
         // production = 1000, consumption = 100 -> should clamp to 100%
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
@@ -581,7 +689,7 @@ mod tests {
     fn satisfaction_zero_when_no_production() {
         let mut network = PowerNetwork::new();
         network.report_consumer_online(100);
-        network.update(1);
+        network.update(1, &[]);
         // No generators, but has active consumer -> 0% satisfaction
         assert_eq!(network.satisfaction(), 0);
     }
@@ -590,20 +698,20 @@ mod tests {
     fn satisfaction_increased_detects_transitions() {
         let mut network = PowerNetwork::new();
         network.report_consumer_online(100);
-        network.update(1);
+        network.update(1, &[]);
         // No production -> 0% satisfaction
         assert_eq!(network.satisfaction(), 0);
         assert!(!network.satisfaction_increased());
 
         // Add a generator
         network.add_passive_generator(100);
-        network.update(2);
+        network.update(2, &[]);
         // Now has production -> satisfaction > 0
         assert_eq!(network.satisfaction(), POWER_SCALE);
         assert!(network.satisfaction_increased()); // 0 -> 1024
 
         // Next tick - no longer a transition
-        network.update(3);
+        network.update(3, &[]);
         assert!(!network.satisfaction_increased()); // 1024 -> 1024
     }
 
@@ -613,12 +721,12 @@ mod tests {
         network.add_passive_generator(100);
         network.report_consumer_online(100);
         network.report_consumer_online(100);
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
 
         // One consumer goes offline (idle)
         network.report_consumer_offline(100);
-        network.update(2);
+        network.update(2, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
@@ -629,12 +737,12 @@ mod tests {
         network.report_consumer_online(100);
 
         // Initialize satisfaction at tick 0 (network starts at 0% until first update)
-        network.update(0);
+        network.update(0, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE); // 100% with 100 prod / 100 cons
 
         // Update for 10 ticks at 100% satisfaction
         for tick in 1..=10 {
-            network.update(tick);
+            network.update(tick, &[]);
         }
 
         // 10 ticks × 1024 = 10240 power units
@@ -649,12 +757,12 @@ mod tests {
         network.report_consumer_online(100);
 
         // Initialize satisfaction at tick 0 (network starts at 0% until first update)
-        network.update(0);
+        network.update(0, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Update for 5 ticks at 100% (ticks 1-5)
         for tick in 1..=5 {
-            network.update(tick);
+            network.update(tick, &[]);
         }
         // Power at tick 5: 5 × 1024 = 5120
         assert_eq!(network.power_delivered(5), 5 * POWER_SCALE);
@@ -662,12 +770,12 @@ mod tests {
         // Another consumer comes online -> 50% satisfaction
         // The flush at the OLD rate happens in update(6) for the tick 5->6 period
         network.report_consumer_online(100);
-        network.update(6);
+        network.update(6, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
 
         // Update for 4 more ticks at 50% (ticks 7-10)
         for tick in 7..=10 {
-            network.update(tick);
+            network.update(tick, &[]);
         }
 
         // Power accounting with dirty-bit approach:
@@ -683,19 +791,19 @@ mod tests {
     fn online_capacity_contributes_to_satisfaction() {
         let mut network = PowerNetwork::new();
         network.report_consumer_online(100);
-        network.update(1);
+        network.update(1, &[]);
         // No production -> 0% satisfaction
         assert_eq!(network.satisfaction(), 0);
 
         // Report fuel generator coming online
         network.report_capacity_online(100);
-        network.update(2);
+        network.update(2, &[]);
         // 100 fuel capacity / 100 consumption = 100%
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Report fuel generator going offline
         network.report_capacity_offline(100);
-        network.update(3);
+        network.update(3, &[]);
         // Back to 0%
         assert_eq!(network.satisfaction(), 0);
     }
@@ -707,19 +815,19 @@ mod tests {
 
         // Register theoretical consumption (idle factory)
         network.register_consumer(100);
-        network.update(1);
+        network.update(1, &[]);
         // No active consumption -> 100% satisfaction (production only)
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Factory starts cycle (comes online)
         network.report_consumer_online(100);
-        network.update(2);
+        network.update(2, &[]);
         // Now active -> 100% satisfaction (100 prod / 100 cons)
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Factory goes idle
         network.report_consumer_offline(100);
-        network.update(3);
+        network.update(3, &[]);
         // Back to 100% (no active consumption)
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
@@ -730,20 +838,20 @@ mod tests {
         // Start with excess production: 200 prod, 100 cons = 100% (clamped)
         network.add_passive_generator(200);
         network.report_consumer_online(100);
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
         // First update DOES trigger wake (0->100% is a real transition)
         assert!(network.satisfaction_increased()); // 0 -> 1024
 
         // Second tick establishes baseline at 100%
-        network.update(2);
+        network.update(2, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
         assert!(!network.satisfaction_increased()); // No longer a transition
 
         // Add another consumer: 200 prod, 200 cons = 100% (exact match)
         // Satisfaction stays at 100% (was 100%, now 100%)
         network.report_consumer_online(100);
-        network.update(3);
+        network.update(3, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
         // Should NOT trigger wake - satisfaction stayed at 100%
         assert!(!network.satisfaction_increased());
@@ -751,7 +859,7 @@ mod tests {
 
         // Remove a consumer: 200 prod, 100 cons = 100% (excess again)
         network.report_consumer_offline(100);
-        network.update(4);
+        network.update(4, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
         // Should NOT trigger wake - satisfaction stayed at 100%
         assert!(!network.satisfaction_increased());
@@ -763,17 +871,17 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_passive_generator(100);
         network.add_passive_generator(100);
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.passive_supply(), 200);
 
         // Remove one generator
         network.remove_passive_generator(100);
-        network.update(2);
+        network.update(2, &[]);
         assert_eq!(network.passive_supply(), 100);
 
         // Remove the other
         network.remove_passive_generator(100);
-        network.update(3);
+        network.update(3, &[]);
         assert_eq!(network.passive_supply(), 0);
 
         // Removing from zero saturates to zero
@@ -812,11 +920,11 @@ mod tests {
         network.report_consumer_online(100);
 
         // Surplus = 100/tick. Each update() advances pool by one tick.
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.pool_level(), 100);
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
-        network.update(2);
+        network.update(2, &[]);
         assert_eq!(network.pool_level(), 200);
     }
 
@@ -829,7 +937,7 @@ mod tests {
         network.report_consumer_online(100);
 
         // Deficit = 50/tick. Pool drains but satisfaction stays at 100%
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.pool_level(), 4950);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
@@ -843,11 +951,11 @@ mod tests {
         network.report_consumer_online(100);
 
         // update(0): dirty=true → recalculate. Pool empty + deficit → brownout (50%)
-        network.update(0);
+        network.update(0, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
 
         // update(1): pool still 0, no boundary cross, not dirty → satisfaction unchanged
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.pool_level(), 0);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
     }
@@ -861,11 +969,11 @@ mod tests {
         network.report_consumer_online(100);
 
         // Deficit = 50/tick. Pool = 100. Will last 2 ticks.
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.pool_level(), 50);
         assert_eq!(network.satisfaction(), POWER_SCALE); // Pool still has energy
 
-        network.update(2);
+        network.update(2, &[]);
         assert_eq!(network.pool_level(), 0);
         // Pool just emptied → brownout
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
@@ -878,9 +986,9 @@ mod tests {
         network.add_buffer_energy(90);
         network.add_passive_generator(50);
         // No consumers, so all surplus goes to pool
-        network.update(0);
+        network.update(0, &[]);
 
-        network.update(1);
+        network.update(1, &[]);
         // 90 + 50 = 140, capped at 100
         assert_eq!(network.pool_level(), 100);
     }
@@ -891,9 +999,9 @@ mod tests {
         network.add_buffer_capacity(10000);
         network.add_buffer_energy(10);
         network.report_consumer_online(100);
-        network.update(0);
+        network.update(0, &[]);
 
-        network.update(1);
+        network.update(1, &[]);
         // 10 - 100 = -90, floored at 0
         assert_eq!(network.pool_level(), 0);
     }
@@ -905,14 +1013,14 @@ mod tests {
         network.add_passive_generator(100);
         network.report_consumer_online(100);
 
-        network.update(0);
+        network.update(0, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
         assert_eq!(network.pool_level(), 0);
         assert_eq!(network.pool_capacity(), 0);
 
         // Surplus production doesn't create phantom pool level
         network.report_consumer_offline(100);
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.pool_level(), 0);
     }
 
@@ -969,20 +1077,20 @@ mod tests {
         // - update(1): dirty=true, recalculate.
         //   Flush: elapsed=1, power_delivered += 0*1=0 (initial sat=0). last_delivery=1.
         //   Pool: 100-50=50. pool>0 → satisfaction=1024.
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE); // Pool covers deficit
 
         // - update(2): pool 50→0. Boundary crossed → recalculate.
         //   Flush: elapsed=1, power_delivered += 1024*1=1024. last_delivery=2.
         //   Pool empty, cons>prod → satisfaction=512.
-        network.update(2);
+        network.update(2, &[]);
         assert_eq!(network.pool_level(), 0);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
 
         // - update(3-5): pool stays 0. No boundary cross, not dirty.
-        network.update(3);
-        network.update(4);
-        network.update(5);
+        network.update(3, &[]);
+        network.update(4, &[]);
+        network.update(5, &[]);
 
         // power_delivered(5) = 1024 + 512*(5-2) = 1024 + 1536 = 2560
         assert_eq!(network.power_delivered(5), 1024 + 3 * (POWER_SCALE / 2));
@@ -994,7 +1102,7 @@ mod tests {
         network.add_buffer_capacity(1000);
         network.add_buffer_energy(500);
         // No producers, no consumers, but pool has energy
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
@@ -1004,7 +1112,7 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_passive_generator(100);
         network.report_consumer_online(200);
-        network.update(1);
+        network.update(1, &[]);
         // 100/200 = 50% (no pool to cover deficit)
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
     }
@@ -1018,14 +1126,14 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_buffer_capacity(1000);
         // Initial update: dirty=true → recalculate (empty network = 0%)
-        network.update(0);
+        network.update(0, &[]);
         assert_eq!(network.satisfaction(), 0);
 
         // Add energy between ticks: pool 0→500 → should set dirty
         network.add_buffer_energy(500);
 
         // Next update should recalculate: empty network with pool energy = 100%
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
@@ -1035,14 +1143,14 @@ mod tests {
         network.add_buffer_capacity(1000);
         network.add_buffer_energy(500);
         // Initial update: pool has energy, empty network → 100%
-        network.update(0);
+        network.update(0, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Remove all energy between ticks: pool 500→0 → should set dirty
         network.remove_buffer_energy(500);
 
         // Next update: empty network, pool empty → 0%
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.satisfaction(), 0);
     }
 
@@ -1051,14 +1159,14 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_buffer_capacity(1000);
         network.add_buffer_energy(500);
-        network.update(0);
+        network.update(0, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Reduce capacity to 0 → clamps pool to 0 → should set dirty
         network.remove_buffer_capacity(1000);
         assert_eq!(network.pool_level(), 0);
 
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.satisfaction(), 0);
     }
 
@@ -1071,12 +1179,12 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_passive_generator(100);
         network.add_passive_consumption(100);
-        network.update(1);
+        network.update(1, &[]);
         // 100 prod / 100 passive cons = 100%
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         network.add_passive_consumption(100);
-        network.update(2);
+        network.update(2, &[]);
         // 100 prod / 200 passive cons = 50%
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
     }
@@ -1087,12 +1195,12 @@ mod tests {
         network.add_passive_generator(100);
         network.add_passive_consumption(50);
         network.report_consumer_online(50);
-        network.update(1);
+        network.update(1, &[]);
         // 100 prod / (50 passive + 50 online = 100) = 100%
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         network.add_passive_consumption(100);
-        network.update(2);
+        network.update(2, &[]);
         // 100 prod / (150 passive + 50 online = 200) = 50%
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
     }
@@ -1106,17 +1214,17 @@ mod tests {
         network.add_passive_consumption(100);
 
         // Deficit = 50/tick. Pool = 200.
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.pool_level(), 150);
         assert_eq!(network.satisfaction(), POWER_SCALE); // Pool covers deficit
 
-        network.update(2);
+        network.update(2, &[]);
         assert_eq!(network.pool_level(), 100);
 
-        network.update(3);
+        network.update(3, &[]);
         assert_eq!(network.pool_level(), 50);
 
-        network.update(4);
+        network.update(4, &[]);
         assert_eq!(network.pool_level(), 0);
         // Pool just emptied → brownout
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
@@ -1127,11 +1235,11 @@ mod tests {
         let mut network = PowerNetwork::new();
         network.add_passive_generator(100);
         network.add_passive_consumption(200);
-        network.update(1);
+        network.update(1, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
 
         network.remove_passive_consumption(100);
-        network.update(2);
+        network.update(2, &[]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
@@ -1141,5 +1249,149 @@ mod tests {
         network.register_consumer(100);
         network.add_passive_consumption(50);
         assert_eq!(network.total_consumption(), 150);
+    }
+
+    // =========================================================================
+    // Cyclic Generator Tests
+    // =========================================================================
+
+    #[test]
+    fn cyclic_supply_at_full_multiplier() {
+        let mut network = PowerNetwork::new();
+        network.add_cyclic_generator(PowerCycleId(0), 100);
+        network.report_consumer_online(100);
+
+        // Full multiplier (1024) → 100 effective supply, 100 consumption → 100%
+        network.update(1, &[POWER_SCALE as u32]);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+    }
+
+    #[test]
+    fn cyclic_supply_at_half_multiplier() {
+        let mut network = PowerNetwork::new();
+        network.add_cyclic_generator(PowerCycleId(0), 100);
+        network.report_consumer_online(100);
+
+        // Half multiplier (512) → 50 effective supply, 100 consumption → 50%
+        network.update(1, &[POWER_SCALE as u32 / 2]);
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+    }
+
+    #[test]
+    fn cyclic_supply_at_zero_multiplier() {
+        let mut network = PowerNetwork::new();
+        network.add_cyclic_generator(PowerCycleId(0), 100);
+        network.report_consumer_online(100);
+
+        // Zero multiplier → 0 effective supply → 0%
+        network.update(1, &[0]);
+        assert_eq!(network.satisfaction(), 0);
+    }
+
+    #[test]
+    fn cyclic_plus_passive_supply() {
+        let mut network = PowerNetwork::new();
+        network.add_passive_generator(50);
+        network.add_cyclic_generator(PowerCycleId(0), 100);
+        network.report_consumer_online(100);
+
+        // 50 passive + 50 cyclic (half multiplier) = 100 vs 100 consumption → 100%
+        network.update(1, &[POWER_SCALE as u32 / 2]);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+    }
+
+    #[test]
+    fn multiple_cycles_on_same_network() {
+        let mut network = PowerNetwork::new();
+        network.add_cyclic_generator(PowerCycleId(0), 100); // solar
+        network.add_cyclic_generator(PowerCycleId(1), 100); // wind
+        network.report_consumer_online(200);
+
+        // Solar at full (1024), wind at full (1024) → 200 supply, 200 consumption → 100%
+        network.update(1, &[POWER_SCALE as u32, POWER_SCALE as u32]);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+
+        // Solar at full, wind at zero → 100 supply, 200 consumption → 50%
+        network.mark_dirty();
+        network.update(2, &[POWER_SCALE as u32, 0]);
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+    }
+
+    #[test]
+    fn cyclic_supply_contributes_to_pool() {
+        let mut network = PowerNetwork::new();
+        network.add_buffer_capacity(10000);
+        network.add_cyclic_generator(PowerCycleId(0), 200);
+        network.report_consumer_online(100);
+
+        // 200 cyclic at full multiplier - 100 consumption = 100 surplus per tick
+        network.update(1, &[POWER_SCALE as u32]);
+        assert_eq!(network.pool_level(), 100);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+    }
+
+    #[test]
+    fn remove_cyclic_generator() {
+        let mut network = PowerNetwork::new();
+        network.add_cyclic_generator(PowerCycleId(0), 100);
+        network.add_cyclic_generator(PowerCycleId(0), 50);
+        assert_eq!(network.cyclic_supply(PowerCycleId(0)), 150);
+
+        network.remove_cyclic_generator(PowerCycleId(0), 100);
+        assert_eq!(network.cyclic_supply(PowerCycleId(0)), 50);
+
+        // Remove remaining → entry is cleaned up
+        network.remove_cyclic_generator(PowerCycleId(0), 50);
+        assert!(!network.has_cyclic_supply());
+    }
+
+    #[test]
+    fn power_delivered_accounts_for_cyclic_changes() {
+        let mut network = PowerNetwork::new();
+        network.add_cyclic_generator(PowerCycleId(0), 100);
+        network.report_consumer_online(100);
+
+        // Initialize at full multiplier → 100% satisfaction
+        network.update(0, &[POWER_SCALE as u32]);
+        assert_eq!(network.satisfaction(), POWER_SCALE);
+
+        // Run 5 ticks at full
+        for tick in 1..=5 {
+            network.update(tick, &[POWER_SCALE as u32]);
+        }
+        assert_eq!(network.power_delivered(5), 5 * POWER_SCALE);
+
+        // Drop to half multiplier → 50% satisfaction
+        network.mark_dirty();
+        network.update(6, &[POWER_SCALE as u32 / 2]);
+        assert_eq!(network.satisfaction(), POWER_SCALE / 2);
+
+        // Run 4 more ticks at half
+        for tick in 7..=10 {
+            network.update(tick, &[POWER_SCALE as u32 / 2]);
+        }
+
+        // 6 ticks at 1024 + 4 ticks at 512 = 6144 + 2048 = 8192
+        assert_eq!(
+            network.power_delivered(10),
+            6 * POWER_SCALE + 4 * (POWER_SCALE / 2)
+        );
+    }
+
+    #[test]
+    fn merge_cyclic_supplies() {
+        let mut network = PowerNetwork::new();
+        network.add_cyclic_generator(PowerCycleId(0), 100);
+        network.add_cyclic_generator(PowerCycleId(1), 50);
+
+        let other_supplies = vec![
+            (PowerCycleId(0), 200), // merge with existing
+            (PowerCycleId(2), 75),  // new cycle
+        ];
+        network.merge_cyclic_supplies(&other_supplies);
+
+        assert_eq!(network.cyclic_supply(PowerCycleId(0)), 300);
+        assert_eq!(network.cyclic_supply(PowerCycleId(1)), 50);
+        assert_eq!(network.cyclic_supply(PowerCycleId(2)), 75);
     }
 }

@@ -149,7 +149,7 @@ fn segment_determinism_with_power_and_routers() {
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick);
+            network_guard.update(tick, &[]);
         }
 
         // Get power network reference
@@ -240,7 +240,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick);
+            network_guard.update(tick, &[]);
         }
 
         let network_arc = world
@@ -323,7 +323,7 @@ fn segment_determinism_router_distribution() {
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick);
+            network_guard.update(tick, &[]);
         }
 
         let network_arc = world

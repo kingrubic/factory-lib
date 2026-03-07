@@ -13,10 +13,12 @@
 //! tracks their theoretical supply separately from current online capacity.
 
 pub mod buffers;
+pub mod cycle;
 pub mod network;
 pub mod node_graph;
 
 pub use buffers::{PowerConsumerType, StationPowerBuffers};
+pub use cycle::{PowerCycle, PowerCycleId};
 pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 pub use node_graph::{
     ConnectionResult, DisconnectionResult, NodeRemovalResult, PowerNodeError, PowerNodeGraph,
@@ -204,14 +206,18 @@ pub struct ActivePowerBufferInfo {
 pub struct NetworkStats {
     /// Satisfaction ratio (0-1024, where 1024 = 100%).
     pub satisfaction: u64,
-    /// Current production (passive + online fuel generators).
+    /// Current production (passive + online fuel + effective cyclic).
     pub production: Power,
     /// Total consumption from all registered consumers (factory + passive).
     pub consumption: Power,
     /// Always-on consumption from passive consumers.
     pub passive_consumption: Power,
-    /// Theoretical max capacity (passive + all fuel generator supply).
+    /// Theoretical max capacity (passive + all fuel generator supply + cyclic peak).
     pub capacity: Power,
+    /// Total peak cyclic supply across all cycles.
+    pub cyclic_supply: Power,
+    /// Current effective cyclic production (peak × multiplier / POWER_SCALE for each cycle).
+    pub cyclic_production: Power,
     /// Current energy pool level from attached buffers (Joules).
     pub pool_level: Energy,
     /// Maximum energy pool capacity from attached buffers (Joules).
@@ -252,6 +258,8 @@ mod tests {
             consumption: 100,
             passive_consumption: 0,
             capacity: 100,
+            cyclic_supply: 0,
+            cyclic_production: 0,
             pool_level: 0,
             pool_capacity: 0,
         };
@@ -266,6 +274,8 @@ mod tests {
             consumption: 100,
             passive_consumption: 0,
             capacity: 100,
+            cyclic_supply: 0,
+            cyclic_production: 0,
             pool_level: 0,
             pool_capacity: 0,
         };
@@ -280,6 +290,8 @@ mod tests {
             consumption: 100,
             passive_consumption: 0,
             capacity: 100,
+            cyclic_supply: 0,
+            cyclic_production: 0,
             pool_level: 0,
             pool_capacity: 0,
         };
@@ -294,6 +306,8 @@ mod tests {
             consumption: 100,
             passive_consumption: 0,
             capacity: 100,
+            cyclic_supply: 0,
+            cyclic_production: 0,
             pool_level: 0,
             pool_capacity: 0,
         };
@@ -308,6 +322,8 @@ mod tests {
             consumption: 100,
             passive_consumption: 0,
             capacity: 100,
+            cyclic_supply: 0,
+            cyclic_production: 0,
             pool_level: 0,
             pool_capacity: 0,
         };
@@ -323,6 +339,8 @@ mod tests {
             consumption: 100,
             passive_consumption: 0,
             capacity: 200,
+            cyclic_supply: 0,
+            cyclic_production: 0,
             pool_level: 0,
             pool_capacity: 0,
         };

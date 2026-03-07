@@ -433,7 +433,7 @@ fn world_power_network_query_methods() {
     network.add_passive_generator(100);
     network.add_passive_generator(200);
     // Initialize satisfaction (networks start at 0% until first update)
-    network.update(0);
+    network.update(0, &[]);
     let network_id = world.add_power_network(network);
 
     // Test query methods
@@ -491,7 +491,7 @@ fn network_stats_returns_bundled_statistics() {
     network.add_passive_generator(200);
     network.register_consumer(50); // Add consumption
     // Initialize satisfaction (networks start at 0% until first update)
-    network.update(0);
+    network.update(0, &[]);
     let network_id = world.add_power_network(network);
 
     let stats = world

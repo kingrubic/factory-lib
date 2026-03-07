@@ -196,6 +196,9 @@ pub struct World {
     pub(super) next_fluid_network_id: u32,
     next_drone_network_id: u32,
 
+    /// Registered power cycles (solar, wind, etc.) indexed by `PowerCycleId.0`.
+    pub(super) power_cycles: Vec<crate::power::PowerCycle>,
+
     /// Thread pool for parallel execution.
     pub(super) pool: ThreadPool,
 }
@@ -245,6 +248,7 @@ impl World {
             next_power_network_id: 0,
             next_fluid_network_id: 0,
             next_drone_network_id: 0,
+            power_cycles: Vec::new(),
             pool: ThreadPool::new(effective_count),
         }
     }
@@ -1338,7 +1342,17 @@ impl World {
         // on networks with any change (for cache sync).
         {
             let _span = info_span!("power_phase").entered();
-            self.update_power_networks();
+
+            // Update power cycles and collect multipliers
+            let mut any_cycle_changed = false;
+            for cycle in &mut self.power_cycles {
+                cycle.update(self.current_tick);
+                any_cycle_changed |= cycle.changed();
+            }
+            let cyclic_multipliers: Vec<u32> =
+                self.power_cycles.iter().map(|c| c.multiplier()).collect();
+
+            self.update_power_networks(&cyclic_multipliers, any_cycle_changed);
 
             let networks_to_wake: HashSet<_> = self
                 .power_networks
@@ -1876,6 +1890,7 @@ impl World {
             research_accumulator: self.research_accumulator.clone(),
             research_caps: self.research_caps.clone(),
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
+            power_cycles: self.power_cycles.clone(),
             next_segment: self.next_segment,
             next_power_network_id: self.next_power_network_id,
             next_fluid_network_id: self.next_fluid_network_id,
@@ -1950,6 +1965,7 @@ impl World {
             next_power_network_id: snapshot.next_power_network_id,
             next_fluid_network_id: snapshot.next_fluid_network_id,
             next_drone_network_id: snapshot.next_drone_network_id,
+            power_cycles: snapshot.power_cycles,
             pool: ThreadPool::new(1),
         }
     }

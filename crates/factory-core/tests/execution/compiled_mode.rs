@@ -160,7 +160,7 @@ fn decompile_on_no_power() {
         .expect("network should exist");
 
     // Initialize network (needed since empty networks start at 0%)
-    network_arc.write().unwrap().update(0);
+    network_arc.write().unwrap().update(0, &[]);
 
     // Run some ticks to prime (let items flow through)
     let mut checker = BeltOrderChecker::from_segment(&segment);
@@ -366,7 +366,7 @@ fn factory_classification() {
         .expect("network should exist");
 
     // Initialize network satisfaction (needed since empty networks start at 0%)
-    network_arc.write().unwrap().update(0);
+    network_arc.write().unwrap().update(0, &[]);
 
     // Run to prime (let some products flow through)
     let mut checker = BeltOrderChecker::from_segment(&segment);

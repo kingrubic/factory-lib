@@ -999,6 +999,26 @@ impl World {
             }
         }
 
+        // Transfer cyclic supplies from old network to new network
+        let old_cyclic: Vec<_> = self
+            .power_networks
+            .get(old_network)
+            .map(|n| {
+                n.read()
+                    .expect("network lock poisoned")
+                    .cyclic_supplies()
+                    .to_vec()
+            })
+            .unwrap_or_default();
+        if !old_cyclic.is_empty()
+            && let Some(new_net) = self.power_networks.get(new_network)
+        {
+            new_net
+                .write()
+                .expect("network lock poisoned")
+                .merge_cyclic_supplies(&old_cyclic);
+        }
+
         // Remap factory configs
         for segment in self.segments.values() {
             let mut seg = segment.lock().expect("segment lock poisoned");
@@ -1087,11 +1107,13 @@ impl World {
             .map(|n| n.read().expect("network lock poisoned").total_consumption())
     }
 
-    /// Returns the theoretical maximum capacity for a network (passive + theoretical fuel).
+    /// Returns the theoretical maximum capacity for a network
+    /// (passive + theoretical fuel + peak cyclic supply).
     pub fn capacity(&self, network_id: PowerNetworkId) -> Option<Power> {
         self.power_networks.get(network_id).map(|n| {
             let network = n.read().expect("network lock poisoned");
-            network.passive_supply() + network.theoretical_fuel_supply()
+            let cyclic_peak: Power = network.cyclic_supplies().iter().map(|(_, p)| *p).sum();
+            network.passive_supply() + network.theoretical_fuel_supply() + cyclic_peak
         })
     }
 
@@ -1102,12 +1124,28 @@ impl World {
         let network_arc = self.power_networks.get(network_id)?;
         let network = network_arc.read().expect("network lock poisoned");
 
+        let cyclic_supplies = network.cyclic_supplies();
+        let cyclic_supply: Power = cyclic_supplies.iter().map(|(_, peak)| *peak).sum();
+        let cyclic_production: Power = cyclic_supplies
+            .iter()
+            .map(|(id, peak)| {
+                let mult = self
+                    .power_cycles
+                    .get(id.0 as usize)
+                    .map(|c| c.multiplier())
+                    .unwrap_or(0);
+                ((*peak as u128 * mult as u128) >> crate::power::POWER_SHIFT) as u64
+            })
+            .sum();
+
         Some(NetworkStats {
             satisfaction: network.satisfaction(),
-            production: network.total_production(),
+            production: network.total_production() + cyclic_production,
             consumption: network.total_consumption(),
             passive_consumption: network.passive_consumption(),
-            capacity: network.passive_supply() + network.theoretical_fuel_supply(),
+            capacity: network.passive_supply() + network.theoretical_fuel_supply() + cyclic_supply,
+            cyclic_supply,
+            cyclic_production,
             pool_level: network.pool_level(),
             pool_capacity: network.pool_capacity(),
         })
@@ -1173,6 +1211,70 @@ impl World {
         net.write()
             .unwrap()
             .remove_passive_generator(output_per_tick);
+        Ok(())
+    }
+
+    // =========================================================================
+    // Cyclic Generators
+    // =========================================================================
+
+    /// Registers a power cycle (solar, wind, etc.) and returns its ID.
+    ///
+    /// Cyclic generators added later reference this ID to associate with
+    /// the cycle's multiplier curve.
+    pub fn add_power_cycle(
+        &mut self,
+        cycle: crate::power::PowerCycle,
+    ) -> crate::power::PowerCycleId {
+        let id = crate::power::PowerCycleId(self.power_cycles.len() as u8);
+        self.power_cycles.push(cycle);
+        id
+    }
+
+    /// Returns the current multiplier for a power cycle (0-1024).
+    ///
+    /// Returns `POWER_SCALE` if the cycle ID doesn't exist.
+    pub fn power_cycle_multiplier(&self, id: crate::power::PowerCycleId) -> u32 {
+        self.power_cycles
+            .get(id.0 as usize)
+            .map(|c| c.multiplier())
+            .unwrap_or(crate::power::POWER_SCALE as u32)
+    }
+
+    /// Adds a cyclic generator to a power network.
+    ///
+    /// The generator's effective output each tick is
+    /// `peak_power × cycle_multiplier / POWER_SCALE`.
+    pub fn add_cyclic_generator(
+        &mut self,
+        network_id: PowerNetworkId,
+        cycle_id: crate::power::PowerCycleId,
+        peak_power: Power,
+    ) -> Result<(), PowerNodeError> {
+        let net = self
+            .power_networks
+            .get(network_id)
+            .ok_or(PowerNodeError::NetworkNotFound(network_id))?;
+        net.write()
+            .expect("network lock poisoned")
+            .add_cyclic_generator(cycle_id, peak_power);
+        Ok(())
+    }
+
+    /// Removes a cyclic generator from a power network.
+    pub fn remove_cyclic_generator(
+        &mut self,
+        network_id: PowerNetworkId,
+        cycle_id: crate::power::PowerCycleId,
+        peak_power: Power,
+    ) -> Result<(), PowerNodeError> {
+        let net = self
+            .power_networks
+            .get(network_id)
+            .ok_or(PowerNodeError::NetworkNotFound(network_id))?;
+        net.write()
+            .expect("network lock poisoned")
+            .remove_cyclic_generator(cycle_id, peak_power);
         Ok(())
     }
 
@@ -1766,20 +1868,34 @@ impl World {
     ///
     /// When the thread pool is enabled and there are 2+ networks,
     /// uses the thread pool to parallelize updates across networks.
-    pub(super) fn update_power_networks(&self) {
+    pub(super) fn update_power_networks(
+        &self,
+        cyclic_multipliers: &[u32],
+        any_cycle_changed: bool,
+    ) {
         if self.power_networks.is_empty() {
             return;
         }
 
+        // Mark networks with cyclic supply as dirty when any cycle multiplier changed
+        if any_cycle_changed {
+            for network_arc in self.power_networks.values() {
+                let network = network_arc.read().expect("network lock poisoned");
+                if network.has_cyclic_supply() {
+                    network.mark_dirty();
+                }
+            }
+        }
+
         let current_tick = self.current_tick;
         if self.is_parallel() && self.power_networks.len() >= 2 {
-            self.update_power_networks_parallel(current_tick);
+            self.update_power_networks_parallel(current_tick, cyclic_multipliers);
         } else {
             for network_arc in self.power_networks.values() {
                 network_arc
                     .write()
                     .expect("network lock poisoned")
-                    .update(current_tick);
+                    .update(current_tick, cyclic_multipliers);
             }
         }
     }
@@ -1787,17 +1903,19 @@ impl World {
     /// Parallel power network update using the thread pool.
     ///
     /// Each network is assigned to a worker thread via the pool.
-    fn update_power_networks_parallel(&self, current_tick: Ticks) {
+    fn update_power_networks_parallel(&self, current_tick: Ticks, cyclic_multipliers: &[u32]) {
+        let multipliers: Vec<u32> = cyclic_multipliers.to_vec();
         let jobs: Vec<_> = self
             .power_networks
             .values()
             .map(|network_arc| {
                 let network_arc = Arc::clone(network_arc);
+                let multipliers = multipliers.clone();
                 move || {
                     network_arc
                         .write()
                         .expect("network lock poisoned")
-                        .update(current_tick);
+                        .update(current_tick, &multipliers);
                 }
             })
             .collect();
