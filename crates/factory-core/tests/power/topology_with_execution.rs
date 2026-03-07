@@ -32,8 +32,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     let node_b = world.add_power_node();
     world.connect_power_nodes(node_a, node_b).unwrap();
 
-    let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node_a, 200).unwrap();
 
     // Segment: factory 0 (consumer on node_a) → storage 0
     //          factory 1 (consumer on node_b) → storage 1
@@ -112,8 +111,7 @@ fn split_transfers_online_consumption_correctly() {
     let node_b = world.add_power_node();
     world.connect_power_nodes(node_a, node_b).unwrap();
 
-    let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 300).unwrap();
+    world.add_passive_generator(node_a, 300).unwrap();
 
     // Factory 0: consumer on node_a (100W), factory 1: consumer on node_b (150W)
     let segment = SegmentBuilder::new()
@@ -193,8 +191,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
     let node_b = world.add_power_node();
     world.connect_power_nodes(node_a, node_b).unwrap();
 
-    let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node_a, 100).unwrap();
 
     // Long-cycle consumer on node_b
     let segment = SegmentBuilder::new()
@@ -246,7 +243,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     world.connect_power_nodes(node_c, node_a).unwrap();
 
     let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node_a, 200).unwrap();
 
     // Consumer on node_c
     let segment = SegmentBuilder::new()
@@ -292,10 +289,8 @@ fn split_without_actual_split_no_effect_on_running_factories() {
 /// Merging a powered network into an underpowered factory's network should
 /// improve satisfaction and speed up the factory's cycle.
 ///
-/// Note: `sync_network_merge` does not transfer passive generators from the
-/// absorbed network. The lower-ID network survives a merge. We create the
-/// generator-rich node first so its network (lower ID) survives with its
-/// generators intact.
+/// Both networks' passive generators are preserved during merge (transferred
+/// via `sync_network_merge`). The lower-ID network survives.
 #[test]
 fn merge_improves_satisfaction_for_underpowered_factory() {
     let mut world = World::new();
@@ -304,13 +299,12 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
     // Create node_b FIRST so it gets the lower PowerNetworkId.
     // Its network will survive the merge, preserving its 100W generator.
     let node_b = world.add_power_node();
-    let net_b = world.network_for_node(node_b).unwrap();
-    world.add_passive_generator(net_b, 100).unwrap();
+    world.add_passive_generator(node_b, 100).unwrap();
 
     // Node A: weak generator (50W), consumer needs 100W → 50% satisfaction
     let node_a = world.add_power_node();
     let net_a = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(net_a, 50).unwrap();
+    world.add_passive_generator(node_a, 50).unwrap();
 
     // Consumer with 100-tick cycle on node_a at 50% power
     let segment = SegmentBuilder::new()
@@ -331,8 +325,8 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
     let sat_before = world.power_satisfaction(net_a);
     assert_eq!(sat_before, POWER_SCALE / 2, "Should be at 50% before merge");
 
-    // Merge networks: net_b (lower ID, 100W gen) absorbs net_a (higher ID, 50W gen lost).
-    // Surviving network has 100W gen, 100W consumption → 100%.
+    // Merge networks: net_b (lower ID, 100W gen) absorbs net_a (higher ID, 50W gen transferred).
+    // Surviving network has 150W gen, 100W consumption → 100%.
     world.connect_power_nodes(node_a, node_b).unwrap();
 
     // Run one tick for satisfaction recalc
@@ -383,8 +377,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 
     // Node A: 100W generator, 100W consumer → 100%
     let node_a = world.add_power_node();
-    let net_a = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(net_a, 100).unwrap();
+    world.add_passive_generator(node_a, 100).unwrap();
 
     // Node B: no generator, 100W consumer → 0%
     let node_b = world.add_power_node();
@@ -446,9 +439,8 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 /// Merging two fully-powered networks with online factories should maintain
 /// 100% satisfaction and uninterrupted production.
 ///
-/// Note: the absorbed network's passive generators are lost during merge,
-/// but the surviving network's 200W gen is enough for the combined 200W
-/// consumption (200W / 200W = 100%).
+/// Both networks' passive generators are preserved during merge
+/// (400W total gen / 200W total consumption = 100%).
 #[test]
 fn merge_transfers_online_consumption_from_absorbed_network() {
     let mut world = World::new();
@@ -456,13 +448,11 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
 
     // Network A: 200W gen, 100W consumer
     let node_a = world.add_power_node();
-    let net_a = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(net_a, 200).unwrap();
+    world.add_passive_generator(node_a, 200).unwrap();
 
     // Network B: 200W gen, 100W consumer
     let node_b = world.add_power_node();
-    let net_b = world.network_for_node(node_b).unwrap();
-    world.add_passive_generator(net_b, 200).unwrap();
+    world.add_passive_generator(node_b, 200).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_a, 100))
@@ -487,8 +477,8 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
     assert!(items_a_before > 0);
     assert!(items_b_before > 0);
 
-    // Merge: net_a (lower ID) survives with 200W gen. net_b absorbed (200W gen lost).
-    // Result: 200W gen / 200W cons → still 100%.
+    // Merge: net_a (lower ID) survives with 200W gen. net_b absorbed (200W gen transferred).
+    // Result: 400W gen / 200W cons → still 100%.
     world.connect_power_nodes(node_a, node_b).unwrap();
 
     // Run one tick
@@ -523,18 +513,16 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
 
 /// Removing a power node that a mid-cycle factory is attached to.
 ///
-/// `remove_power_node` delegates to `PowerNodeGraph::remove_node()` which
-/// does NOT sync factory configs or transfer online consumption (unlike
-/// `disconnect_power_nodes`). The remaining node gets a new network ID, but
-/// the factory retains its stale config pointing to the old network.
+/// With node-scoped passive generators, removing the node also removes the
+/// generator. The factory retains its stale config pointing to the old
+/// network, but the network now has 0 production and the factory stalls.
 #[test]
 fn remove_node_detaches_mid_cycle_factory() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node, 200).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(node, 100))
@@ -552,24 +540,22 @@ fn remove_node_detaches_mid_cycle_factory() {
         .unwrap();
     assert!(items_before > 0, "Factory should have produced items");
 
-    // Remove the node — factory becomes detached
+    // Remove the node — factory becomes detached, generator is also removed
     world.remove_power_node(node).unwrap();
 
-    // Run more ticks — the factory has stale network config pointing to the
-    // old network, which still exists as a PowerNetwork object with cached
-    // satisfaction. The world doesn't panic.
+    // Run more ticks — the factory has stale network config but the network
+    // now has 0 production (generator was removed with the node), so the
+    // factory stalls. The world doesn't panic.
     run_checked(&mut world, segment_id, 50);
 
     let items_after = world
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
         .unwrap();
 
-    // The factory continues producing because remove_power_node does NOT sync
-    // factory configs — the factory still references the old PowerNetwork object
-    // with its cached satisfaction. This documents the behavior gap.
-    assert!(
-        items_after > items_before,
-        "Factory should keep producing with stale satisfaction (got {items_before} -> {items_after})"
+    // The factory stalls because removing the node also removed its generator.
+    assert_eq!(
+        items_after, items_before,
+        "Factory should stall after node (and its generator) is removed"
     );
 }
 
@@ -593,8 +579,7 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
 
     // Generator on the unified network (ends up on the original network,
     // which is node_a's since it has the lowest ID)
-    let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node_a, 200).unwrap();
 
     // Consumer on A and consumer on C
     let segment = SegmentBuilder::new()
@@ -665,9 +650,9 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
 
 /// Removing a node should properly reconcile the surviving network.
 ///
-/// The passive generator was registered on the network (not a specific node),
-/// so the surviving component inherits the generator. The factory on node_b
-/// gets remapped to the new network and continues producing at full power.
+/// The passive generator is registered on `node_b` (the surviving node).
+/// When `node_a` is removed, `node_b`'s network keeps its generator and
+/// the factory continues producing at full power.
 #[test]
 fn remove_node_surviving_network_inherits_generator() {
     let mut world = World::new();
@@ -678,7 +663,7 @@ fn remove_node_surviving_network_inherits_generator() {
     world.connect_power_nodes(node_a, node_b).unwrap();
 
     let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node_b, 200).unwrap();
 
     // Consumer on node_b
     let segment = SegmentBuilder::new()
@@ -697,7 +682,7 @@ fn remove_node_surviving_network_inherits_generator() {
         .unwrap();
     assert!(items_before > 0, "Factory should be producing");
 
-    // Remove node_a → node_b's network inherits the old PowerNetwork
+    // Remove node_a → node_b's network keeps its generator
     world.remove_power_node(node_a).unwrap();
 
     let net_b = world.network_for_node(node_b).unwrap();
@@ -706,9 +691,9 @@ fn remove_node_surviving_network_inherits_generator() {
     // Run more ticks
     run_checked(&mut world, segment_id, 30);
 
-    // The surviving network inherits the passive generator → full satisfaction
+    // The surviving network keeps the generator → full satisfaction
     let sat_b = world.power_satisfaction(net_b);
-    assert_eq!(sat_b, 1024, "Surviving network inherits generator");
+    assert_eq!(sat_b, 1024, "Surviving network keeps its generator");
 
     // Factory continues producing
     let items_after = world
@@ -734,8 +719,7 @@ fn split_affects_factories_across_segments() {
     let node_b = world.add_power_node();
     world.connect_power_nodes(node_a, node_b).unwrap();
 
-    let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node_a, 200).unwrap();
 
     // Segment 1: consumer on node_a
     let segment1 = SegmentBuilder::new()

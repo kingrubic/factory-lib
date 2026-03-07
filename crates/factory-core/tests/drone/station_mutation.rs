@@ -18,8 +18,8 @@ const ITEM_B: ItemType = 2;
 fn setup_world() -> (World, PowerNodeId, SlotLimitConfigId) {
     let mut world = World::new_sequential();
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 10_000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 10_000).unwrap();
     world.add_drone_network();
     let cfg = world.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
     (world, power_node, cfg)

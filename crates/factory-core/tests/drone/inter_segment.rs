@@ -92,8 +92,8 @@ fn create_segment_power_network(world: &mut World) -> (PowerNodeId, PowerNetwork
         .network_for_node(power_node_id)
         .expect("power node should have network");
     world
-        .add_passive_generator(network_id, 500)
-        .expect("network should exist");
+        .add_passive_generator(power_node_id, 500)
+        .expect("power node should exist");
     (power_node_id, network_id)
 }
 
@@ -1184,8 +1184,8 @@ fn energy_depletion_mid_operation() {
         .network_for_node(power_node_0)
         .expect("power node should have network");
     world
-        .add_passive_generator(power_net_0, 150)
-        .expect("network should exist"); // Just enough for ~1-2 trips
+        .add_passive_generator(power_node_0, 150)
+        .expect("power node should exist"); // Just enough for ~1-2 trips
 
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
@@ -1626,8 +1626,8 @@ fn power_satisfaction_impact_on_drone_operations() {
         .network_for_node(power_node_0)
         .expect("power node should have network");
     world
-        .add_passive_generator(power_net_0, 250)
-        .expect("network should exist"); // Lower generation
+        .add_passive_generator(power_node_0, 250)
+        .expect("power node should exist"); // Lower generation
 
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
@@ -2005,8 +2005,8 @@ fn no_global_fallback_for_local_trips() {
         .network_for_node(power_node_0)
         .expect("power node should have network");
     world
-        .add_passive_generator(power_net_0, 100)
-        .expect("network should exist"); // very low power
+        .add_passive_generator(power_node_0, 100)
+        .expect("power node should exist"); // very low power
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();
 

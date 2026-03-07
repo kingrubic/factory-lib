@@ -18,11 +18,11 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, Coordinates, DroneNetworkId, EnergyBufferId, FactoryId,
-    FactoryRef, FluidConsumerId, FluidNetworkId, ItemType, PassiveConsumerId, PowerNetworkId,
-    PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
-    TransportMode,
+    ActivePowerBufferId, CompactEnergy, Coordinates, CyclicGeneratorId, DroneNetworkId,
+    EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId, FluidNetworkId, ItemType,
+    PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
+    Ticks, TransportCostConfigId, TransportMode,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -131,6 +131,14 @@ pub struct World {
     pub(super) active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays,
     pub(super) node_active_buffers: DenseMap<PowerNodeId, Vec<ActivePowerBufferId>>,
 
+    // Passive generators (always-on power supply) — SoA with tombstoning
+    pub(super) passive_generator_arrays: super::power_api::PassiveGeneratorArrays,
+    pub(super) node_passive_generators: DenseMap<PowerNodeId, Vec<PassiveGeneratorId>>,
+
+    // Cyclic generators (solar, wind, etc.) — SoA with tombstoning
+    pub(super) cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays,
+    pub(super) node_cyclic_generators: DenseMap<PowerNodeId, Vec<CyclicGeneratorId>>,
+
     // Fluid networks
     pub(super) fluid_networks: DenseMap<FluidNetworkId, Arc<RwLock<FluidNetwork>>>,
 
@@ -228,6 +236,10 @@ impl World {
             node_passive_consumers: DenseMap::new(),
             active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays::new(),
             node_active_buffers: DenseMap::new(),
+            passive_generator_arrays: super::power_api::PassiveGeneratorArrays::new(),
+            node_passive_generators: DenseMap::new(),
+            cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays::new(),
+            node_cyclic_generators: DenseMap::new(),
             fluid_networks: DenseMap::new(),
             drone_networks: DenseMap::new(),
             network_config_ids: DenseMap::new(),
@@ -1881,6 +1893,10 @@ impl World {
             node_passive_consumers: self.node_passive_consumers.clone(),
             active_power_buffer_arrays: self.active_power_buffer_arrays.clone(),
             node_active_buffers: self.node_active_buffers.clone(),
+            passive_generator_arrays: self.passive_generator_arrays.clone(),
+            node_passive_generators: self.node_passive_generators.clone(),
+            cyclic_generator_arrays: self.cyclic_generator_arrays.clone(),
+            node_cyclic_generators: self.node_cyclic_generators.clone(),
             fluid_networks,
             drone_networks,
             current_tick: self.current_tick,
@@ -1945,6 +1961,10 @@ impl World {
             node_passive_consumers: snapshot.node_passive_consumers,
             active_power_buffer_arrays: snapshot.active_power_buffer_arrays,
             node_active_buffers: snapshot.node_active_buffers,
+            passive_generator_arrays: snapshot.passive_generator_arrays,
+            node_passive_generators: snapshot.node_passive_generators,
+            cyclic_generator_arrays: snapshot.cyclic_generator_arrays,
+            node_cyclic_generators: snapshot.node_cyclic_generators,
             fluid_networks,
             drone_networks,
             network_config_ids,

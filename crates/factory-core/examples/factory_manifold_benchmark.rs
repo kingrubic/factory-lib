@@ -531,7 +531,7 @@ fn main() {
         let net = world.network_for_node(node).unwrap();
         // Generous power budget (factories run at full speed)
         world
-            .add_passive_generator(net, (n as u64) * ENERGY_PER_TICK * 20)
+            .add_passive_generator(node, ((n as u64) * ENERGY_PER_TICK * 20) as u32)
             .unwrap();
         power_nodes.push(node);
         power_nets.push(net);

@@ -10,8 +10,7 @@ use factory_core::world::World;
 fn buffer_charges_proportional_to_satisfaction() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    world.add_passive_generator(node, 1000).unwrap();
 
     // capacity=10000, charge_rate=200 → 200/tick at 100% satisfaction
     let buf = world.add_active_power_buffer(10000, 200);
@@ -36,8 +35,7 @@ fn buffer_charges_proportional_to_satisfaction() {
 fn buffer_charges_at_partial_satisfaction() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     // Add a passive consumer to halve satisfaction
     let consumer = world.add_passive_consumer(200);
@@ -59,8 +57,7 @@ fn buffer_charges_at_partial_satisfaction() {
 fn buffer_caps_at_capacity() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    world.add_passive_generator(node, 1000).unwrap();
 
     // charge_rate=50 → 50/tick, capacity=100 → fills in 2 ticks
     let buf = world.add_active_power_buffer(100, 50);
@@ -80,8 +77,7 @@ fn charge_rate_determines_speed_not_capacity() {
     // should charge at different speeds.
     let mut world = World::new_sequential();
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100_000).unwrap();
+    world.add_passive_generator(node, 100_000).unwrap();
 
     let fast = world.add_active_power_buffer(10000, 500);
     let slow = world.add_active_power_buffer(10000, 50);
@@ -105,7 +101,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node, 200).unwrap();
 
     // capacity=10000, charge_rate=200 → 200/tick at 100% satisfaction
     let buf = world.add_active_power_buffer(10000, 200);
@@ -153,8 +149,7 @@ fn charge_accumulates_across_satisfaction_changes() {
 fn drain_success_and_insufficient() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    world.add_passive_generator(node, 1000).unwrap();
 
     // charge_rate=200 → 200/tick at 100%
     let buf = world.add_active_power_buffer(10000, 200);
@@ -191,7 +186,7 @@ fn charging_reports_demand_on_network() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node, 200).unwrap();
 
     // Add a passive consumer so we can observe satisfaction changes
     let consumer = world.add_passive_consumer(200);
@@ -222,7 +217,7 @@ fn goes_offline_when_full_resumes_after_drain() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     // charge_rate=100 → 100/tick, capacity=1000 → fills in 10 ticks
     let buf = world.add_active_power_buffer(1000, 100);
@@ -277,8 +272,7 @@ fn goes_offline_when_full_resumes_after_drain() {
 fn detach_retains_charge_reattach_continues() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    world.add_passive_generator(node, 1000).unwrap();
 
     // charge_rate=200 → 200/tick
     let buf = world.add_active_power_buffer(10000, 200);
@@ -325,7 +319,7 @@ fn remove_while_charging_cleans_up() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     // Add passive consumer so we can observe satisfaction changes
     let consumer = world.add_passive_consumer(100);
@@ -370,8 +364,7 @@ fn network_split_transfers_buffer_demand() {
 
     // Connect nodes into one network
     world.connect_power_nodes(node_a, node_b).unwrap();
-    let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    world.add_passive_generator(node_a, 1000).unwrap();
 
     // Active buffer on node_b
     let buf = world.add_active_power_buffer(10000, 200);
@@ -411,8 +404,7 @@ fn network_split_transfers_buffer_demand() {
 fn node_removal_detaches_buffer() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    world.add_passive_generator(node, 1000).unwrap();
 
     let buf = world.add_active_power_buffer(10000, 200);
     world.attach_active_power_buffer(buf, node).unwrap();

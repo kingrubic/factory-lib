@@ -531,6 +531,8 @@ define_simple_id!(PowerConsumerId, u32);
 define_generational_id!(EnergyBufferId, ord);
 define_generational_id!(PassiveConsumerId, ord);
 define_generational_id!(ActivePowerBufferId, ord);
+define_generational_id!(PassiveGeneratorId, ord);
+define_generational_id!(CyclicGeneratorId, ord);
 
 // =============================================================================
 // Power Role

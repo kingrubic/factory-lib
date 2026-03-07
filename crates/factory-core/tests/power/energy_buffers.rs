@@ -21,7 +21,7 @@ fn buffer_charges_from_surplus_and_reports_stats() {
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 200).unwrap();
+    world.add_passive_generator(node, 200).unwrap();
 
     let buf = world.add_energy_buffer(500);
     world.attach_energy_buffer(buf, node).unwrap();
@@ -46,7 +46,7 @@ fn buffer_charges_from_surplus() {
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     let buf = world.add_energy_buffer(1000);
     world.attach_energy_buffer(buf, node).unwrap();
@@ -79,7 +79,7 @@ fn no_pool_without_buffers() {
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     // No buffers attached — surplus should not create phantom pool
     for _ in 0..10 {
@@ -100,7 +100,7 @@ fn detach_retains_proportional_charge_single_buffer() {
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     let buf = world.add_energy_buffer(1000);
     world.attach_energy_buffer(buf, node).unwrap();
@@ -132,7 +132,7 @@ fn detach_retains_proportional_charge_multiple_buffers() {
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     // Two buffers: 1000J and 3000J capacity
     let buf_small = world.add_energy_buffer(1000);
@@ -164,7 +164,7 @@ fn reattach_to_different_network() {
     // Network A: charge a buffer
     let node_a = world.add_power_node();
     let network_a = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network_a, 100).unwrap();
+    world.add_passive_generator(node_a, 100).unwrap();
 
     let buf = world.add_energy_buffer(1000);
     world.attach_energy_buffer(buf, node_a).unwrap();
@@ -200,7 +200,7 @@ fn remove_buffer_while_attached() {
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     let buf = world.add_energy_buffer(1000);
     world.attach_energy_buffer(buf, node).unwrap();
@@ -248,8 +248,7 @@ fn network_merge_combines_pools() {
 
     // Network A: buffer with charge
     let node_a = world.add_power_node();
-    let network_a = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network_a, 100).unwrap();
+    world.add_passive_generator(node_a, 100).unwrap();
 
     let buf_a = world.add_energy_buffer(1000);
     world.attach_energy_buffer(buf_a, node_a).unwrap();
@@ -261,8 +260,7 @@ fn network_merge_combines_pools() {
 
     // Network B: buffer with charge
     let node_b = world.add_power_node();
-    let network_b = world.network_for_node(node_b).unwrap();
-    world.add_passive_generator(network_b, 200).unwrap();
+    world.add_passive_generator(node_b, 200).unwrap();
 
     let buf_b = world.add_energy_buffer(2000);
     world.attach_energy_buffer(buf_b, node_b).unwrap();
@@ -299,7 +297,7 @@ fn network_split_redistributes_pool() {
     world.connect_power_nodes(node_a, node_b).unwrap();
 
     let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node_a, 100).unwrap();
 
     // Attach buffers to different nodes
     let buf_a = world.add_energy_buffer(1000);
@@ -355,7 +353,7 @@ fn node_removal_detaches_buffers() {
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node, 100).unwrap();
 
     let buf = world.add_energy_buffer(1000);
     world.attach_energy_buffer(buf, node).unwrap();
@@ -446,13 +444,11 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
     let mut world = World::new_sequential();
 
     let node = world.add_power_node();
-    let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 50).unwrap();
+    world.add_passive_generator(node, 50).unwrap();
 
     // Charge a buffer on a separate node, then detach it
     let node2 = world.add_power_node();
-    let net2 = world.network_for_node(node2).unwrap();
-    world.add_passive_generator(net2, 200).unwrap();
+    world.add_passive_generator(node2, 200).unwrap();
 
     let buf = world.add_energy_buffer(5000);
     world.attach_energy_buffer(buf, node2).unwrap();
@@ -494,7 +490,7 @@ fn detach_draining_pool_triggers_brownout_on_next_tick() {
 
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
-    world.add_passive_generator(network, 50).unwrap();
+    world.add_passive_generator(node, 50).unwrap();
 
     let buf = world.add_energy_buffer(10000);
     world.attach_energy_buffer(buf, node).unwrap();
@@ -542,7 +538,7 @@ fn node_removal_split_preserves_buffer_pools() {
     world.connect_power_nodes(node_b, node_c).unwrap();
 
     let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node_a, 100).unwrap();
 
     // Attach buffers to nodes A and C
     let buf_a = world.add_energy_buffer(1000);
@@ -605,7 +601,7 @@ fn node_removal_no_split_preserves_network() {
     world.connect_power_nodes(node_a, node_b).unwrap();
 
     let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node_a, 100).unwrap();
 
     let buf = world.add_energy_buffer(1000);
     world.attach_energy_buffer(buf, node_a).unwrap();
@@ -637,8 +633,7 @@ fn node_removal_with_buffers_on_bridge_and_surviving_nodes() {
     world.connect_power_nodes(node_a, node_b).unwrap();
     world.connect_power_nodes(node_b, node_c).unwrap();
 
-    let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(node_a, 100).unwrap();
 
     // Buffer on bridge (B), buffer on leaf (A)
     let buf_bridge = world.add_energy_buffer(500);

@@ -520,7 +520,7 @@ fn main() {
 
     // Create power node and generator
     let power_node_id = world.add_power_node();
-    let network_id = world
+    let _network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -528,8 +528,8 @@ fn main() {
     let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
     let with_headroom = (required_power as f64 * 1.2) as u64;
     world
-        .add_passive_generator(network_id, with_headroom)
-        .expect("network should exist");
+        .add_passive_generator(power_node_id, with_headroom as u32)
+        .expect("node should exist");
 
     // Register slot limit config
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());

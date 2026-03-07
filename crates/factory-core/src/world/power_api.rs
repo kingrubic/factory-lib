@@ -4,6 +4,7 @@
 //! generator CRUD, network merge/split reconciliation, and satisfaction
 //! queries.
 
+use crate::power::cycle::PowerCycleId;
 use crate::power::{
     ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
     NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PowerAttachResult,
@@ -14,9 +15,9 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, CompactPower, Energy, EnergyBufferId, FactoryRef,
-    PassiveConsumerId, Power, PowerNetworkId, PowerNodeId, PowerRemainder, PowerRole,
-    PoweredEntityId, Ticks,
+    ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, Energy, EnergyBufferId,
+    FactoryRef, PassiveConsumerId, PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId,
+    PowerRemainder, PowerRole, PoweredEntityId, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
@@ -212,6 +213,164 @@ impl PassiveConsumerArrays {
 impl_tombstoned_arrays!(PassiveConsumerArrays, PassiveConsumerId);
 
 // =============================================================================
+// Passive Generator SoA
+// =============================================================================
+
+/// SoA storage for passive power generators (always-on supply).
+#[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
+pub(crate) struct PassiveGeneratorArrays {
+    // === TOMBSTONE TRACKING ===
+    pub(crate) is_alive: PackedBitmap,
+    pub(crate) generations: Vec<u32>,
+    pub(crate) dead_count: usize,
+    pub(crate) free_list: Vec<u32>,
+
+    // === DATA ===
+    /// Output rate (J/tick).
+    pub(crate) output: Vec<CompactPower>,
+    /// Power node this generator is attached to. `PowerNodeId::NONE` = unattached.
+    pub(crate) node: Vec<PowerNodeId>,
+}
+
+impl PassiveGeneratorArrays {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add(&mut self, output: CompactPower, node: PowerNodeId) -> PassiveGeneratorId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.output[idx] = output;
+            self.node[idx] = node;
+            self.dead_count -= 1;
+            PassiveGeneratorId::new(reuse_idx, generation)
+        } else {
+            let idx = self.output.len();
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.output.push(output);
+            self.node.push(node);
+            PassiveGeneratorId::new(idx as u32, 0)
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: PassiveGeneratorId) -> bool {
+        self.mark_removed(id)
+    }
+
+    #[cfg(feature = "sanity-check")]
+    pub(crate) fn sanity_check(&self) {
+        let len = self.output.len();
+        debug_assert_eq!(self.node.len(), len);
+        debug_assert_eq!(self.generations.len(), len);
+        debug_assert!(self.is_alive.len() >= len);
+        for &idx in &self.free_list {
+            let i = idx as usize;
+            debug_assert!(
+                i < len,
+                "free_list index {} out of bounds (len={})",
+                idx,
+                len
+            );
+            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
+        }
+        let actual_alive = self.is_alive.iter_set_bits().count();
+        let expected_alive = len - self.dead_count;
+        debug_assert_eq!(actual_alive, expected_alive);
+    }
+}
+
+impl_tombstoned_arrays!(PassiveGeneratorArrays, PassiveGeneratorId);
+
+// =============================================================================
+// Cyclic Generator SoA
+// =============================================================================
+
+/// SoA storage for cyclic power generators (solar, wind, etc.).
+#[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
+pub(crate) struct CyclicGeneratorArrays {
+    // === TOMBSTONE TRACKING ===
+    pub(crate) is_alive: PackedBitmap,
+    pub(crate) generations: Vec<u32>,
+    pub(crate) dead_count: usize,
+    pub(crate) free_list: Vec<u32>,
+
+    // === DATA ===
+    /// Power cycle this generator belongs to.
+    pub(crate) cycle_id: Vec<PowerCycleId>,
+    /// Peak output rate (J/tick).
+    pub(crate) peak_power: Vec<CompactPower>,
+    /// Power node this generator is attached to. `PowerNodeId::NONE` = unattached.
+    pub(crate) node: Vec<PowerNodeId>,
+}
+
+impl CyclicGeneratorArrays {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn add(
+        &mut self,
+        cycle_id: PowerCycleId,
+        peak_power: CompactPower,
+        node: PowerNodeId,
+    ) -> CyclicGeneratorId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.cycle_id[idx] = cycle_id;
+            self.peak_power[idx] = peak_power;
+            self.node[idx] = node;
+            self.dead_count -= 1;
+            CyclicGeneratorId::new(reuse_idx, generation)
+        } else {
+            let idx = self.cycle_id.len();
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.cycle_id.push(cycle_id);
+            self.peak_power.push(peak_power);
+            self.node.push(node);
+            CyclicGeneratorId::new(idx as u32, 0)
+        }
+    }
+
+    pub(crate) fn remove(&mut self, id: CyclicGeneratorId) -> bool {
+        self.mark_removed(id)
+    }
+
+    #[cfg(feature = "sanity-check")]
+    pub(crate) fn sanity_check(&self) {
+        let len = self.cycle_id.len();
+        debug_assert_eq!(self.peak_power.len(), len);
+        debug_assert_eq!(self.node.len(), len);
+        debug_assert_eq!(self.generations.len(), len);
+        debug_assert!(self.is_alive.len() >= len);
+        for &idx in &self.free_list {
+            let i = idx as usize;
+            debug_assert!(
+                i < len,
+                "free_list index {} out of bounds (len={})",
+                idx,
+                len
+            );
+            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
+        }
+        let actual_alive = self.is_alive.iter_set_bits().count();
+        let expected_alive = len - self.dead_count;
+        debug_assert_eq!(actual_alive, expected_alive);
+    }
+}
+
+impl_tombstoned_arrays!(CyclicGeneratorArrays, CyclicGeneratorId);
+
+// =============================================================================
 // Active Power Buffer SoA
 // =============================================================================
 
@@ -367,6 +526,8 @@ impl World {
         self.energy_buffer_arrays.sanity_check();
         self.passive_consumer_arrays.sanity_check();
         self.active_power_buffer_arrays.sanity_check();
+        self.passive_generator_arrays.sanity_check();
+        self.cyclic_generator_arrays.sanity_check();
     }
 
     /// No-op when sanity-check feature is disabled.
@@ -497,6 +658,45 @@ impl World {
             // Charge is retained locally
         }
 
+        // Detach passive generators on this node before removal
+        let passive_gens_on_node = self
+            .node_passive_generators
+            .remove(node_id)
+            .unwrap_or_default();
+        for &gen_id in &passive_gens_on_node {
+            debug_assert!(self.passive_generator_arrays.is_valid(gen_id));
+            let idx = gen_id.idx();
+            if let Some(nid) = network_id
+                && let Some(net) = self.power_networks.get(nid)
+            {
+                net.write()
+                    .expect("network lock poisoned")
+                    .remove_passive_generator(self.passive_generator_arrays.output[idx] as Power);
+            }
+            self.passive_generator_arrays.node[idx] = PowerNodeId::NONE;
+        }
+
+        // Detach cyclic generators on this node before removal
+        let cyclic_gens_on_node = self
+            .node_cyclic_generators
+            .remove(node_id)
+            .unwrap_or_default();
+        for &gen_id in &cyclic_gens_on_node {
+            debug_assert!(self.cyclic_generator_arrays.is_valid(gen_id));
+            let idx = gen_id.idx();
+            if let Some(nid) = network_id
+                && let Some(net) = self.power_networks.get(nid)
+            {
+                net.write()
+                    .expect("network lock poisoned")
+                    .remove_cyclic_generator(
+                        self.cyclic_generator_arrays.cycle_id[idx],
+                        self.cyclic_generator_arrays.peak_power[idx] as Power,
+                    );
+            }
+            self.cyclic_generator_arrays.node[idx] = PowerNodeId::NONE;
+        }
+
         let removal = self.power_node_graph.remove_node(node_id)?;
 
         // Handle network splits: recompute_networks_for_components assigns NEW IDs
@@ -611,6 +811,68 @@ impl World {
                         .write()
                         .unwrap()
                         .add_passive_consumption(passive_consumption_moving);
+                }
+            }
+
+            // Transfer passive generator supply for generators on moved nodes
+            let mut passive_supply_moving: Power = 0;
+            for &node_id in &nodes_in_new {
+                if let Some(gen_ids) = self.node_passive_generators.get(node_id) {
+                    for &gen_id in gen_ids {
+                        debug_assert!(self.passive_generator_arrays.is_valid(gen_id));
+                        passive_supply_moving +=
+                            self.passive_generator_arrays.output[gen_id.idx()] as Power;
+                    }
+                }
+            }
+            if passive_supply_moving > 0 {
+                if let Some(old_net) = self.power_networks.get(heir_network) {
+                    old_net
+                        .write()
+                        .unwrap()
+                        .remove_passive_generator(passive_supply_moving);
+                }
+                if let Some(new_net) = self.power_networks.get(new_network) {
+                    new_net
+                        .write()
+                        .unwrap()
+                        .add_passive_generator(passive_supply_moving);
+                }
+            }
+
+            // Transfer cyclic generator supply for generators on moved nodes
+            let mut cyclic_supply_moving: Vec<(PowerCycleId, Power)> = Vec::new();
+            for &node_id in &nodes_in_new {
+                if let Some(gen_ids) = self.node_cyclic_generators.get(node_id) {
+                    for &gen_id in gen_ids {
+                        debug_assert!(self.cyclic_generator_arrays.is_valid(gen_id));
+                        let idx = gen_id.idx();
+                        let cycle_id = self.cyclic_generator_arrays.cycle_id[idx];
+                        let peak = self.cyclic_generator_arrays.peak_power[idx] as Power;
+                        // Aggregate by cycle_id
+                        if let Some(entry) = cyclic_supply_moving
+                            .iter_mut()
+                            .find(|(id, _)| *id == cycle_id)
+                        {
+                            entry.1 += peak;
+                        } else {
+                            cyclic_supply_moving.push((cycle_id, peak));
+                        }
+                    }
+                }
+            }
+            for &(cycle_id, peak) in &cyclic_supply_moving {
+                if let Some(old_net) = self.power_networks.get(heir_network) {
+                    old_net
+                        .write()
+                        .unwrap()
+                        .remove_cyclic_generator(cycle_id, peak);
+                }
+                if let Some(new_net) = self.power_networks.get(new_network) {
+                    new_net
+                        .write()
+                        .unwrap()
+                        .add_cyclic_generator(cycle_id, peak);
                 }
             }
 
@@ -793,6 +1055,73 @@ impl World {
                         .write()
                         .unwrap()
                         .add_passive_consumption(passive_consumption_moving);
+                }
+            }
+
+            // Transfer passive generator supply for generators on moved nodes
+            let mut passive_supply_moving: Power = 0;
+            for &node_id in &nodes_in_new_network {
+                if let Some(gen_ids) = self.node_passive_generators.get(node_id) {
+                    for &gen_id in gen_ids {
+                        debug_assert!(self.passive_generator_arrays.is_valid(gen_id));
+                        passive_supply_moving +=
+                            self.passive_generator_arrays.output[gen_id.idx()] as Power;
+                    }
+                }
+            }
+            if passive_supply_moving > 0 {
+                if let Some(old_net) = self.power_networks.get(result.network_a) {
+                    old_net
+                        .write()
+                        .unwrap()
+                        .remove_passive_generator(passive_supply_moving);
+                }
+                self.power_networks
+                    .entry(result.network_b)
+                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+                if let Some(new_net) = self.power_networks.get(result.network_b) {
+                    new_net
+                        .write()
+                        .unwrap()
+                        .add_passive_generator(passive_supply_moving);
+                }
+            }
+
+            // Transfer cyclic generator supply for generators on moved nodes
+            let mut cyclic_supply_moving: Vec<(PowerCycleId, Power)> = Vec::new();
+            for &node_id in &nodes_in_new_network {
+                if let Some(gen_ids) = self.node_cyclic_generators.get(node_id) {
+                    for &gen_id in gen_ids {
+                        debug_assert!(self.cyclic_generator_arrays.is_valid(gen_id));
+                        let idx = gen_id.idx();
+                        let cycle_id = self.cyclic_generator_arrays.cycle_id[idx];
+                        let peak = self.cyclic_generator_arrays.peak_power[idx] as Power;
+                        if let Some(entry) = cyclic_supply_moving
+                            .iter_mut()
+                            .find(|(id, _)| *id == cycle_id)
+                        {
+                            entry.1 += peak;
+                        } else {
+                            cyclic_supply_moving.push((cycle_id, peak));
+                        }
+                    }
+                }
+            }
+            for &(cycle_id, peak) in &cyclic_supply_moving {
+                if let Some(old_net) = self.power_networks.get(result.network_a) {
+                    old_net
+                        .write()
+                        .unwrap()
+                        .remove_cyclic_generator(cycle_id, peak);
+                }
+                self.power_networks
+                    .entry(result.network_b)
+                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+                if let Some(new_net) = self.power_networks.get(result.network_b) {
+                    new_net
+                        .write()
+                        .unwrap()
+                        .add_cyclic_generator(cycle_id, peak);
                 }
             }
 
@@ -999,6 +1328,21 @@ impl World {
             }
         }
 
+        // Transfer passive supply from old network to new network
+        let old_passive_supply = self
+            .power_networks
+            .get(old_network)
+            .map(|n| n.read().expect("network lock poisoned").passive_supply())
+            .unwrap_or(0);
+        if old_passive_supply > 0
+            && let Some(new_net) = self.power_networks.get(new_network)
+        {
+            new_net
+                .write()
+                .expect("network lock poisoned")
+                .add_passive_generator(old_passive_supply);
+        }
+
         // Transfer cyclic supplies from old network to new network
         let old_cyclic: Vec<_> = self
             .power_networks
@@ -1182,36 +1526,61 @@ impl World {
     // Passive Generators
     // =========================================================================
 
-    /// Adds a passive generator to a power network.
+    /// Adds a passive generator bound to a power node.
+    ///
+    /// Creates a SoA entry, binds to the node, and adds the output to the
+    /// node's network. Returns the generator ID for later removal.
     pub fn add_passive_generator(
         &mut self,
-        network_id: PowerNetworkId,
-        output_per_tick: Power,
-    ) -> Result<(), PowerNodeError> {
-        let net = self
-            .power_networks
-            .get(network_id)
-            .ok_or(PowerNodeError::NetworkNotFound(network_id))?;
-        net.write()
-            .expect("network lock poisoned")
-            .add_passive_generator(output_per_tick);
-        Ok(())
+        node: PowerNodeId,
+        output_per_tick: CompactPower,
+    ) -> Result<PassiveGeneratorId, PowerNodeError> {
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node)
+            .ok_or(PowerNodeError::NodeNotFound(node))?;
+        if let Some(net) = self.power_networks.get(network_id) {
+            net.write()
+                .expect("network lock poisoned")
+                .add_passive_generator(output_per_tick as Power);
+        }
+        let id = self.passive_generator_arrays.add(output_per_tick, node);
+        self.node_passive_generators
+            .entry(node)
+            .or_default()
+            .push(id);
+        Ok(id)
     }
 
-    /// Removes a passive generator from a power network.
+    /// Removes a passive generator. Subtracts its output from the network.
+    ///
+    /// Returns the generator's output (J/tick) on success.
     pub fn remove_passive_generator(
         &mut self,
-        network_id: PowerNetworkId,
-        output_per_tick: Power,
-    ) -> Result<(), PowerNodeError> {
-        let net = self
-            .power_networks
-            .get(network_id)
-            .ok_or(PowerNodeError::NetworkNotFound(network_id))?;
-        net.write()
-            .unwrap()
-            .remove_passive_generator(output_per_tick);
-        Ok(())
+        id: PassiveGeneratorId,
+    ) -> Result<CompactPower, PowerNodeError> {
+        if !self.passive_generator_arrays.is_valid(id) {
+            return Err(PowerNodeError::EntityNotFound);
+        }
+        let idx = id.idx();
+        let output = self.passive_generator_arrays.output[idx];
+        let node_id = self.passive_generator_arrays.node[idx];
+
+        if !node_id.is_none() {
+            if let Some(ids) = self.node_passive_generators.get_mut(node_id) {
+                ids.retain(|&g| g != id);
+            }
+            if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+                && let Some(net) = self.power_networks.get(network_id)
+            {
+                net.write()
+                    .expect("network lock poisoned")
+                    .remove_passive_generator(output as Power);
+            }
+        }
+
+        self.passive_generator_arrays.remove(id);
+        Ok(output)
     }
 
     // =========================================================================
@@ -1241,41 +1610,63 @@ impl World {
             .unwrap_or(crate::power::POWER_SCALE as u32)
     }
 
-    /// Adds a cyclic generator to a power network.
+    /// Adds a cyclic generator bound to a power node.
     ///
     /// The generator's effective output each tick is
     /// `peak_power × cycle_multiplier / POWER_SCALE`.
     pub fn add_cyclic_generator(
         &mut self,
-        network_id: PowerNetworkId,
+        node: PowerNodeId,
         cycle_id: crate::power::PowerCycleId,
-        peak_power: Power,
-    ) -> Result<(), PowerNodeError> {
-        let net = self
-            .power_networks
-            .get(network_id)
-            .ok_or(PowerNodeError::NetworkNotFound(network_id))?;
-        net.write()
-            .expect("network lock poisoned")
-            .add_cyclic_generator(cycle_id, peak_power);
-        Ok(())
+        peak_power: CompactPower,
+    ) -> Result<CyclicGeneratorId, PowerNodeError> {
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node)
+            .ok_or(PowerNodeError::NodeNotFound(node))?;
+        if let Some(net) = self.power_networks.get(network_id) {
+            net.write()
+                .expect("network lock poisoned")
+                .add_cyclic_generator(cycle_id, peak_power as Power);
+        }
+        let id = self.cyclic_generator_arrays.add(cycle_id, peak_power, node);
+        self.node_cyclic_generators
+            .entry(node)
+            .or_default()
+            .push(id);
+        Ok(id)
     }
 
-    /// Removes a cyclic generator from a power network.
+    /// Removes a cyclic generator. Subtracts its peak power from the network.
+    ///
+    /// Returns `(cycle_id, peak_power)` on success.
     pub fn remove_cyclic_generator(
         &mut self,
-        network_id: PowerNetworkId,
-        cycle_id: crate::power::PowerCycleId,
-        peak_power: Power,
-    ) -> Result<(), PowerNodeError> {
-        let net = self
-            .power_networks
-            .get(network_id)
-            .ok_or(PowerNodeError::NetworkNotFound(network_id))?;
-        net.write()
-            .expect("network lock poisoned")
-            .remove_cyclic_generator(cycle_id, peak_power);
-        Ok(())
+        id: CyclicGeneratorId,
+    ) -> Result<(crate::power::PowerCycleId, CompactPower), PowerNodeError> {
+        if !self.cyclic_generator_arrays.is_valid(id) {
+            return Err(PowerNodeError::EntityNotFound);
+        }
+        let idx = id.idx();
+        let cycle_id = self.cyclic_generator_arrays.cycle_id[idx];
+        let peak_power = self.cyclic_generator_arrays.peak_power[idx];
+        let node_id = self.cyclic_generator_arrays.node[idx];
+
+        if !node_id.is_none() {
+            if let Some(ids) = self.node_cyclic_generators.get_mut(node_id) {
+                ids.retain(|&g| g != id);
+            }
+            if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+                && let Some(net) = self.power_networks.get(network_id)
+            {
+                net.write()
+                    .expect("network lock poisoned")
+                    .remove_cyclic_generator(cycle_id, peak_power as Power);
+            }
+        }
+
+        self.cyclic_generator_arrays.remove(id);
+        Ok((cycle_id, peak_power))
     }
 
     // =========================================================================

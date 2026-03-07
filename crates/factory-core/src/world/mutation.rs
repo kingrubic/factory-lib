@@ -3994,8 +3994,8 @@ mod tests {
 
         // Power setup
         let power_node = world.add_power_node();
-        let network = world.network_for_node(power_node).unwrap();
-        world.add_passive_generator(network, 10_000).unwrap();
+        let _network = world.network_for_node(power_node).unwrap();
+        world.add_passive_generator(power_node, 10_000).unwrap();
 
         // Create a source factory, storage, and a dangling belt
         let mut segment = empty_segment();

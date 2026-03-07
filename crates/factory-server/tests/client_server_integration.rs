@@ -28,8 +28,8 @@ impl TestHarness {
     fn new(num_clients: usize) -> Self {
         let mut world = World::new();
         let power_node = world.add_power_node();
-        let network = world.network_for_node(power_node).unwrap();
-        world.add_passive_generator(network, 10000).unwrap();
+        let _network = world.network_for_node(power_node).unwrap();
+        world.add_passive_generator(power_node, 10000).unwrap();
         let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
@@ -365,8 +365,8 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 fn setup_production_server() -> (FactorySubsystem, SegmentId, SlotLimitConfigId) {
     let mut world = World::new();
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 100_000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 100_000).unwrap();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let item_a = 1u16;
@@ -623,8 +623,8 @@ fn snapshot_replaces_load_segment_flow() {
 fn multiple_segments_snapshot_sync() {
     let mut world = World::new();
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 100_000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 100_000).unwrap();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let item_a = 1u16;

@@ -1463,8 +1463,8 @@ fn remove_factory_cascade_then_continue_execution() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 1000).unwrap();
 
     // Two sources feeding the same storage
     let segment = SegmentBuilder::new()
@@ -1520,8 +1520,8 @@ fn remove_storage_cascade_then_continue_execution() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 1000).unwrap();
 
     // Two sources, each feeding a separate storage
     let segment = SegmentBuilder::new()
@@ -1578,8 +1578,8 @@ fn remove_router_cascade_then_continue_execution() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 1000).unwrap();
 
     // Source → Router (splitter) → [Storage A, Storage B]
     let segment = SegmentBuilder::new()
@@ -1651,8 +1651,8 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 2000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 2000).unwrap();
 
     // Start with an empty segment, add one source → storage via mutation
     let segment = empty_segment();
@@ -1750,8 +1750,8 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 1000).unwrap();
 
     let segment = empty_segment();
     let segment_id = world.add_segment(segment).unwrap();
@@ -1859,8 +1859,8 @@ fn remove_one_router_output_branch_other_continues() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 1000).unwrap();
 
     // Source → Router (splitter) → [Storage A (belt 1), Storage B (belt 2)]
     // Belt 0: source → router, Belt 1: router → storage 0, Belt 2: router → storage 1
@@ -1935,8 +1935,8 @@ fn lifecycle_add_run_remove_run() {
     let mut world = World::new();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 2000).unwrap();
+    let _network = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 2000).unwrap();
 
     let segment = empty_segment();
     let segment_id = world.add_segment(segment).unwrap();

@@ -538,36 +538,36 @@ fn stress_test_dense_world() {
 
     // Power node for segment 1
     let power_node_1 = world.add_power_node();
-    let network_id_1 = world
+    let _network_id_1 = world
         .network_for_node(power_node_1)
         .expect("power node should have network");
     let seg1_power_requirement = (seg1_factories as u64) * ENERGY_PER_TICK;
     let seg1_power_with_headroom = (seg1_power_requirement as f64 * 1.2) as u64;
     world
-        .add_passive_generator(network_id_1, seg1_power_with_headroom)
-        .expect("network should exist");
+        .add_passive_generator(power_node_1, seg1_power_with_headroom as u32)
+        .expect("power node should exist");
 
     // Power node for segment 2
     let power_node_2 = world.add_power_node();
-    let network_id_2 = world
+    let _network_id_2 = world
         .network_for_node(power_node_2)
         .expect("power node should have network");
     let seg2_power_requirement = (seg2_factories as u64) * ENERGY_PER_TICK;
     let seg2_power_with_headroom = (seg2_power_requirement as f64 * 1.2) as u64;
     world
-        .add_passive_generator(network_id_2, seg2_power_with_headroom)
-        .expect("network should exist");
+        .add_passive_generator(power_node_2, seg2_power_with_headroom as u32)
+        .expect("power node should exist");
 
     // Power node for segment 3 (uses 2x power per factory for multi-input processors)
     let power_node_3 = world.add_power_node();
-    let network_id_3 = world
+    let _network_id_3 = world
         .network_for_node(power_node_3)
         .expect("power node should have network");
     let seg3_power_requirement = (seg3_factories as u64) * (ENERGY_PER_TICK * 2);
     let seg3_power_with_headroom = (seg3_power_requirement as f64 * 1.2) as u64;
     world
-        .add_passive_generator(network_id_3, seg3_power_with_headroom)
-        .expect("network should exist");
+        .add_passive_generator(power_node_3, seg3_power_with_headroom as u32)
+        .expect("power node should exist");
 
     // Register slot limit config
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -683,15 +683,15 @@ fn stress_test_large_factory_count() {
 
     // Create power node and network
     let power_node_id = world.add_power_node();
-    let network_id = world
+    let _network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Plenty of power for all factories
     let total_energy = (TOTAL_FACTORIES as u64) * ENERGY_PER_TICK * 2;
     world
-        .add_passive_generator(network_id, total_energy)
-        .expect("network should exist");
+        .add_passive_generator(power_node_id, total_energy as u32)
+        .expect("power node should exist");
 
     // Build single segment with parallel linear pipelines
     let mut builder = SegmentBuilder::new().with_id(SegmentId::new(0, 0));

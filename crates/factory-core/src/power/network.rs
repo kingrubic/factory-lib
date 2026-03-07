@@ -148,6 +148,12 @@ impl PowerNetwork {
         self.dirty.store(true, Ordering::Release);
     }
 
+    /// Sets the passive supply to a specific value (for rebuild after split/merge).
+    pub fn set_passive_supply(&mut self, supply: Power) {
+        self.passive_supply = supply;
+        self.dirty.store(true, Ordering::Release);
+    }
+
     // === Cyclic Generator Management ===
 
     /// Adds a cyclic generator to the network.
@@ -218,6 +224,12 @@ impl PowerNetwork {
         if !other.is_empty() {
             self.dirty.store(true, Ordering::Release);
         }
+    }
+
+    /// Replaces cyclic supplies with a new set (for rebuild after split/merge).
+    pub fn set_cyclic_supplies(&mut self, supplies: Vec<(PowerCycleId, Power)>) {
+        self.cyclic_supplies = supplies;
+        self.dirty.store(true, Ordering::Release);
     }
 
     // === Passive Consumer Management ===

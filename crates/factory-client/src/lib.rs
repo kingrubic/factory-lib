@@ -137,9 +137,9 @@ use factory_protocol::mutation::{
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
     FactoryId, FactoryRef, FluidNetworkId, FluidRate, FluidType, FluidVolume, ItemType,
-    PassiveConsumerId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
-    TransportMode,
+    PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef,
+    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
+    TransportCostConfigId, TransportMode,
 };
 use tracing::info;
 
@@ -1091,24 +1091,21 @@ impl ClientSubsystem {
         self.world.remove_power_node(node_id)
     }
 
-    /// Adds a passive generator to a power network.
+    /// Adds a passive generator bound to a power node.
     pub fn add_passive_generator(
         &mut self,
-        network_id: PowerNetworkId,
-        output_per_tick: Power,
-    ) -> Result<(), PowerNodeError> {
-        self.world
-            .add_passive_generator(network_id, output_per_tick)
+        node: PowerNodeId,
+        output_per_tick: CompactPower,
+    ) -> Result<PassiveGeneratorId, PowerNodeError> {
+        self.world.add_passive_generator(node, output_per_tick)
     }
 
-    /// Removes a passive generator from a power network.
+    /// Removes a passive generator. Subtracts its output from the network.
     pub fn remove_passive_generator(
         &mut self,
-        network_id: PowerNetworkId,
-        output_per_tick: Power,
-    ) -> Result<(), PowerNodeError> {
-        self.world
-            .remove_passive_generator(network_id, output_per_tick)
+        id: PassiveGeneratorId,
+    ) -> Result<CompactPower, PowerNodeError> {
+        self.world.remove_passive_generator(id)
     }
 
     // === Energy Buffer Management ===
@@ -2255,7 +2252,7 @@ mod tests {
         // Create power node with a generator
         let power_node = client.add_power_node();
         let network_id = client.world().network_for_node(power_node).unwrap();
-        client.add_passive_generator(network_id, 1000).unwrap();
+        client.add_passive_generator(power_node, 1000).unwrap();
 
         // Create segment with a consumer factory on the network
         let mut factory_arrays = FactoryArrays::new();
@@ -2305,8 +2302,7 @@ mod tests {
 
         // Create power node with a generator
         let power_node = client.add_power_node();
-        let network_id = client.world().network_for_node(power_node).unwrap();
-        client.add_passive_generator(network_id, 1000).unwrap();
+        client.add_passive_generator(power_node, 1000).unwrap();
 
         // Create segment with an unpowered consumer factory
         let mut factory_arrays = FactoryArrays::new();
@@ -2364,8 +2360,7 @@ mod tests {
 
         // Network A: has a generator (powered)
         let node_a = client.add_power_node();
-        let network_a = client.world().network_for_node(node_a).unwrap();
-        client.add_passive_generator(network_a, 1000).unwrap();
+        client.add_passive_generator(node_a, 1000).unwrap();
 
         // Network B: no generator (unpowered)
         let node_b = client.add_power_node();
@@ -2425,10 +2420,8 @@ mod tests {
         let node_b = client.add_power_node();
         client.connect_power_nodes(node_a, node_b).unwrap();
 
-        let network = client.world().network_for_node(node_a).unwrap();
-
         // Generator only on node A's side
-        client.add_passive_generator(network, 1000).unwrap();
+        client.add_passive_generator(node_a, 1000).unwrap();
 
         // Factory as a consumer — no power_node_id yet (will attach to node B)
         let mut factory_arrays = FactoryArrays::new();
@@ -2495,8 +2488,7 @@ mod tests {
         let node_b = client.add_power_node();
         client.connect_power_nodes(node_a, node_b).unwrap();
 
-        let network = client.world().network_for_node(node_a).unwrap();
-        client.add_passive_generator(network, 200).unwrap();
+        client.add_passive_generator(node_a, 200).unwrap();
 
         // Consumer factory on node_b
         let segment = SegmentBuilder::new()
@@ -2564,13 +2556,11 @@ mod tests {
         // Create node_b FIRST so it gets the lower PowerNetworkId.
         // Its network will survive the merge, preserving its 100W generator.
         let node_b = client.add_power_node();
-        let net_b = client.world().network_for_node(node_b).unwrap();
-        client.add_passive_generator(net_b, 100).unwrap();
+        client.add_passive_generator(node_b, 100).unwrap();
 
         // Node A: weak generator (50W), consumer needs 100W → 50%
         let node_a = client.add_power_node();
-        let net_a = client.world().network_for_node(node_a).unwrap();
-        client.add_passive_generator(net_a, 50).unwrap();
+        client.add_passive_generator(node_a, 50).unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
@@ -2644,10 +2634,9 @@ mod tests {
         let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let power_node = client.add_power_node();
-        let network = client.world().network_for_node(power_node).unwrap();
 
         // Start with 50% satisfaction
-        client.add_passive_generator(network, 50).unwrap();
+        client.add_passive_generator(power_node, 50).unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
@@ -2676,7 +2665,7 @@ mod tests {
         );
 
         // Add generator → satisfaction should jump to 100%
-        client.add_passive_generator(network, 50).unwrap();
+        client.add_passive_generator(power_node, 50).unwrap();
 
         // ONE tick should be enough to update the cache
         client.tick();
@@ -2700,10 +2689,10 @@ mod tests {
         let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let power_node = client.add_power_node();
-        let network = client.world().network_for_node(power_node).unwrap();
 
-        // Start with 100% satisfaction
-        client.add_passive_generator(network, 100).unwrap();
+        // Start with 100% satisfaction (two 50W generators = 100W total)
+        client.add_passive_generator(power_node, 50).unwrap();
+        let gen_to_remove = client.add_passive_generator(power_node, 50).unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
@@ -2731,8 +2720,8 @@ mod tests {
             "Should be at 100% before generator removal"
         );
 
-        // Remove half the power → satisfaction drops to 50%
-        client.remove_passive_generator(network, 50).unwrap();
+        // Remove one 50W generator → satisfaction drops to 50%
+        client.remove_passive_generator(gen_to_remove).unwrap();
 
         // ONE tick should be enough to update the cache
         client.tick();
@@ -2764,9 +2753,8 @@ mod tests {
         let node_b = client.add_power_node();
         client.connect_power_nodes(node_a, node_b).unwrap();
 
-        // Generator on the merged network (stays on node_a's side after split)
-        let network = client.world().network_for_node(node_a).unwrap();
-        client.add_passive_generator(network, 200).unwrap();
+        // Generator on node_a (stays on node_a's side after split)
+        client.add_passive_generator(node_a, 200).unwrap();
 
         // Two consumers, one on each node
         let segment = SegmentBuilder::new()
@@ -2838,8 +2826,7 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         let node = client.add_power_node();
-        let network = client.world().network_for_node(node).unwrap();
-        client.add_passive_generator(network, 1000).unwrap();
+        client.add_passive_generator(node, 1000).unwrap();
 
         let buf = client.add_active_power_buffer(10240, 100);
         client.attach_active_power_buffer(buf, node).unwrap();
@@ -2859,8 +2846,7 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         let node = client.add_power_node();
-        let network = client.world().network_for_node(node).unwrap();
-        client.add_passive_generator(network, 10000).unwrap();
+        client.add_passive_generator(node, 10000).unwrap();
 
         let buf = client.add_active_power_buffer(10240, 100);
         client.attach_active_power_buffer(buf, node).unwrap();
@@ -2880,8 +2866,7 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         let node = client.add_power_node();
-        let network = client.world().network_for_node(node).unwrap();
-        client.add_passive_generator(network, 10000).unwrap();
+        client.add_passive_generator(node, 10000).unwrap();
 
         let buf = client.add_active_power_buffer(10240, 100);
         client.attach_active_power_buffer(buf, node).unwrap();
@@ -2908,8 +2893,7 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         let node = client.add_power_node();
-        let network = client.world().network_for_node(node).unwrap();
-        client.add_passive_generator(network, 10000).unwrap();
+        client.add_passive_generator(node, 10000).unwrap();
 
         let buf = client.add_active_power_buffer(10240, 100);
         client.attach_active_power_buffer(buf, node).unwrap();
@@ -2966,8 +2950,7 @@ mod tests {
         let mut client = ClientSubsystem::new_offline();
 
         let node = client.add_power_node();
-        let network = client.world().network_for_node(node).unwrap();
-        client.add_passive_generator(network, 10000).unwrap();
+        client.add_passive_generator(node, 10000).unwrap();
 
         let buf = client.add_active_power_buffer(10240, 100);
         client.attach_active_power_buffer(buf, node).unwrap();

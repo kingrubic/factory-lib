@@ -14,7 +14,9 @@ pub use segments::*;
 
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Storage};
 use factory_core::world::{Segment, World};
-use factory_types::{ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId};
+use factory_types::{
+    CompactPower, ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId,
+};
 
 // =============================================================================
 // Slot Limit Helpers
@@ -80,8 +82,8 @@ pub fn setup_powered_world(watts: Power) -> (World, PowerNodeId, PowerNetworkId)
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_passive_generator(network, watts)
-        .expect("network should exist");
+        .add_passive_generator(power_node, watts as CompactPower)
+        .expect("node should exist");
     (world, power_node, network)
 }
 
@@ -95,8 +97,8 @@ pub fn setup_powered_world_sequential(watts: Power) -> (World, PowerNodeId, Powe
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_passive_generator(network, watts)
-        .expect("network should exist");
+        .add_passive_generator(power_node, watts as CompactPower)
+        .expect("node should exist");
     (world, power_node, network)
 }
 
@@ -109,8 +111,8 @@ pub fn add_power_network(world: &mut World, watts: Power) -> (PowerNodeId, Power
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_passive_generator(network, watts)
-        .expect("network should exist");
+        .add_passive_generator(power_node, watts as CompactPower)
+        .expect("node should exist");
     (power_node, network)
 }
 

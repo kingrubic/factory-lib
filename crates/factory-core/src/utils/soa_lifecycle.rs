@@ -334,3 +334,37 @@ impl GenerationalId for factory_types::ActivePowerBufferId {
         Self { index, generation }
     }
 }
+
+impl GenerationalId for factory_types::PassiveGeneratorId {
+    #[inline]
+    fn idx(&self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    #[inline]
+    fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+}
+
+impl GenerationalId for factory_types::CyclicGeneratorId {
+    #[inline]
+    fn idx(&self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    #[inline]
+    fn from_parts(index: u32, generation: u32) -> Self {
+        Self { index, generation }
+    }
+}

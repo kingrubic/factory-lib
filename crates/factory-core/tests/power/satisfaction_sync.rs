@@ -25,7 +25,7 @@ fn satisfaction_increase_populates_changed_factories() {
     let network = world.network_for_node(power_node).unwrap();
 
     // Start with 50% power
-    world.add_passive_generator(network, 50).unwrap();
+    world.add_passive_generator(power_node, 50).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
@@ -45,7 +45,7 @@ fn satisfaction_increase_populates_changed_factories() {
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
 
     // Add more power → satisfaction jumps to 100%
-    world.add_passive_generator(network, 50).unwrap();
+    world.add_passive_generator(power_node, 50).unwrap();
 
     world.run();
     checker.verify_world(&world);
@@ -70,8 +70,9 @@ fn satisfaction_decrease_populates_changed_factories() {
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
 
-    // Start with 100% power
-    world.add_passive_generator(network, 100).unwrap();
+    // Start with 100% power (two 50W generators so we can remove one)
+    world.add_passive_generator(power_node, 50).unwrap();
+    let gen_to_remove = world.add_passive_generator(power_node, 50).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
@@ -91,7 +92,7 @@ fn satisfaction_decrease_populates_changed_factories() {
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 
     // Remove half the power → satisfaction drops to 50%
-    world.remove_passive_generator(network, 50).unwrap();
+    world.remove_passive_generator(gen_to_remove).unwrap();
 
     world.run();
     checker.verify_world(&world);
@@ -114,8 +115,7 @@ fn stable_satisfaction_has_empty_changed_factories() {
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 100).unwrap();
+    world.add_passive_generator(power_node, 100).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
@@ -153,12 +153,14 @@ fn multi_network_mixed_changes_populates_both() {
     // Network A: starts at 50%, will increase to 100%
     let node_a = world.add_power_node();
     let network_a = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(network_a, 50).unwrap();
+    world.add_passive_generator(node_a, 50).unwrap();
 
     // Network B: starts at 100%, will decrease to 50%
+    // (two 50W generators so we can remove one)
     let node_b = world.add_power_node();
     let network_b = world.network_for_node(node_b).unwrap();
-    world.add_passive_generator(network_b, 100).unwrap();
+    world.add_passive_generator(node_b, 50).unwrap();
+    let gen_b_to_remove = world.add_passive_generator(node_b, 50).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(node_a, 100))
@@ -182,8 +184,8 @@ fn multi_network_mixed_changes_populates_both() {
 
     // Network A: add power (50% → 100%)
     // Network B: remove power (100% → 50%)
-    world.add_passive_generator(network_a, 50).unwrap();
-    world.remove_passive_generator(network_b, 50).unwrap();
+    world.add_passive_generator(node_a, 50).unwrap();
+    world.remove_passive_generator(gen_b_to_remove).unwrap();
 
     world.run();
     checker.verify_world(&world);
@@ -214,7 +216,7 @@ fn non_consumer_factories_excluded_from_changed() {
     let network = world.network_for_node(power_node).unwrap();
 
     // Start with 50% satisfaction for the consumer
-    world.add_passive_generator(network, 50).unwrap();
+    world.add_passive_generator(power_node, 50).unwrap();
 
     // Factory 0: consumer on the power network
     // Factory 1: no power role (unpowered, runs freely)
@@ -240,7 +242,7 @@ fn non_consumer_factories_excluded_from_changed() {
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
 
     // Increase satisfaction to 100%
-    world.add_passive_generator(network, 50).unwrap();
+    world.add_passive_generator(power_node, 50).unwrap();
 
     world.run();
     checker.verify_world(&world);

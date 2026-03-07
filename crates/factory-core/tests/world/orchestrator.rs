@@ -450,33 +450,31 @@ fn world_power_network_query_methods() {
 fn world_add_remove_passive_generator() {
     let mut world = World::new();
 
-    // Create empty power network
-    let network = PowerNetwork::new();
-    let network_id = world.add_power_network(network);
+    // Create a power node (automatically creates a singleton network)
+    let power_node = world.add_power_node();
+    let network_id = world.network_for_node(power_node).unwrap();
 
     assert_eq!(world.production(network_id), Some(0));
 
     // Add a generator via World method
-    world.add_passive_generator(network_id, 500).unwrap();
+    let gen1 = world.add_passive_generator(power_node, 500).unwrap();
     assert_eq!(world.production(network_id), Some(500));
 
     // Add another
-    world.add_passive_generator(network_id, 500).unwrap();
+    let gen2 = world.add_passive_generator(power_node, 500).unwrap();
     assert_eq!(world.production(network_id), Some(1000));
 
     // Remove one
-    world.remove_passive_generator(network_id, 500).unwrap();
+    world.remove_passive_generator(gen1).unwrap();
     assert_eq!(world.production(network_id), Some(500));
 
-    // Remove from zero saturates
-    world.remove_passive_generator(network_id, 500).unwrap();
-    assert_eq!(world.production(network_id), Some(0));
-    world.remove_passive_generator(network_id, 999).unwrap();
+    // Remove the other
+    world.remove_passive_generator(gen2).unwrap();
     assert_eq!(world.production(network_id), Some(0));
 
-    // Try on non-existent network
-    let fake_network = PowerNetworkId(9999);
-    assert!(world.add_passive_generator(fake_network, 100).is_err());
+    // Try on non-existent node
+    let fake_node = PowerNodeId(9999);
+    assert!(world.add_passive_generator(fake_node, 100).is_err());
 }
 
 #[test]
@@ -534,8 +532,7 @@ fn power_node_stats_looks_up_network() {
     assert!(!stats.is_full_power());
 
     // Add a generator to the node's network
-    let network_id = world.network_for_node(node_id).unwrap();
-    world.add_passive_generator(network_id, 500).unwrap();
+    world.add_passive_generator(node_id, 500).unwrap();
     // Run one tick to update satisfaction
     world.run();
 
