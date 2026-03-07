@@ -1520,4 +1520,125 @@ mod tests {
         assert!(!buffers.producer_has_wake_threshold(id));
         assert!(buffers.producer_owner(id).is_none());
     }
+
+    // =========================================================================
+    // predict_drain_ticks Tests
+    // =========================================================================
+
+    #[test]
+    fn predict_drain_ticks_all_have_space_returns_zero() {
+        let mut buffers = FluidBufferArrays::new();
+        // capacity=500, vpc=200, level=0 → space=500 >= vpc=200
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 200, WATER);
+
+        let drain_rates = vec![1024u64]; // 1 mB/tick in FLUID_SCALE
+        assert_eq!(
+            buffers.predict_drain_ticks(&[p0], &drain_rates),
+            Some(0),
+            "Producer with ample space should predict 0 ticks"
+        );
+    }
+
+    #[test]
+    fn predict_drain_ticks_one_producer_needs_drain() {
+        let mut buffers = FluidBufferArrays::new();
+        // capacity=500, vpc=200, level=400 → space=100 < vpc=200 → deficit=100
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 200, WATER);
+        buffers.set_producer_level(p0, 400);
+
+        // drain_rate = 50 * FLUID_SCALE = 51200 (50 mB/tick net drain)
+        let drain_rates = vec![50 * FLUID_SCALE];
+        // deficit=100, ticks = ceil(100 * 1024 / 51200) = ceil(2) = 2
+        assert_eq!(buffers.predict_drain_ticks(&[p0], &drain_rates), Some(2),);
+    }
+
+    #[test]
+    fn predict_drain_ticks_returns_max_across_producers() {
+        let mut buffers = FluidBufferArrays::new();
+        // p0: capacity=500, vpc=200, level=400 → deficit=100
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 200, WATER);
+        buffers.set_producer_level(p0, 400);
+
+        // p1: capacity=500, vpc=200, level=500 → deficit=200
+        let p1 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 200, STEAM);
+        buffers.set_producer_level(p1, 500);
+
+        let drain_rates = vec![50 * FLUID_SCALE];
+        // p0: ceil(100*1024/51200)=2, p1: ceil(200*1024/51200)=4 → max=4
+        assert_eq!(
+            buffers.predict_drain_ticks(&[p0, p1], &drain_rates),
+            Some(4),
+        );
+    }
+
+    #[test]
+    fn predict_drain_ticks_no_network_returns_none() {
+        let mut buffers = FluidBufferArrays::new();
+        // Producer with no network
+        let p0 = buffers.add_producer(None, 500, 200, WATER);
+        buffers.set_producer_level(p0, 400); // deficit=100
+
+        let drain_rates = vec![50 * FLUID_SCALE];
+        assert_eq!(
+            buffers.predict_drain_ticks(&[p0], &drain_rates),
+            None,
+            "Producer with no network should return None"
+        );
+    }
+
+    #[test]
+    fn predict_drain_ticks_zero_drain_rate_returns_none() {
+        let mut buffers = FluidBufferArrays::new();
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 200, WATER);
+        buffers.set_producer_level(p0, 400); // deficit=100
+
+        let drain_rates = vec![0u64]; // no drain
+        assert_eq!(
+            buffers.predict_drain_ticks(&[p0], &drain_rates),
+            None,
+            "Zero drain rate should return None"
+        );
+    }
+
+    #[test]
+    fn predict_drain_ticks_fractional_rounds_up() {
+        let mut buffers = FluidBufferArrays::new();
+        // capacity=500, vpc=200, level=490 → deficit=190
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 200, WATER);
+        buffers.set_producer_level(p0, 490);
+
+        // drain_rate = 100 * FLUID_SCALE = 102400 (100 mB/tick)
+        let drain_rates = vec![100 * FLUID_SCALE];
+        // ticks = ceil(190 * 1024 / 102400) = ceil(1.9) = 2
+        assert_eq!(buffers.predict_drain_ticks(&[p0], &drain_rates), Some(2),);
+    }
+
+    #[test]
+    fn predict_drain_ticks_empty_slice_returns_zero() {
+        let buffers = FluidBufferArrays::new();
+        let drain_rates = vec![50 * FLUID_SCALE];
+        assert_eq!(
+            buffers.predict_drain_ticks(&[], &drain_rates),
+            Some(0),
+            "Empty producer slice should return Some(0)"
+        );
+    }
+
+    #[test]
+    fn predict_drain_ticks_mixed_needs_and_has_space() {
+        let mut buffers = FluidBufferArrays::new();
+        // p0: has space (level=0, capacity=500, vpc=200)
+        let p0 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 200, WATER);
+
+        // p1: needs drain (level=450, capacity=500, vpc=200 → deficit=150)
+        let p1 = buffers.add_producer(Some(FluidNetworkId(0)), 500, 200, STEAM);
+        buffers.set_producer_level(p1, 450);
+
+        let drain_rates = vec![50 * FLUID_SCALE];
+        // p0: skip, p1: ceil(150*1024/51200) = ceil(3) = 3
+        assert_eq!(
+            buffers.predict_drain_ticks(&[p0, p1], &drain_rates),
+            Some(3),
+        );
+    }
 }

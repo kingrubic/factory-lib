@@ -1991,3 +1991,546 @@ fn zero_capacity_producer_buffer_blocks_output() {
         );
     }
 }
+
+// =========================================================================
+// Test Coverage Gap: Fluid Brownout Integration
+// =========================================================================
+
+/// When consumption exceeds production with no pool, factory throughput
+/// should be proportionally reduced (brownout). A factory on a 50%
+/// brownout network should produce roughly half the items.
+#[test]
+fn fluid_brownout_reduces_factory_throughput() {
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+    // Factory consumes 100 mB over 10 ticks = 10 mB/tick effective rate.
+
+    // --- Control run: production >= consumption → full satisfaction ---
+    let control_items = {
+        let mut world = World::new_sequential();
+
+        let power_node = world.add_power_node();
+        let power_net = world.network_for_node(power_node).unwrap();
+        world.add_passive_generator(power_net, 10_000).unwrap();
+
+        let fluid_net = world.add_fluid_network(WATER);
+        // Passive source at 10 mB/tick matches consumption → 100% satisfaction.
+        // Zero pool capacity: all fluid delivered via satisfaction counter only.
+        world.add_passive_fluid_source(fluid_net, 10).unwrap();
+
+        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_A, 1, tpc)
+                    .with_power_consumer(power_node, 100)
+                    .with_fluid_input(WATER, vpc, 500, fluid_net),
+            )
+            .storage(100_000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(&world);
+
+        let segment_id = world.add_segment(segment).unwrap();
+        for _ in 0..1000 {
+            world.run();
+        }
+
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+
+    // --- Brownout run: production = half of consumption → ~50% satisfaction ---
+    let brownout_items = {
+        let mut world = World::new_sequential();
+
+        let power_node = world.add_power_node();
+        let power_net = world.network_for_node(power_node).unwrap();
+        world.add_passive_generator(power_net, 10_000).unwrap();
+
+        let fluid_net = world.add_fluid_network(WATER);
+        // 5 mB/tick production vs 10 mB/tick consumption → 50% satisfaction.
+        // Zero pool capacity forces PoolEmpty regime immediately.
+        world.add_passive_fluid_source(fluid_net, 5).unwrap();
+
+        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_A, 1, tpc)
+                    .with_power_consumer(power_node, 100)
+                    .with_fluid_input(WATER, vpc, 500, fluid_net),
+            )
+            .storage(100_000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(&world);
+
+        let segment_id = world.add_segment(segment).unwrap();
+        for _ in 0..1000 {
+            world.run();
+        }
+
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+
+    assert!(
+        control_items > 0,
+        "Control factory should have produced items"
+    );
+    assert!(
+        brownout_items > 0,
+        "Brownout factory should still produce some items"
+    );
+    // With half the passive production, satisfaction drops to ~50% during mid-cycle
+    // (when factory reports consumption_online). This slows buffer fill rate,
+    // meaning the factory takes longer between cycles → fewer items.
+    assert!(
+        brownout_items < control_items,
+        "Brownout factory should produce fewer items than control: brownout={brownout_items}, control={control_items}"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Pool-Full Recovery Cycle
+// =========================================================================
+
+/// Full lifecycle: pool fills to capacity → producer buffer blocks →
+/// consumer drains pool → proportional drain frees producer buffer →
+/// factory wakes and resumes.
+#[test]
+fn pool_full_then_consumer_drains_and_producer_resumes() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    // Small pool capacity — will fill quickly from the producer.
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 500).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    // Producer: outputs 100 mB water per cycle, small buffer (200 capacity).
+    // Consumer: consumes 100 mB water per cycle.
+    // The pool is tiny (500 mB) so the producer will fill it up, then block
+    // until the consumer drains it.
+    let segment = SegmentBuilder::new()
+        // Factory 0: Producer (source with fluid output)
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(WATER, vpc, 200, fluid_net),
+        )
+        // Factory 1: Consumer (source with fluid input)
+        .factory(
+            FactoryBuilder::source(ITEM_B, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(100_000, cfg)
+        .storage(100_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..500 {
+        world.run();
+    }
+
+    // Both factories should have produced items (producer was not permanently stuck).
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let producer_items = seg.storages()[0].total_item_count();
+    let consumer_items = seg.storages()[1].total_item_count();
+
+    assert!(
+        producer_items >= 5,
+        "Producer should have completed multiple cycles despite pool saturation: got {producer_items}"
+    );
+    assert!(
+        consumer_items >= 5,
+        "Consumer should have completed multiple cycles: got {consumer_items}"
+    );
+
+    drop(seg);
+
+    // Pool should not exceed capacity.
+    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    assert!(
+        level <= capacity,
+        "Pool level {level} should not exceed capacity {capacity}"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Simultaneous Item + Fluid Output Blocking
+// =========================================================================
+
+/// A factory with both item output and fluid output should only resume
+/// when BOTH have space. Block each independently and verify recovery.
+#[test]
+fn dual_item_and_fluid_output_blocking_recovery() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(STEAM);
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+
+    // Small item storage limit so items back up quickly.
+    let small_cfg = world.add_slot_limit_config(SlotLimitConfig::new(5));
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    // Factory produces both items AND fluid.
+    // Small item output buffer (limit=5) → item blocking.
+    // Small fluid producer buffer (200 mB) → fluid blocking when pool is full.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(STEAM, vpc, 200, fluid_net),
+        )
+        .storage(10_000, small_cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run enough ticks for blocking and recovery to happen multiple times.
+    for _ in 0..500 {
+        world.run();
+    }
+
+    // Factory should have produced items (recovered from blocking).
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 5,
+        "Factory should recover from dual blocking, got {items} items"
+    );
+
+    drop(seg);
+
+    // Pool should have accumulated fluid from the producer.
+    let (level, _) = world.fluid_pool_level(fluid_net).unwrap();
+    assert!(
+        level > 0,
+        "Pool should have fluid deposited from producer: level={level}"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Multiple Fluid Outputs Per Factory
+// =========================================================================
+
+const HEAVY_OIL: FluidType = 5;
+const LIGHT_OIL: FluidType = 6;
+
+/// Factory with two fluid outputs (heavy oil + light oil) should deposit
+/// to both networks. Both must have buffer space for the factory to emit.
+#[test]
+fn factory_with_two_fluid_outputs() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    let heavy_net = world.add_fluid_network(HEAVY_OIL);
+    world.add_tank_capacity(heavy_net, 100_000).unwrap();
+
+    let light_net = world.add_fluid_network(LIGHT_OIL);
+    world.add_tank_capacity(light_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+
+    // Factory produces items + 2 different fluids.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(HEAVY_OIL, 100, 500, heavy_net)
+                .with_fluid_output(LIGHT_OIL, 50, 300, light_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..300 {
+        world.run();
+    }
+
+    // Factory should have produced items.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 5,
+        "Factory with dual fluid outputs should produce items: got {items}"
+    );
+
+    // Should have 2 producer buffers.
+    assert!(
+        seg.fluid_buffers().producer_count() >= 2,
+        "Should have at least 2 fluid producer buffers"
+    );
+    drop(seg);
+
+    // Both networks should have fluid deposited.
+    let (heavy_level, _) = world.fluid_pool_level(heavy_net).unwrap();
+    let (light_level, _) = world.fluid_pool_level(light_net).unwrap();
+    assert!(
+        heavy_level > 0,
+        "Heavy oil network should have fluid: level={heavy_level}"
+    );
+    assert!(
+        light_level > 0,
+        "Light oil network should have fluid: level={light_level}"
+    );
+}
+
+/// When one of two fluid output buffers is full, the factory should be
+/// output-blocked even if the other has space.
+#[test]
+fn dual_fluid_output_blocks_when_one_buffer_full() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    // Heavy oil network: no consumer, tiny pool → will fill up and block.
+    let heavy_net = world.add_fluid_network(HEAVY_OIL);
+    world.add_tank_capacity(heavy_net, 100).unwrap(); // tiny
+
+    // Light oil network: large pool → never blocks.
+    let light_net = world.add_fluid_network(LIGHT_OIL);
+    world.add_tank_capacity(light_net, 100_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let tpc: u16 = 10;
+
+    // Factory produces both. Heavy oil buffer is tiny (150 mB).
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(HEAVY_OIL, 100, 150, heavy_net)
+                .with_fluid_output(LIGHT_OIL, 50, 500, light_net),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..300 {
+        world.run();
+    }
+
+    // Pool should have filled to capacity for heavy oil.
+    let (heavy_level, heavy_cap) = world.fluid_pool_level(heavy_net).unwrap();
+    assert_eq!(
+        heavy_level, heavy_cap,
+        "Heavy oil pool should be at capacity"
+    );
+
+    // Factory should have been limited by the heavy oil blocking.
+    // With unlimited light oil, it would produce many more items.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    // The factory can only produce when heavy oil has space — limited throughput.
+    assert!(
+        items >= 1,
+        "Factory should have produced at least one item before blocking: got {items}"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Fluid Brownout Recovery
+// =========================================================================
+
+/// Adding a passive source to a brownout network should restore
+/// satisfaction and wake blocked consumer factories.
+#[test]
+fn adding_passive_source_recovers_from_brownout() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 10_000).unwrap();
+
+    // Start with zero production → brownout when factory starts consuming.
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 1_000).unwrap();
+    // Seed a tiny bit of fluid so the factory can start one cycle.
+    world.add_fluid_to_pool(fluid_net, 500).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        )
+        .storage(100_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run until pool drains and factory stalls.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let items_before_recovery = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+
+    // Now add abundant passive production → should restore satisfaction.
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+
+    // Run more ticks — factory should resume producing.
+    for _ in 0..500 {
+        world.run();
+    }
+
+    let items_after_recovery = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+
+    assert!(
+        items_after_recovery > items_before_recovery,
+        "Factory should produce more items after brownout recovery: before={items_before_recovery}, after={items_after_recovery}"
+    );
+
+    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    assert_eq!(
+        stats.satisfaction, 1024,
+        "Satisfaction should be restored to 100% after adding passive source"
+    );
+}
+
+// =========================================================================
+// Test Coverage Gap: Fluid Stress Test
+// =========================================================================
+
+/// Stress test: many producers and consumers on a shared fluid network.
+/// Exercises proportional drain fairness and atomic pool contention.
+#[test]
+fn fluid_stress_many_factories_shared_network() {
+    #[cfg(feature = "stress-tests")]
+    const NUM_FACTORIES: usize = 50;
+    #[cfg(not(feature = "stress-tests"))]
+    const NUM_FACTORIES: usize = 10;
+
+    #[cfg(feature = "stress-tests")]
+    const TICKS: u32 = 2000;
+    #[cfg(not(feature = "stress-tests"))]
+    const TICKS: u32 = 200;
+
+    let mut world = World::new();
+
+    let power_node = world.add_power_node();
+    let power_net = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_net, 1_000_000).unwrap();
+
+    let fluid_net = world.add_fluid_network(WATER);
+    world.add_tank_capacity(fluid_net, 1_000_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 500_000).unwrap();
+    // Add passive source to keep network healthy.
+    world
+        .add_passive_fluid_source(fluid_net, 500 * NUM_FACTORIES as u32)
+        .unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    // Build a segment with many producer factories and many consumer factories.
+    let mut builder = SegmentBuilder::new();
+    for _ in 0..NUM_FACTORIES {
+        // Producer: outputs fluid
+        builder = builder.factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(WATER, vpc, 500, fluid_net),
+        );
+    }
+    for _ in 0..NUM_FACTORIES {
+        // Consumer: inputs fluid
+        builder = builder.factory(
+            FactoryBuilder::source(ITEM_B, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500, fluid_net),
+        );
+    }
+
+    // Add storages and connect each factory to its own storage.
+    for _ in 0..(NUM_FACTORIES * 2) {
+        builder = builder.storage(100_000, cfg);
+    }
+    for i in 0..(NUM_FACTORIES * 2) {
+        builder = builder.connect_factory_to_storage(i, i);
+    }
+
+    let segment = builder.build_with_world(&world);
+    let segment_id = world.add_segment(segment).unwrap();
+
+    for _ in 0..TICKS {
+        world.run();
+    }
+
+    // All factories should have produced items.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+
+    for i in 0..(NUM_FACTORIES * 2) {
+        let items = seg.storages()[i].total_item_count();
+        assert!(
+            items >= 1,
+            "Factory {i} should have produced items, got {items}"
+        );
+    }
+
+    drop(seg);
+
+    // Pool should be within bounds.
+    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    assert!(
+        level <= capacity,
+        "Pool level {level} should not exceed capacity {capacity}"
+    );
+
+    // Network should have both production and consumption.
+    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(stats.production > 0, "Network should report production");
+    assert!(stats.consumption > 0, "Network should report consumption");
+}
