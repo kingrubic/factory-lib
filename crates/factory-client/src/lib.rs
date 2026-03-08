@@ -99,8 +99,9 @@ pub use factory_types;
 // Re-export commonly used types for convenience
 pub use factory_core::drone::{DroneError, StationInfo, StationSlotInfo};
 pub use factory_core::fluid::{
-    FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidDetachResult,
-    FluidFlushResult, FluidNetworkError, FluidNetworkStats,
+    FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidConnectionResult,
+    FluidDetachResult, FluidDisconnectionResult, FluidFlushResult, FluidNetworkError,
+    FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
 };
 pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -136,10 +137,10 @@ use factory_protocol::mutation::{
 };
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
-    FactoryId, FactoryRef, FluidNetworkId, FluidRate, FluidVolume, ItemType, PassiveConsumerId,
-    PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
-    TransportMode,
+    FactoryId, FactoryRef, FluidNetworkId, FluidNodeId, FluidRate, FluidTankId, FluidVolume,
+    ItemType, PassiveConsumerId, PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId,
+    PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
+    StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
 };
 use tracing::info;
 
@@ -755,6 +756,180 @@ impl ClientSubsystem {
         amount: FluidVolume,
     ) -> Result<FluidVolume, FluidNetworkError> {
         self.world.add_fluid_to_pool(network_id, amount)
+    }
+
+    // === Fluid Node Management ===
+
+    /// Adds a fluid node with an auto-generated ID.
+    ///
+    /// The node is created in its own singleton network.
+    /// Returns both the node ID and the network ID.
+    pub fn add_fluid_node(&mut self) -> (FluidNodeId, FluidNetworkId) {
+        self.world.add_fluid_node()
+    }
+
+    /// Removes a fluid node and all its connections.
+    ///
+    /// Requires all entities to be detached first (returns error otherwise).
+    pub fn remove_fluid_node(
+        &mut self,
+        node_id: FluidNodeId,
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        self.world.remove_fluid_node(node_id)
+    }
+
+    /// Connects two fluid nodes, potentially merging their networks.
+    ///
+    /// Validates fluid type compatibility.
+    pub fn connect_fluid_nodes(
+        &mut self,
+        a: FluidNodeId,
+        b: FluidNodeId,
+    ) -> Result<FluidConnectionResult, FluidNodeError> {
+        self.world.connect_fluid_nodes(a, b)
+    }
+
+    /// Disconnects two fluid nodes, potentially splitting their network.
+    ///
+    /// If the disconnection causes a split, pool level and capacity are
+    /// distributed proportionally.
+    pub fn disconnect_fluid_nodes(
+        &mut self,
+        a: FluidNodeId,
+        b: FluidNodeId,
+    ) -> Result<FluidDisconnectionResult, FluidNodeError> {
+        self.world.disconnect_fluid_nodes(a, b)
+    }
+
+    /// Returns the network ID for a fluid node.
+    pub fn network_for_fluid_node(&self, node_id: FluidNodeId) -> Option<FluidNetworkId> {
+        self.world.network_for_fluid_node(node_id)
+    }
+
+    /// Returns all nodes in a fluid network.
+    pub fn fluid_nodes_in_network(&self, network_id: FluidNetworkId) -> Vec<FluidNodeId> {
+        self.world.fluid_nodes_in_network(network_id)
+    }
+
+    // === Fluid Tank Management (Node-based) ===
+
+    /// Adds a tank to a fluid node.
+    ///
+    /// The tank provides pool capacity to the node's network.
+    pub fn add_tank(
+        &mut self,
+        node: FluidNodeId,
+        capacity: FluidVolume,
+    ) -> Result<FluidTankId, FluidNodeError> {
+        self.world.add_tank(node, capacity)
+    }
+
+    /// Removes a tank from its fluid node.
+    pub fn remove_tank(&mut self, tank_id: FluidTankId) -> Result<FluidVolume, FluidNodeError> {
+        self.world.remove_tank(tank_id)
+    }
+
+    /// Returns the capacity of a tank.
+    pub fn tank_capacity(&self, tank_id: FluidTankId) -> Option<FluidVolume> {
+        self.world.tank_capacity(tank_id)
+    }
+
+    /// Returns the node a tank is attached to.
+    pub fn tank_node(&self, tank_id: FluidTankId) -> Option<FluidNodeId> {
+        self.world.tank_node(tank_id)
+    }
+
+    // === Fluid Passive Source Management (Node-based) ===
+
+    /// Adds a passive fluid source to a fluid node.
+    ///
+    /// The source provides constant fluid production to the node's network.
+    pub fn add_passive_fluid_source_to_node(
+        &mut self,
+        node: FluidNodeId,
+        rate: FluidRate,
+    ) -> Result<PassiveFluidSourceId, FluidNodeError> {
+        self.world.add_passive_fluid_source_to_node(node, rate)
+    }
+
+    /// Removes a passive fluid source from its fluid node.
+    pub fn remove_passive_fluid_source_from_node(
+        &mut self,
+        source_id: PassiveFluidSourceId,
+    ) -> Result<FluidRate, FluidNodeError> {
+        self.world.remove_passive_fluid_source_from_node(source_id)
+    }
+
+    /// Returns the production rate of a passive fluid source.
+    pub fn passive_source_rate(&self, source_id: PassiveFluidSourceId) -> Option<FluidRate> {
+        self.world.passive_source_rate(source_id)
+    }
+
+    /// Returns the node a passive fluid source is attached to.
+    pub fn passive_source_node(&self, source_id: PassiveFluidSourceId) -> Option<FluidNodeId> {
+        self.world.passive_source_node(source_id)
+    }
+
+    // === Fluid Factory Port Attachment (Node-based) ===
+
+    /// Attach a factory's fluid input buffer to a fluid node.
+    ///
+    /// The buffer will be connected to the node's network.
+    pub fn attach_fluid_input_to_node(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+        node: FluidNodeId,
+    ) -> Result<FluidAttachResult, FluidNodeError> {
+        self.world
+            .attach_fluid_input_to_node(factory, input_index, node)
+    }
+
+    /// Detach a factory's fluid input buffer from its fluid node.
+    pub fn detach_fluid_input_from_node(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+    ) -> Result<FluidDetachResult, FluidNodeError> {
+        self.world
+            .detach_fluid_input_from_node(factory, input_index)
+    }
+
+    /// Attach a factory's fluid output buffer to a fluid node.
+    ///
+    /// The buffer will be connected to the node's network.
+    pub fn attach_fluid_output_to_node(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+        node: FluidNodeId,
+    ) -> Result<FluidAttachResult, FluidNodeError> {
+        self.world
+            .attach_fluid_output_to_node(factory, output_index, node)
+    }
+
+    /// Detach a factory's fluid output buffer from its fluid node.
+    pub fn detach_fluid_output_from_node(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+    ) -> Result<FluidDetachResult, FluidNodeError> {
+        self.world
+            .detach_fluid_output_from_node(factory, output_index)
+    }
+
+    /// Returns the node a factory fluid input is attached to.
+    pub fn fluid_input_node(&self, factory: FactoryRef, input_index: usize) -> Option<FluidNodeId> {
+        self.world.fluid_input_node(factory, input_index)
+    }
+
+    /// Returns the node a factory fluid output is attached to.
+    pub fn fluid_output_node(
+        &self,
+        factory: FactoryRef,
+        output_index: usize,
+    ) -> Option<FluidNodeId> {
+        self.world.fluid_output_node(factory, output_index)
     }
 
     // === Fluid Network Attach / Detach ===

@@ -238,6 +238,15 @@ impl FluidNetwork {
         added as FluidVolume
     }
 
+    /// Sets the pool level directly.
+    ///
+    /// Used during network splits to distribute pool contents.
+    /// Clamped to pool capacity.
+    pub fn set_pool_level(&mut self, level: u64) {
+        let clamped = level.min(self.pool_capacity);
+        self.pool_level.store(clamped, Ordering::Release);
+    }
+
     // === Passive Source Management ===
 
     /// Adds a passive fluid source to the network.

@@ -674,6 +674,9 @@ pub type FluidRate = u32;
 pub type FluidType = u16;
 
 define_simple_id!(FluidNetworkId, u32);
+define_simple_id!(FluidNodeId, u32);
+define_generational_id!(FluidTankId, ord);
+define_generational_id!(PassiveFluidSourceId, ord);
 
 // Segment-local fluid consumer buffer ID (indexes into FluidBufferArrays).
 define_simple_id!(FluidConsumerId, u32);
@@ -693,6 +696,35 @@ pub struct FluidRequirement {
     pub volume_per_cycle: CompactFluidVolume,
     pub buffer_capacity: CompactFluidVolume,
     pub network_id: Option<FluidNetworkId>,
+}
+
+/// Reference to an entity that can be attached to a fluid node.
+///
+/// Used for tracking which entities are connected to fluid network topology.
+/// Factory ports reference specific input/output buffer indices.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq))]
+pub enum FluidEntityId {
+    /// Factory fluid input port (consumer buffer).
+    FactoryInput(FactoryRef, u8),
+    /// Factory fluid output port (producer buffer).
+    FactoryOutput(FactoryRef, u8),
+    /// Tank providing pool capacity.
+    Tank(FluidTankId),
+    /// Passive fluid source (pump).
+    PassiveSource(PassiveFluidSourceId),
 }
 
 // =============================================================================

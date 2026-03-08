@@ -18,7 +18,7 @@
 
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
-use crate::fluid::FluidNetwork;
+use crate::fluid::{FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays};
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
@@ -76,6 +76,15 @@ pub struct WorldSnapshot {
 
     /// All fluid networks with their IDs.
     pub fluid_networks: Vec<(FluidNetworkId, FluidNetwork)>,
+
+    /// Fluid node graph (topology + entity attachments).
+    pub fluid_node_graph: FluidNodeGraph,
+
+    /// Fluid tank SoA arrays.
+    pub(crate) fluid_tanks: FluidTankArrays,
+
+    /// Fluid passive source SoA arrays.
+    pub(crate) fluid_sources: PassiveFluidSourceArrays,
 
     /// All drone networks with their IDs.
     pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,

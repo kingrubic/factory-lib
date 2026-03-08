@@ -5,12 +5,16 @@
 //! the deterministic fluid flow phase.
 
 use crate::fluid::{
-    FluidAttachResult, FluidDetachResult, FluidFlushResult, FluidNetwork, FluidNetworkError,
-    FluidNetworkStats,
+    FluidAttachResult, FluidConnectionResult, FluidDetachResult, FluidDisconnectionResult,
+    FluidFlushResult, FluidNetwork, FluidNetworkError, FluidNetworkStats, FluidNodeError,
+    FluidNodeRemovalResult,
 };
 use crate::utils::soa_lifecycle::TombstonedArrays;
+#[cfg(test)]
+use factory_types::FluidType;
 use factory_types::{
-    FactoryRef, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRate, FluidVolume, SegmentId,
+    FactoryRef, FluidConsumerId, FluidEntityId, FluidNetworkId, FluidNodeId, FluidProducerId,
+    FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId, SegmentId,
 };
 use std::sync::{Arc, Mutex};
 use tracing::trace_span;
@@ -120,6 +124,607 @@ impl World {
     }
 
     // =========================================================================
+    // Fluid Node Management
+    // =========================================================================
+
+    /// Adds a fluid node with an auto-generated ID.
+    ///
+    /// The node is created in its own singleton network, which is also created.
+    /// Returns both the node ID and the network ID.
+    pub fn add_fluid_node(&mut self) -> (FluidNodeId, FluidNetworkId) {
+        let (node_id, network_id) = self.fluid_node_graph.add_node();
+
+        // Sync next_fluid_network_id to avoid collision with graph-created networks
+        self.next_fluid_network_id = self.next_fluid_network_id.max(network_id.0 + 1);
+
+        // Create the FluidNetwork object
+        self.fluid_networks.insert(
+            network_id,
+            Arc::new(std::sync::RwLock::new(FluidNetwork::new())),
+        );
+
+        (node_id, network_id)
+    }
+
+    /// Removes a fluid node and all its connections.
+    ///
+    /// Requires all entities to be detached first (returns error otherwise).
+    /// May cause the network to split into multiple networks if the node was a bridge.
+    ///
+    /// Returns the old network and the list of resulting network IDs.
+    pub fn remove_fluid_node(
+        &mut self,
+        node_id: FluidNodeId,
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        let result = self.fluid_node_graph.remove_node(node_id)?;
+
+        // If the removed node was a singleton (no adjacent nodes), remove its network
+        if result.resulting_networks.is_empty() {
+            self.fluid_networks.remove(result.old_network);
+        } else {
+            // Handle network splits: create new networks for new components
+            // The first resulting network keeps the old network ID
+            // Subsequent networks need new FluidNetwork objects
+            for &network_id in result.resulting_networks.iter().skip(1) {
+                self.next_fluid_network_id = self.next_fluid_network_id.max(network_id.0 + 1);
+                self.fluid_networks.insert(
+                    network_id,
+                    Arc::new(std::sync::RwLock::new(FluidNetwork::new())),
+                );
+            }
+            // TODO: Distribute pool capacity and level proportionally
+            // This will be implemented in the split logic task
+        }
+
+        Ok(result)
+    }
+
+    /// Connects two fluid nodes, potentially merging their networks.
+    ///
+    /// Validates fluid type compatibility: if both networks have a fluid type,
+    /// they must match. If one or both are typeless, the connection is allowed.
+    ///
+    /// Returns the resulting network and any absorbed network.
+    pub fn connect_fluid_nodes(
+        &mut self,
+        a: FluidNodeId,
+        b: FluidNodeId,
+    ) -> Result<FluidConnectionResult, FluidNodeError> {
+        // Get networks for both nodes first to check type compatibility
+        let network_a = self
+            .fluid_node_graph
+            .network_for_node(a)
+            .ok_or(FluidNodeError::NodeNotFound(a))?;
+        let network_b = self
+            .fluid_node_graph
+            .network_for_node(b)
+            .ok_or(FluidNodeError::NodeNotFound(b))?;
+
+        // If already same network, just add the edge (no merge needed)
+        if network_a != network_b {
+            // Check fluid type compatibility
+            let type_a = self
+                .fluid_networks
+                .get(network_a)
+                .and_then(|n| n.read().expect("lock poisoned").fluid_type());
+            let type_b = self
+                .fluid_networks
+                .get(network_b)
+                .and_then(|n| n.read().expect("lock poisoned").fluid_type());
+
+            if let (Some(ta), Some(tb)) = (type_a, type_b)
+                && ta != tb
+            {
+                return Err(FluidNodeError::FluidTypeMismatch {
+                    type_a: ta,
+                    type_b: tb,
+                });
+            }
+        }
+
+        // Perform the graph connection
+        let result = self.fluid_node_graph.connect_nodes(a, b)?;
+
+        // If networks merged, handle the merge
+        if let Some(absorbed_network) = result.absorbed_network {
+            self.merge_fluid_networks(result.resulting_network, absorbed_network);
+        }
+
+        Ok(result)
+    }
+
+    /// Disconnects two fluid nodes, potentially splitting their network.
+    ///
+    /// If the disconnection causes the network to split, the pool level and
+    /// capacity are distributed proportionally based on buffer + tank capacity
+    /// on each side.
+    pub fn disconnect_fluid_nodes(
+        &mut self,
+        a: FluidNodeId,
+        b: FluidNodeId,
+    ) -> Result<FluidDisconnectionResult, FluidNodeError> {
+        let result = self.fluid_node_graph.disconnect_nodes(a, b)?;
+
+        if result.did_split() {
+            // Create the new network object
+            self.next_fluid_network_id = self.next_fluid_network_id.max(result.network_b.0 + 1);
+            self.fluid_networks.insert(
+                result.network_b,
+                Arc::new(std::sync::RwLock::new(FluidNetwork::new())),
+            );
+
+            // Distribute pool capacity and level proportionally
+            self.split_fluid_network(result.network_a, result.network_b);
+        }
+
+        Ok(result)
+    }
+
+    /// Splits a fluid network after a disconnection.
+    ///
+    /// Distributes pool level and capacity proportionally based on tank capacity
+    /// on each side. Also transfers passive source rates.
+    fn split_fluid_network(&mut self, network_a: FluidNetworkId, network_b: FluidNetworkId) {
+        // Get nodes on each side
+        let nodes_a = self.fluid_node_graph.nodes_in_network(network_a);
+        let nodes_b = self.fluid_node_graph.nodes_in_network(network_b);
+
+        // Calculate tank capacity on each side
+        let tank_capacity_a = self.fluid_tanks.total_capacity_on_nodes(&nodes_a);
+        let tank_capacity_b = self.fluid_tanks.total_capacity_on_nodes(&nodes_b);
+        let total_tank_capacity = tank_capacity_a + tank_capacity_b;
+
+        // Calculate passive source rates on each side
+        // (Only source_rate_b is used - source_rate_a stays in network_a)
+        let source_rate_b = self.fluid_sources.total_rate_on_nodes(&nodes_b);
+
+        // Get original network state
+        let Some(net_a_arc) = self.fluid_networks.get(network_a) else {
+            return;
+        };
+        let Some(net_b_arc) = self.fluid_networks.get(network_b) else {
+            return;
+        };
+
+        let (pre_level, pre_capacity, fluid_type) = {
+            let net_a = net_a_arc.read().expect("lock poisoned");
+            // Get pool level as u64 for accurate split calculation
+            (
+                net_a.pool_level() as u64,
+                net_a.pool_capacity(),
+                net_a.fluid_type(),
+            )
+        };
+
+        // Calculate split ratio based on tank capacity
+        // If no tanks on either side, split 50/50
+        let fraction_b = if total_tank_capacity > 0 {
+            tank_capacity_b as f64 / total_tank_capacity as f64
+        } else {
+            0.5
+        };
+
+        // Calculate how much goes to network B
+        let level_b = (pre_level as f64 * fraction_b).round() as u64;
+        let level_a = pre_level.saturating_sub(level_b);
+
+        // Update network A (keep what's left)
+        {
+            let mut net_a = net_a_arc.write().expect("lock poisoned");
+            // Remove capacity going to B
+            net_a.remove_tank_capacity(tank_capacity_b);
+            // Remove passive production going to B
+            net_a.remove_passive_source(source_rate_b);
+            // Set pool level
+            net_a.set_pool_level(level_a);
+        }
+
+        // Update network B (set up from scratch)
+        {
+            let mut net_b = net_b_arc.write().expect("lock poisoned");
+            // Add tank capacity
+            net_b.add_tank_capacity(tank_capacity_b);
+            // Add passive production
+            net_b.add_passive_source(source_rate_b);
+            // Set pool level (add_fluid takes FluidVolume which is u32, but we need u64)
+            net_b.set_pool_level(level_b);
+            // Set fluid type
+            if let Some(ft) = fluid_type {
+                net_b.set_fluid_type(ft);
+            }
+        }
+
+        // Conservation assertions
+        {
+            let net_a = net_a_arc.read().expect("lock poisoned");
+            let net_b = net_b_arc.read().expect("lock poisoned");
+            debug_assert_eq!(
+                net_a.pool_capacity() + net_b.pool_capacity(),
+                pre_capacity,
+                "pool capacity must be conserved across split"
+            );
+            debug_assert_eq!(
+                net_a.pool_level() as u64 + net_b.pool_level() as u64,
+                pre_level,
+                "pool level must be conserved across split"
+            );
+        }
+    }
+
+    /// Returns the network ID for a fluid node.
+    pub fn network_for_fluid_node(&self, node_id: FluidNodeId) -> Option<FluidNetworkId> {
+        self.fluid_node_graph.network_for_node(node_id)
+    }
+
+    /// Returns all nodes in a fluid network.
+    pub fn fluid_nodes_in_network(&self, network_id: FluidNetworkId) -> Vec<FluidNodeId> {
+        self.fluid_node_graph.nodes_in_network(network_id)
+    }
+
+    /// Merges two fluid networks, absorbing the second into the first.
+    ///
+    /// Transfers pool level, capacity, production/consumption rates.
+    fn merge_fluid_networks(&mut self, keep: FluidNetworkId, absorb: FluidNetworkId) {
+        let absorb_arc = match self.fluid_networks.remove(absorb) {
+            Some(arc) => arc,
+            None => return,
+        };
+        let absorb_net = absorb_arc.read().expect("lock poisoned");
+
+        let Some(keep_arc) = self.fluid_networks.get(keep) else {
+            return;
+        };
+        let mut keep_net = keep_arc.write().expect("lock poisoned");
+
+        // Conservation check: record pre-merge totals
+        let pre_level = keep_net.pool_level() + absorb_net.pool_level();
+        let pre_capacity = keep_net.pool_capacity() + absorb_net.pool_capacity();
+
+        // Transfer pool capacity FIRST (so fluid addition isn't clamped)
+        keep_net.add_tank_capacity(absorb_net.pool_capacity());
+
+        // Transfer pool level
+        keep_net.add_fluid(absorb_net.pool_level());
+
+        // Transfer passive production/consumption
+        keep_net.add_passive_source(absorb_net.passive_production());
+        // Note: Online production/consumption is tied to factory buffers,
+        // which still reference their original network IDs.
+        // When factories wake, they will report to the correct (keep) network
+        // because the node graph has been updated.
+
+        // Set fluid type if keep is typeless but absorb has a type
+        if keep_net.fluid_type().is_none()
+            && let Some(absorb_type) = absorb_net.fluid_type()
+        {
+            keep_net.set_fluid_type(absorb_type);
+        }
+
+        // Conservation assertion
+        debug_assert_eq!(
+            keep_net.pool_level(),
+            pre_level,
+            "pool level must be conserved across merge"
+        );
+        debug_assert_eq!(
+            keep_net.pool_capacity(),
+            pre_capacity,
+            "pool capacity must be conserved across merge"
+        );
+    }
+
+    // =========================================================================
+    // Fluid Tank Management
+    // =========================================================================
+
+    /// Adds a tank to a fluid node.
+    ///
+    /// The tank provides pool capacity to the node's network.
+    /// Returns the tank ID.
+    pub fn add_tank(
+        &mut self,
+        node: FluidNodeId,
+        capacity: FluidVolume,
+    ) -> Result<FluidTankId, FluidNodeError> {
+        // Verify node exists and get its network
+        let network_id = self
+            .fluid_node_graph
+            .network_for_node(node)
+            .ok_or(FluidNodeError::NodeNotFound(node))?;
+
+        // Add tank to storage
+        let tank_id = self.fluid_tanks.add(capacity, node);
+
+        // Register entity in node graph
+        self.fluid_node_graph
+            .attach_entity(FluidEntityId::Tank(tank_id), node)?;
+
+        // Add capacity to the network
+        if let Some(network_arc) = self.fluid_networks.get(network_id) {
+            network_arc
+                .write()
+                .expect("lock poisoned")
+                .add_tank_capacity(capacity);
+        }
+
+        Ok(tank_id)
+    }
+
+    /// Removes a tank from its fluid node.
+    ///
+    /// Returns the tank's capacity if it existed.
+    pub fn remove_tank(&mut self, tank_id: FluidTankId) -> Result<FluidVolume, FluidNodeError> {
+        // Get tank info before removal
+        let capacity = self
+            .fluid_tanks
+            .capacity(tank_id)
+            .ok_or(FluidNodeError::EntityNotFound)?;
+        let node = self
+            .fluid_tanks
+            .node(tank_id)
+            .ok_or(FluidNodeError::EntityNotFound)?;
+
+        // Get network to update
+        let network_id = self.fluid_node_graph.network_for_node(node);
+
+        // Detach entity from node graph
+        self.fluid_node_graph
+            .detach_entity(FluidEntityId::Tank(tank_id))?;
+
+        // Remove tank from storage
+        self.fluid_tanks.remove(tank_id);
+
+        // Remove capacity from the network
+        if let Some(nid) = network_id
+            && let Some(network_arc) = self.fluid_networks.get(nid)
+        {
+            network_arc
+                .write()
+                .expect("lock poisoned")
+                .remove_tank_capacity(capacity);
+        }
+
+        Ok(capacity)
+    }
+
+    /// Returns the capacity of a tank.
+    pub fn tank_capacity(&self, tank_id: FluidTankId) -> Option<FluidVolume> {
+        self.fluid_tanks.capacity(tank_id)
+    }
+
+    /// Returns the node a tank is attached to.
+    pub fn tank_node(&self, tank_id: FluidTankId) -> Option<FluidNodeId> {
+        self.fluid_tanks.node(tank_id)
+    }
+
+    /// Returns total tank capacity attached to the given nodes.
+    pub fn total_tank_capacity_on_nodes(&self, nodes: &[FluidNodeId]) -> FluidVolume {
+        self.fluid_tanks.total_capacity_on_nodes(nodes)
+    }
+
+    // =========================================================================
+    // Fluid Passive Source Management
+    // =========================================================================
+
+    /// Adds a passive fluid source to a fluid node.
+    ///
+    /// The source provides constant fluid production to the node's network.
+    /// Returns the source ID.
+    pub fn add_passive_fluid_source_to_node(
+        &mut self,
+        node: FluidNodeId,
+        rate: FluidRate,
+    ) -> Result<PassiveFluidSourceId, FluidNodeError> {
+        // Verify node exists and get its network
+        let network_id = self
+            .fluid_node_graph
+            .network_for_node(node)
+            .ok_or(FluidNodeError::NodeNotFound(node))?;
+
+        // Add source to storage
+        let source_id = self.fluid_sources.add(rate, node);
+
+        // Register entity in node graph
+        self.fluid_node_graph
+            .attach_entity(FluidEntityId::PassiveSource(source_id), node)?;
+
+        // Add production rate to the network
+        if let Some(network_arc) = self.fluid_networks.get(network_id) {
+            network_arc
+                .write()
+                .expect("lock poisoned")
+                .add_passive_source(rate);
+        }
+
+        Ok(source_id)
+    }
+
+    /// Removes a passive fluid source from its fluid node.
+    ///
+    /// Returns the source's rate if it existed.
+    pub fn remove_passive_fluid_source_from_node(
+        &mut self,
+        source_id: PassiveFluidSourceId,
+    ) -> Result<FluidRate, FluidNodeError> {
+        // Get source info before removal
+        let rate = self
+            .fluid_sources
+            .rate(source_id)
+            .ok_or(FluidNodeError::EntityNotFound)?;
+        let node = self
+            .fluid_sources
+            .node(source_id)
+            .ok_or(FluidNodeError::EntityNotFound)?;
+
+        // Get network to update
+        let network_id = self.fluid_node_graph.network_for_node(node);
+
+        // Detach entity from node graph
+        self.fluid_node_graph
+            .detach_entity(FluidEntityId::PassiveSource(source_id))?;
+
+        // Remove source from storage
+        self.fluid_sources.remove(source_id);
+
+        // Remove production rate from the network
+        if let Some(nid) = network_id
+            && let Some(network_arc) = self.fluid_networks.get(nid)
+        {
+            network_arc
+                .write()
+                .expect("lock poisoned")
+                .remove_passive_source(rate);
+        }
+
+        Ok(rate)
+    }
+
+    /// Returns the production rate of a passive fluid source.
+    pub fn passive_source_rate(&self, source_id: PassiveFluidSourceId) -> Option<FluidRate> {
+        self.fluid_sources.rate(source_id)
+    }
+
+    /// Returns the node a passive fluid source is attached to.
+    pub fn passive_source_node(&self, source_id: PassiveFluidSourceId) -> Option<FluidNodeId> {
+        self.fluid_sources.node(source_id)
+    }
+
+    /// Returns total passive production rate attached to the given nodes.
+    pub fn total_passive_production_on_nodes(&self, nodes: &[FluidNodeId]) -> FluidRate {
+        self.fluid_sources.total_rate_on_nodes(nodes)
+    }
+
+    // =========================================================================
+    // Fluid Factory Port Attachment to Nodes
+    // =========================================================================
+
+    /// Attach a factory's fluid input buffer to a fluid node.
+    ///
+    /// The buffer will be connected to the node's network. Validates type
+    /// compatibility and registers the entity in the node graph.
+    pub fn attach_fluid_input_to_node(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+        node: FluidNodeId,
+    ) -> Result<FluidAttachResult, FluidNodeError> {
+        // Get network for the node
+        let network_id = self
+            .fluid_node_graph
+            .network_for_node(node)
+            .ok_or(FluidNodeError::NodeNotFound(node))?;
+
+        // First attach to the network (validates type, sets up buffer)
+        let result = self
+            .attach_fluid_input_to_network(factory, input_index, network_id)
+            .map_err(|e| match e {
+                FluidNetworkError::FluidTypeMismatch {
+                    buffer_type,
+                    network_type,
+                } => FluidNodeError::FluidTypeMismatch {
+                    type_a: buffer_type,
+                    type_b: network_type,
+                },
+                _ => FluidNodeError::EntityNotFound, // Generic fallback
+            })?;
+
+        // Register entity in node graph
+        let entity = FluidEntityId::FactoryInput(factory, input_index as u8);
+        self.fluid_node_graph.attach_entity(entity, node)?;
+
+        Ok(result)
+    }
+
+    /// Detach a factory's fluid input buffer from its fluid node.
+    ///
+    /// The buffer is detached from both the node graph and the network.
+    pub fn detach_fluid_input_from_node(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+    ) -> Result<FluidDetachResult, FluidNodeError> {
+        let entity = FluidEntityId::FactoryInput(factory, input_index as u8);
+
+        // Detach from node graph first
+        self.fluid_node_graph.detach_entity(entity)?;
+
+        // Then detach from network
+        self.detach_fluid_input(factory, input_index)
+            .map_err(|_| FluidNodeError::EntityNotFound)
+    }
+
+    /// Attach a factory's fluid output buffer to a fluid node.
+    ///
+    /// The buffer will be connected to the node's network. Validates type
+    /// compatibility and registers the entity in the node graph.
+    pub fn attach_fluid_output_to_node(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+        node: FluidNodeId,
+    ) -> Result<FluidAttachResult, FluidNodeError> {
+        // Get network for the node
+        let network_id = self
+            .fluid_node_graph
+            .network_for_node(node)
+            .ok_or(FluidNodeError::NodeNotFound(node))?;
+
+        // First attach to the network (validates type, sets up buffer)
+        let result = self
+            .attach_fluid_output_to_network(factory, output_index, network_id)
+            .map_err(|e| match e {
+                FluidNetworkError::FluidTypeMismatch {
+                    buffer_type,
+                    network_type,
+                } => FluidNodeError::FluidTypeMismatch {
+                    type_a: buffer_type,
+                    type_b: network_type,
+                },
+                _ => FluidNodeError::EntityNotFound, // Generic fallback
+            })?;
+
+        // Register entity in node graph
+        let entity = FluidEntityId::FactoryOutput(factory, output_index as u8);
+        self.fluid_node_graph.attach_entity(entity, node)?;
+
+        Ok(result)
+    }
+
+    /// Detach a factory's fluid output buffer from its fluid node.
+    ///
+    /// The buffer is detached from both the node graph and the network.
+    pub fn detach_fluid_output_from_node(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+    ) -> Result<FluidDetachResult, FluidNodeError> {
+        let entity = FluidEntityId::FactoryOutput(factory, output_index as u8);
+
+        // Detach from node graph first
+        self.fluid_node_graph.detach_entity(entity)?;
+
+        // Then detach from network
+        self.detach_fluid_output(factory, output_index)
+            .map_err(|_| FluidNodeError::EntityNotFound)
+    }
+
+    /// Returns the node a factory fluid input is attached to.
+    pub fn fluid_input_node(&self, factory: FactoryRef, input_index: usize) -> Option<FluidNodeId> {
+        let entity = FluidEntityId::FactoryInput(factory, input_index as u8);
+        self.fluid_node_graph.node_for_entity(entity)
+    }
+
+    /// Returns the node a factory fluid output is attached to.
+    pub fn fluid_output_node(
+        &self,
+        factory: FactoryRef,
+        output_index: usize,
+    ) -> Option<FluidNodeId> {
+        let entity = FluidEntityId::FactoryOutput(factory, output_index as u8);
+        self.fluid_node_graph.node_for_entity(entity)
+    }
+
+    // =========================================================================
     // Fluid Queries
     // =========================================================================
 
@@ -151,6 +756,38 @@ impl World {
     pub fn fluid_network_stats(&self, network_id: FluidNetworkId) -> Option<FluidNetworkStats> {
         let network_arc = self.fluid_networks.get(network_id)?;
         Some(network_arc.read().expect("network lock poisoned").stats())
+    }
+
+    /// Sets the fluid type for a network.
+    ///
+    /// This is `pub(crate)` because network types should normally be set by attaching
+    /// typed factory buffers. This method is exposed for testing type mismatch logic.
+    ///
+    /// Returns an error if the network doesn't exist or already has a different type.
+    #[cfg(test)]
+    pub(crate) fn set_fluid_type(
+        &mut self,
+        network_id: FluidNetworkId,
+        fluid_type: FluidType,
+    ) -> Result<(), FluidNetworkError> {
+        let network_arc = self
+            .fluid_networks
+            .get(network_id)
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        let mut network = network_arc.write().expect("network lock poisoned");
+
+        // Check if already typed with a different type
+        if let Some(existing) = network.fluid_type()
+            && existing != fluid_type
+        {
+            return Err(FluidNetworkError::FluidTypeMismatch {
+                buffer_type: fluid_type,
+                network_type: existing,
+            });
+        }
+
+        network.set_fluid_type(fluid_type);
+        Ok(())
     }
 
     // =========================================================================

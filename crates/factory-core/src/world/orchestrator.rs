@@ -6,7 +6,9 @@
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::ThreadPool;
-use crate::fluid::{FactoryFluidBufferInfo, FluidNetwork};
+use crate::fluid::{
+    FactoryFluidBufferInfo, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
+};
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
@@ -141,6 +143,9 @@ pub struct World {
 
     // Fluid networks
     pub(super) fluid_networks: DenseMap<FluidNetworkId, Arc<RwLock<FluidNetwork>>>,
+    pub(super) fluid_node_graph: FluidNodeGraph,
+    pub(super) fluid_tanks: FluidTankArrays,
+    pub(super) fluid_sources: PassiveFluidSourceArrays,
 
     // Drone logistics
     pub(super) drone_networks: DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
@@ -241,6 +246,9 @@ impl World {
             cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays::new(),
             node_cyclic_generators: DenseMap::new(),
             fluid_networks: DenseMap::new(),
+            fluid_node_graph: FluidNodeGraph::new(),
+            fluid_tanks: FluidTankArrays::new(),
+            fluid_sources: PassiveFluidSourceArrays::new(),
             drone_networks: DenseMap::new(),
             network_config_ids: DenseMap::new(),
             current_tick: 0,
@@ -1920,6 +1928,9 @@ impl World {
             cyclic_generator_arrays: self.cyclic_generator_arrays.clone(),
             node_cyclic_generators: self.node_cyclic_generators.clone(),
             fluid_networks,
+            fluid_node_graph: self.fluid_node_graph.clone(),
+            fluid_tanks: self.fluid_tanks.clone(),
+            fluid_sources: self.fluid_sources.clone(),
             drone_networks,
             current_tick: self.current_tick,
             stack_size_config: self.stack_size_config.clone(),
@@ -1988,6 +1999,9 @@ impl World {
             cyclic_generator_arrays: snapshot.cyclic_generator_arrays,
             node_cyclic_generators: snapshot.node_cyclic_generators,
             fluid_networks,
+            fluid_node_graph: snapshot.fluid_node_graph,
+            fluid_tanks: snapshot.fluid_tanks,
+            fluid_sources: snapshot.fluid_sources,
             drone_networks,
             network_config_ids,
             current_tick: snapshot.current_tick,
