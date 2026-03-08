@@ -19,10 +19,10 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, Coordinates, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId, FluidNetworkId, ItemType,
-    PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
-    Ticks, TransportCostConfigId, TransportMode,
+    EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId, FluidNetworkId, FluidProducerId,
+    ItemType, PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole,
+    PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
+    StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -377,6 +377,7 @@ impl World {
 
         // Sync fluid consumer buffers so they don't backfill historical
         // fluid_delivered accumulated before this segment was added.
+        // Also set network fluid types from buffer types (lazy typing).
         self.collect_fluid_delivered();
         segment.set_fluid_delivered(&self.fluid_scratch_delivered);
         for i in 0..segment.fluid_buffers().consumer_count() {
@@ -390,6 +391,27 @@ impl World {
                 segment
                     .fluid_buffers_mut()
                     .set_consumer_last_observed_delivery(cid, delivered as u32);
+
+                // Set network type from buffer (first attach wins, subsequent must match)
+                if let Some(network_arc) = self.fluid_networks.get(network_id) {
+                    let buffer_type = segment.fluid_buffers().consumer_fluid_type(cid);
+                    network_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .set_fluid_type(buffer_type);
+                }
+            }
+        }
+        for i in 0..segment.fluid_buffers().producer_count() {
+            let pid = FluidProducerId(i as u32);
+            if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid)
+                && let Some(network_arc) = self.fluid_networks.get(network_id)
+            {
+                let buffer_type = segment.fluid_buffers().producer_fluid_type(pid);
+                network_arc
+                    .write()
+                    .expect("network lock poisoned")
+                    .set_fluid_type(buffer_type);
             }
         }
 
@@ -1607,7 +1629,7 @@ impl World {
             }
 
             // Lock all fluid networks indexed by FluidNetworkId
-            let dummy_fluid = FluidNetwork::new(0);
+            let dummy_fluid = FluidNetwork::new();
             let fluid_guards: Vec<_> = self
                 .fluid_networks
                 .iter()
@@ -1733,7 +1755,7 @@ impl World {
                     }
 
                     // Lock all fluid networks indexed by FluidNetworkId
-                    let dummy_fluid = FluidNetwork::new(0);
+                    let dummy_fluid = FluidNetwork::new();
                     let fluid_guards: Vec<_> = fluid_nets
                         .iter()
                         .map(|(id, arc)| (*id, arc.read().expect("network lock poisoned")))

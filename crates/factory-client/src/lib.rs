@@ -100,7 +100,7 @@ pub use factory_types;
 pub use factory_core::drone::{DroneError, StationInfo, StationSlotInfo};
 pub use factory_core::fluid::{
     FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidDetachResult,
-    FluidNetworkError, FluidNetworkStats,
+    FluidFlushResult, FluidNetworkError, FluidNetworkStats,
 };
 pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -136,10 +136,10 @@ use factory_protocol::mutation::{
 };
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
-    FactoryId, FactoryRef, FluidNetworkId, FluidRate, FluidType, FluidVolume, ItemType,
-    PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef,
-    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
-    TransportCostConfigId, TransportMode,
+    FactoryId, FactoryRef, FluidNetworkId, FluidRate, FluidVolume, ItemType, PassiveConsumerId,
+    PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId,
+    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
+    TransportMode,
 };
 use tracing::info;
 
@@ -665,14 +665,28 @@ impl ClientSubsystem {
 
     // === Fluid Network Management ===
 
-    /// Creates a new fluid network for the given fluid type.
-    pub fn add_fluid_network(&mut self, fluid_type: FluidType) -> FluidNetworkId {
-        self.world.add_fluid_network(fluid_type)
+    /// Creates a new fluid network.
+    ///
+    /// The network is created without a fluid type. The type is set lazily
+    /// when the first consumer or producer buffer is attached.
+    pub fn add_fluid_network(&mut self) -> FluidNetworkId {
+        self.world.add_fluid_network()
     }
 
     /// Removes a fluid network.
     pub fn remove_fluid_network(&mut self, id: FluidNetworkId) {
         self.world.remove_fluid_network(id);
+    }
+
+    /// Flushes a fluid network: drains the pool and resets the fluid type.
+    ///
+    /// Tank capacity and passive source rates are retained (infrastructure stays).
+    /// Returns an error if the network has online production or consumption.
+    pub fn flush_fluid_network(
+        &mut self,
+        id: FluidNetworkId,
+    ) -> Result<FluidFlushResult, FluidNetworkError> {
+        self.world.flush_fluid_network(id)
     }
 
     /// Returns the number of fluid networks.

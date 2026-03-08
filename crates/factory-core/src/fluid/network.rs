@@ -21,6 +21,7 @@
 //! Consumer buffers compute their fill via: `network.fluid_delivered(tick) - last_observed`.
 //! The counter is flushed at the old satisfaction rate before recalculation.
 
+use super::FluidFlushResult;
 use factory_types::{FluidRate, FluidType, FluidVolume, Ticks};
 use rkyv::with::{AtomicLoad, Relaxed};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -45,15 +46,18 @@ pub enum FluidRegime {
 
 /// A fluid network with conservation-based pool mechanics.
 ///
-/// Each network carries a single [`FluidType`]. The pool level tracks the total
-/// fluid volume in the network, bounded by the sum of all tank capacities.
+/// Networks are created without a fluid type. The type is set lazily when the
+/// first consumer or producer buffer is attached. Once set, only buffers of
+/// the same type may attach. The type can be reset via [`FluidNetwork::flush`],
+/// which also drains the pool.
 ///
 /// The network only recalculates satisfaction when production or consumption
 /// changes (dirty flag), making steady-state operation zero-cost.
 #[derive(Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FluidNetwork {
-    /// The fluid type this network carries (set on creation, immutable).
-    fluid_type: FluidType,
+    /// The fluid type this network carries, or `None` if untyped.
+    /// Set on first attach, cleared on flush.
+    fluid_type: Option<FluidType>,
 
     /// Current simulation tick (for lazy evaluation).
     current_tick: Ticks,
@@ -126,11 +130,19 @@ pub struct FluidNetwork {
     dirty: AtomicBool,
 }
 
+impl Default for FluidNetwork {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl FluidNetwork {
-    /// Creates a new empty fluid network for the given fluid type.
-    pub fn new(fluid_type: FluidType) -> Self {
+    /// Creates a new empty fluid network with no fluid type.
+    ///
+    /// The type is set lazily when the first consumer or producer is attached.
+    pub fn new() -> Self {
         Self {
-            fluid_type,
+            fluid_type: None,
             current_tick: 0,
             pool_level: AtomicU64::new(0),
             pool_capacity: 0,
@@ -152,9 +164,25 @@ impl FluidNetwork {
 
     // === Fluid Type ===
 
-    /// Returns the fluid type this network carries.
-    pub fn fluid_type(&self) -> FluidType {
+    /// Returns the fluid type this network carries, or `None` if untyped.
+    pub fn fluid_type(&self) -> Option<FluidType> {
         self.fluid_type
+    }
+
+    /// Sets the fluid type for an untyped network.
+    ///
+    /// Called internally when the first consumer or producer is attached.
+    /// Panics if the network already has a different type (invariant violation).
+    pub fn set_fluid_type(&mut self, fluid_type: FluidType) {
+        match self.fluid_type {
+            None => self.fluid_type = Some(fluid_type),
+            Some(existing) => {
+                assert_eq!(
+                    existing, fluid_type,
+                    "set_fluid_type called with {fluid_type} but network already has type {existing}"
+                );
+            }
+        }
     }
 
     // === Pool Queries ===
@@ -447,6 +475,37 @@ impl FluidNetwork {
         }
     }
 
+    // === Flush ===
+
+    /// Returns true if the network has any online production or consumption.
+    pub fn is_in_use(&self) -> bool {
+        self.online_production.load(Ordering::Acquire) > 0
+            || self.online_consumption.load(Ordering::Acquire) > 0
+    }
+
+    /// Flushes the network: drains the pool and resets the fluid type.
+    ///
+    /// Tank capacity and passive source rates are retained (infrastructure stays).
+    /// The caller must detach all consumers/producers before flushing.
+    ///
+    /// Returns the fluid type and volume that were displaced.
+    pub fn flush(&mut self) -> FluidFlushResult {
+        let fluid_type = self.fluid_type.take();
+        let volume = self.pool_level.load(Ordering::Acquire) as FluidVolume;
+        self.pool_level.store(0, Ordering::Release);
+        self.pool_remainder = 0;
+        self.current_satisfaction = 0;
+        self.previous_satisfaction = 0;
+        self.fluid_delivered = 0;
+        self.last_delivery_tick = self.current_tick;
+        self.current_regime = FluidRegime::PoolFilling;
+        self.regime_transition_tick = None;
+        self.previous_drain_rate = 0;
+        self.current_drain_rate = 0;
+        self.dirty.store(true, Ordering::Release);
+        FluidFlushResult { fluid_type, volume }
+    }
+
     // === Statistics ===
 
     /// Returns statistics for this fluid network.
@@ -574,8 +633,8 @@ impl FluidNetwork {
 /// Statistics for a fluid network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FluidNetworkStats {
-    /// The fluid type this network carries.
-    pub fluid_type: FluidType,
+    /// The fluid type this network carries, or `None` if untyped.
+    pub fluid_type: Option<FluidType>,
     /// Satisfaction ratio (0-1024, where 1024 = 100%).
     pub satisfaction: u64,
     /// Current pool level (mB).
@@ -646,7 +705,7 @@ mod tests {
 
     #[test]
     fn empty_network_has_zero_satisfaction() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.update(1);
         assert_eq!(network.satisfaction(), 0);
         assert_eq!(network.total_production(), 0);
@@ -655,7 +714,7 @@ mod tests {
 
     #[test]
     fn production_only_network_has_full_satisfaction() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_passive_source(100);
         network.update(1);
         assert_eq!(network.satisfaction(), FLUID_SCALE);
@@ -663,7 +722,7 @@ mod tests {
 
     #[test]
     fn pool_only_network_has_full_satisfaction() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(5000);
         network.update(1);
@@ -677,7 +736,7 @@ mod tests {
 
     #[test]
     fn balanced_production_consumption_full_satisfaction() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_passive_source(100);
         network.report_consumption_online(100 * FLUID_SCALE);
         network.update(1);
@@ -686,7 +745,7 @@ mod tests {
 
     #[test]
     fn excess_production_clamped_to_full() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_passive_source(200);
         network.report_consumption_online(100 * FLUID_SCALE);
         network.update(1);
@@ -695,7 +754,7 @@ mod tests {
 
     #[test]
     fn brownout_when_pool_empty_and_underproducing() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_passive_source(50);
         network.report_consumption_online(100 * FLUID_SCALE);
         // Pool starts at 0, no tank capacity
@@ -706,7 +765,7 @@ mod tests {
 
     #[test]
     fn pool_draining_has_full_satisfaction() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(5000);
         network.add_passive_source(50);
@@ -723,7 +782,7 @@ mod tests {
 
     #[test]
     fn pool_fills_with_net_production() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_passive_source(100);
         network.report_consumption_online(60 * FLUID_SCALE);
@@ -736,7 +795,7 @@ mod tests {
 
     #[test]
     fn pool_drains_with_net_consumption() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(1000);
         network.add_passive_source(40);
@@ -749,7 +808,7 @@ mod tests {
 
     #[test]
     fn pool_capped_at_capacity() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(100);
         network.add_fluid(90);
         network.add_passive_source(50);
@@ -762,7 +821,7 @@ mod tests {
 
     #[test]
     fn pool_floors_at_zero() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(10);
         network.report_consumption_online(100 * FLUID_SCALE);
@@ -778,7 +837,7 @@ mod tests {
 
     #[test]
     fn regime_transition_draining_to_empty() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(100);
         network.add_passive_source(20);
@@ -802,7 +861,7 @@ mod tests {
 
     #[test]
     fn regime_transition_empty_to_filling() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.report_consumption_online(100 * FLUID_SCALE);
 
@@ -821,7 +880,7 @@ mod tests {
 
     #[test]
     fn regime_transition_predicts_pool_empty_tick() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(500);
         network.add_passive_source(20);
@@ -840,7 +899,7 @@ mod tests {
 
     #[test]
     fn satisfaction_decreased_on_pool_to_empty_transition() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_passive_source(50);
         network.report_consumption_online(100 * FLUID_SCALE);
@@ -866,7 +925,7 @@ mod tests {
 
     #[test]
     fn satisfaction_increased_on_production_added() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.report_consumption_online(100 * FLUID_SCALE);
 
         network.update(1);
@@ -880,7 +939,7 @@ mod tests {
 
     #[test]
     fn no_spurious_wake_when_satisfaction_stable() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_passive_source(100);
         network.report_consumption_online(100 * FLUID_SCALE);
 
@@ -898,7 +957,7 @@ mod tests {
 
     #[test]
     fn fluid_delivered_accumulates_correctly() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_passive_source(100);
         network.report_consumption_online(100 * FLUID_SCALE);
 
@@ -915,7 +974,7 @@ mod tests {
 
     #[test]
     fn fluid_delivered_flushes_on_satisfaction_change() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_passive_source(100);
         network.report_consumption_online(100 * FLUID_SCALE);
 
@@ -949,7 +1008,7 @@ mod tests {
 
     #[test]
     fn fluid_delivered_zero_when_no_satisfaction() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.report_consumption_online(100 * FLUID_SCALE);
 
         for tick in 0..10 {
@@ -965,7 +1024,7 @@ mod tests {
 
     #[test]
     fn report_production_online_offline() {
-        let network = FluidNetwork::new(WATER);
+        let network = FluidNetwork::new();
 
         network.report_production_online(50 * FLUID_SCALE);
         assert_eq!(network.online_production(), 50);
@@ -979,7 +1038,7 @@ mod tests {
 
     #[test]
     fn report_consumption_online_offline() {
-        let network = FluidNetwork::new(WATER);
+        let network = FluidNetwork::new();
 
         network.report_consumption_online(100 * FLUID_SCALE);
         assert_eq!(network.online_consumption(), 100);
@@ -994,7 +1053,7 @@ mod tests {
 
     #[test]
     fn deposit_adds_to_pool() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(1000);
 
         let overflow = network.deposit(500);
@@ -1004,7 +1063,7 @@ mod tests {
 
     #[test]
     fn deposit_returns_overflow() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(100);
 
         let overflow = network.deposit(150);
@@ -1014,7 +1073,7 @@ mod tests {
 
     #[test]
     fn deposit_zero_capacity_all_overflow() {
-        let network = FluidNetwork::new(WATER);
+        let network = FluidNetwork::new();
         // No tank capacity
 
         let overflow = network.deposit(100);
@@ -1024,7 +1083,7 @@ mod tests {
 
     #[test]
     fn withdraw_removes_from_pool() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(1000);
         network.add_fluid(500);
 
@@ -1035,7 +1094,7 @@ mod tests {
 
     #[test]
     fn withdraw_returns_partial_when_insufficient() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(1000);
         network.add_fluid(50);
 
@@ -1046,7 +1105,7 @@ mod tests {
 
     #[test]
     fn withdraw_from_empty_returns_zero() {
-        let network = FluidNetwork::new(WATER);
+        let network = FluidNetwork::new();
 
         let withdrawn = network.withdraw(100);
         assert_eq!(withdrawn, 0);
@@ -1054,7 +1113,7 @@ mod tests {
 
     #[test]
     fn deposit_zero_is_noop() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(1000);
         network.add_fluid(100);
 
@@ -1069,7 +1128,7 @@ mod tests {
 
     #[test]
     fn add_tank_capacity_increases_pool_capacity() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(500);
         network.add_tank_capacity(300);
         assert_eq!(network.pool_capacity(), 800);
@@ -1077,7 +1136,7 @@ mod tests {
 
     #[test]
     fn remove_tank_capacity_clamps_pool_level() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(1000);
         network.add_fluid(800);
 
@@ -1089,7 +1148,7 @@ mod tests {
 
     #[test]
     fn remove_tank_capacity_saturates_to_zero() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(100);
         network.remove_tank_capacity(200);
         assert_eq!(network.pool_capacity(), 0);
@@ -1101,7 +1160,8 @@ mod tests {
 
     #[test]
     fn stats_reflect_network_state() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
+        network.set_fluid_type(WATER);
         network.add_tank_capacity(1000);
         network.add_fluid(500);
         network.add_passive_source(80);
@@ -1110,7 +1170,7 @@ mod tests {
         network.update(1);
 
         let stats = network.stats();
-        assert_eq!(stats.fluid_type, WATER);
+        assert_eq!(stats.fluid_type, Some(WATER));
         assert_eq!(stats.satisfaction, FLUID_SCALE);
         assert_eq!(stats.pool_capacity, 1000);
         assert_eq!(stats.production, 80);
@@ -1121,7 +1181,7 @@ mod tests {
     #[test]
     fn stats_pool_fill_ratio() {
         let stats = FluidNetworkStats {
-            fluid_type: WATER,
+            fluid_type: Some(WATER),
             satisfaction: FLUID_SCALE,
             pool_level: 250,
             pool_capacity: 1000,
@@ -1135,7 +1195,7 @@ mod tests {
     #[test]
     fn stats_pool_fill_ratio_zero_capacity() {
         let stats = FluidNetworkStats {
-            fluid_type: WATER,
+            fluid_type: Some(WATER),
             satisfaction: 0,
             pool_level: 0,
             pool_capacity: 0,
@@ -1152,7 +1212,7 @@ mod tests {
 
     #[test]
     fn conservation_balanced_network() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(5000);
         network.add_passive_source(100);
@@ -1171,7 +1231,7 @@ mod tests {
 
     #[test]
     fn remainder_cleared_when_pool_underflows_to_zero() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(1);
         // Net consumption: 100 mB/tick scaled
@@ -1192,7 +1252,7 @@ mod tests {
 
     #[test]
     fn remainder_cleared_when_pool_overflows_at_capacity() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(100);
         network.add_fluid(99);
         // Net production: 100 mB/tick
@@ -1215,7 +1275,7 @@ mod tests {
     fn remainder_preserved_when_pool_not_clamped() {
         // Use a fractional rate: 1 mB / 3 ticks = 341 scaled (1024/3 = 341.33)
         // Net = 341 scaled/tick → 0.333 mB/tick. After 3 ticks = ~1 mB.
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_passive_source(0); // passive is auto-scaled, so use online
         network.report_production_online(341); // 341 scaled units ≈ 0.333 mB/tick
@@ -1233,7 +1293,7 @@ mod tests {
 
     #[test]
     fn conservation_net_drain_then_recovery() {
-        let mut network = FluidNetwork::new(WATER);
+        let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(500);
         network.add_passive_source(50);

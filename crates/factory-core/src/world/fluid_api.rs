@@ -5,12 +5,12 @@
 //! the deterministic fluid flow phase.
 
 use crate::fluid::{
-    FluidAttachResult, FluidDetachResult, FluidNetwork, FluidNetworkError, FluidNetworkStats,
+    FluidAttachResult, FluidDetachResult, FluidFlushResult, FluidNetwork, FluidNetworkError,
+    FluidNetworkStats,
 };
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
-    FactoryRef, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRate, FluidType,
-    FluidVolume, SegmentId,
+    FactoryRef, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRate, FluidVolume, SegmentId,
 };
 use std::sync::{Arc, Mutex};
 use tracing::trace_span;
@@ -60,14 +60,15 @@ impl World {
     // Fluid Network CRUD
     // =========================================================================
 
-    /// Adds a fluid network for the given fluid type with an auto-generated ID.
-    pub fn add_fluid_network(&mut self, fluid_type: FluidType) -> FluidNetworkId {
+    /// Adds a fluid network with an auto-generated ID.
+    ///
+    /// The network is created without a fluid type. The type is set lazily
+    /// when the first consumer or producer buffer is attached.
+    pub fn add_fluid_network(&mut self) -> FluidNetworkId {
         let id = FluidNetworkId(self.next_fluid_network_id);
         self.next_fluid_network_id += 1;
-        self.fluid_networks.insert(
-            id,
-            Arc::new(std::sync::RwLock::new(FluidNetwork::new(fluid_type))),
-        );
+        self.fluid_networks
+            .insert(id, Arc::new(std::sync::RwLock::new(FluidNetwork::new())));
         id
     }
 
@@ -96,6 +97,26 @@ impl World {
     /// Returns the number of fluid networks.
     pub fn fluid_network_count(&self) -> usize {
         self.fluid_networks.len()
+    }
+
+    /// Flushes a fluid network: drains the pool and resets the fluid type.
+    ///
+    /// Tank capacity and passive source rates are retained (infrastructure stays).
+    /// Returns an error if the network has online production or consumption
+    /// (all consumers/producers must be detached first).
+    pub fn flush_fluid_network(
+        &mut self,
+        id: FluidNetworkId,
+    ) -> Result<FluidFlushResult, FluidNetworkError> {
+        let network_arc = self
+            .fluid_networks
+            .get(id)
+            .ok_or(FluidNetworkError::NetworkNotFound)?;
+        let mut network = network_arc.write().expect("network lock poisoned");
+        if network.is_in_use() {
+            return Err(FluidNetworkError::NetworkInUse);
+        }
+        Ok(network.flush())
     }
 
     // =========================================================================
@@ -250,22 +271,25 @@ impl World {
             .get(network_id)
             .cloned()
             .ok_or(FluidNetworkError::NetworkNotFound)?;
-        let network_fluid_type = network_arc
-            .read()
-            .expect("network lock poisoned")
-            .fluid_type();
 
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let cid = resolve_fluid_consumer(&segment, factory.local, input_index)?;
 
-        // Check buffer's fluid type matches
+        // Set network type on first attach, or validate match
         let buffer_fluid_type = segment.fluid_buffers().consumer_fluid_type(cid);
-        if buffer_fluid_type != network_fluid_type {
-            return Err(FluidNetworkError::FluidTypeMismatch {
-                buffer_type: buffer_fluid_type,
-                network_type: network_fluid_type,
-            });
+        {
+            let mut network = network_arc.write().expect("network lock poisoned");
+            match network.fluid_type() {
+                None => network.set_fluid_type(buffer_fluid_type),
+                Some(network_type) if network_type != buffer_fluid_type => {
+                    return Err(FluidNetworkError::FluidTypeMismatch {
+                        buffer_type: buffer_fluid_type,
+                        network_type,
+                    });
+                }
+                Some(_) => {} // types match
+            }
         }
 
         // Attach the buffer
@@ -349,8 +373,9 @@ impl World {
 
     /// Attach a factory's fluid output buffer to a network.
     ///
-    /// Validates the factory exists, the port index is in range, the buffer is
-    /// not already attached, and the network's fluid type matches the buffer's.
+    /// Validates the factory exists, the port index is in range, and the buffer is
+    /// not already attached. Sets the network's fluid type on first attach, or
+    /// validates the buffer's type matches the network's existing type.
     /// If the factory is mid-cycle, reports production online to the network.
     pub fn attach_fluid_output_to_network(
         &mut self,
@@ -362,22 +387,25 @@ impl World {
             .fluid_networks
             .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound)?;
-        let network_fluid_type = network_arc
-            .read()
-            .expect("network lock poisoned")
-            .fluid_type();
 
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
 
-        // Check buffer's fluid type matches
+        // Set network type on first attach, or validate match
         let buffer_fluid_type = segment.fluid_buffers().producer_fluid_type(pid);
-        if buffer_fluid_type != network_fluid_type {
-            return Err(FluidNetworkError::FluidTypeMismatch {
-                buffer_type: buffer_fluid_type,
-                network_type: network_fluid_type,
-            });
+        {
+            let mut network = network_arc.write().expect("network lock poisoned");
+            match network.fluid_type() {
+                None => network.set_fluid_type(buffer_fluid_type),
+                Some(network_type) if network_type != buffer_fluid_type => {
+                    return Err(FluidNetworkError::FluidTypeMismatch {
+                        buffer_type: buffer_fluid_type,
+                        network_type,
+                    });
+                }
+                Some(_) => {} // types match
+            }
         }
 
         // Attach the buffer

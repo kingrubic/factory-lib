@@ -15,9 +15,9 @@ pub mod network;
 pub use buffers::{FactoryFluidBufferInfo, FluidBufferArrays, FluidBufferSlotInfo};
 pub use network::{FLUID_SCALE, FluidNetwork, FluidNetworkStats, FluidRegime};
 
-use factory_types::{FluidNetworkId, FluidType};
+use factory_types::{FluidNetworkId, FluidType, FluidVolume};
 
-/// Error types for fluid network attach/detach operations.
+/// Error types for fluid network operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FluidNetworkError {
     SegmentNotFound,
@@ -34,6 +34,8 @@ pub enum FluidNetworkError {
     AlreadyAttached(FluidNetworkId),
     /// Buffer is not attached to any network.
     AlreadyDetached,
+    /// Cannot flush: network has online production or consumption.
+    NetworkInUse,
 }
 
 impl std::fmt::Display for FluidNetworkError {
@@ -56,6 +58,10 @@ impl std::fmt::Display for FluidNetworkError {
                 write!(f, "buffer already attached to network {:?}", id)
             }
             Self::AlreadyDetached => write!(f, "buffer is not attached to any network"),
+            Self::NetworkInUse => write!(
+                f,
+                "cannot flush: network has online production or consumption"
+            ),
         }
     }
 }
@@ -74,6 +80,15 @@ pub struct FluidDetachResult {
     pub previous_network: FluidNetworkId,
     /// Fluid level retained in the buffer after detach.
     pub retained_level: u16,
+}
+
+/// Result of flushing a fluid network.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluidFlushResult {
+    /// The fluid type the network carried before flush, or `None` if untyped.
+    pub fluid_type: Option<FluidType>,
+    /// The volume of fluid that was in the pool (mB).
+    pub volume: FluidVolume,
 }
 
 /// Converts a per-cycle volume into a scaled per-tick rate for network accounting.
