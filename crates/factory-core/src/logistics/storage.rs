@@ -787,31 +787,13 @@ impl Storage {
             self.capacity
         );
 
-        // 2. Occupied count matches actual occupied slots
-        let actual_occupied = self.slots.iter().filter(|s| s.is_some()).count() as u32;
-        debug_assert_eq!(
-            self.occupied_count, actual_occupied,
-            "occupied_count={} != actual={}",
-            self.occupied_count, actual_occupied
-        );
-
-        // 3. Total item count matches actual sum
-        let actual_total: u32 = self
-            .slots
-            .iter()
-            .flatten()
-            .map(|s| s.item_count as u32)
-            .sum();
-        debug_assert_eq!(
-            self.total_item_count, actual_total,
-            "total_item_count={} != actual={}",
-            self.total_item_count, actual_total
-        );
-
-        // 4. Per-slot invariants
-        let limit_config = config;
+        // 2–4. Single-pass: verify occupied_count, total_item_count, and per-slot invariants.
+        let mut actual_occupied: u32 = 0;
+        let mut actual_total: u32 = 0;
         for (i, slot) in self.slots.iter().enumerate() {
             if let Some(stack) = slot {
+                actual_occupied += 1;
+                actual_total += stack.item_count as u32;
                 // Non-zero item count
                 debug_assert!(
                     stack.item_count > 0,
@@ -820,7 +802,7 @@ impl Storage {
                     stack.item_type
                 );
                 // Stack limit respected
-                let limit = limit_config.get(stack.item_type);
+                let limit = config.get(stack.item_type);
                 debug_assert!(
                     stack.item_count <= limit,
                     "slot[{}] item_count={} exceeds stack_limit={} for item_type={}",
@@ -831,6 +813,16 @@ impl Storage {
                 );
             }
         }
+        debug_assert_eq!(
+            self.occupied_count, actual_occupied,
+            "occupied_count={} != actual={}",
+            self.occupied_count, actual_occupied
+        );
+        debug_assert_eq!(
+            self.total_item_count, actual_total,
+            "total_item_count={} != actual={}",
+            self.total_item_count, actual_total
+        );
 
         // 5. Cursor bounds (when capacity > 0)
         if self.capacity > 0 {
