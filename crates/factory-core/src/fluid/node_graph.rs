@@ -134,6 +134,8 @@ pub struct FluidNodeGraph {
     next_node_id: usize,
     /// Reverse mapping: entity -> node.
     entity_to_node: HashMap<FluidEntityId, FluidNodeId>,
+    /// Reverse index: network -> set of nodes in that network.
+    network_to_nodes: HashMap<FluidNetworkId, HashSet<FluidNodeId>>,
 }
 
 impl FluidNodeGraph {
@@ -143,6 +145,7 @@ impl FluidNodeGraph {
             nodes: HashMap::new(),
             next_node_id: 0,
             entity_to_node: HashMap::new(),
+            network_to_nodes: HashMap::new(),
         }
     }
 
@@ -166,6 +169,10 @@ impl FluidNodeGraph {
                 attached_entities: HashSet::new(),
             },
         );
+        self.network_to_nodes
+            .entry(network_id)
+            .or_default()
+            .insert(node_id);
 
         (node_id, network_id)
     }
@@ -202,6 +209,14 @@ impl FluidNodeGraph {
         let node = self.nodes.remove(&node_id).unwrap();
         let old_network = node.network;
 
+        // Remove from reverse index
+        if let Some(set) = self.network_to_nodes.get_mut(&old_network) {
+            set.remove(&node_id);
+            if set.is_empty() {
+                self.network_to_nodes.remove(&old_network);
+            }
+        }
+
         // Remove connections from adjacent nodes
         for adjacent_id in &node.connections {
             if let Some(adjacent) = self.nodes.get_mut(adjacent_id) {
@@ -212,7 +227,11 @@ impl FluidNodeGraph {
         // If the node had connections, we may have split the network.
         // Recompute connected components for all affected nodes.
         let resulting_networks = if !node.connections.is_empty() {
-            self.recompute_networks_for_components_returning_ids(&node.connections, next_network_id)
+            self.recompute_networks_for_components_returning_ids(
+                old_network,
+                &node.connections,
+                next_network_id,
+            )
         } else {
             Vec::new()
         };
@@ -266,19 +285,31 @@ impl FluidNodeGraph {
             });
         }
 
-        // Merge networks: keep lower ID, absorb higher ID
-        let (keep_network, absorb_network) = if network_a.0 < network_b.0 {
-            (network_a, network_b)
-        } else {
-            (network_b, network_a)
-        };
+        // Merge networks: keep the larger component to minimize work.
+        // Tiebreaker: keep lower ID for determinism.
+        let size_a = self.network_to_nodes.get(&network_a).map_or(0, |s| s.len());
+        let size_b = self.network_to_nodes.get(&network_b).map_or(0, |s| s.len());
+        let (keep_network, absorb_network) =
+            if size_a > size_b || (size_a == size_b && network_a.0 <= network_b.0) {
+                (network_a, network_b)
+            } else {
+                (network_b, network_a)
+            };
 
-        // Update all nodes in absorbed network to point to keep_network
-        for node in self.nodes.values_mut() {
-            if node.network == absorb_network {
+        // Move only the absorbed network's nodes — O(smaller component)
+        let absorbed_nodes = self
+            .network_to_nodes
+            .remove(&absorb_network)
+            .unwrap_or_default();
+        for &node_id in &absorbed_nodes {
+            if let Some(node) = self.nodes.get_mut(&node_id) {
                 node.network = keep_network;
             }
         }
+        self.network_to_nodes
+            .get_mut(&keep_network)
+            .unwrap()
+            .extend(absorbed_nodes);
 
         Ok(FluidConnectionResult {
             resulting_network: keep_network,
@@ -341,10 +372,20 @@ impl FluidNodeGraph {
             let network_b = FluidNetworkId(*next_network_id); // New network for component B
             *next_network_id += 1;
 
-            // Update component B nodes
-            for node_id in component_b {
-                self.nodes.get_mut(&node_id).unwrap().network = network_b;
+            // Update component B nodes and reverse index
+            if let Some(set_a) = self.network_to_nodes.get_mut(&network_a) {
+                for &node_id in &component_b {
+                    set_a.remove(&node_id);
+                }
             }
+            let mut set_b = HashSet::with_capacity(component_b.len());
+            for node_id in component_b {
+                if let Some(node) = self.nodes.get_mut(&node_id) {
+                    node.network = network_b;
+                }
+                set_b.insert(node_id);
+            }
+            self.network_to_nodes.insert(network_b, set_b);
 
             Ok(FluidDisconnectionResult {
                 network_a,
@@ -409,11 +450,10 @@ impl FluidNodeGraph {
 
     /// Get all nodes in a network.
     pub fn nodes_in_network(&self, network: FluidNetworkId) -> Vec<FluidNodeId> {
-        self.nodes
-            .iter()
-            .filter(|(_, node)| node.network == network)
-            .map(|(id, _)| *id)
-            .collect()
+        self.network_to_nodes
+            .get(&network)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
     }
 
     /// Get all entities attached to a node.
@@ -426,16 +466,21 @@ impl FluidNodeGraph {
 
     /// Get all entities in a network (across all nodes).
     pub fn entities_in_network(&self, network: FluidNetworkId) -> Vec<FluidEntityId> {
-        self.nodes
-            .iter()
-            .filter(|(_, node)| node.network == network)
-            .flat_map(|(_, node)| node.attached_entities.iter().copied())
-            .collect()
+        self.network_to_nodes
+            .get(&network)
+            .map(|node_ids| {
+                node_ids
+                    .iter()
+                    .filter_map(|id| self.nodes.get(id))
+                    .flat_map(|node| node.attached_entities.iter().copied())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Get all unique networks currently in use.
     pub fn all_networks(&self) -> HashSet<FluidNetworkId> {
-        self.nodes.values().map(|node| node.network).collect()
+        self.network_to_nodes.keys().copied().collect()
     }
 
     /// Returns true if the node exists.
@@ -499,8 +544,13 @@ impl FluidNodeGraph {
 
     /// Recompute network assignments for multiple disconnected components.
     /// Returns the newly assigned network IDs.
+    ///
+    /// `old_network` is the network the seed nodes belonged to before this
+    /// recomputation — its reverse-index entry is removed and replaced by
+    /// per-component entries.
     fn recompute_networks_for_components_returning_ids(
         &mut self,
+        old_network: FluidNetworkId,
         seed_nodes: &HashSet<FluidNodeId>,
         next_network_id: &mut u32,
     ) -> Vec<FluidNetworkId> {
@@ -514,20 +564,66 @@ impl FluidNodeGraph {
             }
         }
 
-        // Assign network IDs to each component
+        // Remove old network from reverse index (nodes have been redistributed)
+        self.network_to_nodes.remove(&old_network);
+
+        // Assign network IDs to each component and build new reverse index entries
         let mut new_ids = Vec::with_capacity(components.len());
         for component in components {
             let network_id = FluidNetworkId(*next_network_id);
             *next_network_id += 1;
 
-            for node_id in component {
+            for &node_id in &component {
                 if let Some(node) = self.nodes.get_mut(&node_id) {
                     node.network = network_id;
                 }
             }
+            self.network_to_nodes.insert(network_id, component);
             new_ids.push(network_id);
         }
         new_ids
+    }
+
+    /// Validates that the reverse index (`network_to_nodes`) is consistent
+    /// with the forward mapping (`node.network`).
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        // Every node must appear in its network's reverse-index set
+        for (&node_id, node) in &self.nodes {
+            let set = self.network_to_nodes.get(&node.network);
+            debug_assert!(
+                set.is_some_and(|s| s.contains(&node_id)),
+                "node {} claims network {} but reverse index disagrees",
+                node_id.0,
+                node.network.0
+            );
+        }
+        // Every reverse-index entry must be non-empty and point to valid nodes
+        for (&net_id, node_set) in &self.network_to_nodes {
+            debug_assert!(
+                !node_set.is_empty(),
+                "network_to_nodes has empty set for network {}",
+                net_id.0
+            );
+            for &node_id in node_set {
+                let node = self.nodes.get(&node_id);
+                debug_assert!(
+                    node.is_some_and(|n| n.network == net_id),
+                    "reverse index says node {} is in network {} but forward map disagrees",
+                    node_id.0,
+                    net_id.0
+                );
+            }
+        }
+        // Total node count must match
+        let reverse_total: usize = self.network_to_nodes.values().map(|s| s.len()).sum();
+        debug_assert_eq!(
+            reverse_total,
+            self.nodes.len(),
+            "reverse index total ({}) != nodes count ({})",
+            reverse_total,
+            self.nodes.len()
+        );
     }
 }
 
@@ -566,7 +662,7 @@ mod tests {
 
         let result = graph.connect_nodes(node_a, node_b).unwrap();
 
-        // Should merge into lower ID network
+        // Equal-size singletons: tiebreaker keeps lower ID
         let expected_network = if net_a.0 < net_b.0 { net_a } else { net_b };
         assert_eq!(result.resulting_network, expected_network);
         assert!(result.absorbed_network.is_some());
@@ -703,5 +799,57 @@ mod tests {
         assert_eq!(entities.len(), 2);
         assert!(entities.contains(&tank_a));
         assert!(entities.contains(&tank_b));
+    }
+
+    #[test]
+    fn test_merge_keeps_larger_network() {
+        let mut graph = FluidNodeGraph::new();
+        let mut nid = 0u32;
+
+        // Build a 3-node network
+        let (a1, _) = graph.add_node(&mut nid);
+        let (a2, _) = graph.add_node(&mut nid);
+        let (a3, _) = graph.add_node(&mut nid);
+        graph.connect_nodes(a1, a2).unwrap();
+        graph.connect_nodes(a2, a3).unwrap();
+        let net_large = graph.network_for_node(a1).unwrap();
+
+        // Build a 1-node network
+        let (b1, net_small) = graph.add_node(&mut nid);
+        assert_ne!(net_large, net_small);
+
+        // Connect small into large — larger network should survive
+        let result = graph.connect_nodes(a1, b1).unwrap();
+        assert_eq!(result.resulting_network, net_large);
+        assert_eq!(result.absorbed_network, Some(net_small));
+
+        // All four nodes in the surviving network
+        let nodes = graph.nodes_in_network(net_large);
+        assert_eq!(nodes.len(), 4);
+    }
+
+    #[test]
+    fn test_reverse_index_after_remove_bridge() {
+        let mut graph = FluidNodeGraph::new();
+        let mut nid = 0u32;
+
+        // A - B - C  (B is a bridge)
+        let (a, _) = graph.add_node(&mut nid);
+        let (b, _) = graph.add_node(&mut nid);
+        let (c, _) = graph.add_node(&mut nid);
+        graph.connect_nodes(a, b).unwrap();
+        graph.connect_nodes(b, c).unwrap();
+
+        let result = graph.remove_node(b, &mut nid).unwrap();
+        assert_eq!(result.resulting_networks.len(), 2);
+
+        // Each resulting network should have exactly 1 node via reverse index
+        for &net_id in &result.resulting_networks {
+            let nodes = graph.nodes_in_network(net_id);
+            assert_eq!(nodes.len(), 1);
+        }
+
+        // Old network should have no nodes
+        assert!(graph.nodes_in_network(result.old_network).is_empty());
     }
 }
