@@ -1261,8 +1261,8 @@ impl ClientSubsystem {
     /// Creates a new passive consumer with the given drain rate.
     ///
     /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
-    pub fn add_passive_consumer(&mut self, watts: CompactPower) -> PassiveConsumerId {
-        self.world.add_passive_consumer(watts)
+    pub fn add_passive_consumer(&mut self, power: CompactPower) -> PassiveConsumerId {
+        self.world.add_passive_consumer(power)
     }
 
     /// Removes a passive consumer. If attached, detaches from its network first.
@@ -1291,12 +1291,12 @@ impl ClientSubsystem {
     }
 
     /// Updates the drain rate of a passive consumer.
-    pub fn set_passive_consumer_watts(
+    pub fn set_passive_consumer_power(
         &mut self,
         id: PassiveConsumerId,
-        watts: CompactPower,
+        power: CompactPower,
     ) -> Result<(), PassiveConsumerError> {
-        self.world.set_passive_consumer_watts(id, watts)
+        self.world.set_passive_consumer_power(id, power)
     }
 
     /// Returns info about a passive consumer.

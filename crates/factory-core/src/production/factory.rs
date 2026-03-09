@@ -26,8 +26,8 @@
 //! Factory power behavior is determined by `PowerRole`:
 //!
 //! - **`PowerRole::None`**: Power-independent, runs at full speed always
-//! - **`PowerRole::producer(watts)`**: Generates power, runs at full speed always
-//! - **`PowerRole::consumer(watts)`**: Requires power from a network
+//! - **`PowerRole::producer(power)`**: Generates power, runs at full speed always
+//! - **`PowerRole::consumer(power)`**: Requires power from a network
 //!   - With `network_id = Some(id)`: Runs at speed determined by network satisfaction
 //!   - With `network_id = None`: NoPower status, factory is idle (no progress)
 //!
@@ -105,7 +105,7 @@
 //! let config = FactoryConfig::with_recipe_and_power(
 //!     vec![ItemBatch { item_type: 1, quantity: 2 }],
 //!     vec![ItemBatch { item_type: 3, quantity: 1 }],
-//!     PowerRole::Consumer { watts: 4_000_000 },
+//!     PowerRole::Consumer { power: 4_000_000 },
 //!     Some(PowerNetworkId::new(0, 0)),
 //! );
 //!
@@ -311,8 +311,8 @@ pub struct FactoryConfig {
     /// How this factory interacts with the power network.
     ///
     /// - `PowerRole::None`: Unpowered, runs at full speed
-    /// - `PowerRole::Consumer { watts }`: Consumes power, scales with satisfaction
-    /// - `PowerRole::Producer { watts }`: Produces power while mid-cycle
+    /// - `PowerRole::Consumer { power }`: Consumes power, scales with satisfaction
+    /// - `PowerRole::Producer { power }`: Produces power while mid-cycle
     ///
     /// The power role is preserved even when the factory has no recipe.
     pub power_role: PowerRole,
@@ -1506,8 +1506,8 @@ impl FactoryArrays {
                 self.is_online[idx] = false;
                 if let Some(network) = networks.get(network_id.0 as usize) {
                     match config.power_role {
-                        PowerRole::Producer { watts } => network.report_capacity_offline(watts),
-                        PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
+                        PowerRole::Producer { power } => network.report_capacity_offline(power),
+                        PowerRole::Consumer { power } => network.report_consumer_offline(power),
                         PowerRole::None => {}
                     }
                 }
@@ -1536,8 +1536,8 @@ impl FactoryArrays {
             self.is_online[idx] = true;
             if let Some(network) = networks.get(network_id.0 as usize) {
                 match config.power_role {
-                    PowerRole::Producer { watts } => network.report_capacity_online(watts),
-                    PowerRole::Consumer { watts } => network.report_consumer_online(watts),
+                    PowerRole::Producer { power } => network.report_capacity_online(power),
+                    PowerRole::Consumer { power } => network.report_consumer_online(power),
                     PowerRole::None => {}
                 }
             }

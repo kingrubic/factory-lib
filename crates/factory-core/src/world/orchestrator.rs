@@ -1312,17 +1312,17 @@ impl World {
                 {
                     // Report offline for mid-cycle factories
                     match config.power_role {
-                        PowerRole::Producer { watts } => {
+                        PowerRole::Producer { power } => {
                             network_arc
                                 .read()
                                 .expect("network lock poisoned")
-                                .report_capacity_offline(watts);
+                                .report_capacity_offline(power);
                         }
-                        PowerRole::Consumer { watts } => {
+                        PowerRole::Consumer { power } => {
                             network_arc
                                 .read()
                                 .expect("network lock poisoned")
-                                .report_consumer_offline(watts);
+                                .report_consumer_offline(power);
                         }
                         PowerRole::None => {}
                     }

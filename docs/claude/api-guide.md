@@ -320,8 +320,8 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Remove segment | factory-client | `client.remove_segment(id)` |
 | Add power node | factory-client | `client.add_power_node()` |
 | Remove power node | factory-client | `client.remove_power_node(id)` |
-| Add generator | factory-client | `client.add_passive_generator(network, watts)` |
-| Remove generator | factory-client | `client.remove_passive_generator(network, watts)` |
+| Add generator | factory-client | `client.add_passive_generator(node, output_per_tick)` |
+| Remove generator | factory-client | `client.remove_passive_generator(node, output_per_tick)` |
 | Mutate segment | factory-client | `client.mutate_segment(id, \|m\| { ... })` |
 | Attach to power | factory-client | `client.attach_to_power_node(entity, node)` |
 | Connect power nodes | factory-client | `client.connect_power_nodes(a, b)` |

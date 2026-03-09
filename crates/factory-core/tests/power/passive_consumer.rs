@@ -66,18 +66,18 @@ fn passive_consumer_remove_while_attached() {
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
 
     // Remove (should detach automatically)
-    let watts = world.remove_passive_consumer(consumer);
-    assert_eq!(watts, Ok(200));
+    let power = world.remove_passive_consumer(consumer);
+    assert_eq!(power, Ok(200));
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 }
 
 // =========================================================================
-// Update Watts
+// Update Power
 // =========================================================================
 
 #[test]
-fn update_watts_while_attached() {
+fn update_power_while_attached() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
@@ -89,30 +89,30 @@ fn update_watts_while_attached() {
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 
     // Double the drain
-    world.set_passive_consumer_watts(consumer, 200).unwrap();
+    world.set_passive_consumer_power(consumer, 200).unwrap();
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
 
     // Reduce back
-    world.set_passive_consumer_watts(consumer, 50).unwrap();
+    world.set_passive_consumer_power(consumer, 50).unwrap();
     world.run();
     assert_eq!(world.power_satisfaction(network), POWER_SCALE);
 }
 
 #[test]
-fn update_watts_while_detached() {
+fn update_power_while_detached() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
     world.add_passive_generator(node, 100).unwrap();
 
     let consumer = world.add_passive_consumer(50);
-    // Update watts before attaching
-    world.set_passive_consumer_watts(consumer, 200).unwrap();
+    // Update power before attaching
+    world.set_passive_consumer_power(consumer, 200).unwrap();
 
     world.attach_passive_consumer(consumer, node).unwrap();
     world.run();
-    // Should use the updated watts
+    // Should use the updated power
     assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
 }
 
@@ -127,13 +127,13 @@ fn passive_consumer_info() {
 
     let consumer = world.add_passive_consumer(42);
     let info = world.passive_consumer_info(consumer).unwrap();
-    assert_eq!(info.watts, 42);
+    assert_eq!(info.power, 42);
     assert_eq!(info.node, None);
     assert_eq!(info.network, None);
 
     world.attach_passive_consumer(consumer, node).unwrap();
     let info = world.passive_consumer_info(consumer).unwrap();
-    assert_eq!(info.watts, 42);
+    assert_eq!(info.power, 42);
     assert_eq!(info.node, Some(node));
     assert!(info.network.is_some());
 }
@@ -232,5 +232,5 @@ fn passive_consumer_on_node_removal() {
     // Consumer still exists but is detached
     let info = world.passive_consumer_info(consumer).unwrap();
     assert_eq!(info.node, None);
-    assert_eq!(info.watts, 50);
+    assert_eq!(info.power, 50);
 }

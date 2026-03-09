@@ -888,14 +888,14 @@ impl FactorySpec {
     }
 
     /// Sets power role as producer for power-generating factories.
-    pub fn with_power_producer(mut self, watts: Power) -> Self {
-        self.power_role = PowerRole::producer(watts);
+    pub fn with_power_producer(mut self, power: Power) -> Self {
+        self.power_role = PowerRole::producer(power);
         self
     }
 
     /// Sets power role as consumer for power-consuming factories.
-    pub fn with_power_consumer(mut self, watts: Power) -> Self {
-        self.power_role = PowerRole::consumer(watts);
+    pub fn with_power_consumer(mut self, power: Power) -> Self {
+        self.power_role = PowerRole::consumer(power);
         self
     }
 
@@ -2203,11 +2203,11 @@ impl<'a> SegmentMutation<'a> {
 
                     // Check for power generator going offline
                     if let Some(config) = segment.factory_arrays().config(id)
-                        && let PowerRole::Producer { watts } = config.power_role
+                        && let PowerRole::Producer { power } = config.power_role
                         && let Some(network_id) = config.network_id
                         && segment.factory_arrays().is_online(id)
                     {
-                        result.power_generators_offline.push((network_id, watts));
+                        result.power_generators_offline.push((network_id, power));
                     }
 
                     // Check for fluid consumers/producers going offline

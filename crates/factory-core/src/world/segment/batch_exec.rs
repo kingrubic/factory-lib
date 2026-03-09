@@ -833,8 +833,8 @@ impl Segment {
                 && let Some(network) = networks.get(network_id.0 as usize)
             {
                 match power_role {
-                    PowerRole::Producer { watts } => network.report_capacity_online(watts),
-                    PowerRole::Consumer { watts } => network.report_consumer_online(watts),
+                    PowerRole::Producer { power } => network.report_capacity_online(power),
+                    PowerRole::Consumer { power } => network.report_consumer_online(power),
                     PowerRole::None => {}
                 }
             }
@@ -857,8 +857,8 @@ impl Segment {
                 && let Some(network) = networks.get(network_id.0 as usize)
             {
                 match power_role {
-                    PowerRole::Producer { watts } => network.report_capacity_offline(watts),
-                    PowerRole::Consumer { watts } => network.report_consumer_offline(watts),
+                    PowerRole::Producer { power } => network.report_capacity_offline(power),
+                    PowerRole::Consumer { power } => network.report_consumer_offline(power),
                     PowerRole::None => {}
                 }
             }

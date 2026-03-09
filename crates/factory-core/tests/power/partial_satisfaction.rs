@@ -355,7 +355,7 @@ fn fuel_generator_increases_capacity_headroom() {
 
 /// Tests that a consumer factory without a network_id is treated as NoPower.
 ///
-/// A consumer factory that has `PowerRole::consumer(watts)` but no `network_id`
+/// A consumer factory that has `PowerRole::consumer(power)` but no `network_id`
 /// should have 0% satisfaction and make no progress (NoPower status).
 /// This differs from `PowerRole::None` which runs at full speed.
 #[test]

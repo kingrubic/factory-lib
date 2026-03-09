@@ -21,7 +21,7 @@ pub fn build_dual_source_dual_processor_segment(
     item_b: ItemType,
     item_c: ItemType,
     cycle_ticks: u16,
-    watts: Power,
+    power: Power,
     power_node_id: PowerNodeId,
     cfg: SlotLimitConfigId,
     world: &World,
@@ -31,13 +31,13 @@ pub fn build_dual_source_dual_processor_segment(
         .factory(
             FactoryBuilder::source(item_a, 2, cycle_ticks)
                 .with_output_connections(2)
-                .with_power_consumer(power_node_id, watts),
+                .with_power_consumer(power_node_id, power),
         )
         // Factory 1: Source B (outputs to C1 and C2)
         .factory(
             FactoryBuilder::source(item_b, 2, cycle_ticks)
                 .with_output_connections(2)
-                .with_power_consumer(power_node_id, watts),
+                .with_power_consumer(power_node_id, power),
         )
         // Factory 2: Processor C1 (A + B -> C)
         .factory(
@@ -46,7 +46,7 @@ pub fn build_dual_source_dual_processor_segment(
                 vec![(item_c, 1)],
                 cycle_ticks,
             )
-            .with_power_consumer(power_node_id, watts),
+            .with_power_consumer(power_node_id, power),
         )
         // Factory 3: Processor C2 (A + B -> C)
         .factory(
@@ -55,7 +55,7 @@ pub fn build_dual_source_dual_processor_segment(
                 vec![(item_c, 1)],
                 cycle_ticks,
             )
-            .with_power_consumer(power_node_id, watts),
+            .with_power_consumer(power_node_id, power),
         )
         // Storage for output
         .storage(1000, cfg)

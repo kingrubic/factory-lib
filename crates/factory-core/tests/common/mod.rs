@@ -75,14 +75,14 @@ pub const DEFAULT_GENERATOR_WATTS: Power = 10_000;
 /// // Build segment using power_node...
 /// let segment_id = world.add_segment(segment).unwrap();
 /// ```
-pub fn setup_powered_world(watts: Power) -> (World, PowerNodeId, PowerNetworkId) {
+pub fn setup_powered_world(power: Power) -> (World, PowerNodeId, PowerNetworkId) {
     let mut world = World::new();
     let power_node = world.add_power_node();
     let network = world
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_passive_generator(power_node, watts as CompactPower)
+        .add_passive_generator(power_node, power as CompactPower)
         .expect("node should exist");
     (world, power_node, network)
 }
@@ -90,14 +90,14 @@ pub fn setup_powered_world(watts: Power) -> (World, PowerNodeId, PowerNetworkId)
 /// Creates a World with a single power node and passive generator (sequential mode).
 ///
 /// Same as [`setup_powered_world`] but uses `World::new_sequential()`.
-pub fn setup_powered_world_sequential(watts: Power) -> (World, PowerNodeId, PowerNetworkId) {
+pub fn setup_powered_world_sequential(power: Power) -> (World, PowerNodeId, PowerNetworkId) {
     let mut world = World::new_sequential();
     let power_node = world.add_power_node();
     let network = world
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_passive_generator(power_node, watts as CompactPower)
+        .add_passive_generator(power_node, power as CompactPower)
         .expect("node should exist");
     (world, power_node, network)
 }
@@ -105,13 +105,13 @@ pub fn setup_powered_world_sequential(watts: Power) -> (World, PowerNodeId, Powe
 /// Adds a power network to an existing world.
 ///
 /// Returns the power node ID and network ID.
-pub fn add_power_network(world: &mut World, watts: Power) -> (PowerNodeId, PowerNetworkId) {
+pub fn add_power_network(world: &mut World, power: Power) -> (PowerNodeId, PowerNetworkId) {
     let power_node = world.add_power_node();
     let network = world
         .network_for_node(power_node)
         .expect("power node should have network");
     world
-        .add_passive_generator(power_node, watts as CompactPower)
+        .add_passive_generator(power_node, power as CompactPower)
         .expect("node should exist");
     (power_node, network)
 }

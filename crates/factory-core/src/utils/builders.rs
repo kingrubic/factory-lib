@@ -121,9 +121,9 @@ impl FactoryBuilder {
     /// This is the preferred method for spatial power grids. The factory will
     /// attach to the specified power node and consume energy from whatever
     /// network the node belongs to.
-    pub fn with_power_consumer(mut self, node_id: PowerNodeId, watts: Power) -> Self {
+    pub fn with_power_consumer(mut self, node_id: PowerNodeId, power: Power) -> Self {
         self.power_node_id = Some(node_id);
-        self.power_role = PowerRole::consumer(watts);
+        self.power_role = PowerRole::consumer(power);
         self
     }
 
@@ -133,9 +133,9 @@ impl FactoryBuilder {
     /// - Produces power for the network while mid-cycle
     /// - Typically has input requirements (fuel items)
     /// - Must be attached to a power node
-    pub fn with_power_producer(mut self, node_id: PowerNodeId, watts: Power) -> Self {
+    pub fn with_power_producer(mut self, node_id: PowerNodeId, power: Power) -> Self {
         self.power_node_id = Some(node_id);
-        self.power_role = PowerRole::producer(watts);
+        self.power_role = PowerRole::producer(power);
         self
     }
 
@@ -1299,7 +1299,7 @@ pub fn powered_source_factory(
     output_type: ItemType,
     quantity: u16,
     cycle_ticks: u16,
-    watts: Power,
+    power: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1311,7 +1311,7 @@ pub fn powered_source_factory(
                     quantity,
                 }],
             )),
-            power_role: PowerRole::consumer(watts),
+            power_role: PowerRole::consumer(power),
             power_node_id: None,
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
@@ -1329,7 +1329,7 @@ pub fn powered_sink_factory(
     input_type: ItemType,
     quantity: u16,
     cycle_ticks: u16,
-    watts: Power,
+    power: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1341,7 +1341,7 @@ pub fn powered_sink_factory(
                 }],
                 vec![],
             )),
-            power_role: PowerRole::consumer(watts),
+            power_role: PowerRole::consumer(power),
             power_node_id: None,
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
@@ -1361,7 +1361,7 @@ pub fn source_factory_dual_output(
     output_type: ItemType,
     quantity: u16,
     cycle_ticks: u16,
-    watts: Power,
+    power: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1373,7 +1373,7 @@ pub fn source_factory_dual_output(
                     quantity,
                 }],
             )),
-            power_role: PowerRole::consumer(watts),
+            power_role: PowerRole::consumer(power),
             power_node_id: None,
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
@@ -1394,7 +1394,7 @@ pub fn processor_factory_dual_input(
     input2_type: ItemType,
     output_type: ItemType,
     cycle_ticks: u16,
-    watts: Power,
+    power: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1415,7 +1415,7 @@ pub fn processor_factory_dual_input(
                     quantity: 1,
                 }],
             )),
-            power_role: PowerRole::consumer(watts),
+            power_role: PowerRole::consumer(power),
             power_node_id: None,
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
@@ -1431,14 +1431,14 @@ pub fn processor_factory_dual_input(
 ///
 /// A fuel generator:
 /// - Consumes `quantity` items of `fuel_type` per cycle
-/// - Produces `watts` power for the network while mid-cycle
+/// - Produces `power` J/tick for the network while mid-cycle
 /// - Has NO item outputs (just produces power)
 pub fn fuel_generator(
     arrays: &mut FactoryArrays,
     fuel_type: ItemType,
     quantity: u16,
     cycle_ticks: u16,
-    watts: Power,
+    power: Power,
     network_id: PowerNetworkId,
 ) -> FactoryId {
     arrays.add_from_config(
@@ -1450,7 +1450,7 @@ pub fn fuel_generator(
                 }],
                 vec![], // No item outputs - just power
             )),
-            power_role: PowerRole::producer(watts),
+            power_role: PowerRole::producer(power),
             power_node_id: None,
             network_id: Some(network_id),
             fluid_inputs: Vec::new(),
@@ -1469,9 +1469,9 @@ pub fn fuel_generator(
 /// Creates a power network with sufficient capacity for the specified number of factories.
 ///
 /// Adds 25% headroom to the required power.
-pub fn create_power_network(watts_per_factory: Power, num_factories: usize) -> PowerNetwork {
+pub fn create_power_network(power_per_factory: Power, num_factories: usize) -> PowerNetwork {
     let mut network = PowerNetwork::new();
-    let required = watts_per_factory * num_factories as u64;
+    let required = power_per_factory * num_factories as u64;
     let with_headroom = required + required / 4; // 25% headroom
     network.add_passive_generator(with_headroom);
     network

@@ -33,9 +33,9 @@ impl Segment {
     /// Returns the satisfaction ratio for a factory's power network.
     ///
     /// Power satisfaction is determined by `PowerRole`:
-    /// - `PowerRole::consumer(watts)` with `network_id: Some(id)` → lookup network satisfaction
-    /// - `PowerRole::consumer(watts)` with `network_id: None` → 0 (NoPower - no network attached)
-    /// - `PowerRole::producer(watts)` or `PowerRole::None` → POWER_SCALE (100%, power-independent)
+    /// - `PowerRole::consumer(power)` with `network_id: Some(id)` → lookup network satisfaction
+    /// - `PowerRole::consumer(power)` with `network_id: None` → 0 (NoPower - no network attached)
+    /// - `PowerRole::producer(power)` or `PowerRole::None` → POWER_SCALE (100%, power-independent)
     ///
     /// Returns 0 if the factory's network doesn't exist (invalid state).
     pub fn factory_satisfaction(&self, factory_id: FactoryId) -> u64 {

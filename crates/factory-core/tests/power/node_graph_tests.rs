@@ -10,11 +10,11 @@ use factory_types::{
 };
 
 /// Helper to create an unpowered factory with energy requirements.
-fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, watts: u64) -> FactoryId {
+fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, power: u64) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
             recipe: Some(Recipe::new(vec![], vec![])),
-            power_role: PowerRole::consumer(watts),
+            power_role: PowerRole::consumer(power),
             power_node_id: None,
             network_id: None,
             fluid_inputs: Vec::new(),
@@ -448,7 +448,7 @@ fn generator_auto_attaches_during_segment_insertion() {
         .unwrap();
     assert_eq!(config.network_id, Some(network_id));
     assert!(config.power_role.is_producer());
-    assert_eq!(config.power_role.watts(), 1000);
+    assert_eq!(config.power_role.power(), 1000);
 }
 
 #[test]

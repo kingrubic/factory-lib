@@ -172,7 +172,7 @@ pub struct EnergyBufferInfo {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PassiveConsumerInfo {
     /// Current consumption rate (J/tick).
-    pub watts: CompactPower,
+    pub power: CompactPower,
     /// Power node this consumer is attached to, if any.
     pub node: Option<PowerNodeId>,
     /// Network this consumer is on (derived from node), if any.

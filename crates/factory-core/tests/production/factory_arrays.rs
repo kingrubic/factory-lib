@@ -383,7 +383,7 @@ fn power_role_preserved_through_recipe_lifecycle() {
 
     // Create factory without recipe but with power role
     let fid = fixture.arrays.add_without_recipe(
-        PowerRole::Consumer { watts: 100 },
+        PowerRole::Consumer { power: 100 },
         None,
         SlotLimitConfigId(0),
     );
@@ -391,7 +391,7 @@ fn power_role_preserved_through_recipe_lifecycle() {
     // Verify power role is set
     assert_eq!(
         fixture.arrays.config(fid).unwrap().power_role,
-        PowerRole::Consumer { watts: 100 }
+        PowerRole::Consumer { power: 100 }
     );
 
     // Allocate buffers first
@@ -430,7 +430,7 @@ fn power_role_preserved_through_recipe_lifecycle() {
     // Verify power role is still set
     assert_eq!(
         fixture.arrays.config(fid).unwrap().power_role,
-        PowerRole::Consumer { watts: 100 }
+        PowerRole::Consumer { power: 100 }
     );
 
     // Clear the recipe
@@ -439,7 +439,7 @@ fn power_role_preserved_through_recipe_lifecycle() {
     // Verify power role is still preserved
     assert_eq!(
         fixture.arrays.config(fid).unwrap().power_role,
-        PowerRole::Consumer { watts: 100 }
+        PowerRole::Consumer { power: 100 }
     );
 }
 

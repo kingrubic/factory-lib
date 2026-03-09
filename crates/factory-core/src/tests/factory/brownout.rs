@@ -69,7 +69,7 @@ fn sample_factory(
 fn consumer_factory(
     fixture: &mut TestFixture,
     ticks_per_cycle: u16,
-    watts: u64,
+    power: u64,
 ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
     let config = FactoryConfig {
         recipe: Some(Recipe::new(
@@ -82,7 +82,7 @@ fn consumer_factory(
                 quantity: 3,
             }],
         )),
-        power_role: PowerRole::Consumer { watts },
+        power_role: PowerRole::Consumer { power },
         power_node_id: None,
         network_id: Some(PowerNetworkId(0)),
         fluid_inputs: Vec::new(),
@@ -112,7 +112,7 @@ fn consumer_factory(
 fn producer_factory(
     fixture: &mut TestFixture,
     ticks_per_cycle: u16,
-    watts: u64,
+    power: u64,
 ) -> (FactoryId, ConnectionBufferId, ConnectionBufferId) {
     let config = FactoryConfig {
         recipe: Some(Recipe::new(
@@ -125,7 +125,7 @@ fn producer_factory(
                 quantity: 3,
             }],
         )),
-        power_role: PowerRole::Producer { watts },
+        power_role: PowerRole::Producer { power },
         power_node_id: None,
         network_id: Some(PowerNetworkId(0)),
         fluid_inputs: Vec::new(),

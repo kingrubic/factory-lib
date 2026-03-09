@@ -572,19 +572,19 @@ pub enum PowerRole {
     None,
     /// Factory consumes power from the network while running.
     ///
-    /// The `watts` value is registered once when the factory is added to a segment.
+    /// The `power` value is registered once when the factory is added to a segment.
     /// It counts toward the network's `total_consumption` for satisfaction calculation.
     Consumer {
         /// Power consumption rate (J/tick).
-        watts: Power,
+        power: Power,
     },
     /// Factory produces power for the network while running (fuel generator).
     ///
-    /// The `watts` value is reported online when a cycle starts and offline when
+    /// The `power` value is reported online when a cycle starts and offline when
     /// the factory stalls or goes idle. Only online capacity contributes to satisfaction.
     Producer {
         /// Power production rate (J/tick).
-        watts: Power,
+        power: Power,
     },
 }
 
@@ -609,23 +609,23 @@ impl PowerRole {
 
     /// Returns the power rate (J/tick) for consumers or producers, or 0 for unpowered.
     #[inline]
-    pub const fn watts(&self) -> Power {
+    pub const fn power(&self) -> Power {
         match self {
             PowerRole::None => 0,
-            PowerRole::Consumer { watts } | PowerRole::Producer { watts } => *watts,
+            PowerRole::Consumer { power } | PowerRole::Producer { power } => *power,
         }
     }
 
     /// Creates a consumer power role.
     #[inline]
-    pub const fn consumer(watts: Power) -> Self {
-        PowerRole::Consumer { watts }
+    pub const fn consumer(power: Power) -> Self {
+        PowerRole::Consumer { power }
     }
 
     /// Creates a producer power role.
     #[inline]
-    pub const fn producer(watts: Power) -> Self {
-        PowerRole::Producer { watts }
+    pub const fn producer(power: Power) -> Self {
+        PowerRole::Producer { power }
     }
 }
 

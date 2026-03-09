@@ -145,7 +145,7 @@ pub(crate) struct PassiveConsumerArrays {
 
     // === DATA ===
     /// Consumption rate (J/tick).
-    pub(crate) watts: Vec<CompactPower>,
+    pub(crate) power: Vec<CompactPower>,
     /// Power node this consumer is attached to. `PowerNodeId::NONE` = unattached.
     pub(crate) node: Vec<PowerNodeId>,
 }
@@ -155,22 +155,22 @@ impl PassiveConsumerArrays {
         Self::default()
     }
 
-    pub(crate) fn add(&mut self, watts: CompactPower) -> PassiveConsumerId {
+    pub(crate) fn add(&mut self, power: CompactPower) -> PassiveConsumerId {
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
             let generation = self.generations[idx].wrapping_add(1);
             self.generations[idx] = generation;
             self.is_alive.set(idx);
-            self.watts[idx] = watts;
+            self.power[idx] = power;
             self.node[idx] = PowerNodeId::NONE;
             self.dead_count -= 1;
             PassiveConsumerId::new(reuse_idx, generation)
         } else {
-            let idx = self.watts.len();
+            let idx = self.power.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
-            self.watts.push(watts);
+            self.power.push(power);
             self.node.push(PowerNodeId::NONE);
             PassiveConsumerId::new(idx as u32, 0)
         }
@@ -182,7 +182,7 @@ impl PassiveConsumerArrays {
 
     #[cfg(feature = "sanity-check")]
     pub(crate) fn sanity_check(&self) {
-        let len = self.watts.len();
+        let len = self.power.len();
 
         // 1. Parallel array lengths
         debug_assert_eq!(self.node.len(), len);
@@ -634,7 +634,7 @@ impl World {
             {
                 net.write()
                     .expect("network lock poisoned")
-                    .remove_passive_consumption(self.passive_consumer_arrays.watts[idx] as Power);
+                    .remove_passive_consumption(self.passive_consumer_arrays.power[idx] as Power);
             }
             self.passive_consumer_arrays.node[idx] = PowerNodeId::NONE;
         }
@@ -795,7 +795,7 @@ impl World {
                     for &consumer_id in consumer_ids {
                         debug_assert!(self.passive_consumer_arrays.is_valid(consumer_id));
                         passive_consumption_moving +=
-                            self.passive_consumer_arrays.watts[consumer_id.idx()] as Power;
+                            self.passive_consumer_arrays.power[consumer_id.idx()] as Power;
                     }
                 }
             }
@@ -1036,7 +1036,7 @@ impl World {
                     for &consumer_id in consumer_ids {
                         debug_assert!(self.passive_consumer_arrays.is_valid(consumer_id));
                         passive_consumption_moving +=
-                            self.passive_consumer_arrays.watts[consumer_id.idx()] as Power;
+                            self.passive_consumer_arrays.power[consumer_id.idx()] as Power;
                     }
                 }
             }
@@ -1395,7 +1395,7 @@ impl World {
         let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         match config.power_role {
-            PowerRole::Consumer { watts } => Some(watts),
+            PowerRole::Consumer { power } => Some(power),
             _ => None,
         }
     }
@@ -1852,8 +1852,8 @@ impl World {
     /// Creates a new passive consumer with the given drain rate.
     ///
     /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
-    pub fn add_passive_consumer(&mut self, watts: CompactPower) -> PassiveConsumerId {
-        self.passive_consumer_arrays.add(watts)
+    pub fn add_passive_consumer(&mut self, power: CompactPower) -> PassiveConsumerId {
+        self.passive_consumer_arrays.add(power)
     }
 
     /// Removes a passive consumer. If attached, detaches from its network first.
@@ -1865,7 +1865,7 @@ impl World {
             return Err(PassiveConsumerError::ConsumerNotFound(id));
         }
         let idx = id.idx();
-        let watts = self.passive_consumer_arrays.watts[idx];
+        let power = self.passive_consumer_arrays.power[idx];
         let node_id = self.passive_consumer_arrays.node[idx];
 
         if !node_id.is_none() {
@@ -1877,12 +1877,12 @@ impl World {
             {
                 net.write()
                     .expect("network lock poisoned")
-                    .remove_passive_consumption(watts as Power);
+                    .remove_passive_consumption(power as Power);
             }
         }
 
         self.passive_consumer_arrays.remove(id);
-        Ok(watts)
+        Ok(power)
     }
 
     /// Attaches a passive consumer to a power node.
@@ -1900,7 +1900,7 @@ impl World {
         if !self.passive_consumer_arrays.node[idx].is_none() {
             return Err(PowerNodeError::EntityAlreadyAttached);
         }
-        let watts = self.passive_consumer_arrays.watts[idx] as Power;
+        let power = self.passive_consumer_arrays.power[idx] as Power;
 
         let network_id = self
             .power_node_graph
@@ -1909,7 +1909,7 @@ impl World {
         if let Some(net) = self.power_networks.get(network_id) {
             net.write()
                 .expect("network lock poisoned")
-                .add_passive_consumption(watts);
+                .add_passive_consumption(power);
         }
 
         self.passive_consumer_arrays.node[idx] = node;
@@ -1933,7 +1933,7 @@ impl World {
         if node_id.is_none() {
             return Err(PassiveConsumerError::NotAttached);
         }
-        let watts = self.passive_consumer_arrays.watts[idx] as Power;
+        let power = self.passive_consumer_arrays.power[idx] as Power;
 
         self.passive_consumer_arrays.node[idx] = PowerNodeId::NONE;
 
@@ -1945,7 +1945,7 @@ impl World {
         {
             net.write()
                 .expect("network lock poisoned")
-                .remove_passive_consumption(watts);
+                .remove_passive_consumption(power);
         }
         Ok(())
     }
@@ -1953,17 +1953,17 @@ impl World {
     /// Updates the drain rate of a passive consumer.
     ///
     /// If attached, adjusts the network's passive consumption accordingly.
-    pub fn set_passive_consumer_watts(
+    pub fn set_passive_consumer_power(
         &mut self,
         id: PassiveConsumerId,
-        new_watts: CompactPower,
+        new_power: CompactPower,
     ) -> Result<(), PassiveConsumerError> {
         if !self.passive_consumer_arrays.is_valid(id) {
             return Err(PassiveConsumerError::ConsumerNotFound(id));
         }
         let idx = id.idx();
-        let old_watts = self.passive_consumer_arrays.watts[idx] as Power;
-        self.passive_consumer_arrays.watts[idx] = new_watts;
+        let old_power = self.passive_consumer_arrays.power[idx] as Power;
+        self.passive_consumer_arrays.power[idx] = new_power;
 
         let node_id = self.passive_consumer_arrays.node[idx];
         if !node_id.is_none()
@@ -1971,8 +1971,8 @@ impl World {
             && let Some(net) = self.power_networks.get(network_id)
         {
             let mut net = net.write().expect("network lock poisoned");
-            net.remove_passive_consumption(old_watts);
-            net.add_passive_consumption(new_watts as Power);
+            net.remove_passive_consumption(old_power);
+            net.add_passive_consumption(new_power as Power);
         }
         Ok(())
     }
@@ -1988,7 +1988,7 @@ impl World {
             .to_option()
             .and_then(|n| self.power_node_graph.network_for_node(n));
         Some(PassiveConsumerInfo {
-            watts: self.passive_consumer_arrays.watts[idx],
+            power: self.passive_consumer_arrays.power[idx],
             node: node_id.to_option(),
             network,
         })
