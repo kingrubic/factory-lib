@@ -23,6 +23,27 @@ use super::World;
 use super::orchestrator::InsertError;
 use super::segment::Segment;
 
+/// Maps a `FluidNetworkError` to the corresponding `FluidNodeError` variant,
+/// preserving the specific error kind rather than discarding it.
+fn map_network_error(e: FluidNetworkError) -> FluidNodeError {
+    match e {
+        FluidNetworkError::FluidTypeMismatch {
+            buffer_type,
+            network_type,
+        } => FluidNodeError::FluidTypeMismatch {
+            type_a: buffer_type,
+            type_b: network_type,
+        },
+        FluidNetworkError::SegmentNotFound => FluidNodeError::SegmentNotFound,
+        FluidNetworkError::FactoryNotFound => FluidNodeError::FactoryNotFound,
+        FluidNetworkError::PortIndexOutOfRange => FluidNodeError::PortIndexOutOfRange,
+        FluidNetworkError::NetworkNotFound(id) => FluidNodeError::NetworkNotFound(id),
+        FluidNetworkError::AlreadyAttached(id) => FluidNodeError::AlreadyAttached(id),
+        FluidNetworkError::AlreadyDetached => FluidNodeError::AlreadyDetached,
+        FluidNetworkError::NetworkInUse => FluidNodeError::EntityNotFound,
+    }
+}
+
 /// Validates factory liveness and resolves a fluid consumer buffer ID for the
 /// given input port index.
 fn resolve_fluid_consumer(
@@ -115,7 +136,7 @@ impl World {
         let network_arc = self
             .fluid_networks
             .get(id)
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(id))?;
         let mut network = network_arc.write().expect("network lock poisoned");
         if network.is_in_use() {
             return Err(FluidNetworkError::NetworkInUse);
@@ -132,10 +153,9 @@ impl World {
     /// The node is created in its own singleton network, which is also created.
     /// Returns both the node ID and the network ID.
     pub fn add_fluid_node(&mut self) -> (FluidNodeId, FluidNetworkId) {
-        let (node_id, network_id) = self.fluid_node_graph.add_node();
-
-        // Sync next_fluid_network_id to avoid collision with graph-created networks
-        self.next_fluid_network_id = self.next_fluid_network_id.max(network_id.0 + 1);
+        let (node_id, network_id) = self
+            .fluid_node_graph
+            .add_node(&mut self.next_fluid_network_id);
 
         // Create the FluidNetwork object
         self.fluid_networks.insert(
@@ -156,24 +176,25 @@ impl World {
         &mut self,
         node_id: FluidNodeId,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
-        let result = self.fluid_node_graph.remove_node(node_id)?;
+        let result = self
+            .fluid_node_graph
+            .remove_node(node_id, &mut self.next_fluid_network_id)?;
 
         // If the removed node was a singleton (no adjacent nodes), remove its network
         if result.resulting_networks.is_empty() {
             self.fluid_networks.remove(result.old_network);
         } else {
-            // Handle network splits: create new networks for new components
-            // The first resulting network keeps the old network ID
-            // Subsequent networks need new FluidNetwork objects
-            for &network_id in result.resulting_networks.iter().skip(1) {
-                self.next_fluid_network_id = self.next_fluid_network_id.max(network_id.0 + 1);
+            // All resulting networks got new IDs from the graph — create
+            // FluidNetwork objects for each and distribute pool proportionally.
+            for &network_id in &result.resulting_networks {
                 self.fluid_networks.insert(
                     network_id,
                     Arc::new(std::sync::RwLock::new(FluidNetwork::new())),
                 );
             }
-            // TODO: Distribute pool capacity and level proportionally
-            // This will be implemented in the split logic task
+            self.split_fluid_network_n_way(result.old_network, &result.resulting_networks);
+            // Remove the old (now orphaned) network object
+            self.fluid_networks.remove(result.old_network);
         }
 
         Ok(result)
@@ -243,11 +264,12 @@ impl World {
         a: FluidNodeId,
         b: FluidNodeId,
     ) -> Result<FluidDisconnectionResult, FluidNodeError> {
-        let result = self.fluid_node_graph.disconnect_nodes(a, b)?;
+        let result =
+            self.fluid_node_graph
+                .disconnect_nodes(a, b, &mut self.next_fluid_network_id)?;
 
         if result.did_split() {
-            // Create the new network object
-            self.next_fluid_network_id = self.next_fluid_network_id.max(result.network_b.0 + 1);
+            // Create the new network object (ID already allocated by graph)
             self.fluid_networks.insert(
                 result.network_b,
                 Arc::new(std::sync::RwLock::new(FluidNetwork::new())),
@@ -260,10 +282,12 @@ impl World {
         Ok(result)
     }
 
-    /// Splits a fluid network after a disconnection.
+    /// Splits a fluid network after a 2-way disconnection.
     ///
-    /// Distributes pool level and capacity proportionally based on tank capacity
-    /// on each side. Also transfers passive source rates.
+    /// `network_a` keeps its identity (the same FluidNetwork object).
+    /// `network_b` is freshly created (empty). Distributes pool contents
+    /// proportionally based on tank capacity. Uses integer arithmetic for
+    /// determinism.
     fn split_fluid_network(&mut self, network_a: FluidNetworkId, network_b: FluidNetworkId) {
         // Get nodes on each side
         let nodes_a = self.fluid_node_graph.nodes_in_network(network_a);
@@ -272,10 +296,9 @@ impl World {
         // Calculate tank capacity on each side
         let tank_capacity_a = self.fluid_tanks.total_capacity_on_nodes(&nodes_a);
         let tank_capacity_b = self.fluid_tanks.total_capacity_on_nodes(&nodes_b);
-        let total_tank_capacity = tank_capacity_a + tank_capacity_b;
+        let total_tank_capacity = tank_capacity_a as u64 + tank_capacity_b as u64;
 
         // Calculate passive source rates on each side
-        // (Only source_rate_b is used - source_rate_a stays in network_a)
         let source_rate_b = self.fluid_sources.total_rate_on_nodes(&nodes_b);
 
         // Get original network state
@@ -286,55 +309,46 @@ impl World {
             return;
         };
 
-        let (pre_level, pre_capacity, fluid_type) = {
+        let (pre_level, fluid_type) = {
             let net_a = net_a_arc.read().expect("lock poisoned");
-            // Get pool level as u64 for accurate split calculation
-            (
-                net_a.pool_level() as u64,
-                net_a.pool_capacity(),
-                net_a.fluid_type(),
-            )
+            (net_a.pool_level() as u64, net_a.fluid_type())
+        };
+        #[cfg(debug_assertions)]
+        let pre_capacity = {
+            let net_a = net_a_arc.read().expect("lock poisoned");
+            net_a.pool_capacity()
         };
 
-        // Calculate split ratio based on tank capacity
-        // If no tanks on either side, split 50/50
-        let fraction_b = if total_tank_capacity > 0 {
-            tank_capacity_b as f64 / total_tank_capacity as f64
+        // Calculate how much goes to network B using integer arithmetic.
+        // B gets floor(level * cap_b / total_cap), A gets the remainder.
+        let level_b = if total_tank_capacity > 0 {
+            pre_level * tank_capacity_b as u64 / total_tank_capacity
         } else {
-            0.5
+            pre_level / 2
         };
-
-        // Calculate how much goes to network B
-        let level_b = (pre_level as f64 * fraction_b).round() as u64;
-        let level_a = pre_level.saturating_sub(level_b);
+        let level_a = pre_level - level_b;
 
         // Update network A (keep what's left)
         {
             let mut net_a = net_a_arc.write().expect("lock poisoned");
-            // Remove capacity going to B
             net_a.remove_tank_capacity(tank_capacity_b);
-            // Remove passive production going to B
             net_a.remove_passive_source(source_rate_b);
-            // Set pool level
             net_a.set_pool_level(level_a);
         }
 
         // Update network B (set up from scratch)
         {
             let mut net_b = net_b_arc.write().expect("lock poisoned");
-            // Add tank capacity
             net_b.add_tank_capacity(tank_capacity_b);
-            // Add passive production
             net_b.add_passive_source(source_rate_b);
-            // Set pool level (add_fluid takes FluidVolume which is u32, but we need u64)
             net_b.set_pool_level(level_b);
-            // Set fluid type
             if let Some(ft) = fluid_type {
                 net_b.set_fluid_type(ft);
             }
         }
 
         // Conservation assertions
+        #[cfg(debug_assertions)]
         {
             let net_a = net_a_arc.read().expect("lock poisoned");
             let net_b = net_b_arc.read().expect("lock poisoned");
@@ -347,6 +361,109 @@ impl World {
                 net_a.pool_level() as u64 + net_b.pool_level() as u64,
                 pre_level,
                 "pool level must be conserved across split"
+            );
+        }
+    }
+
+    /// Distributes an old network's pool, capacity, passive sources, and fluid
+    /// type across N freshly-created (empty) networks.
+    ///
+    /// Used by `remove_fluid_node` when a bridge removal produces multiple
+    /// connected components. All `new_networks` must already have empty
+    /// FluidNetwork objects in `self.fluid_networks`. The old network is NOT
+    /// modified here — the caller removes it afterwards.
+    ///
+    /// Uses integer arithmetic only for cross-platform determinism.
+    fn split_fluid_network_n_way(
+        &mut self,
+        old_network: FluidNetworkId,
+        new_networks: &[FluidNetworkId],
+    ) {
+        if new_networks.is_empty() {
+            return;
+        }
+
+        // Read old network state
+        let Some(old_arc) = self.fluid_networks.get(old_network) else {
+            return;
+        };
+        let (pre_level, pre_capacity, fluid_type) = {
+            let old = old_arc.read().expect("lock poisoned");
+            (
+                old.pool_level() as u64,
+                old.pool_capacity(),
+                old.fluid_type(),
+            )
+        };
+
+        // Collect per-component tank capacity and passive source rates
+        let n = new_networks.len();
+        let mut tank_caps: Vec<u64> = Vec::with_capacity(n);
+        let mut source_rates: Vec<FluidRate> = Vec::with_capacity(n);
+        let mut total_tank_cap: u64 = 0;
+
+        for &net_id in new_networks {
+            let nodes = self.fluid_node_graph.nodes_in_network(net_id);
+            let cap = self.fluid_tanks.total_capacity_on_nodes(&nodes) as u64;
+            let rate = self.fluid_sources.total_rate_on_nodes(&nodes);
+            tank_caps.push(cap);
+            source_rates.push(rate);
+            total_tank_cap += cap;
+        }
+
+        // Distribute pool level proportionally. Last component gets the
+        // remainder to guarantee conservation.
+        let mut remaining_level = pre_level;
+        let mut levels: Vec<u64> = Vec::with_capacity(n);
+
+        for (i, &cap) in tank_caps.iter().enumerate() {
+            if i == n - 1 {
+                levels.push(remaining_level);
+            } else if total_tank_cap > 0 {
+                let share = pre_level * cap / total_tank_cap;
+                levels.push(share);
+                remaining_level -= share;
+            } else {
+                let share = pre_level / n as u64;
+                levels.push(share);
+                remaining_level -= share;
+            }
+        }
+
+        // Write to each new (empty) network
+        for (i, &net_id) in new_networks.iter().enumerate() {
+            let Some(arc) = self.fluid_networks.get(net_id) else {
+                continue;
+            };
+            let mut net = arc.write().expect("lock poisoned");
+            net.add_tank_capacity(tank_caps[i] as FluidVolume);
+            net.add_passive_source(source_rates[i]);
+            net.set_pool_level(levels[i]);
+            if let Some(ft) = fluid_type {
+                net.set_fluid_type(ft);
+            }
+        }
+
+        // Conservation assertion
+        #[cfg(debug_assertions)]
+        {
+            let total_level: u64 = new_networks
+                .iter()
+                .filter_map(|id| self.fluid_networks.get(*id))
+                .map(|arc| arc.read().expect("lock poisoned").pool_level() as u64)
+                .sum();
+            let total_cap: FluidVolume = new_networks
+                .iter()
+                .filter_map(|id| self.fluid_networks.get(*id))
+                .map(|arc| arc.read().expect("lock poisoned").pool_capacity())
+                .sum();
+            debug_assert_eq!(
+                total_level, pre_level,
+                "pool level must be conserved across N-way split"
+            );
+            debug_assert_eq!(
+                total_cap, pre_capacity,
+                "pool capacity must be conserved across N-way split"
             );
         }
     }
@@ -617,16 +734,7 @@ impl World {
         // First attach to the network (validates type, sets up buffer)
         let result = self
             .attach_fluid_input_to_network(factory, input_index, network_id)
-            .map_err(|e| match e {
-                FluidNetworkError::FluidTypeMismatch {
-                    buffer_type,
-                    network_type,
-                } => FluidNodeError::FluidTypeMismatch {
-                    type_a: buffer_type,
-                    type_b: network_type,
-                },
-                _ => FluidNodeError::EntityNotFound, // Generic fallback
-            })?;
+            .map_err(map_network_error)?;
 
         // Register entity in node graph
         let entity = FluidEntityId::FactoryInput(factory, input_index as u8);
@@ -672,16 +780,7 @@ impl World {
         // First attach to the network (validates type, sets up buffer)
         let result = self
             .attach_fluid_output_to_network(factory, output_index, network_id)
-            .map_err(|e| match e {
-                FluidNetworkError::FluidTypeMismatch {
-                    buffer_type,
-                    network_type,
-                } => FluidNodeError::FluidTypeMismatch {
-                    type_a: buffer_type,
-                    type_b: network_type,
-                },
-                _ => FluidNodeError::EntityNotFound, // Generic fallback
-            })?;
+            .map_err(map_network_error)?;
 
         // Register entity in node graph
         let entity = FluidEntityId::FactoryOutput(factory, output_index as u8);
@@ -773,7 +872,7 @@ impl World {
         let network_arc = self
             .fluid_networks
             .get(network_id)
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
         let mut network = network_arc.write().expect("network lock poisoned");
 
         // Check if already typed with a different type
@@ -803,7 +902,7 @@ impl World {
         let net = self
             .fluid_networks
             .get(network_id)
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
         net.write()
             .expect("network lock poisoned")
             .add_passive_source(rate);
@@ -819,7 +918,7 @@ impl World {
         let net = self
             .fluid_networks
             .get(network_id)
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
         net.write()
             .expect("network lock poisoned")
             .remove_passive_source(rate);
@@ -835,7 +934,7 @@ impl World {
         let net = self
             .fluid_networks
             .get(network_id)
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
         net.write()
             .expect("network lock poisoned")
             .add_tank_capacity(capacity);
@@ -851,7 +950,7 @@ impl World {
         let net = self
             .fluid_networks
             .get(network_id)
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
         net.write()
             .expect("network lock poisoned")
             .remove_tank_capacity(capacity);
@@ -869,7 +968,7 @@ impl World {
         let net = self
             .fluid_networks
             .get(network_id)
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
         Ok(net
             .write()
             .expect("network lock poisoned")
@@ -907,7 +1006,7 @@ impl World {
             .fluid_networks
             .get(network_id)
             .cloned()
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
 
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1023,7 +1122,7 @@ impl World {
         let network_arc = self
             .fluid_networks
             .get(network_id)
-            .ok_or(FluidNetworkError::NetworkNotFound)?;
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
 
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");

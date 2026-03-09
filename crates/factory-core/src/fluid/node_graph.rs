@@ -31,6 +31,16 @@ pub enum FluidNodeError {
     },
     /// Cannot remove node: it still has attached entities.
     HasAttachedEntities,
+    /// Segment referenced by the factory was not found.
+    SegmentNotFound,
+    /// Factory referenced by the entity was not found.
+    FactoryNotFound,
+    /// Port index is out of range for the factory.
+    PortIndexOutOfRange,
+    /// Buffer is already attached to a network; detach first.
+    AlreadyAttached(FluidNetworkId),
+    /// Buffer is not attached to any network.
+    AlreadyDetached,
 }
 
 impl std::fmt::Display for FluidNodeError {
@@ -54,6 +64,13 @@ impl std::fmt::Display for FluidNodeError {
             Self::HasAttachedEntities => {
                 write!(f, "cannot remove node: has attached entities")
             }
+            Self::SegmentNotFound => write!(f, "segment not found"),
+            Self::FactoryNotFound => write!(f, "factory not found"),
+            Self::PortIndexOutOfRange => write!(f, "port index out of range"),
+            Self::AlreadyAttached(id) => {
+                write!(f, "buffer already attached to network {:?}", id)
+            }
+            Self::AlreadyDetached => write!(f, "buffer is not attached to any network"),
         }
     }
 }
@@ -109,14 +126,12 @@ struct FluidNode {
 }
 
 /// Fluid node graph managing topology and network assignments.
-#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FluidNodeGraph {
     /// Storage for all fluid nodes.
     nodes: HashMap<FluidNodeId, FluidNode>,
     /// Next node ID to assign.
     next_node_id: usize,
-    /// Next network ID to assign.
-    next_network_id: usize,
     /// Reverse mapping: entity -> node.
     entity_to_node: HashMap<FluidEntityId, FluidNodeId>,
 }
@@ -127,19 +142,21 @@ impl FluidNodeGraph {
         Self {
             nodes: HashMap::new(),
             next_node_id: 0,
-            next_network_id: 0,
             entity_to_node: HashMap::new(),
         }
     }
 
     /// Add a new fluid node. Returns the node ID.
     /// The node is created in its own singleton network.
-    pub fn add_node(&mut self) -> (FluidNodeId, FluidNetworkId) {
+    ///
+    /// `next_network_id` is the World-level counter shared across all network
+    /// allocation paths, preventing ID collisions.
+    pub fn add_node(&mut self, next_network_id: &mut u32) -> (FluidNodeId, FluidNetworkId) {
         let node_id = FluidNodeId(self.next_node_id as u32);
         self.next_node_id += 1;
 
-        let network_id = FluidNetworkId(self.next_network_id as u32);
-        self.next_network_id += 1;
+        let network_id = FluidNetworkId(*next_network_id);
+        *next_network_id += 1;
 
         self.nodes.insert(
             node_id,
@@ -160,9 +177,17 @@ impl FluidNodeGraph {
     ///
     /// Returns the old network and the list of new network IDs assigned to
     /// surviving connected components (empty if the node was a singleton).
+    ///
+    /// **Note**: Unlike `disconnect_nodes` (which preserves one existing network
+    /// ID), removal assigns fresh IDs to *all* resulting components. The caller
+    /// must create new `FluidNetwork` objects for every resulting ID and remove
+    /// the old one.
+    ///
+    /// `next_network_id` is the World-level counter for allocating new network IDs.
     pub fn remove_node(
         &mut self,
         node_id: FluidNodeId,
+        next_network_id: &mut u32,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         let node = self
             .nodes
@@ -187,7 +212,7 @@ impl FluidNodeGraph {
         // If the node had connections, we may have split the network.
         // Recompute connected components for all affected nodes.
         let resulting_networks = if !node.connections.is_empty() {
-            self.recompute_networks_for_components_returning_ids(&node.connections)
+            self.recompute_networks_for_components_returning_ids(&node.connections, next_network_id)
         } else {
             Vec::new()
         };
@@ -262,10 +287,13 @@ impl FluidNodeGraph {
     }
 
     /// Disconnect two fluid nodes. May cause network to split.
+    ///
+    /// `next_network_id` is the World-level counter for allocating new network IDs.
     pub fn disconnect_nodes(
         &mut self,
         a: FluidNodeId,
         b: FluidNodeId,
+        next_network_id: &mut u32,
     ) -> Result<FluidDisconnectionResult, FluidNodeError> {
         if !self.nodes.contains_key(&a) {
             return Err(FluidNodeError::NodeNotFound(a));
@@ -310,8 +338,8 @@ impl FluidNodeGraph {
 
             // Assign new network IDs
             let network_a = self.nodes.get(&a).unwrap().network; // Keep original for component A
-            let network_b = FluidNetworkId(self.next_network_id as u32); // New network for component B
-            self.next_network_id += 1;
+            let network_b = FluidNetworkId(*next_network_id); // New network for component B
+            *next_network_id += 1;
 
             // Update component B nodes
             for node_id in component_b {
@@ -474,6 +502,7 @@ impl FluidNodeGraph {
     fn recompute_networks_for_components_returning_ids(
         &mut self,
         seed_nodes: &HashSet<FluidNodeId>,
+        next_network_id: &mut u32,
     ) -> Vec<FluidNetworkId> {
         let mut visited = HashSet::new();
         let mut components = Vec::new();
@@ -488,8 +517,8 @@ impl FluidNodeGraph {
         // Assign network IDs to each component
         let mut new_ids = Vec::with_capacity(components.len());
         for component in components {
-            let network_id = FluidNetworkId(self.next_network_id as u32);
-            self.next_network_id += 1;
+            let network_id = FluidNetworkId(*next_network_id);
+            *next_network_id += 1;
 
             for node_id in component {
                 if let Some(node) = self.nodes.get_mut(&node_id) {
@@ -516,8 +545,9 @@ mod tests {
     #[test]
     fn test_add_node_creates_singleton_network() {
         let mut graph = FluidNodeGraph::new();
-        let (node_a, net_a) = graph.add_node();
-        let (node_b, net_b) = graph.add_node();
+        let mut nid = 0u32;
+        let (node_a, net_a) = graph.add_node(&mut nid);
+        let (node_b, net_b) = graph.add_node(&mut nid);
 
         assert_eq!(graph.network_for_node(node_a), Some(net_a));
         assert_eq!(graph.network_for_node(node_b), Some(net_b));
@@ -529,8 +559,9 @@ mod tests {
     #[test]
     fn test_connect_nodes_merges_networks() {
         let mut graph = FluidNodeGraph::new();
-        let (node_a, net_a) = graph.add_node();
-        let (node_b, net_b) = graph.add_node();
+        let mut nid = 0u32;
+        let (node_a, net_a) = graph.add_node(&mut nid);
+        let (node_b, net_b) = graph.add_node(&mut nid);
         assert_ne!(net_a, net_b);
 
         let result = graph.connect_nodes(node_a, node_b).unwrap();
@@ -548,9 +579,10 @@ mod tests {
     #[test]
     fn test_disconnect_without_split() {
         let mut graph = FluidNodeGraph::new();
-        let (node_a, _) = graph.add_node();
-        let (node_b, _) = graph.add_node();
-        let (node_c, _) = graph.add_node();
+        let mut nid = 0u32;
+        let (node_a, _) = graph.add_node(&mut nid);
+        let (node_b, _) = graph.add_node(&mut nid);
+        let (node_c, _) = graph.add_node(&mut nid);
 
         // Connect in a triangle: A-B, B-C, C-A
         graph.connect_nodes(node_a, node_b).unwrap();
@@ -560,7 +592,7 @@ mod tests {
         let network_before = graph.network_for_node(node_a).unwrap();
 
         // Disconnect A-B (but A and B still connected via C)
-        let result = graph.disconnect_nodes(node_a, node_b).unwrap();
+        let result = graph.disconnect_nodes(node_a, node_b, &mut nid).unwrap();
 
         assert!(!result.did_split());
         assert_eq!(result.network_a, result.network_b);
@@ -570,12 +602,13 @@ mod tests {
     #[test]
     fn test_disconnect_with_split() {
         let mut graph = FluidNodeGraph::new();
-        let (node_a, _) = graph.add_node();
-        let (node_b, _) = graph.add_node();
+        let mut nid = 0u32;
+        let (node_a, _) = graph.add_node(&mut nid);
+        let (node_b, _) = graph.add_node(&mut nid);
 
         graph.connect_nodes(node_a, node_b).unwrap();
 
-        let result = graph.disconnect_nodes(node_a, node_b).unwrap();
+        let result = graph.disconnect_nodes(node_a, node_b, &mut nid).unwrap();
 
         assert!(result.did_split());
         assert_ne!(result.network_a, result.network_b);
@@ -584,7 +617,8 @@ mod tests {
     #[test]
     fn test_attach_tank_entity() {
         let mut graph = FluidNodeGraph::new();
-        let (node, _) = graph.add_node();
+        let mut nid = 0u32;
+        let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
         graph.attach_entity(tank, node).unwrap();
@@ -601,7 +635,8 @@ mod tests {
     #[test]
     fn test_attach_factory_port_entity() {
         let mut graph = FluidNodeGraph::new();
-        let (node, _) = graph.add_node();
+        let mut nid = 0u32;
+        let (node, _) = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
         let factory = FactoryRef::new(seg, FactoryId::new(0, 0));
         let entity = FluidEntityId::FactoryInput(factory, 0);
@@ -615,7 +650,8 @@ mod tests {
     #[test]
     fn test_detach_entity() {
         let mut graph = FluidNodeGraph::new();
-        let (node, _) = graph.add_node();
+        let mut nid = 0u32;
+        let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
         graph.attach_entity(tank, node).unwrap();
@@ -629,26 +665,28 @@ mod tests {
     #[test]
     fn test_remove_node_requires_detach() {
         let mut graph = FluidNodeGraph::new();
-        let (node, _) = graph.add_node();
+        let mut nid = 0u32;
+        let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
         graph.attach_entity(tank, node).unwrap();
 
         // Should fail because entity is attached
-        let result = graph.remove_node(node);
+        let result = graph.remove_node(node, &mut nid);
         assert!(matches!(result, Err(FluidNodeError::HasAttachedEntities)));
 
         // Detach and try again
         graph.detach_entity(tank).unwrap();
-        let result = graph.remove_node(node);
+        let result = graph.remove_node(node, &mut nid);
         assert!(result.is_ok());
     }
 
     #[test]
     fn test_entities_in_network() {
         let mut graph = FluidNodeGraph::new();
-        let (node_a, _) = graph.add_node();
-        let (node_b, _) = graph.add_node();
+        let mut nid = 0u32;
+        let (node_a, _) = graph.add_node(&mut nid);
+        let (node_b, _) = graph.add_node(&mut nid);
 
         let tank_a = FluidEntityId::Tank(FluidTankId::new(0, 0));
         let tank_b = FluidEntityId::Tank(FluidTankId::new(1, 0));

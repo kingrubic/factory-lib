@@ -78,7 +78,7 @@ pub struct WorldSnapshot {
     pub fluid_networks: Vec<(FluidNetworkId, FluidNetwork)>,
 
     /// Fluid node graph (topology + entity attachments).
-    pub fluid_node_graph: FluidNodeGraph,
+    pub(crate) fluid_node_graph: FluidNodeGraph,
 
     /// Fluid tank SoA arrays.
     pub(crate) fluid_tanks: FluidTankArrays,

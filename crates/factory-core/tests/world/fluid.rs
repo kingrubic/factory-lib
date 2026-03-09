@@ -1214,7 +1214,7 @@ fn fluid_network_not_found_returns_error() {
     let fake_network = factory_types::FluidNetworkId(999);
     let result = world.attach_fluid_input_to_network(factory_ref, 0, fake_network);
     assert!(
-        matches!(result, Err(FluidNetworkError::NetworkNotFound)),
+        matches!(result, Err(FluidNetworkError::NetworkNotFound(_))),
         "Attach to missing network should return NetworkNotFound: {result:?}"
     );
 }

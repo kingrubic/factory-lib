@@ -82,13 +82,18 @@ impl FluidTankArrays {
         self.alive_count
     }
 
-    /// Returns an iterator over all alive tank IDs.
-    pub fn alive_tanks(&self) -> impl Iterator<Item = FluidTankId> + '_ {
+    /// Returns an iterator over all alive tank indices.
+    ///
+    /// The returned IDs use generation 0 regardless of actual generation.
+    /// They are valid for index-based access within this array but should not
+    /// be used as externally-facing identifiers if generation checks are added.
+    #[allow(dead_code)]
+    pub(crate) fn alive_tanks(&self) -> impl Iterator<Item = FluidTankId> + '_ {
         self.tombstones
             .iter()
             .enumerate()
             .filter(|(_, tombstoned)| !**tombstoned)
-            .map(|(idx, _)| FluidTankId::new(idx as u32, 0)) // Generation 0 for iteration
+            .map(|(idx, _)| FluidTankId::new(idx as u32, 0))
     }
 
     /// Returns total capacity for all tanks attached to a given node.

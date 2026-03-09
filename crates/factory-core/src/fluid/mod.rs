@@ -34,7 +34,7 @@ pub enum FluidNetworkError {
     /// Factory ID is invalid (tombstoned or out of range).
     FactoryNotFound,
     PortIndexOutOfRange,
-    NetworkNotFound,
+    NetworkNotFound(FluidNetworkId),
     /// Buffer's fluid type doesn't match the target network's fluid type.
     FluidTypeMismatch {
         buffer_type: FluidType,
@@ -54,7 +54,7 @@ impl std::fmt::Display for FluidNetworkError {
             Self::SegmentNotFound => write!(f, "segment not found"),
             Self::FactoryNotFound => write!(f, "factory not found"),
             Self::PortIndexOutOfRange => write!(f, "port index out of range"),
-            Self::NetworkNotFound => write!(f, "fluid network not found"),
+            Self::NetworkNotFound(id) => write!(f, "fluid network {:?} not found", id),
             Self::FluidTypeMismatch {
                 buffer_type,
                 network_type,
