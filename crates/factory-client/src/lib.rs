@@ -99,9 +99,10 @@ pub use factory_types;
 // Re-export commonly used types for convenience
 pub use factory_core::drone::{DroneError, StationInfo, StationSlotInfo};
 pub use factory_core::fluid::{
-    FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidConnectionResult,
-    FluidDetachResult, FluidDisconnectionResult, FluidFlushResult, FluidNetworkError,
-    FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
+    FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidConnectionMutationResult,
+    FluidConnectionResult, FluidDetachResult, FluidDisconnectionMutationResult,
+    FluidDisconnectionResult, FluidFlushResult, FluidNetworkError, FluidNetworkStats,
+    FluidNodeError, FluidNodeRemovalResult,
 };
 pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -137,10 +138,10 @@ use factory_protocol::mutation::{
 };
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
-    FactoryId, FactoryRef, FluidNetworkId, FluidNodeId, FluidRate, FluidTankId, FluidVolume,
-    ItemType, PassiveConsumerId, PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId,
-    PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
-    StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
+    FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidRate, FluidTankId,
+    FluidVolume, ItemType, PassiveConsumerId, PassiveFluidSourceId, PassiveGeneratorId,
+    PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
+    StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
 };
 use tracing::info;
 
@@ -666,19 +667,6 @@ impl ClientSubsystem {
 
     // === Fluid Network Management ===
 
-    /// Creates a new fluid network.
-    ///
-    /// The network is created without a fluid type. The type is set lazily
-    /// when the first consumer or producer buffer is attached.
-    pub fn add_fluid_network(&mut self) -> FluidNetworkId {
-        self.world.add_fluid_network()
-    }
-
-    /// Removes a fluid network.
-    pub fn remove_fluid_network(&mut self, id: FluidNetworkId) {
-        self.world.remove_fluid_network(id);
-    }
-
     /// Flushes a fluid network: drains the pool and resets the fluid type.
     ///
     /// Tank capacity and passive source rates are retained (infrastructure stays).
@@ -713,51 +701,6 @@ impl ClientSubsystem {
         self.world.fluid_network_stats(network_id)
     }
 
-    /// Adds a passive fluid source to a network.
-    pub fn add_passive_fluid_source(
-        &mut self,
-        network_id: FluidNetworkId,
-        rate: FluidRate,
-    ) -> Result<(), FluidNetworkError> {
-        self.world.add_passive_fluid_source(network_id, rate)
-    }
-
-    /// Removes a passive fluid source from a network.
-    pub fn remove_passive_fluid_source(
-        &mut self,
-        network_id: FluidNetworkId,
-        rate: FluidRate,
-    ) -> Result<(), FluidNetworkError> {
-        self.world.remove_passive_fluid_source(network_id, rate)
-    }
-
-    /// Adds tank capacity to a fluid network.
-    pub fn add_tank_capacity(
-        &mut self,
-        network_id: FluidNetworkId,
-        capacity: FluidVolume,
-    ) -> Result<(), FluidNetworkError> {
-        self.world.add_tank_capacity(network_id, capacity)
-    }
-
-    /// Removes tank capacity from a fluid network.
-    pub fn remove_tank_capacity(
-        &mut self,
-        network_id: FluidNetworkId,
-        capacity: FluidVolume,
-    ) -> Result<(), FluidNetworkError> {
-        self.world.remove_tank_capacity(network_id, capacity)
-    }
-
-    /// Adds fluid directly to a network's pool.
-    pub fn add_fluid_to_pool(
-        &mut self,
-        network_id: FluidNetworkId,
-        amount: FluidVolume,
-    ) -> Result<FluidVolume, FluidNetworkError> {
-        self.world.add_fluid_to_pool(network_id, amount)
-    }
-
     // === Fluid Node Management ===
 
     /// Adds a fluid node with an auto-generated ID.
@@ -771,34 +714,43 @@ impl ClientSubsystem {
     /// Removes a fluid node and all its connections.
     ///
     /// Requires all entities to be detached first (returns error otherwise).
+    /// Syncs caches for factories affected by any resulting network splits.
     pub fn remove_fluid_node(
         &mut self,
         node_id: FluidNodeId,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
-        self.world.remove_fluid_node(node_id)
+        let result = self.world.remove_fluid_node(node_id)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
     }
 
     /// Connects two fluid nodes, potentially merging their networks.
     ///
-    /// Validates fluid type compatibility.
+    /// Validates fluid type compatibility. Syncs caches for factories
+    /// affected by network merge.
     pub fn connect_fluid_nodes(
         &mut self,
         a: FluidNodeId,
         b: FluidNodeId,
-    ) -> Result<FluidConnectionResult, FluidNodeError> {
-        self.world.connect_fluid_nodes(a, b)
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        let result = self.world.connect_fluid_nodes(a, b)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
     }
 
     /// Disconnects two fluid nodes, potentially splitting their network.
     ///
     /// If the disconnection causes a split, pool level and capacity are
-    /// distributed proportionally.
+    /// distributed proportionally. Syncs caches for factories affected
+    /// by network split.
     pub fn disconnect_fluid_nodes(
         &mut self,
         a: FluidNodeId,
         b: FluidNodeId,
-    ) -> Result<FluidDisconnectionResult, FluidNodeError> {
-        self.world.disconnect_fluid_nodes(a, b)
+    ) -> Result<FluidDisconnectionMutationResult, FluidNodeError> {
+        let result = self.world.disconnect_fluid_nodes(a, b)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
     }
 
     /// Returns the network ID for a fluid node.
@@ -809,6 +761,21 @@ impl ClientSubsystem {
     /// Returns all nodes in a fluid network.
     pub fn fluid_nodes_in_network(&self, network_id: FluidNetworkId) -> Vec<FluidNodeId> {
         self.world.fluid_nodes_in_network(network_id)
+    }
+
+    /// Returns all entities attached to a fluid node.
+    pub fn entities_on_fluid_node(&self, node: FluidNodeId) -> Vec<FluidEntityId> {
+        self.world.entities_on_fluid_node(node)
+    }
+
+    /// Returns all entities in a fluid network (across all nodes).
+    pub fn entities_in_fluid_network(&self, network: FluidNetworkId) -> Vec<FluidEntityId> {
+        self.world.entities_in_fluid_network(network)
+    }
+
+    /// Returns all fluid network IDs currently in use.
+    pub fn fluid_network_ids(&self) -> Vec<FluidNetworkId> {
+        self.world.fluid_network_ids()
     }
 
     // === Fluid Tank Management (Node-based) ===
@@ -932,66 +899,11 @@ impl ClientSubsystem {
         self.world.fluid_output_node(factory, output_index)
     }
 
-    // === Fluid Network Attach / Detach ===
-
-    /// Attach a factory's fluid input buffer to a network.
-    ///
-    /// The network's fluid type must match the buffer's fluid type.
-    /// Syncs the delivery counter to prevent historical backfill.
-    pub fn attach_fluid_input_to_network(
-        &mut self,
-        factory: FactoryRef,
-        input_index: usize,
-        network: FluidNetworkId,
-    ) -> Result<FluidAttachResult, FluidNetworkError> {
-        let result = self
-            .world
-            .attach_fluid_input_to_network(factory, input_index, network)?;
-        self.sync_factory_cache_for_ref(factory);
-        Ok(result)
-    }
-
-    /// Detach a factory's fluid input buffer from its network.
-    ///
-    /// The buffer retains its current fluid level.
-    pub fn detach_fluid_input(
-        &mut self,
-        factory: FactoryRef,
-        input_index: usize,
-    ) -> Result<FluidDetachResult, FluidNetworkError> {
-        let result = self.world.detach_fluid_input(factory, input_index)?;
-        self.sync_factory_cache_for_ref(factory);
-        Ok(result)
-    }
-
-    /// Attach a factory's fluid output buffer to a network.
-    ///
-    /// The network's fluid type must match the buffer's fluid type.
-    pub fn attach_fluid_output_to_network(
-        &mut self,
-        factory: FactoryRef,
-        output_index: usize,
-        network: FluidNetworkId,
-    ) -> Result<FluidAttachResult, FluidNetworkError> {
-        let result = self
-            .world
-            .attach_fluid_output_to_network(factory, output_index, network)?;
-        self.sync_factory_cache_for_ref(factory);
-        Ok(result)
-    }
-
-    /// Detach a factory's fluid output buffer from its network.
-    ///
-    /// The buffer retains its current fluid level.
-    pub fn detach_fluid_output(
-        &mut self,
-        factory: FactoryRef,
-        output_index: usize,
-    ) -> Result<FluidDetachResult, FluidNetworkError> {
-        let result = self.world.detach_fluid_output(factory, output_index)?;
-        self.sync_factory_cache_for_ref(factory);
-        Ok(result)
-    }
+    // Old network-direct APIs (add_passive_fluid_source, remove_passive_fluid_source,
+    // add_tank_capacity, remove_tank_capacity, attach_fluid_input_to_network,
+    // detach_fluid_input, attach_fluid_output_to_network, detach_fluid_output,
+    // add_fluid_network, remove_fluid_network, add_fluid_to_pool) have been removed.
+    // Use the node-based APIs instead.
 
     // === Storage Access ===
 

@@ -379,6 +379,16 @@ impl FluidNetwork {
         (self.online_consumption.load(Ordering::Acquire) / FLUID_SCALE) as FluidRate
     }
 
+    /// Returns the raw scaled online production rate (for internal transfer).
+    pub(crate) fn online_production_raw(&self) -> u64 {
+        self.online_production.load(Ordering::Acquire)
+    }
+
+    /// Returns the raw scaled online consumption rate (for internal transfer).
+    pub(crate) fn online_consumption_raw(&self) -> u64 {
+        self.online_consumption.load(Ordering::Acquire)
+    }
+
     /// Returns the net pool drain rate in FLUID_SCALE units (raw, not divided).
     ///
     /// Positive when consumption exceeds production (pool is draining).

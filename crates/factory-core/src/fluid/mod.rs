@@ -22,10 +22,12 @@ pub use node_graph::{
     FluidConnectionResult, FluidDisconnectionResult, FluidNodeError, FluidNodeGraph,
     FluidNodeRemovalResult,
 };
+// FluidConnectionMutationResult and FluidDisconnectionMutationResult are defined
+// below and re-exported from this module directly.
 pub use sources::PassiveFluidSourceArrays;
 pub use tanks::FluidTankArrays;
 
-use factory_types::{FluidNetworkId, FluidType, FluidVolume};
+use factory_types::{FactoryRef, FluidNetworkId, FluidType, FluidVolume};
 
 /// Error types for fluid network operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -90,6 +92,24 @@ pub struct FluidDetachResult {
     pub previous_network: FluidNetworkId,
     /// Fluid level retained in the buffer after detach.
     pub retained_level: u16,
+}
+
+/// Result of connecting two fluid nodes, including affected factories for cache sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluidConnectionMutationResult {
+    /// The underlying connection result (network topology change).
+    pub connection: FluidConnectionResult,
+    /// Factories affected by the network merge (were on the absorbed network).
+    pub affected_factories: Vec<FactoryRef>,
+}
+
+/// Result of disconnecting two fluid nodes, including affected factories for cache sync.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FluidDisconnectionMutationResult {
+    /// The underlying disconnection result (network topology change).
+    pub disconnection: FluidDisconnectionResult,
+    /// Factories affected by the network split (moved to the new network).
+    pub affected_factories: Vec<FactoryRef>,
 }
 
 /// Result of flushing a fluid network.

@@ -5,9 +5,9 @@
 //! the deterministic fluid flow phase.
 
 use crate::fluid::{
-    FluidAttachResult, FluidConnectionResult, FluidDetachResult, FluidDisconnectionResult,
-    FluidFlushResult, FluidNetwork, FluidNetworkError, FluidNetworkStats, FluidNodeError,
-    FluidNodeRemovalResult,
+    FluidAttachResult, FluidConnectionMutationResult, FluidDetachResult,
+    FluidDisconnectionMutationResult, FluidFlushResult, FluidNetwork, FluidNetworkError,
+    FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
 };
 use crate::utils::soa_lifecycle::TombstonedArrays;
 #[cfg(test)]
@@ -80,6 +80,15 @@ fn resolve_fluid_producer(
         .ok_or(FluidNetworkError::PortIndexOutOfRange)
 }
 
+/// Extracts the `FactoryRef` from a `FluidEntityId`, if it represents a factory port.
+fn entity_factory_ref(entity: &FluidEntityId) -> Option<FactoryRef> {
+    match entity {
+        FluidEntityId::FactoryInput(factory_ref, _)
+        | FluidEntityId::FactoryOutput(factory_ref, _) => Some(*factory_ref),
+        FluidEntityId::Tank(_) | FluidEntityId::PassiveSource(_) => None,
+    }
+}
+
 impl World {
     // =========================================================================
     // Fluid Network CRUD
@@ -114,9 +123,15 @@ impl World {
 
     /// Removes a fluid network.
     ///
-    /// Returns `true` if the network existed and was removed.
-    pub fn remove_fluid_network(&mut self, id: FluidNetworkId) -> bool {
-        self.fluid_networks.remove(id).is_some()
+    /// Returns an error if the network still has nodes in the graph.
+    /// Returns `false` if the network ID didn't exist.
+    pub fn remove_fluid_network(&mut self, id: FluidNetworkId) -> Result<bool, FluidNodeError> {
+        // Guard: ensure no nodes reference this network
+        let nodes = self.fluid_node_graph.nodes_in_network(id);
+        if !nodes.is_empty() {
+            return Err(FluidNodeError::NetworkHasNodes);
+        }
+        Ok(self.fluid_networks.remove(id).is_some())
     }
 
     /// Returns the number of fluid networks.
@@ -171,12 +186,12 @@ impl World {
     /// Requires all entities to be detached first (returns error otherwise).
     /// May cause the network to split into multiple networks if the node was a bridge.
     ///
-    /// Returns the old network and the list of resulting network IDs.
+    /// Returns the old network, the list of resulting network IDs, and affected factories.
     pub fn remove_fluid_node(
         &mut self,
         node_id: FluidNodeId,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
-        let result = self
+        let mut result = self
             .fluid_node_graph
             .remove_node(node_id, &mut self.next_fluid_network_id)?;
 
@@ -192,6 +207,22 @@ impl World {
                     Arc::new(std::sync::RwLock::new(FluidNetwork::new())),
                 );
             }
+
+            // Snapshot delivery counters before buffer updates
+            self.collect_fluid_delivered();
+
+            // For each new network: sync buffer network IDs and transfer online rates
+            for &network_id in &result.resulting_networks {
+                let entities = self.fluid_node_graph.entities_in_network(network_id);
+                for entity in &entities {
+                    self.transfer_fluid_entity_online_rate(entity, result.old_network, network_id);
+                    self.sync_fluid_entity_network(entity, network_id);
+                    if let Some(factory_ref) = entity_factory_ref(entity) {
+                        result.affected_factories.push(factory_ref);
+                    }
+                }
+            }
+
             self.split_fluid_network_n_way(result.old_network, &result.resulting_networks);
             // Remove the old (now orphaned) network object
             self.fluid_networks.remove(result.old_network);
@@ -205,12 +236,14 @@ impl World {
     /// Validates fluid type compatibility: if both networks have a fluid type,
     /// they must match. If one or both are typeless, the connection is allowed.
     ///
-    /// Returns the resulting network and any absorbed network.
+    /// On merge: updates factory buffer network IDs and transfers online
+    /// production/consumption counters from the absorbed network to the
+    /// surviving network.
     pub fn connect_fluid_nodes(
         &mut self,
         a: FluidNodeId,
         b: FluidNodeId,
-    ) -> Result<FluidConnectionResult, FluidNodeError> {
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
         // Get networks for both nodes first to check type compatibility
         let network_a = self
             .fluid_node_graph
@@ -243,30 +276,67 @@ impl World {
             }
         }
 
+        // Collect entities on the to-be-absorbed side BEFORE the graph merge
+        // (so we know which network each entity was on). The graph merge will
+        // pick one side as `keep` and absorb the other — we need to determine
+        // which side gets absorbed after the merge.
+        let entities_a: Vec<FluidEntityId> = self.fluid_node_graph.entities_in_network(network_a);
+        let entities_b: Vec<FluidEntityId> = self.fluid_node_graph.entities_in_network(network_b);
+
         // Perform the graph connection
         let result = self.fluid_node_graph.connect_nodes(a, b)?;
 
+        let mut affected_factories = Vec::new();
+
         // If networks merged, handle the merge
         if let Some(absorbed_network) = result.absorbed_network {
+            // Snapshot delivery counters before any buffer updates
+            self.collect_fluid_delivered();
+
+            // Transfer online rates from absorbed → keep (entire network moves)
+            self.transfer_fluid_online_rates_merge(absorbed_network, result.resulting_network);
+
+            // Determine which entities were on the absorbed side
+            let absorbed_entities = if absorbed_network == network_a {
+                &entities_a
+            } else {
+                &entities_b
+            };
+
+            // Update buffer network IDs for entities that moved
+            for entity in absorbed_entities {
+                self.sync_fluid_entity_network(entity, result.resulting_network);
+                if let Some(factory_ref) = entity_factory_ref(entity) {
+                    affected_factories.push(factory_ref);
+                }
+            }
+
+            // Merge the FluidNetwork objects (pool, capacity, passive sources)
             self.merge_fluid_networks(result.resulting_network, absorbed_network);
         }
 
-        Ok(result)
+        Ok(FluidConnectionMutationResult {
+            connection: result,
+            affected_factories,
+        })
     }
 
     /// Disconnects two fluid nodes, potentially splitting their network.
     ///
     /// If the disconnection causes the network to split, the pool level and
     /// capacity are distributed proportionally based on buffer + tank capacity
-    /// on each side.
+    /// on each side. Also updates factory buffer network IDs and transfers
+    /// online production/consumption counters.
     pub fn disconnect_fluid_nodes(
         &mut self,
         a: FluidNodeId,
         b: FluidNodeId,
-    ) -> Result<FluidDisconnectionResult, FluidNodeError> {
+    ) -> Result<FluidDisconnectionMutationResult, FluidNodeError> {
         let result =
             self.fluid_node_graph
                 .disconnect_nodes(a, b, &mut self.next_fluid_network_id)?;
+
+        let mut affected_factories = Vec::new();
 
         if result.did_split() {
             // Create the new network object (ID already allocated by graph)
@@ -275,11 +345,29 @@ impl World {
                 Arc::new(std::sync::RwLock::new(FluidNetwork::new())),
             );
 
+            // Snapshot delivery counters
+            self.collect_fluid_delivered();
+
+            // Get entities on the split-off side (network_b)
+            let entities_b = self.fluid_node_graph.entities_in_network(result.network_b);
+
+            // Transfer online rates and update buffer network IDs for network_b entities
+            for entity in &entities_b {
+                self.transfer_fluid_entity_online_rate(entity, result.network_a, result.network_b);
+                self.sync_fluid_entity_network(entity, result.network_b);
+                if let Some(factory_ref) = entity_factory_ref(entity) {
+                    affected_factories.push(factory_ref);
+                }
+            }
+
             // Distribute pool capacity and level proportionally
             self.split_fluid_network(result.network_a, result.network_b);
         }
 
-        Ok(result)
+        Ok(FluidDisconnectionMutationResult {
+            disconnection: result,
+            affected_factories,
+        })
     }
 
     /// Splits a fluid network after a 2-way disconnection.
@@ -478,6 +566,182 @@ impl World {
         self.fluid_node_graph.nodes_in_network(network_id)
     }
 
+    /// Returns all entities attached to a fluid node.
+    pub fn entities_on_fluid_node(&self, node: FluidNodeId) -> Vec<FluidEntityId> {
+        self.fluid_node_graph.entities_on_node(node)
+    }
+
+    /// Returns all entities in a fluid network (across all nodes).
+    pub fn entities_in_fluid_network(&self, network: FluidNetworkId) -> Vec<FluidEntityId> {
+        self.fluid_node_graph.entities_in_network(network)
+    }
+
+    /// Returns all fluid network IDs currently in use.
+    pub fn fluid_network_ids(&self) -> Vec<FluidNetworkId> {
+        self.fluid_node_graph.all_networks().into_iter().collect()
+    }
+
+    // =========================================================================
+    // Fluid Buffer / Online Rate Sync Helpers
+    // =========================================================================
+
+    /// Updates a single entity's buffer network ID after a topology change.
+    ///
+    /// For factory inputs/outputs: sets the buffer's network ID and syncs the
+    /// delivery counter to prevent historical backfill. Also updates the
+    /// factory config's network reference.
+    ///
+    /// Tanks and passive sources have no per-entity buffer to update (they are
+    /// handled by pool transfer in merge/split).
+    fn sync_fluid_entity_network(&self, entity: &FluidEntityId, new_network: FluidNetworkId) {
+        match *entity {
+            FluidEntityId::FactoryInput(factory_ref, idx) => {
+                let Some(segment_arc) = self.segments.get(&factory_ref.segment) else {
+                    return;
+                };
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                let Ok(cid) = resolve_fluid_consumer(&segment, factory_ref.local, idx as usize)
+                else {
+                    return;
+                };
+                segment
+                    .fluid_buffers_mut()
+                    .set_consumer_network_id(cid, Some(new_network));
+                segment
+                    .fluid_buffers_mut()
+                    .sync_consumer_delivery(cid, &self.fluid_scratch_delivered);
+                segment.factory_arrays_mut().set_fluid_input_network(
+                    factory_ref.local,
+                    idx as usize,
+                    Some(new_network),
+                );
+            }
+            FluidEntityId::FactoryOutput(factory_ref, idx) => {
+                let Some(segment_arc) = self.segments.get(&factory_ref.segment) else {
+                    return;
+                };
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                let Ok(pid) = resolve_fluid_producer(&segment, factory_ref.local, idx as usize)
+                else {
+                    return;
+                };
+                segment
+                    .fluid_buffers_mut()
+                    .set_producer_network_id(pid, Some(new_network));
+                segment.factory_arrays_mut().set_fluid_output_network(
+                    factory_ref.local,
+                    idx as usize,
+                    Some(new_network),
+                );
+            }
+            FluidEntityId::Tank(_) | FluidEntityId::PassiveSource(_) => {
+                // No per-entity buffer to update
+            }
+        }
+    }
+
+    /// Transfers online production/consumption rates for a single entity
+    /// from `old_network` to `new_network`.
+    ///
+    /// Only factory entities have online rates. The factory must be mid-cycle
+    /// (online) for there to be any rate to transfer.
+    fn transfer_fluid_entity_online_rate(
+        &self,
+        entity: &FluidEntityId,
+        old_network: FluidNetworkId,
+        new_network: FluidNetworkId,
+    ) {
+        let old_arc = self.fluid_networks.get(old_network);
+        let new_arc = self.fluid_networks.get(new_network);
+        let (Some(old_arc), Some(new_arc)) = (old_arc, new_arc) else {
+            return;
+        };
+
+        match *entity {
+            FluidEntityId::FactoryInput(factory_ref, idx) => {
+                let Some(segment_arc) = self.segments.get(&factory_ref.segment) else {
+                    return;
+                };
+                let segment = segment_arc.lock().expect("segment lock poisoned");
+                if !segment.factory_arrays().is_online(factory_ref.local) {
+                    return;
+                }
+                let Some(rate) = segment
+                    .factory_arrays()
+                    .fluid_consumer_rate(factory_ref.local, idx as usize)
+                else {
+                    return;
+                };
+                if rate > 0 {
+                    old_arc
+                        .read()
+                        .expect("lock poisoned")
+                        .report_consumption_offline(rate);
+                    new_arc
+                        .read()
+                        .expect("lock poisoned")
+                        .report_consumption_online(rate);
+                }
+            }
+            FluidEntityId::FactoryOutput(factory_ref, idx) => {
+                let Some(segment_arc) = self.segments.get(&factory_ref.segment) else {
+                    return;
+                };
+                let segment = segment_arc.lock().expect("segment lock poisoned");
+                if !segment.factory_arrays().is_online(factory_ref.local) {
+                    return;
+                }
+                let Some(rate) = segment
+                    .factory_arrays()
+                    .fluid_producer_rate(factory_ref.local, idx as usize)
+                else {
+                    return;
+                };
+                if rate > 0 {
+                    old_arc
+                        .read()
+                        .expect("lock poisoned")
+                        .report_production_offline(rate);
+                    new_arc
+                        .read()
+                        .expect("lock poisoned")
+                        .report_production_online(rate);
+                }
+            }
+            FluidEntityId::Tank(_) | FluidEntityId::PassiveSource(_) => {
+                // No online rates for non-factory entities
+            }
+        }
+    }
+
+    /// Transfers all online production/consumption rates from an absorbed
+    /// network to the surviving network during a merge.
+    ///
+    /// Since all entities on the absorbed network move to the surviving network,
+    /// we can transfer the entire atomic counters at once instead of per-entity.
+    fn transfer_fluid_online_rates_merge(&self, absorbed: FluidNetworkId, keep: FluidNetworkId) {
+        let Some(absorbed_arc) = self.fluid_networks.get(absorbed) else {
+            return;
+        };
+        let Some(keep_arc) = self.fluid_networks.get(keep) else {
+            return;
+        };
+
+        let absorbed_net = absorbed_arc.read().expect("lock poisoned");
+        let keep_net = keep_arc.read().expect("lock poisoned");
+
+        // Read the raw scaled values (not the unscaled public getters)
+        let cons = absorbed_net.online_consumption_raw();
+        let prod = absorbed_net.online_production_raw();
+
+        if cons > 0 {
+            keep_net.report_consumption_online(cons);
+        }
+        if prod > 0 {
+            keep_net.report_production_online(prod);
+        }
+    }
+
     /// Merges two fluid networks, absorbing the second into the first.
     ///
     /// Transfers pool level, capacity, production/consumption rates.
@@ -503,12 +767,10 @@ impl World {
         // Transfer pool level
         keep_net.add_fluid(absorb_net.pool_level());
 
-        // Transfer passive production/consumption
+        // Transfer passive production
         keep_net.add_passive_source(absorb_net.passive_production());
-        // Note: Online production/consumption is tied to factory buffers,
-        // which still reference their original network IDs.
-        // When factories wake, they will report to the correct (keep) network
-        // because the node graph has been updated.
+        // Note: Online production/consumption counters are transferred by
+        // transfer_fluid_online_rates_merge() before this method is called.
 
         // Set fluid type if keep is typeless but absorb has a type
         if keep_net.fluid_type().is_none()

@@ -222,7 +222,7 @@ fn missing_network_does_not_lose_fluid() {
         world.run();
     }
 
-    world.remove_fluid_network(fluid_net);
+    let _ = world.remove_fluid_network(fluid_net);
 
     // Run with missing network -- no panic, producer fluid returned to buffer.
     for _ in 0..tpc + 20 {

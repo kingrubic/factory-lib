@@ -11,7 +11,7 @@
 //! typed by fluid type. Connecting two nodes whose networks have different fluid
 //! types is an error.
 
-use factory_types::{FluidEntityId, FluidNetworkId, FluidNodeId, FluidType};
+use factory_types::{FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidType};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -31,6 +31,8 @@ pub enum FluidNodeError {
     },
     /// Cannot remove node: it still has attached entities.
     HasAttachedEntities,
+    /// Cannot remove network: it still has nodes in the graph.
+    NetworkHasNodes,
     /// Segment referenced by the factory was not found.
     SegmentNotFound,
     /// Factory referenced by the entity was not found.
@@ -63,6 +65,9 @@ impl std::fmt::Display for FluidNodeError {
             }
             Self::HasAttachedEntities => {
                 write!(f, "cannot remove node: has attached entities")
+            }
+            Self::NetworkHasNodes => {
+                write!(f, "cannot remove network: it still has nodes in the graph")
             }
             Self::SegmentNotFound => write!(f, "segment not found"),
             Self::FactoryNotFound => write!(f, "factory not found"),
@@ -112,6 +117,8 @@ pub struct FluidNodeRemovalResult {
     /// One element if removal didn't split anything.
     /// Multiple elements if the node was a bridge and removal split the graph.
     pub resulting_networks: Vec<FluidNetworkId>,
+    /// Factories affected by network reassignment (populated by World, not graph).
+    pub affected_factories: Vec<FactoryRef>,
 }
 
 /// Internal node data.
@@ -239,6 +246,7 @@ impl FluidNodeGraph {
         Ok(FluidNodeRemovalResult {
             old_network,
             resulting_networks,
+            affected_factories: Vec::new(),
         })
     }
 

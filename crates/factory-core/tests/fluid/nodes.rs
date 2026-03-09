@@ -1,7 +1,10 @@
 //! Integration tests for fluid node graph API.
 
 use factory_core::fluid::FluidNodeError;
+use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
+use factory_types::FluidEntityId;
 
 // =========================================================================
 // Node CRUD Tests
@@ -67,8 +70,8 @@ fn fluid_nodes_connect_merges_networks() {
     } else {
         net_b_before
     };
-    assert_eq!(result.resulting_network, expected_network);
-    assert!(result.absorbed_network.is_some());
+    assert_eq!(result.connection.resulting_network, expected_network);
+    assert!(result.connection.absorbed_network.is_some());
 
     // Both nodes should now be in same network
     assert_eq!(world.network_for_fluid_node(node_a), Some(expected_network));
@@ -122,8 +125,11 @@ fn fluid_nodes_disconnect_splits_network() {
 
     let result = world.disconnect_fluid_nodes(node_a, node_b).unwrap();
 
-    assert!(result.did_split());
-    assert_ne!(result.network_a, result.network_b);
+    assert!(result.disconnection.did_split());
+    assert_ne!(
+        result.disconnection.network_a,
+        result.disconnection.network_b
+    );
 
     // Nodes should now be in different networks
     let net_a_after = world.network_for_fluid_node(node_a).unwrap();
@@ -149,9 +155,12 @@ fn fluid_nodes_disconnect_without_split() {
     // Disconnect A-B (but A and B still connected via C)
     let result = world.disconnect_fluid_nodes(node_a, node_b).unwrap();
 
-    assert!(!result.did_split());
-    assert_eq!(result.network_a, result.network_b);
-    assert_eq!(result.network_a, network_before);
+    assert!(!result.disconnection.did_split());
+    assert_eq!(
+        result.disconnection.network_a,
+        result.disconnection.network_b
+    );
+    assert_eq!(result.disconnection.network_a, network_before);
 }
 
 // =========================================================================
@@ -180,7 +189,9 @@ fn fluid_merge_conserves_pool_level() {
     let result = world.connect_fluid_nodes(node_a, node_b).unwrap();
 
     // Verify pool level is conserved
-    let (merged_level, _) = world.fluid_pool_level(result.resulting_network).unwrap();
+    let (merged_level, _) = world
+        .fluid_pool_level(result.connection.resulting_network)
+        .unwrap();
     assert_eq!(merged_level, pre_total);
 }
 
@@ -205,7 +216,7 @@ fn fluid_merge_conserves_capacity() {
 
     // Verify capacity is conserved
     let merged_capacity = world
-        .fluid_network_stats(result.resulting_network)
+        .fluid_network_stats(result.connection.resulting_network)
         .unwrap()
         .pool_capacity;
     assert_eq!(merged_capacity, pre_total);
@@ -234,11 +245,15 @@ fn fluid_split_conserves_pool_level() {
 
     // Disconnect - should split
     let result = world.disconnect_fluid_nodes(node_a, node_b).unwrap();
-    assert!(result.did_split());
+    assert!(result.disconnection.did_split());
 
     // Verify total pool level is conserved
-    let (level_a, _) = world.fluid_pool_level(result.network_a).unwrap();
-    let (level_b, _) = world.fluid_pool_level(result.network_b).unwrap();
+    let (level_a, _) = world
+        .fluid_pool_level(result.disconnection.network_a)
+        .unwrap();
+    let (level_b, _) = world
+        .fluid_pool_level(result.disconnection.network_b)
+        .unwrap();
     assert_eq!(level_a + level_b, pre_level);
 }
 
@@ -262,7 +277,7 @@ fn fluid_split_distributes_proportionally() {
 
     // Disconnect
     let result = world.disconnect_fluid_nodes(node_a, node_b).unwrap();
-    assert!(result.did_split());
+    assert!(result.disconnection.did_split());
 
     // Find which network has which node
     let net_with_a = world.network_for_fluid_node(node_a).unwrap();
@@ -297,7 +312,7 @@ fn fluid_split_zero_capacity_side_gets_zero_pool() {
 
     // Disconnect
     let result = world.disconnect_fluid_nodes(node_a, node_b).unwrap();
-    assert!(result.did_split());
+    assert!(result.disconnection.did_split());
 
     // Find which network has which node
     let net_with_a = world.network_for_fluid_node(node_a).unwrap();
@@ -508,4 +523,338 @@ fn fluid_node_remove_after_detaching_entities_succeeds() {
     // Now removal should succeed
     let result = world.remove_fluid_node(node);
     assert!(result.is_ok());
+}
+
+// =========================================================================
+// Buffer Network ID Sync Tests
+// =========================================================================
+
+const WATER: u16 = 1;
+const ITEM_A: u16 = 10;
+
+/// Helper: creates a World with a factory attached to a fluid node via input port,
+/// returning (world, node, network, factory_ref, segment_id).
+fn world_with_fluid_input_factory() -> (
+    World,
+    factory_types::FluidNodeId,
+    factory_types::FluidNetworkId,
+    factory_types::FactoryRef,
+    factory_types::SegmentId,
+) {
+    let mut world = World::new_sequential();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Power (required for factory to run)
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+
+    // Fluid node + network
+    let (fluid_node, fluid_net) = world.add_fluid_node();
+    world.add_tank(fluid_node, 100_000).unwrap();
+
+    let tpc = 10u16;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input_unattached(WATER, 200, 1000),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let factory_ref =
+        factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0, 0));
+
+    // Attach the factory port to the node graph
+    world
+        .attach_fluid_input_to_node(factory_ref, 0, fluid_node)
+        .unwrap();
+
+    (world, fluid_node, fluid_net, factory_ref, segment_id)
+}
+
+#[test]
+fn merge_updates_buffer_network_ids() {
+    let (mut world, node_a, net_a, factory_ref, segment_id) = world_with_fluid_input_factory();
+
+    // Create a second node with its own network
+    let (node_b, _net_b) = world.add_fluid_node();
+    world.add_tank(node_b, 100_000).unwrap();
+
+    // Verify the factory's buffer is on net_a before merge
+    {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let cids = seg.factory_arrays().fluid_consumer_ids(factory_ref.local);
+        let buf_net = seg.fluid_buffers().consumer_network_id(cids[0]);
+        assert_eq!(buf_net, Some(net_a));
+    }
+
+    // Connect nodes — one network gets absorbed
+    let result = world.connect_fluid_nodes(node_a, node_b).unwrap();
+    let surviving = result.connection.resulting_network;
+
+    // Verify the factory's buffer now references the surviving network
+    {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let cids = seg.factory_arrays().fluid_consumer_ids(factory_ref.local);
+        let buf_net = seg.fluid_buffers().consumer_network_id(cids[0]);
+        assert_eq!(buf_net, Some(surviving));
+    }
+}
+
+#[test]
+fn split_updates_buffer_network_ids() {
+    let (mut world, node_a, _net_a, factory_ref, segment_id) = world_with_fluid_input_factory();
+
+    // Create a second node and connect
+    let (node_b, _net_b) = world.add_fluid_node();
+    world.add_tank(node_b, 100_000).unwrap();
+    world.connect_fluid_nodes(node_a, node_b).unwrap();
+
+    let merged_net = world.network_for_fluid_node(node_a).unwrap();
+
+    // Verify buffer is on merged network
+    {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let cids = seg.factory_arrays().fluid_consumer_ids(factory_ref.local);
+        let buf_net = seg.fluid_buffers().consumer_network_id(cids[0]);
+        assert_eq!(buf_net, Some(merged_net));
+    }
+
+    // Disconnect — should split
+    let result = world.disconnect_fluid_nodes(node_a, node_b).unwrap();
+    assert!(result.disconnection.did_split());
+
+    // Find which network node_a ended up on
+    let net_after = world.network_for_fluid_node(node_a).unwrap();
+
+    // Verify the factory's buffer now references the correct split network
+    {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let cids = seg.factory_arrays().fluid_consumer_ids(factory_ref.local);
+        let buf_net = seg.fluid_buffers().consumer_network_id(cids[0]);
+        assert_eq!(buf_net, Some(net_after));
+    }
+}
+
+#[test]
+fn merge_transfers_online_rates() {
+    let (mut world, node_a, _net_a, _factory_ref, _segment_id) = world_with_fluid_input_factory();
+
+    // Add fluid so factory can consume and go online
+    let net = world.network_for_fluid_node(node_a).unwrap();
+    world.add_fluid_to_pool(net, 50_000).unwrap();
+
+    // Run enough ticks for the buffer to fill (200 mB over 10-tick cycle = 20 mB/tick)
+    // Need at least 10 ticks for the factory to accumulate enough fluid to start
+    for _ in 0..15 {
+        world.run();
+    }
+
+    // Create second node
+    let (node_b, net_b) = world.add_fluid_node();
+    world.add_tank(node_b, 100_000).unwrap();
+
+    // Before merge, net_b should have 0 consumption
+    let stats_b = world.fluid_network_stats(net_b).unwrap();
+    assert_eq!(stats_b.consumption, 0);
+
+    // Connect — merge
+    let result = world.connect_fluid_nodes(node_a, node_b).unwrap();
+    let surviving = result.connection.resulting_network;
+
+    // The surviving network should have the online consumption from the factory
+    let stats = world.fluid_network_stats(surviving).unwrap();
+    // The factory has fluid_input with volume_per_cycle=200, cycle_ticks=10
+    // rate = ceil(200 * 1024 / 10) = 20480, unscaled = 20480/1024 = 20
+    assert!(
+        stats.consumption > 0,
+        "surviving network should have online consumption from factory, got {}",
+        stats.consumption
+    );
+}
+
+#[test]
+fn split_transfers_online_rates() {
+    let (mut world, node_a, _net_a, _factory_ref, _segment_id) = world_with_fluid_input_factory();
+
+    // Add fluid so factory can consume and stay online
+    let net = world.network_for_fluid_node(node_a).unwrap();
+    world.add_fluid_to_pool(net, 50_000).unwrap();
+
+    // Run enough ticks for the buffer to fill and factory to go online
+    for _ in 0..15 {
+        world.run();
+    }
+
+    // Create second node and connect
+    let (node_b, _) = world.add_fluid_node();
+    world.add_tank(node_b, 100_000).unwrap();
+    world.connect_fluid_nodes(node_a, node_b).unwrap();
+
+    let merged = world.network_for_fluid_node(node_a).unwrap();
+
+    // Factory should be reporting consumption on the merged network
+    let stats_before = world.fluid_network_stats(merged).unwrap();
+    assert!(
+        stats_before.consumption > 0,
+        "factory should be online and consuming before split"
+    );
+
+    // Disconnect
+    let result = world.disconnect_fluid_nodes(node_a, node_b).unwrap();
+    assert!(result.disconnection.did_split());
+
+    // The network containing node_a (with the factory) should retain consumption
+    let net_with_factory = world.network_for_fluid_node(node_a).unwrap();
+    let stats_a = world.fluid_network_stats(net_with_factory).unwrap();
+
+    // The network containing node_b (no factory) should have 0 consumption
+    let net_without = world.network_for_fluid_node(node_b).unwrap();
+    let stats_b = world.fluid_network_stats(net_without).unwrap();
+
+    assert!(
+        stats_a.consumption > 0,
+        "factory's network should retain consumption: factory_net={}",
+        stats_a.consumption,
+    );
+    assert_eq!(
+        stats_b.consumption, 0,
+        "node_b network should have 0 consumption"
+    );
+}
+
+#[test]
+fn nway_split_updates_buffer_network_ids() {
+    let mut world = World::new_sequential();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Power
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+
+    // Three fluid nodes: A - B - C (B is bridge)
+    let (node_a, net_a) = world.add_fluid_node();
+    let (node_b, _) = world.add_fluid_node();
+    let (node_c, _) = world.add_fluid_node();
+
+    world.add_tank(node_a, 100_000).unwrap();
+    world.add_tank(node_b, 100_000).unwrap();
+    world.add_tank(node_c, 100_000).unwrap();
+
+    world.connect_fluid_nodes(node_a, node_b).unwrap();
+    world.connect_fluid_nodes(node_b, node_c).unwrap();
+
+    let merged_net = world.network_for_fluid_node(node_a).unwrap();
+
+    // Create factory attached to node_a
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input_unattached(WATER, 200, 1000),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_ref =
+        factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0, 0));
+
+    world
+        .attach_fluid_input_to_node(factory_ref, 0, node_a)
+        .unwrap();
+
+    // Remove bridge node B — splits into {A} and {C}
+    // First detach B's tank
+    let entities_b = world.entities_on_fluid_node(node_b);
+    for entity in &entities_b {
+        if let FluidEntityId::Tank(tank_id) = entity {
+            world.remove_tank(*tank_id).unwrap();
+        }
+    }
+    let result = world.remove_fluid_node(node_b).unwrap();
+    assert_eq!(result.resulting_networks.len(), 2);
+
+    // Verify factory's buffer references node_a's new network
+    let net_a_after = world.network_for_fluid_node(node_a).unwrap();
+    assert_ne!(
+        net_a_after, merged_net,
+        "should have new network ID after split"
+    );
+    assert_ne!(net_a_after, net_a, "should have fresh network ID");
+
+    {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let cids = seg.factory_arrays().fluid_consumer_ids(factory_ref.local);
+        let buf_net = seg.fluid_buffers().consumer_network_id(cids[0]);
+        assert_eq!(buf_net, Some(net_a_after));
+    }
+
+    // Affected factories should include our factory
+    assert!(
+        result.affected_factories.contains(&factory_ref),
+        "affected_factories should contain the factory on node_a"
+    );
+}
+
+#[test]
+fn merge_affected_factories_correct() {
+    let (mut world, node_a, _net_a, _factory_ref, _segment_id) = world_with_fluid_input_factory();
+
+    let (node_b, _) = world.add_fluid_node();
+
+    let result = world.connect_fluid_nodes(node_a, node_b).unwrap();
+
+    // If a network was absorbed, check that affected_factories is populated
+    // when the factory was on the absorbed side
+    if let Some(absorbed) = result.connection.absorbed_network {
+        let net_a = world.network_for_fluid_node(node_a).unwrap();
+        if net_a == result.connection.resulting_network && absorbed != net_a {
+            // Factory was on surviving side, absorbed side had no factories
+            assert!(result.affected_factories.is_empty());
+        }
+    }
+
+    // Basic sanity: no duplicates
+    let mut seen = std::collections::HashSet::new();
+    for f in &result.affected_factories {
+        assert!(seen.insert(*f), "duplicate in affected_factories");
+    }
+}
+
+#[test]
+fn entities_visibility_apis() {
+    let (world, node_a, net_a, factory_ref, _) = world_with_fluid_input_factory();
+
+    // entities_on_fluid_node should include our factory input
+    let entities = world.entities_on_fluid_node(node_a);
+    let expected = FluidEntityId::FactoryInput(factory_ref, 0);
+    assert!(
+        entities.contains(&expected),
+        "entities_on_node should contain factory input"
+    );
+
+    // entities_in_fluid_network should include the same entity
+    let entities = world.entities_in_fluid_network(net_a);
+    assert!(
+        entities.contains(&expected),
+        "entities_in_network should contain factory input"
+    );
+
+    // fluid_network_ids should include net_a
+    let ids = world.fluid_network_ids();
+    assert!(
+        ids.contains(&net_a),
+        "fluid_network_ids should contain net_a"
+    );
 }
