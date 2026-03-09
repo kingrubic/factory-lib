@@ -11,10 +11,11 @@ tests/
 ├── common/              # Shared test utilities (assertions, segment helpers)
 ├── drone/               # Drone logistics (inter-segment, coordinates)
 ├── execution/           # Segment execution (batch scheduling, compiled mode, determinism)
+├── fluid/               # Fluid node topology (merge/split, tanks, sources, entity attachment)
 ├── logistics/           # Belt + buffer interactions (backpressure, travel times, routers)
 ├── power/               # Power systems (fuel bootstrap, partial satisfaction)
 ├── production/          # Factory + buffer chains (factory_arrays, simple_chain, recipe_change)
-├── world/               # World orchestration (orchestrator)
+├── world/               # World orchestration (orchestrator, fluid integration)
 └── *.rs                 # Entry point files declaring submodules
 ```
 
@@ -25,10 +26,12 @@ Integration-style tests that need `pub(crate)` methods or internal helpers to se
 ```
 src/tests/
 ├── mod.rs               # Declares submodules
-└── factory/             # Factory integration tests needing pub(crate) access
-    ├── brownout.rs      # Power brownout scenarios (factory + power network interaction)
-    ├── batch_execution.rs # Batch scheduling (classify, emit, consume-start)
-    └── recipe_change.rs # Mid-cycle recipe change behavior
+├── factory/             # Factory integration tests needing pub(crate) access
+│   ├── brownout.rs      # Power brownout scenarios (factory + power network interaction)
+│   ├── batch_execution.rs # Batch scheduling (classify, emit, consume-start)
+│   └── recipe_change.rs # Mid-cycle recipe change behavior
+└── fluid/               # Fluid integration tests needing pub(crate) access
+    └── type_mismatch.rs # Fluid type mismatch validation across node connections
 ```
 
 ## Inline tests (inline `#[cfg(test)]`)

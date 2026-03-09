@@ -7,6 +7,7 @@ This models factory game logistics inspired by Satisfactory's splitter-based ite
 - **`logistics`**: Item transport primitives (belts, connections, routers, storage)
 - **`production`**: Factory/production systems with SoA (Structure-of-Arrays) layout
 - **`power`**: Power generation and distribution between networks and segments
+- **`fluid`**: Fluid networks, node topology, buffers, tanks, and passive sources
 - **`execution`**: Lazy evaluation (sleep/wake), parallel execution, batch scheduling
 - **`drone`**: Point-to-point drone logistics between stations (inspired by Dyson Sphere Program). Config types in `drone/config.rs`, stations in `drone/station.rs`, flights in `drone/flight.rs`, queues in `drone/queues.rs`
 - **`world`**: Segment orchestration and high-level simulation scheduling
@@ -57,10 +58,26 @@ Sleep conditions:
   3. Run segments independently using satisfaction ratios and local power buffers.
 - **Parallelism preservation**: Keeping power buffers local to segments preserves future opportunities to run segments in parallel without shared mutable state.
 
+## Fluid System
+
+The fluid system mirrors the power system architecture but adds a node-based topology layer and pool-based distribution:
+
+- **`FluidNetwork`** (in `fluid/network.rs`): Core simulation unit. Maintains a shared pool of fluid that fills/drains based on production vs consumption. Uses fixed-point arithmetic (`FLUID_SCALE = 1024`) for cross-platform determinism.
+- **Three satisfaction regimes**:
+  1. **Pool draining** (pool > 0, consumption > production): 100% satisfaction — consumers draw freely while pool lasts
+  2. **Pool empty** (pool = 0, consumption > production): satisfaction = production/consumption — rationed supply
+  3. **Pool filling** (production ≥ consumption): 100% satisfaction — surplus accumulates in pool
+- **`FluidNodeGraph`** (in `fluid/node_graph.rs`): Abstract topology layer (mirrors `PowerNodeGraph`). Nodes are connection points; networks are computed as connected components. Supports merge (connecting two nodes in different networks) and split (disconnecting bridge nodes). Uses a reverse index (`network_to_nodes`) for O(1) network lookups.
+- **`FluidBufferArrays`** (in `fluid/buffers.rs`): Segment-local SoA storage for factory fluid I/O. Consumer buffers lazily fill via cumulative delivery counters (like power). Producer buffers drain into the network pool. Uses `CompactFluidVolume` (u16) for per-factory fields to minimize cache pressure.
+- **`FluidTankArrays`** (in `fluid/tanks.rs`): World-level SoA storage for tanks that provide pool capacity. Tanks attach to fluid nodes (not directly to networks).
+- **`PassiveFluidSourceArrays`** (in `fluid/sources.rs`): World-level SoA storage for constant-rate fluid production. Sources attach to fluid nodes.
+- **Factory integration**: Factories declare fluid inputs/outputs via `FactoryFluidParams`. Ports attach to fluid nodes; network membership is derived from node topology. Buffer network IDs and online rates are synced automatically on merge/split.
+- **Execution model**: Fluid networks update during `World::run` alongside power networks. Satisfaction ratios are computed per-network; factories scale fluid consumption/production accordingly.
+
 ## World and Segment Structure
 
-- **`World`**: Contains segments, power networks, and drone networks. Orchestrates three-phase execution.
-  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_passive_generator()`, `power_satisfaction()`, `storage_item_count()`, `mutate_segment()`
+- **`World`**: Contains segments, power networks, fluid networks, and drone networks. Orchestrates three-phase execution.
+  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_passive_generator()`, `power_satisfaction()`, `add_fluid_node()`, `connect_fluid_nodes()`, `add_tank()`, `fluid_satisfaction()`, `storage_item_count()`, `mutate_segment()`
   - **Segment access**: `world.segment(id)` returns `Option<Arc<Mutex<Segment>>>` - lock immediately and release quickly
 
 - **`Segment`**: Self-contained execution unit with internal SoA storage.
@@ -112,6 +129,9 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Belt | `BeltSleepArrays` | `logistics/belt.rs` |
 | Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
 | Station Power | `StationPowerBuffers` | `power/buffers.rs` |
+| Fluid Buffers | `FluidBufferArrays` | `fluid/buffers.rs` |
+| Fluid Tanks | `FluidTankArrays` | `fluid/tanks.rs` |
+| Passive Fluid Sources | `PassiveFluidSourceArrays` | `fluid/sources.rs` |
 | Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
 | Slot State | `SlotStateArrays` | `drone/station.rs` |
 | Flight | `FlightArrays` | `drone/flight.rs` |
