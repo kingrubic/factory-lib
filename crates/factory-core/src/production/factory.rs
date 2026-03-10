@@ -1098,11 +1098,17 @@ impl FactoryArrays {
     ///
     /// Use this for rendering or querying all active factories in a segment.
     pub fn alive_factories(&self) -> impl Iterator<Item = FactoryId> + '_ {
-        (0..self.generations.len()).filter_map(|i| {
-            let generation = self.generations[i];
-            let id = FactoryId::new(i as u32, generation);
-            if self.is_alive.get(i) { Some(id) } else { None }
-        })
+        self.alive_factory_ids()
+    }
+
+    /// Returns an iterator over all alive factory IDs with correct generations.
+    ///
+    /// Uses `PackedBitmap::iter_set_bits()` for efficient iteration, skipping
+    /// dead slots without touching their cache lines.
+    pub fn alive_factory_ids(&self) -> impl Iterator<Item = FactoryId> + '_ {
+        self.is_alive
+            .iter_set_bits()
+            .map(move |idx| FactoryId::new(idx as u32, self.generations[idx]))
     }
 
     // === Observation API (for rendering) ===

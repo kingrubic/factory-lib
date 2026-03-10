@@ -874,6 +874,12 @@ impl Segment {
                 &[fid],
                 &mut self.fluid_reports,
             );
+            // Sync consumer delivery counters so the factory doesn't get
+            // phantom fluid credit for delivery during the offline period.
+            for &cid in self.factory_arrays.fluid_consumer_ids(fid) {
+                self.fluid_buffers
+                    .sync_consumer_delivery(cid, &self.fluid_delivered);
+            }
         }
 
         // Wake downstream belts for factories that emitted

@@ -16,6 +16,7 @@ use factory_types::{
     FactoryRef, FluidConsumerId, FluidEntityId, FluidNetworkId, FluidNodeId, FluidProducerId,
     FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId, SegmentId,
 };
+use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use tracing::trace_span;
 
@@ -378,8 +379,16 @@ impl World {
     /// determinism.
     fn split_fluid_network(&mut self, network_a: FluidNetworkId, network_b: FluidNetworkId) {
         // Get nodes on each side
-        let nodes_a = self.fluid_node_graph.nodes_in_network(network_a);
-        let nodes_b = self.fluid_node_graph.nodes_in_network(network_b);
+        let nodes_a: HashSet<FluidNodeId> = self
+            .fluid_node_graph
+            .nodes_in_network(network_a)
+            .into_iter()
+            .collect();
+        let nodes_b: HashSet<FluidNodeId> = self
+            .fluid_node_graph
+            .nodes_in_network(network_b)
+            .into_iter()
+            .collect();
 
         // Calculate tank capacity on each side
         let tank_capacity_a = self.fluid_tanks.total_capacity_on_nodes(&nodes_a);
@@ -491,7 +500,11 @@ impl World {
         let mut total_tank_cap: u64 = 0;
 
         for &net_id in new_networks {
-            let nodes = self.fluid_node_graph.nodes_in_network(net_id);
+            let nodes: HashSet<FluidNodeId> = self
+                .fluid_node_graph
+                .nodes_in_network(net_id)
+                .into_iter()
+                .collect();
             let cap = self.fluid_tanks.total_capacity_on_nodes(&nodes) as u64;
             let rate = self.fluid_sources.total_rate_on_nodes(&nodes);
             tank_caps.push(cap);
@@ -867,7 +880,7 @@ impl World {
     }
 
     /// Returns total tank capacity attached to the given nodes.
-    pub fn total_tank_capacity_on_nodes(&self, nodes: &[FluidNodeId]) -> FluidVolume {
+    pub fn total_tank_capacity_on_nodes(&self, nodes: &HashSet<FluidNodeId>) -> FluidVolume {
         self.fluid_tanks.total_capacity_on_nodes(nodes)
     }
 
@@ -959,7 +972,7 @@ impl World {
     }
 
     /// Returns total passive production rate attached to the given nodes.
-    pub fn total_passive_production_on_nodes(&self, nodes: &[FluidNodeId]) -> FluidRate {
+    pub fn total_passive_production_on_nodes(&self, nodes: &HashSet<FluidNodeId>) -> FluidRate {
         self.fluid_sources.total_rate_on_nodes(nodes)
     }
 

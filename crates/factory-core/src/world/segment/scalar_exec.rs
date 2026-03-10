@@ -382,6 +382,12 @@ impl Segment {
                         &[factory_id],
                         &mut self.fluid_reports,
                     );
+                    // Sync consumer delivery counters so the factory doesn't get
+                    // phantom fluid credit for delivery during the offline period.
+                    for &cid in self.factory_arrays.fluid_consumer_ids(factory_id) {
+                        self.fluid_buffers
+                            .sync_consumer_delivery(cid, &self.fluid_delivered);
+                    }
                 }
                 // Schedule wake based on which fluid resource is blocking
                 if !fluid_input_ok {

@@ -99,8 +99,6 @@ pub struct PowerNodeGraph {
     nodes: HashMap<PowerNodeId, PowerNode>,
     /// Next node ID to assign
     next_node_id: usize,
-    /// Next network ID to assign
-    next_network_id: usize,
     /// Reverse mapping: entity -> node
     entity_to_node: HashMap<PoweredEntityId, PowerNodeId>,
     /// Reverse index: network -> set of nodes in that network.
@@ -113,7 +111,6 @@ impl PowerNodeGraph {
         Self {
             nodes: HashMap::new(),
             next_node_id: 0,
-            next_network_id: 0,
             entity_to_node: HashMap::new(),
             network_to_nodes: HashMap::new(),
         }
@@ -121,12 +118,15 @@ impl PowerNodeGraph {
 
     /// Add a new power node. Returns the node ID.
     /// The node is created in its own singleton network.
-    pub fn add_node(&mut self) -> PowerNodeId {
+    ///
+    /// `next_network_id` is the World-level counter shared across all network
+    /// allocation paths, preventing ID collisions.
+    pub fn add_node(&mut self, next_network_id: &mut u32) -> PowerNodeId {
         let node_id = PowerNodeId(self.next_node_id as u32);
         self.next_node_id += 1;
 
-        let network_id = PowerNetworkId(self.next_network_id as u32);
-        self.next_network_id += 1;
+        let network_id = PowerNetworkId(*next_network_id);
+        *next_network_id += 1;
 
         self.nodes.insert(
             node_id,
@@ -149,9 +149,12 @@ impl PowerNodeGraph {
     ///
     /// Returns the old network and the list of new network IDs assigned to
     /// surviving connected components (empty if the node was a singleton).
+    ///
+    /// `next_network_id` is the World-level counter for allocating new network IDs.
     pub fn remove_node(
         &mut self,
         node_id: PowerNodeId,
+        next_network_id: &mut u32,
     ) -> Result<NodeRemovalResult, PowerNodeError> {
         let node = self
             .nodes
@@ -183,7 +186,11 @@ impl PowerNodeGraph {
         // If the node had connections, we may have split the network.
         // Recompute connected components for all affected nodes.
         let resulting_networks = if !node.connections.is_empty() {
-            self.recompute_networks_for_components_returning_ids(old_network, &node.connections)
+            self.recompute_networks_for_components_returning_ids(
+                old_network,
+                &node.connections,
+                next_network_id,
+            )
         } else {
             Vec::new()
         };
@@ -267,10 +274,13 @@ impl PowerNodeGraph {
     }
 
     /// Disconnect two power nodes. May cause network to split.
+    ///
+    /// `next_network_id` is the World-level counter for allocating new network IDs.
     pub fn disconnect_nodes(
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
+        next_network_id: &mut u32,
     ) -> Result<DisconnectionResult, PowerNodeError> {
         if !self.nodes.contains_key(&a) {
             return Err(PowerNodeError::NodeNotFound(a));
@@ -315,8 +325,8 @@ impl PowerNodeGraph {
 
             // Assign new network IDs
             let network_a = self.nodes.get(&a).unwrap().network; // Keep original for component A
-            let network_b = PowerNetworkId(self.next_network_id as u32); // New network for component B
-            self.next_network_id += 1;
+            let network_b = PowerNetworkId(*next_network_id); // New network for component B
+            *next_network_id += 1;
 
             // Update component B nodes and reverse index
             if let Some(set_a) = self.network_to_nodes.get_mut(&network_a) {
@@ -474,6 +484,7 @@ impl PowerNodeGraph {
         &mut self,
         old_network: PowerNetworkId,
         seed_nodes: &HashSet<PowerNodeId>,
+        next_network_id: &mut u32,
     ) -> Vec<PowerNetworkId> {
         let mut visited = HashSet::new();
         let mut components = Vec::new();
@@ -491,8 +502,8 @@ impl PowerNodeGraph {
         // Assign network IDs to each component and build new reverse index entries
         let mut new_ids = Vec::with_capacity(components.len());
         for component in components {
-            let network_id = PowerNetworkId(self.next_network_id as u32);
-            self.next_network_id += 1;
+            let network_id = PowerNetworkId(*next_network_id);
+            *next_network_id += 1;
 
             for &node_id in &component {
                 if let Some(node) = self.nodes.get_mut(&node_id) {
@@ -559,8 +570,9 @@ mod tests {
     #[test]
     fn test_add_node_creates_singleton_network() {
         let mut graph = PowerNodeGraph::new();
-        let node_a = graph.add_node();
-        let node_b = graph.add_node();
+        let mut nid = 0u32;
+        let node_a = graph.add_node(&mut nid);
+        let node_b = graph.add_node(&mut nid);
 
         let net_a = graph.network_for_node(node_a).unwrap();
         let net_b = graph.network_for_node(node_b).unwrap();
@@ -572,8 +584,9 @@ mod tests {
     #[test]
     fn test_connect_nodes_merges_networks() {
         let mut graph = PowerNodeGraph::new();
-        let node_a = graph.add_node();
-        let node_b = graph.add_node();
+        let mut nid = 0u32;
+        let node_a = graph.add_node(&mut nid);
+        let node_b = graph.add_node(&mut nid);
 
         let net_a = graph.network_for_node(node_a).unwrap();
         let net_b = graph.network_for_node(node_b).unwrap();
@@ -594,9 +607,10 @@ mod tests {
     #[test]
     fn test_disconnect_without_split() {
         let mut graph = PowerNodeGraph::new();
-        let node_a = graph.add_node();
-        let node_b = graph.add_node();
-        let node_c = graph.add_node();
+        let mut nid = 0u32;
+        let node_a = graph.add_node(&mut nid);
+        let node_b = graph.add_node(&mut nid);
+        let node_c = graph.add_node(&mut nid);
 
         // Connect in a triangle: A-B, B-C, C-A
         graph.connect_nodes(node_a, node_b).unwrap();
@@ -606,7 +620,7 @@ mod tests {
         let network_before = graph.network_for_node(node_a).unwrap();
 
         // Disconnect A-B (but A and B still connected via C)
-        let result = graph.disconnect_nodes(node_a, node_b).unwrap();
+        let result = graph.disconnect_nodes(node_a, node_b, &mut nid).unwrap();
 
         assert!(!result.did_split());
         assert_eq!(result.network_a, result.network_b);
@@ -616,12 +630,13 @@ mod tests {
     #[test]
     fn test_disconnect_with_split() {
         let mut graph = PowerNodeGraph::new();
-        let node_a = graph.add_node();
-        let node_b = graph.add_node();
+        let mut nid = 0u32;
+        let node_a = graph.add_node(&mut nid);
+        let node_b = graph.add_node(&mut nid);
 
         graph.connect_nodes(node_a, node_b).unwrap();
 
-        let result = graph.disconnect_nodes(node_a, node_b).unwrap();
+        let result = graph.disconnect_nodes(node_a, node_b, &mut nid).unwrap();
 
         assert!(result.did_split());
         assert_ne!(result.network_a, result.network_b);
@@ -630,7 +645,8 @@ mod tests {
     #[test]
     fn test_attach_entity() {
         let mut graph = PowerNodeGraph::new();
-        let node = graph.add_node();
+        let mut nid = 0u32;
+        let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
         let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
 
@@ -647,7 +663,8 @@ mod tests {
     #[test]
     fn test_detach_entity() {
         let mut graph = PowerNodeGraph::new();
-        let node = graph.add_node();
+        let mut nid = 0u32;
+        let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
         let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
 
@@ -661,12 +678,13 @@ mod tests {
     #[test]
     fn test_remove_node_detaches_entities() {
         let mut graph = PowerNodeGraph::new();
-        let node = graph.add_node();
+        let mut nid = 0u32;
+        let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
         let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
 
         graph.attach_entity(entity, node).unwrap();
-        graph.remove_node(node).unwrap();
+        graph.remove_node(node, &mut nid).unwrap();
 
         assert_eq!(graph.network_for_entity(entity), None);
     }
@@ -674,17 +692,18 @@ mod tests {
     #[test]
     fn test_merge_keeps_larger_network() {
         let mut graph = PowerNodeGraph::new();
+        let mut nid = 0u32;
 
         // Build a 3-node network
-        let a1 = graph.add_node();
-        let a2 = graph.add_node();
-        let a3 = graph.add_node();
+        let a1 = graph.add_node(&mut nid);
+        let a2 = graph.add_node(&mut nid);
+        let a3 = graph.add_node(&mut nid);
         graph.connect_nodes(a1, a2).unwrap();
         graph.connect_nodes(a2, a3).unwrap();
         let net_large = graph.network_for_node(a1).unwrap();
 
         // Build a 1-node network
-        let b1 = graph.add_node();
+        let b1 = graph.add_node(&mut nid);
         let net_small = graph.network_for_node(b1).unwrap();
         assert_ne!(net_large, net_small);
 
@@ -700,15 +719,16 @@ mod tests {
     #[test]
     fn test_reverse_index_after_remove_bridge() {
         let mut graph = PowerNodeGraph::new();
+        let mut nid = 0u32;
 
         // A - B - C  (B is a bridge)
-        let a = graph.add_node();
-        let b = graph.add_node();
-        let c = graph.add_node();
+        let a = graph.add_node(&mut nid);
+        let b = graph.add_node(&mut nid);
+        let c = graph.add_node(&mut nid);
         graph.connect_nodes(a, b).unwrap();
         graph.connect_nodes(b, c).unwrap();
 
-        let result = graph.remove_node(b).unwrap();
+        let result = graph.remove_node(b, &mut nid).unwrap();
         assert_eq!(result.resulting_networks.len(), 2);
 
         for &net_id in &result.resulting_networks {

@@ -67,8 +67,7 @@ impl Segment {
         }
         let network_set: HashSet<PowerNetworkId> = networks.iter().copied().collect();
         let mut result = Vec::new();
-        for i in 0..self.factory_arrays.len() {
-            let fid = FactoryId::new(i as u32, 0);
+        for fid in self.factory_arrays.alive_factory_ids() {
             if let Some(config) = self.factory_arrays.config(fid)
                 && config.power_role.is_consumer()
                 && config
@@ -128,8 +127,7 @@ impl Segment {
     ) {
         let next_tick = self.current_tick + 1;
 
-        for i in 0..self.factory_arrays.len() {
-            let fid = FactoryId::new(i as u32, 0);
+        for fid in self.factory_arrays.alive_factory_ids().collect::<Vec<_>>() {
             let Some(config) = self.factory_arrays.config(fid) else {
                 continue;
             };
@@ -144,7 +142,7 @@ impl Segment {
                 self.factory_arrays.wake(fid, next_tick);
             }
             if changed {
-                self.sync_satisfaction_changed.set(i);
+                self.sync_satisfaction_changed.set(fid.idx());
             }
         }
     }

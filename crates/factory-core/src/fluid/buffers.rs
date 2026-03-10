@@ -16,6 +16,12 @@
 //! filled in bulk when they next wake. Storing `volume_per_cycle` and
 //! `ticks_per_cycle` separately avoids integer-division precision loss that
 //! would occur with a pre-computed per-tick demand rate.
+//!
+//! **Important**: when a factory goes offline (e.g. item-starved), callers must
+//! sync `last_observed_delivery` to the current network counter via
+//! [`FluidBufferArrays::sync_consumer_delivery`]. Without this, delivery units
+//! that accumulated while the factory was offline (and NOT draining the pool)
+//! would be credited on the next flush, creating fluid from nothing.
 
 use super::network::FLUID_SCALE;
 use factory_types::{
@@ -74,9 +80,10 @@ pub struct FluidBufferArrays {
     consumer_ticks_per_cycle: Vec<u16>,
     /// Uses `FluidNetworkId::NONE` when not connected to a network.
     consumer_network_ids: Vec<FluidNetworkId>,
-    /// Cumulative delivery counter (low 32 bits). Uses wrapping arithmetic
-    /// to track delta from network's u64 `fluid_delivered` counter.
-    consumer_last_observed_delivery: Vec<u32>,
+    /// Cumulative delivery counter. Tracks the network's `fluid_delivered`
+    /// value at last flush, so `delta = current - last_observed` gives the
+    /// delivery units accumulated since then.
+    consumer_last_observed_delivery: Vec<u64>,
     consumer_fluid_types: Vec<FluidType>,
     /// Wake threshold: factory should wake when `level >= threshold`.
     /// Sentinel `THRESHOLD_NONE` (u16::MAX) = no threshold set.
@@ -207,7 +214,7 @@ impl FluidBufferArrays {
     /// Sets the last observed delivery for a consumer buffer.
     ///
     /// Called during initialization to sync buffer with network's current delivery.
-    pub fn set_consumer_last_observed_delivery(&mut self, id: FluidConsumerId, delivered: u32) {
+    pub fn set_consumer_last_observed_delivery(&mut self, id: FluidConsumerId, delivered: u64) {
         self.consumer_last_observed_delivery[id.0 as usize] = delivered;
     }
 
@@ -288,8 +295,8 @@ impl FluidBufferArrays {
     }
 
     /// Syncs a consumer buffer's `last_observed_delivery` to the current network
-    /// delivery counter, preventing historical backfill when a buffer is activated
-    /// or changes network.
+    /// delivery counter, preventing historical backfill when a buffer is activated,
+    /// changes network, or goes offline.
     pub fn sync_consumer_delivery(&mut self, id: FluidConsumerId, fluid_delivered: &[u64]) {
         let network_id = self.consumer_network_ids[id.0 as usize];
         if !network_id.is_none() {
@@ -297,7 +304,7 @@ impl FluidBufferArrays {
                 .get(network_id.0 as usize)
                 .copied()
                 .unwrap_or(0);
-            self.consumer_last_observed_delivery[id.0 as usize] = delivered as u32;
+            self.consumer_last_observed_delivery[id.0 as usize] = delivered;
         }
     }
 
@@ -404,7 +411,7 @@ impl FluidBufferArrays {
             .get(network_id.0 as usize)
             .copied()
             .unwrap_or(0);
-        self.consumer_last_observed_delivery[idx] = delivered as u32;
+        self.consumer_last_observed_delivery[idx] = delivered;
         None
     }
 
@@ -463,16 +470,13 @@ impl FluidBufferArrays {
                 continue;
             }
 
-            // Truncate network's u64 delivered counter to u32 — wrapping subtraction
-            // gives the correct delta as long as the gap between flushes is < u32::MAX
-            // delivery units (guaranteed: factories flush on wake, typically every 1-1000 ticks).
-            let delivered_lo = fluid_delivered
+            let delivered = fluid_delivered
                 .get(network_id.0 as usize)
                 .copied()
-                .unwrap_or(0) as u32;
+                .unwrap_or(0);
             let last_observed = self.consumer_last_observed_delivery[i];
 
-            let delta = delivered_lo.wrapping_sub(last_observed) as u64;
+            let delta = delivered.saturating_sub(last_observed);
             if delta == 0 {
                 continue;
             }
@@ -491,10 +495,8 @@ impl FluidBufferArrays {
             // Only advance last_observed by the delivery units actually consumed.
             // The remainder stays in the delta for next flush, preventing precision
             // loss when vpc < tpc (sub-1 mB/tick rates).
-            // consumed_delivery <= delta <= u32::MAX, safe to truncate
             let consumed_delivery = fill as u128 * divisor as u128 / vpc as u128;
-            self.consumer_last_observed_delivery[i] =
-                last_observed.wrapping_add(consumed_delivery as u32);
+            self.consumer_last_observed_delivery[i] = last_observed + consumed_delivery as u64;
 
             let capacity = self.consumer_capacities[i];
             self.consumer_levels[i] =

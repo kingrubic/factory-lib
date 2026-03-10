@@ -4,6 +4,7 @@
 //! Factories use network satisfaction directly and do not use power buffers.
 
 use super::network::POWER_SCALE;
+use crate::utils::PackedBitmap;
 use factory_types::{
     CompactEnergy, CompactPower, Power, PowerConsumerId, PowerNetworkId, PowerRemainder,
     SegmentLocalStationId,
@@ -36,7 +37,7 @@ pub struct StationPowerBuffers {
     /// Uses `PowerNetworkId::NONE` for stations with no power.
     network_ids: Vec<PowerNetworkId>,
     /// Tracks which stations are waiting for power (couldn't consume last tick).
-    waiting_for_power: Vec<bool>,
+    waiting_for_power: PackedBitmap,
     /// Fractional energy accumulator for each station. Tracks sub-unit remainder
     /// from `charge_rate * satisfaction / POWER_SCALE` across ticks, preventing
     /// truncation dead zones for small charge rates or partial satisfaction.
@@ -46,7 +47,7 @@ pub struct StationPowerBuffers {
     charge_rates: Vec<CompactPower>,
     /// Whether this station's charge demand is currently reported as online
     /// on the power network. Used to avoid redundant atomic updates.
-    is_charging_online: Vec<bool>,
+    is_charging_online: PackedBitmap,
 
     // === WARM PATH (wake event routing) ===
     /// Station IDs for wake event routing.
@@ -60,10 +61,10 @@ impl StationPowerBuffers {
             energy_capacities: Vec::new(),
             network_ids: Vec::new(),
             consumer_types: Vec::new(),
-            waiting_for_power: Vec::new(),
+            waiting_for_power: PackedBitmap::default(),
             energy_remainder: Vec::new(),
             charge_rates: Vec::new(),
-            is_charging_online: Vec::new(),
+            is_charging_online: PackedBitmap::default(),
         }
     }
 
@@ -83,17 +84,19 @@ impl StationPowerBuffers {
             .push(network_id.unwrap_or(PowerNetworkId::NONE));
         self.consumer_types
             .push(PowerConsumerType::Station(station_id));
-        self.waiting_for_power.push(false);
+        let idx = id.0 as usize;
+        self.waiting_for_power.resize(idx + 1);
         self.energy_remainder.push(0);
         self.charge_rates.push(charge_rate);
-        self.is_charging_online.push(false);
+        self.is_charging_online.resize(idx + 1);
         id
     }
 
     /// Marks a consumer as waiting for power (will be woken when power arrives).
     pub fn mark_waiting_for_power(&mut self, id: PowerConsumerId) {
-        if let Some(waiting) = self.waiting_for_power.get_mut(id.0 as usize) {
-            *waiting = true;
+        let idx = id.0 as usize;
+        if idx < self.waiting_for_power.len() {
+            self.waiting_for_power.set(idx);
         }
     }
 
@@ -114,7 +117,7 @@ impl StationPowerBuffers {
         }
         if self.energy_buffers[idx] >= amount {
             self.energy_buffers[idx] -= amount;
-            self.waiting_for_power[idx] = false;
+            self.waiting_for_power.clear_bit(idx);
             true
         } else {
             false
@@ -170,7 +173,7 @@ impl StationPowerBuffers {
                 .copied()
                 .unwrap_or(0);
 
-            let was_waiting = self.waiting_for_power[i];
+            let was_waiting = self.waiting_for_power.get(i);
             let was_empty = self.energy_buffers[i] == 0;
 
             if satisfaction > 0 {
@@ -192,23 +195,23 @@ impl StationPowerBuffers {
             let charge_rate = self.charge_rates[i] as Power;
             if charge_rate > 0 {
                 let is_full = self.energy_buffers[i] >= self.energy_capacities[i];
-                if !is_full && !self.is_charging_online[i] {
+                if !is_full && !self.is_charging_online.get(i) {
                     if let Some(network) = networks.get(network_id.0 as usize) {
                         network.report_consumer_online(charge_rate);
                     }
-                    self.is_charging_online[i] = true;
-                } else if is_full && self.is_charging_online[i] {
+                    self.is_charging_online.set(i);
+                } else if is_full && self.is_charging_online.get(i) {
                     if let Some(network) = networks.get(network_id.0 as usize) {
                         network.report_consumer_offline(charge_rate);
                     }
-                    self.is_charging_online[i] = false;
+                    self.is_charging_online.clear_bit(i);
                 }
             }
 
             // Wake station if it was waiting and now has energy
             if was_waiting && was_empty && self.energy_buffers[i] > 0 {
                 woken_consumers.push(self.consumer_types[i]);
-                self.waiting_for_power[i] = false;
+                self.waiting_for_power.clear_bit(i);
             }
         }
 
@@ -221,10 +224,8 @@ impl StationPowerBuffers {
     /// to clean up phantom demand.
     pub fn online_charging_demand(&self) -> impl Iterator<Item = (PowerNetworkId, Power)> + '_ {
         self.is_charging_online
-            .iter()
-            .enumerate()
-            .filter(|(_, online)| **online)
-            .map(|(i, _)| (self.network_ids[i], self.charge_rates[i] as Power))
+            .iter_set_bits()
+            .map(|i| (self.network_ids[i], self.charge_rates[i] as Power))
     }
 }
 
@@ -343,7 +344,7 @@ mod tests {
         buffers.fill_station_buffers(&satisfactions, &networks);
 
         assert_eq!(network.online_consumption(), 200);
-        assert!(buffers.is_charging_online[0]);
+        assert!(buffers.is_charging_online.get(0));
     }
 
     #[test]
@@ -358,7 +359,7 @@ mod tests {
         }
         assert_eq!(buffers.buffer_level(id), 1000);
         assert_eq!(network.online_consumption(), 0);
-        assert!(!buffers.is_charging_online[0]);
+        assert!(!buffers.is_charging_online.get(0));
     }
 
     #[test]
@@ -396,7 +397,7 @@ mod tests {
         // Next tick should report back online
         buffers.fill_station_buffers(&satisfactions, &networks);
         assert_eq!(network.online_consumption(), 200);
-        assert!(buffers.is_charging_online[0]);
+        assert!(buffers.is_charging_online.get(0));
     }
 
     #[test]

@@ -398,7 +398,7 @@ impl World {
                     .unwrap_or(0);
                 segment
                     .fluid_buffers_mut()
-                    .set_consumer_last_observed_delivery(cid, delivered as u32);
+                    .set_consumer_last_observed_delivery(cid, delivered);
 
                 // Set network type from buffer (first attach wins, subsequent must match)
                 if let Some(network_arc) = self.fluid_networks.get(network_id) {
