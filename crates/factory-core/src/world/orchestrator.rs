@@ -21,10 +21,10 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, Coordinates, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryId, FactoryRef, FluidConsumerId, FluidNetworkId, FluidProducerId,
-    ItemType, PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole,
-    PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
-    StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
+    EnergyBufferId, FactoryId, FactoryRef, FluidNetworkId, ItemType, PassiveConsumerId,
+    PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId,
+    RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
+    TransportCostConfigId, TransportMode,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -388,38 +388,48 @@ impl World {
         // Also set network fluid types from buffer types (lazy typing).
         self.collect_fluid_delivered();
         segment.set_fluid_delivered(&self.fluid_scratch_delivered);
-        for i in 0..segment.fluid_buffers().consumer_count() {
-            let cid = FluidConsumerId(i as u32);
-            if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid) {
-                let delivered = self
-                    .fluid_scratch_delivered
-                    .get(network_id.0 as usize)
-                    .copied()
-                    .unwrap_or(0);
-                segment
-                    .fluid_buffers_mut()
-                    .set_consumer_last_observed_delivery(cid, delivered);
+        {
+            let mut alive_consumers = Vec::new();
+            segment
+                .fluid_buffers()
+                .for_each_alive_consumer(|cid| alive_consumers.push(cid));
+            for cid in alive_consumers {
+                if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid) {
+                    let delivered = self
+                        .fluid_scratch_delivered
+                        .get(network_id.0 as usize)
+                        .copied()
+                        .unwrap_or(0);
+                    segment
+                        .fluid_buffers_mut()
+                        .set_consumer_last_observed_delivery(cid, delivered);
 
-                // Set network type from buffer (first attach wins, subsequent must match)
-                if let Some(network_arc) = self.fluid_networks.get(network_id) {
-                    let buffer_type = segment.fluid_buffers().consumer_fluid_type(cid);
+                    // Set network type from buffer (first attach wins, subsequent must match)
+                    if let Some(network_arc) = self.fluid_networks.get(network_id) {
+                        let buffer_type = segment.fluid_buffers().consumer_fluid_type(cid);
+                        network_arc
+                            .write()
+                            .expect("network lock poisoned")
+                            .set_fluid_type(buffer_type);
+                    }
+                }
+            }
+        }
+        {
+            let mut alive_producers = Vec::new();
+            segment
+                .fluid_buffers()
+                .for_each_alive_producer(|pid| alive_producers.push(pid));
+            for pid in alive_producers {
+                if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid)
+                    && let Some(network_arc) = self.fluid_networks.get(network_id)
+                {
+                    let buffer_type = segment.fluid_buffers().producer_fluid_type(pid);
                     network_arc
                         .write()
                         .expect("network lock poisoned")
                         .set_fluid_type(buffer_type);
                 }
-            }
-        }
-        for i in 0..segment.fluid_buffers().producer_count() {
-            let pid = FluidProducerId(i as u32);
-            if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid)
-                && let Some(network_arc) = self.fluid_networks.get(network_id)
-            {
-                let buffer_type = segment.fluid_buffers().producer_fluid_type(pid);
-                network_arc
-                    .write()
-                    .expect("network lock poisoned")
-                    .set_fluid_type(buffer_type);
             }
         }
 

@@ -449,7 +449,7 @@ fn mid_sim_factory_add_no_backfill() {
     // At most one tick's worth of fill: 10 mB (not 500 ticks of backfill).
     let level = seg
         .fluid_buffers()
-        .consumer_level(factory_types::FluidConsumerId(0));
+        .consumer_level(factory_types::FluidConsumerId::new(0, 0));
     assert!(
         level <= 10,
         "Consumer buffer should not backfill: level={level}, expected <= 10 (one tick's fill)"
@@ -2841,6 +2841,111 @@ fn flush_resets_type_allows_retyping() {
     // Network should now be typed as STEAM
     let stats = world.fluid_network_stats(fluid_net).unwrap();
     assert_eq!(stats.fluid_type, Some(STEAM));
+}
+
+// =========================================================================
+// Pool Conservation: Item-Starved Factory Must Not Create Phantom Fluid
+// =========================================================================
+
+/// When a factory goes offline due to item starvation, its fluid consumer
+/// buffers must NOT receive phantom fluid credit for delivery that accumulated
+/// while offline. This tests the `sync_consumer_delivery` fix applied at
+/// offline transitions in batch_exec.rs and scalar_exec.rs.
+///
+/// Setup: sink factory consumes items + fluid from a pre-loaded storage.
+/// Once items run out, the factory goes offline. We run many more ticks
+/// and verify that the consumer buffer didn't inflate beyond what was
+/// delivered while the factory was actually online.
+#[test]
+fn item_starved_factory_does_not_create_phantom_fluid() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network();
+    // Large passive source so satisfaction stays at 100%.
+    world.add_passive_fluid_source(fluid_net, 10_000).unwrap();
+    world.add_tank_capacity(fluid_net, 10_000_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 5_000_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Sink factory: consumes 1× ITEM_A per cycle, needs 100 mB WATER per cycle.
+    // tpc=10, vpc=100 → 10 mB/tick fill rate at full satisfaction.
+    // Buffer capacity = 500 mB (5 cycles worth).
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::sink(vec![(ITEM_A, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500),
+        )
+        .storage_with_items(cfg, ITEM_A, 5) // Only 5 items → 5 cycles then offline
+        .connect_storage_to_factory(0, 0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
+        .unwrap();
+
+    // Record initial pool level.
+    let (initial_pool, _) = world.fluid_pool_level(fluid_net).unwrap();
+
+    // Phase 1: Run until factory has consumed all items and gone offline.
+    // 5 items × 10 ticks/cycle = ~50 ticks minimum, plus fill time. Give 200 ticks.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    // Factory should have consumed all 5 items.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items_left = seg.storages()[0].total_item_count();
+    assert_eq!(
+        items_left, 0,
+        "Storage should be empty after factory consumes all items"
+    );
+    drop(seg);
+
+    // Record pool level and buffer level after items exhausted.
+    let (_pool_after_phase1, _) = world.fluid_pool_level(fluid_net).unwrap();
+    let buf_info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let buffer_after_phase1 = buf_info.consumers[0].level;
+
+    // Phase 2: Run 2000 more ticks. Factory stays offline (no items).
+    // The fluid delivery counter will keep incrementing for the passive source,
+    // but the factory should NOT receive any phantom fluid credit.
+    for _ in 0..2000 {
+        world.run();
+    }
+
+    // Check consumer buffer level — it should NOT have inflated.
+    let buf_info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let buffer_after_phase2 = buf_info.consumers[0].level;
+    assert_eq!(
+        buffer_after_phase2, buffer_after_phase1,
+        "Consumer buffer should not grow while factory is offline (phantom fluid). \
+         Phase 1 buffer: {buffer_after_phase1}, Phase 2 buffer: {buffer_after_phase2}"
+    );
+
+    // Conservation check: pool should not have drained more than what the factory
+    // actually consumed. With a passive source, the pool may have grown, so we
+    // only check that pool hasn't drained *too much* relative to factory consumption.
+    let (pool_after_phase2, _) = world.fluid_pool_level(fluid_net).unwrap();
+    let pool_decrease = initial_pool.saturating_sub(pool_after_phase2);
+    // If the passive source outpaces consumption, pool_decrease will be 0 (pool grew).
+    // The factory completed at most 5 cycles × 100 mB = 500 mB consumed.
+    // Even accounting for buffer fill, the pool should not have lost more than ~1000 mB.
+    let max_expected_drain = 1000;
+    assert!(
+        pool_decrease <= max_expected_drain,
+        "Pool drained {pool_decrease} mB but factory only consumed ~500 mB. \
+         Phantom fluid likely if drain is much larger."
+    );
 }
 
 /// Flushing a network with online production/consumption returns an error.

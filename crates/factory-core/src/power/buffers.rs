@@ -52,6 +52,14 @@ pub struct StationPowerBuffers {
     // === WARM PATH (wake event routing) ===
     /// Station IDs for wake event routing.
     consumer_types: Vec<PowerConsumerType>,
+
+    // === Generational slot reuse ===
+    /// Per-slot generation counters for stale ID detection.
+    generations: Vec<u32>,
+    /// Bitmap tracking live (non-tombstoned) slots.
+    is_alive: PackedBitmap,
+    /// Free list of reusable slot indices.
+    free_list: Vec<u32>,
 }
 
 impl StationPowerBuffers {
@@ -65,6 +73,9 @@ impl StationPowerBuffers {
             energy_remainder: Vec::new(),
             charge_rates: Vec::new(),
             is_charging_online: PackedBitmap::default(),
+            generations: Vec::new(),
+            is_alive: PackedBitmap::default(),
+            free_list: Vec::new(),
         }
     }
 
@@ -77,33 +88,63 @@ impl StationPowerBuffers {
         charge_rate: CompactPower,
         station_id: SegmentLocalStationId,
     ) -> PowerConsumerId {
-        let id = PowerConsumerId(self.energy_buffers.len() as u32);
-        self.energy_buffers.push(0);
-        self.energy_capacities.push(buffer_capacity);
-        self.network_ids
-            .push(network_id.unwrap_or(PowerNetworkId::NONE));
-        self.consumer_types
-            .push(PowerConsumerType::Station(station_id));
-        let idx = id.0 as usize;
-        self.waiting_for_power.resize(idx + 1);
-        self.energy_remainder.push(0);
-        self.charge_rates.push(charge_rate);
-        self.is_charging_online.resize(idx + 1);
-        id
+        let net_id = network_id.unwrap_or(PowerNetworkId::NONE);
+        let consumer_type = PowerConsumerType::Station(station_id);
+
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = generation;
+            self.is_alive.set(idx);
+            self.energy_buffers[idx] = 0;
+            self.energy_capacities[idx] = buffer_capacity;
+            self.network_ids[idx] = net_id;
+            self.consumer_types[idx] = consumer_type;
+            self.waiting_for_power.clear_bit(idx);
+            self.energy_remainder[idx] = 0;
+            self.charge_rates[idx] = charge_rate;
+            self.is_charging_online.clear_bit(idx);
+            PowerConsumerId::new(reuse_idx, generation)
+        } else {
+            let idx = self.energy_buffers.len();
+            self.energy_buffers.push(0);
+            self.energy_capacities.push(buffer_capacity);
+            self.network_ids.push(net_id);
+            self.consumer_types.push(consumer_type);
+            self.waiting_for_power.resize(idx + 1);
+            self.energy_remainder.push(0);
+            self.charge_rates.push(charge_rate);
+            self.is_charging_online.resize(idx + 1);
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            PowerConsumerId::new(idx as u32, 0)
+        }
+    }
+
+    /// Returns whether an ID is valid (alive with matching generation).
+    fn is_valid(&self, id: PowerConsumerId) -> bool {
+        let idx = id.idx();
+        idx < self.generations.len()
+            && self.is_alive.get(idx)
+            && self.generations[idx] == id.generation()
     }
 
     /// Marks a consumer as waiting for power (will be woken when power arrives).
     pub fn mark_waiting_for_power(&mut self, id: PowerConsumerId) {
-        let idx = id.0 as usize;
-        if idx < self.waiting_for_power.len() {
+        let idx = id.idx();
+        if self.is_valid(id) {
             self.waiting_for_power.set(idx);
         }
     }
 
     /// Returns the power network ID for a consumer.
     pub fn network_id(&self, id: PowerConsumerId) -> Option<PowerNetworkId> {
+        if !self.is_valid(id) {
+            return None;
+        }
         self.network_ids
-            .get(id.0 as usize)
+            .get(id.idx())
             .copied()
             .and_then(PowerNetworkId::to_option)
     }
@@ -111,10 +152,10 @@ impl StationPowerBuffers {
     /// Consume a variable amount of energy from a consumer's buffer.
     /// Used for station trip costs. Returns true if successful.
     pub fn consume_amount(&mut self, id: PowerConsumerId, amount: CompactEnergy) -> bool {
-        let idx = id.0 as usize;
-        if idx >= self.energy_buffers.len() {
+        if !self.is_valid(id) {
             return false;
         }
+        let idx = id.idx();
         if self.energy_buffers[idx] >= amount {
             self.energy_buffers[idx] -= amount;
             self.waiting_for_power.clear_bit(idx);
@@ -126,10 +167,10 @@ impl StationPowerBuffers {
 
     /// Add energy to a consumer's buffer (for direct charging).
     pub fn add_energy(&mut self, id: PowerConsumerId, amount: CompactEnergy) {
-        let idx = id.0 as usize;
-        if idx >= self.energy_buffers.len() {
+        if !self.is_valid(id) {
             return;
         }
+        let idx = id.idx();
         let capacity = self.energy_capacities[idx];
         self.energy_buffers[idx] = (self.energy_buffers[idx] + amount).min(capacity);
     }
@@ -146,7 +187,34 @@ impl StationPowerBuffers {
 
     /// Returns the current buffer level for a consumer.
     pub fn buffer_level(&self, id: PowerConsumerId) -> CompactEnergy {
-        self.energy_buffers.get(id.0 as usize).copied().unwrap_or(0)
+        if !self.is_valid(id) {
+            return 0;
+        }
+        self.energy_buffers[id.idx()]
+    }
+
+    /// Removes a consumer by ID, freeing its slot for reuse.
+    ///
+    /// Clears the buffer, capacity, and all associated state. If the consumer
+    /// was reporting charging demand online, the is_charging_online flag is
+    /// cleared (the caller must report offline on the network).
+    pub fn remove_consumer(&mut self, id: PowerConsumerId) {
+        if !self.is_valid(id) {
+            return;
+        }
+        let idx = id.idx();
+
+        self.is_alive.clear_bit(idx);
+        self.free_list.push(idx as u32);
+
+        // Clear all data fields to defaults.
+        self.energy_buffers[idx] = 0;
+        self.energy_capacities[idx] = 0;
+        self.network_ids[idx] = PowerNetworkId::NONE;
+        self.waiting_for_power.clear_bit(idx);
+        self.energy_remainder[idx] = 0;
+        self.charge_rates[idx] = 0;
+        self.is_charging_online.clear_bit(idx);
     }
 
     /// Fills station buffers based on network satisfaction ratios and reports
@@ -163,6 +231,10 @@ impl StationPowerBuffers {
         let mut woken_consumers = Vec::new();
 
         for i in 0..self.network_ids.len() {
+            if !self.is_alive.get(i) {
+                continue;
+            }
+
             let network_id = self.network_ids[i];
             if network_id.is_none() {
                 continue;
@@ -316,7 +388,7 @@ mod tests {
             buffers.fill_station_buffers(&satisfactions, &networks);
         }
         assert_eq!(buffers.buffer_level(id), 0);
-        assert_eq!(buffers.energy_remainder[id.0 as usize], 0);
+        assert_eq!(buffers.energy_remainder[id.idx()], 0);
     }
 
     #[test]
@@ -427,5 +499,143 @@ mod tests {
 
         let demands: Vec<_> = buffers.online_charging_demand().collect();
         assert!(demands.is_empty());
+    }
+
+    // =========================================================================
+    // Generational Slot Reuse Tests
+    // =========================================================================
+
+    #[test]
+    fn slot_reuse_after_remove() {
+        let mut buffers = StationPowerBuffers::new();
+        let id1 = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            1000,
+            100,
+            SegmentLocalStationId(0),
+        );
+        assert_eq!(id1.idx(), 0);
+
+        buffers.remove_consumer(id1);
+        let id2 = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            2000,
+            200,
+            SegmentLocalStationId(1),
+        );
+
+        // Should reuse slot 0 with a new generation.
+        assert_eq!(id2.idx(), 0);
+        assert_ne!(id1.generation(), id2.generation());
+        assert_eq!(buffers.buffer_level(id2), 0);
+        assert!(buffers.is_valid(id2));
+    }
+
+    #[test]
+    fn stale_id_returns_defaults() {
+        let mut buffers = StationPowerBuffers::new();
+        let id = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            1000,
+            100,
+            SegmentLocalStationId(0),
+        );
+
+        buffers.remove_consumer(id);
+
+        // Stale ID should not access data.
+        assert_eq!(buffers.buffer_level(id), 0);
+        assert_eq!(buffers.network_id(id), None);
+        assert!(!buffers.consume_amount(id, 1));
+    }
+
+    #[test]
+    fn stale_id_does_not_see_reused_slot() {
+        let mut buffers = StationPowerBuffers::new();
+        let network = PowerNetwork::new();
+
+        let id1 = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            1000,
+            100,
+            SegmentLocalStationId(0),
+        );
+
+        // Charge up the buffer.
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+        for _ in 0..5 {
+            buffers.fill_station_buffers(&satisfactions, &networks);
+        }
+        assert_eq!(buffers.buffer_level(id1), 500);
+
+        buffers.remove_consumer(id1);
+
+        // Add a new consumer that reuses the same slot.
+        let id2 = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            2000,
+            200,
+            SegmentLocalStationId(1),
+        );
+
+        // Old ID should not see the new slot's data.
+        assert_eq!(buffers.buffer_level(id1), 0);
+        assert_eq!(buffers.network_id(id1), None);
+
+        // New ID should work correctly.
+        assert_eq!(buffers.buffer_level(id2), 0);
+        assert!(buffers.is_valid(id2));
+    }
+
+    #[test]
+    fn remove_clears_is_charging_online() {
+        let mut buffers = StationPowerBuffers::new();
+        let network = PowerNetwork::new();
+
+        let id = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            1000,
+            100,
+            SegmentLocalStationId(0),
+        );
+
+        // Tick to bring charging online.
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+        buffers.fill_station_buffers(&satisfactions, &networks);
+        assert!(buffers.is_charging_online.get(0));
+
+        buffers.remove_consumer(id);
+        assert!(!buffers.is_charging_online.get(0));
+    }
+
+    #[test]
+    fn fill_station_buffers_skips_dead_slots() {
+        let mut buffers = StationPowerBuffers::new();
+        let network = PowerNetwork::new();
+
+        let id1 = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            1000,
+            100,
+            SegmentLocalStationId(0),
+        );
+        let id2 = buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            1000,
+            100,
+            SegmentLocalStationId(1),
+        );
+
+        buffers.remove_consumer(id1);
+
+        // Only id2 should receive charge.
+        let satisfactions = [POWER_SCALE];
+        let networks: Vec<&PowerNetwork> = vec![&network];
+        buffers.fill_station_buffers(&satisfactions, &networks);
+
+        assert_eq!(buffers.buffer_level(id1), 0);
+        assert_eq!(buffers.buffer_level(id2), 100);
     }
 }

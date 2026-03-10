@@ -527,7 +527,7 @@ define_simple_id!(SlotLimitConfigId, u32);
 
 define_simple_id!(PowerNetworkId, u32);
 define_simple_id!(PowerNodeId, u32);
-define_simple_id!(PowerConsumerId, u32);
+define_generational_id!(PowerConsumerId, ord);
 define_generational_id!(EnergyBufferId, ord);
 define_generational_id!(PassiveConsumerId, ord);
 define_generational_id!(ActivePowerBufferId, ord);
@@ -679,10 +679,10 @@ define_generational_id!(FluidTankId, ord);
 define_generational_id!(PassiveFluidSourceId, ord);
 
 // Segment-local fluid consumer buffer ID (indexes into FluidBufferArrays).
-define_simple_id!(FluidConsumerId, u32);
+define_generational_id!(FluidConsumerId, ord);
 
 // Segment-local fluid producer buffer ID (indexes into FluidBufferArrays).
-define_simple_id!(FluidProducerId, u32);
+define_generational_id!(FluidProducerId, ord);
 
 /// A factory's fluid requirement for one input or output slot.
 ///

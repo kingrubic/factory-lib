@@ -134,9 +134,6 @@ impl Segment {
     /// factories that previously set a threshold (because they were blocked
     /// on fluid input/output) are woken — others are unaffected.
     pub fn targeted_fluid_wake(&mut self, network_id: FluidNetworkId) {
-        use factory_types::FluidConsumerId;
-        use factory_types::FluidProducerId;
-
         let next_tick = self.current_tick + 1;
 
         // Wake consumer-blocked factories whose threshold is on this network.
@@ -145,8 +142,10 @@ impl Segment {
         // the factory execution path. The threshold here acts as a "subscription"
         // marker — the factory will flush, re-check levels, and re-set thresholds
         // if still starved.
-        for i in 0..self.fluid_buffers.consumer_count() {
-            let cid = FluidConsumerId(i as u32);
+        let mut alive_consumers = Vec::new();
+        self.fluid_buffers
+            .for_each_alive_consumer(|cid| alive_consumers.push(cid));
+        for cid in alive_consumers {
             if self.fluid_buffers.consumer_network_id(cid) == Some(network_id)
                 && self.fluid_buffers.consumer_has_wake_threshold(cid)
                 && let Some(owner) = self.fluid_buffers.factory_for_consumer(cid)
@@ -156,8 +155,10 @@ impl Segment {
         }
 
         // Wake producer-blocked factories whose threshold is on this network
-        for i in 0..self.fluid_buffers.producer_count() {
-            let pid = FluidProducerId(i as u32);
+        let mut alive_producers = Vec::new();
+        self.fluid_buffers
+            .for_each_alive_producer(|pid| alive_producers.push(pid));
+        for pid in alive_producers {
             if self.fluid_buffers.producer_network_id(pid) == Some(network_id)
                 && self.fluid_buffers.producer_has_wake_threshold(pid)
                 && let Some(owner) = self.fluid_buffers.producer_owner(pid)

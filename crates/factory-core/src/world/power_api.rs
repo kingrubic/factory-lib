@@ -650,9 +650,11 @@ impl World {
                 if let Some(nid) = network_id
                     && let Some(net) = self.power_networks.get(nid)
                 {
-                    net.read().unwrap().report_consumer_offline(
-                        self.active_power_buffer_arrays.charge_rate[idx] as Power,
-                    );
+                    net.read()
+                        .expect("power network lock poisoned")
+                        .report_consumer_offline(
+                            self.active_power_buffer_arrays.charge_rate[idx] as Power,
+                        );
                 }
                 self.active_power_buffer_arrays.is_charging_online[idx] = false;
             }
@@ -781,13 +783,13 @@ impl World {
                 if let Some(old_net) = self.power_networks.get(heir_network) {
                     old_net
                         .read()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .report_consumer_offline(online_consumption_moving);
                 }
                 if let Some(new_net) = self.power_networks.get(new_network) {
                     new_net
                         .read()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .report_consumer_online(online_consumption_moving);
                 }
             }
@@ -807,13 +809,13 @@ impl World {
                 if let Some(old_net) = self.power_networks.get(heir_network) {
                     old_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .remove_passive_consumption(passive_consumption_moving);
                 }
                 if let Some(new_net) = self.power_networks.get(new_network) {
                     new_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .add_passive_consumption(passive_consumption_moving);
                 }
             }
@@ -833,13 +835,13 @@ impl World {
                 if let Some(old_net) = self.power_networks.get(heir_network) {
                     old_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .remove_passive_generator(passive_supply_moving);
                 }
                 if let Some(new_net) = self.power_networks.get(new_network) {
                     new_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .add_passive_generator(passive_supply_moving);
                 }
             }
@@ -869,13 +871,13 @@ impl World {
                 if let Some(old_net) = self.power_networks.get(heir_network) {
                     old_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .remove_cyclic_generator(cycle_id, peak);
                 }
                 if let Some(new_net) = self.power_networks.get(new_network) {
                     new_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .add_cyclic_generator(cycle_id, peak);
                 }
             }
@@ -1020,7 +1022,7 @@ impl World {
                 if let Some(old_net) = self.power_networks.get(result.network_a) {
                     old_net
                         .read()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .report_consumer_offline(online_consumption_moving);
                 }
                 // Add to new network (create it if needed)
@@ -1030,7 +1032,7 @@ impl World {
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .read()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .report_consumer_online(online_consumption_moving);
                 }
             }
@@ -1050,7 +1052,7 @@ impl World {
                 if let Some(old_net) = self.power_networks.get(result.network_a) {
                     old_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .remove_passive_consumption(passive_consumption_moving);
                 }
                 self.power_networks
@@ -1059,7 +1061,7 @@ impl World {
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .add_passive_consumption(passive_consumption_moving);
                 }
             }
@@ -1079,7 +1081,7 @@ impl World {
                 if let Some(old_net) = self.power_networks.get(result.network_a) {
                     old_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .remove_passive_generator(passive_supply_moving);
                 }
                 self.power_networks
@@ -1088,7 +1090,7 @@ impl World {
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .add_passive_generator(passive_supply_moving);
                 }
             }
@@ -1117,7 +1119,7 @@ impl World {
                 if let Some(old_net) = self.power_networks.get(result.network_a) {
                     old_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .remove_cyclic_generator(cycle_id, peak);
                 }
                 self.power_networks
@@ -1126,7 +1128,7 @@ impl World {
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .write()
-                        .unwrap()
+                        .expect("power network lock poisoned")
                         .add_cyclic_generator(cycle_id, peak);
                 }
             }
@@ -1299,14 +1301,14 @@ impl World {
             if let Some(new_net) = self.power_networks.get(new_network) {
                 new_net
                     .read()
-                    .unwrap()
+                    .expect("power network lock poisoned")
                     .report_consumer_online(old_online_consumption);
             }
             // Remove from old network
             if let Some(old_net) = self.power_networks.get(old_network) {
                 old_net
                     .read()
-                    .unwrap()
+                    .expect("power network lock poisoned")
                     .report_consumer_offline(old_online_consumption);
             }
         }
@@ -1388,7 +1390,7 @@ impl World {
         if let Some(segment) = self.segments.get(&factory_ref.segment) {
             segment
                 .lock()
-                .unwrap()
+                .expect("segment lock poisoned")
                 .factory_arrays_mut()
                 .set_factory_network(factory_ref.local, network);
         }
@@ -2035,9 +2037,11 @@ impl World {
                 && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
                 && let Some(net) = self.power_networks.get(network_id)
             {
-                net.read().unwrap().report_consumer_offline(
-                    self.active_power_buffer_arrays.charge_rate[idx] as Power,
-                );
+                net.read()
+                    .expect("power network lock poisoned")
+                    .report_consumer_offline(
+                        self.active_power_buffer_arrays.charge_rate[idx] as Power,
+                    );
             }
         }
 
@@ -2097,9 +2101,11 @@ impl World {
             if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
                 && let Some(net) = self.power_networks.get(network_id)
             {
-                net.read().unwrap().report_consumer_offline(
-                    self.active_power_buffer_arrays.charge_rate[idx] as Power,
-                );
+                net.read()
+                    .expect("power network lock poisoned")
+                    .report_consumer_offline(
+                        self.active_power_buffer_arrays.charge_rate[idx] as Power,
+                    );
             }
             self.active_power_buffer_arrays.is_charging_online[idx] = false;
         }
@@ -2233,9 +2239,13 @@ impl World {
         for (network_id, rate, online) in demand_changes {
             if let Some(net) = self.power_networks.get(network_id) {
                 if online {
-                    net.read().unwrap().report_consumer_online(rate);
+                    net.read()
+                        .expect("power network lock poisoned")
+                        .report_consumer_online(rate);
                 } else {
-                    net.read().unwrap().report_consumer_offline(rate);
+                    net.read()
+                        .expect("power network lock poisoned")
+                        .report_consumer_offline(rate);
                 }
             }
         }

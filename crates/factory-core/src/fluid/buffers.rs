@@ -24,6 +24,7 @@
 //! would be credited on the next flush, creating fluid from nothing.
 
 use super::network::FLUID_SCALE;
+use crate::utils::PackedBitmap;
 use factory_types::{
     CompactFluidVolume, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidType,
     FluidVolume, Ticks,
@@ -92,6 +93,11 @@ pub struct FluidBufferArrays {
     // === Consumer (input) buffers — COLD PATH (setup/teardown only) ===
     consumer_owners: Vec<Option<FactoryId>>,
 
+    // === Consumer tombstone/slot reuse ===
+    consumer_is_alive: PackedBitmap,
+    consumer_generations: Vec<u32>,
+    consumer_free_list: Vec<u32>,
+
     // === Producer (output) buffers — WARM PATH (drain/predict) ===
     producer_levels: Vec<CompactFluidVolume>,
     producer_capacities: Vec<CompactFluidVolume>,
@@ -106,11 +112,36 @@ pub struct FluidBufferArrays {
 
     // === Producer (output) buffers — COLD PATH (setup/teardown only) ===
     producer_owners: Vec<Option<FactoryId>>,
+
+    // === Producer tombstone/slot reuse ===
+    producer_is_alive: PackedBitmap,
+    producer_generations: Vec<u32>,
+    producer_free_list: Vec<u32>,
 }
 
 impl FluidBufferArrays {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Returns whether a consumer ID is valid (alive with matching generation).
+    #[allow(dead_code)]
+    pub(crate) fn is_consumer_valid(&self, id: FluidConsumerId) -> bool {
+        let idx = id.idx();
+        if idx >= self.consumer_generations.len() {
+            return false;
+        }
+        self.consumer_is_alive.get(idx) && self.consumer_generations[idx] == id.generation()
+    }
+
+    /// Returns whether a producer ID is valid (alive with matching generation).
+    #[allow(dead_code)]
+    pub(crate) fn is_producer_valid(&self, id: FluidProducerId) -> bool {
+        let idx = id.idx();
+        if idx >= self.producer_generations.len() {
+            return false;
+        }
+        self.producer_is_alive.get(idx) && self.producer_generations[idx] == id.generation()
     }
 
     // =========================================================================
@@ -132,52 +163,82 @@ impl FluidBufferArrays {
         ticks_per_cycle: u16,
         fluid_type: FluidType,
     ) -> FluidConsumerId {
-        let id = FluidConsumerId(self.consumer_levels.len() as u32);
-        self.consumer_levels.push(0);
-        self.consumer_capacities.push(capacity);
-        self.consumer_volume_per_cycle.push(volume_per_cycle);
-        self.consumer_ticks_per_cycle.push(ticks_per_cycle);
-        self.consumer_network_ids.push(FluidNetworkId::NONE);
-        self.consumer_last_observed_delivery.push(0);
-        self.consumer_fluid_types.push(fluid_type);
-        self.consumer_wake_thresholds.push(THRESHOLD_NONE);
-        self.consumer_owners.push(None);
-        id
+        if let Some(reuse_idx) = self.consumer_free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.consumer_generations[idx].wrapping_add(1);
+            self.consumer_generations[idx] = generation;
+            self.consumer_is_alive.set(idx);
+            self.consumer_levels[idx] = 0;
+            self.consumer_capacities[idx] = capacity;
+            self.consumer_volume_per_cycle[idx] = volume_per_cycle;
+            self.consumer_ticks_per_cycle[idx] = ticks_per_cycle;
+            self.consumer_network_ids[idx] = FluidNetworkId::NONE;
+            self.consumer_last_observed_delivery[idx] = 0;
+            self.consumer_fluid_types[idx] = fluid_type;
+            self.consumer_wake_thresholds[idx] = THRESHOLD_NONE;
+            self.consumer_owners[idx] = None;
+            FluidConsumerId::new(reuse_idx, generation)
+        } else {
+            let idx = self.consumer_levels.len();
+            self.consumer_is_alive.resize(idx + 1);
+            self.consumer_is_alive.set(idx);
+            self.consumer_generations.push(0);
+            self.consumer_levels.push(0);
+            self.consumer_capacities.push(capacity);
+            self.consumer_volume_per_cycle.push(volume_per_cycle);
+            self.consumer_ticks_per_cycle.push(ticks_per_cycle);
+            self.consumer_network_ids.push(FluidNetworkId::NONE);
+            self.consumer_last_observed_delivery.push(0);
+            self.consumer_fluid_types.push(fluid_type);
+            self.consumer_wake_thresholds.push(THRESHOLD_NONE);
+            self.consumer_owners.push(None);
+            FluidConsumerId::new(idx as u32, 0)
+        }
     }
 
-    /// Returns the number of consumer buffers.
+    /// Returns the number of consumer buffer slots (including dead/tombstoned).
     pub fn consumer_count(&self) -> usize {
         self.consumer_levels.len()
     }
 
+    /// Calls `f` for each alive consumer with its current valid ID.
+    pub fn for_each_alive_consumer(&self, mut f: impl FnMut(FluidConsumerId)) {
+        for idx in self.consumer_is_alive.iter_set_bits() {
+            f(FluidConsumerId::new(
+                idx as u32,
+                self.consumer_generations[idx],
+            ));
+        }
+    }
+
     /// Returns the current level of a consumer buffer.
     pub fn consumer_level(&self, id: FluidConsumerId) -> CompactFluidVolume {
-        self.consumer_levels[id.0 as usize]
+        self.consumer_levels[id.idx()]
     }
 
     /// Returns the capacity of a consumer buffer.
     pub fn consumer_capacity(&self, id: FluidConsumerId) -> CompactFluidVolume {
-        self.consumer_capacities[id.0 as usize]
+        self.consumer_capacities[id.idx()]
     }
 
     /// Returns the fluid type of a consumer buffer.
     pub fn consumer_fluid_type(&self, id: FluidConsumerId) -> FluidType {
-        self.consumer_fluid_types[id.0 as usize]
+        self.consumer_fluid_types[id.idx()]
     }
 
     /// Returns the network ID for a consumer buffer.
     pub fn consumer_network_id(&self, id: FluidConsumerId) -> Option<FluidNetworkId> {
-        self.consumer_network_ids[id.0 as usize].to_option()
+        self.consumer_network_ids[id.idx()].to_option()
     }
 
     /// Returns the volume per cycle of a consumer buffer.
     pub fn consumer_volume_per_cycle(&self, id: FluidConsumerId) -> CompactFluidVolume {
-        self.consumer_volume_per_cycle[id.0 as usize]
+        self.consumer_volume_per_cycle[id.idx()]
     }
 
     /// Returns the ticks per cycle of a consumer buffer.
     pub fn consumer_ticks_per_cycle(&self, id: FluidConsumerId) -> u16 {
-        self.consumer_ticks_per_cycle[id.0 as usize]
+        self.consumer_ticks_per_cycle[id.idx()]
     }
 
     /// Returns a snapshot of a consumer buffer's state.
@@ -193,7 +254,7 @@ impl FluidBufferArrays {
 
     /// Returns true if the consumer buffer has at least `amount` fluid.
     pub fn consumer_has_fluid(&self, id: FluidConsumerId, amount: CompactFluidVolume) -> bool {
-        self.consumer_levels[id.0 as usize] >= amount
+        self.consumer_levels[id.idx()] >= amount
     }
 
     /// Consumes fluid from a consumer buffer (for factory cycle start).
@@ -202,30 +263,30 @@ impl FluidBufferArrays {
     /// with `consumer_has_fluid` first.
     pub fn consume_from_consumer(&mut self, id: FluidConsumerId, amount: CompactFluidVolume) {
         debug_assert!(
-            self.consumer_levels[id.0 as usize] >= amount,
+            self.consumer_levels[id.idx()] >= amount,
             "consumer buffer {} has {} but tried to consume {}",
-            id.0,
-            self.consumer_levels[id.0 as usize],
+            id.idx(),
+            self.consumer_levels[id.idx()],
             amount
         );
-        self.consumer_levels[id.0 as usize] -= amount;
+        self.consumer_levels[id.idx()] -= amount;
     }
 
     /// Sets the last observed delivery for a consumer buffer.
     ///
     /// Called during initialization to sync buffer with network's current delivery.
     pub fn set_consumer_last_observed_delivery(&mut self, id: FluidConsumerId, delivered: u64) {
-        self.consumer_last_observed_delivery[id.0 as usize] = delivered;
+        self.consumer_last_observed_delivery[id.idx()] = delivered;
     }
 
     /// Registers the factory that owns a consumer buffer (for reverse lookup).
     pub fn register_consumer_owner(&mut self, id: FluidConsumerId, factory: FactoryId) {
-        self.consumer_owners[id.0 as usize] = Some(factory);
+        self.consumer_owners[id.idx()] = Some(factory);
     }
 
     /// Returns the factory that owns a consumer buffer, if registered.
     pub fn factory_for_consumer(&self, id: FluidConsumerId) -> Option<FactoryId> {
-        self.consumer_owners[id.0 as usize]
+        self.consumer_owners[id.idx()]
     }
 
     /// Sets a wake threshold on a consumer buffer.
@@ -238,32 +299,32 @@ impl FluidBufferArrays {
         threshold: CompactFluidVolume,
     ) {
         // Clamp silently: u16::MAX is the THRESHOLD_NONE sentinel.
-        self.consumer_wake_thresholds[id.0 as usize] = threshold.min(THRESHOLD_NONE - 1);
+        self.consumer_wake_thresholds[id.idx()] = threshold.min(THRESHOLD_NONE - 1);
     }
 
     /// Clears the wake threshold on a consumer buffer.
     pub(crate) fn clear_consumer_wake_threshold(&mut self, id: FluidConsumerId) {
-        self.consumer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
+        self.consumer_wake_thresholds[id.idx()] = THRESHOLD_NONE;
     }
 
     /// Returns true if a consumer buffer has an active wake threshold.
     pub fn consumer_has_wake_threshold(&self, id: FluidConsumerId) -> bool {
-        self.consumer_wake_thresholds[id.0 as usize] != THRESHOLD_NONE
+        self.consumer_wake_thresholds[id.idx()] != THRESHOLD_NONE
     }
 
     /// Sets the fluid type of a consumer buffer.
     pub fn set_consumer_fluid_type(&mut self, id: FluidConsumerId, fluid_type: FluidType) {
-        self.consumer_fluid_types[id.0 as usize] = fluid_type;
+        self.consumer_fluid_types[id.idx()] = fluid_type;
     }
 
     /// Sets the volume per cycle for a consumer buffer.
     pub fn set_consumer_volume_per_cycle(&mut self, id: FluidConsumerId, vpc: CompactFluidVolume) {
-        self.consumer_volume_per_cycle[id.0 as usize] = vpc;
+        self.consumer_volume_per_cycle[id.idx()] = vpc;
     }
 
     /// Sets the ticks per cycle for a consumer buffer.
     pub fn set_consumer_ticks_per_cycle(&mut self, id: FluidConsumerId, tpc: u16) {
-        self.consumer_ticks_per_cycle[id.0 as usize] = tpc;
+        self.consumer_ticks_per_cycle[id.idx()] = tpc;
     }
 
     /// Sets the network ID for a consumer buffer.
@@ -272,17 +333,17 @@ impl FluidBufferArrays {
         id: FluidConsumerId,
         network_id: Option<FluidNetworkId>,
     ) {
-        self.consumer_network_ids[id.0 as usize] = network_id.unwrap_or(FluidNetworkId::NONE);
+        self.consumer_network_ids[id.idx()] = network_id.unwrap_or(FluidNetworkId::NONE);
     }
 
     /// Sets the fluid type of a producer buffer.
     pub fn set_producer_fluid_type(&mut self, id: FluidProducerId, fluid_type: FluidType) {
-        self.producer_fluid_types[id.0 as usize] = fluid_type;
+        self.producer_fluid_types[id.idx()] = fluid_type;
     }
 
     /// Sets the volume per cycle for a producer buffer.
     pub fn set_producer_volume_per_cycle(&mut self, id: FluidProducerId, vpc: CompactFluidVolume) {
-        self.producer_volume_per_cycle[id.0 as usize] = vpc;
+        self.producer_volume_per_cycle[id.idx()] = vpc;
     }
 
     /// Sets the network ID for a producer buffer.
@@ -291,20 +352,20 @@ impl FluidBufferArrays {
         id: FluidProducerId,
         network_id: Option<FluidNetworkId>,
     ) {
-        self.producer_network_ids[id.0 as usize] = network_id.unwrap_or(FluidNetworkId::NONE);
+        self.producer_network_ids[id.idx()] = network_id.unwrap_or(FluidNetworkId::NONE);
     }
 
     /// Syncs a consumer buffer's `last_observed_delivery` to the current network
     /// delivery counter, preventing historical backfill when a buffer is activated,
     /// changes network, or goes offline.
     pub fn sync_consumer_delivery(&mut self, id: FluidConsumerId, fluid_delivered: &[u64]) {
-        let network_id = self.consumer_network_ids[id.0 as usize];
+        let network_id = self.consumer_network_ids[id.idx()];
         if !network_id.is_none() {
             let delivered = fluid_delivered
                 .get(network_id.0 as usize)
                 .copied()
                 .unwrap_or(0);
-            self.consumer_last_observed_delivery[id.0 as usize] = delivered;
+            self.consumer_last_observed_delivery[id.idx()] = delivered;
         }
     }
 
@@ -316,11 +377,11 @@ impl FluidBufferArrays {
     /// Returns `Some((fluid_type, volume))` if the buffer held fluid before
     /// deactivation, for displacement accounting.
     pub fn deactivate_consumer(&mut self, id: FluidConsumerId) -> Option<(FluidType, FluidVolume)> {
-        let level = self.consumer_levels[id.0 as usize];
-        let fluid_type = self.consumer_fluid_types[id.0 as usize];
-        self.consumer_volume_per_cycle[id.0 as usize] = 0;
-        self.consumer_levels[id.0 as usize] = 0;
-        self.consumer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
+        let level = self.consumer_levels[id.idx()];
+        let fluid_type = self.consumer_fluid_types[id.idx()];
+        self.consumer_volume_per_cycle[id.idx()] = 0;
+        self.consumer_levels[id.idx()] = 0;
+        self.consumer_wake_thresholds[id.idx()] = THRESHOLD_NONE;
         if level > 0 {
             Some((fluid_type, level as FluidVolume))
         } else {
@@ -333,11 +394,11 @@ impl FluidBufferArrays {
     /// Returns `Some((fluid_type, volume))` if the buffer held fluid before
     /// deactivation, for displacement accounting.
     pub fn deactivate_producer(&mut self, id: FluidProducerId) -> Option<(FluidType, FluidVolume)> {
-        let level = self.producer_levels[id.0 as usize];
-        let fluid_type = self.producer_fluid_types[id.0 as usize];
-        self.producer_levels[id.0 as usize] = 0;
-        self.producer_volume_per_cycle[id.0 as usize] = 0;
-        self.producer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
+        let level = self.producer_levels[id.idx()];
+        let fluid_type = self.producer_fluid_types[id.idx()];
+        self.producer_levels[id.idx()] = 0;
+        self.producer_volume_per_cycle[id.idx()] = 0;
+        self.producer_wake_thresholds[id.idx()] = THRESHOLD_NONE;
         if level > 0 {
             Some((fluid_type, level as FluidVolume))
         } else {
@@ -350,19 +411,25 @@ impl FluidBufferArrays {
     /// After tombstoning, the buffer is inert: `flush_consumers` skips it
     /// (network_id is None), and it holds no fluid.
     pub fn tombstone_consumer(&mut self, id: FluidConsumerId) {
-        self.consumer_network_ids[id.0 as usize] = FluidNetworkId::NONE;
-        self.consumer_levels[id.0 as usize] = 0;
-        self.consumer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
-        self.consumer_owners[id.0 as usize] = None;
+        let idx = id.idx();
+        self.consumer_network_ids[idx] = FluidNetworkId::NONE;
+        self.consumer_levels[idx] = 0;
+        self.consumer_wake_thresholds[idx] = THRESHOLD_NONE;
+        self.consumer_owners[idx] = None;
+        self.consumer_is_alive.clear_bit(idx);
+        self.consumer_free_list.push(idx as u32);
     }
 
     /// Tombstones a producer buffer: clears its network, level, threshold, and owner.
     pub fn tombstone_producer(&mut self, id: FluidProducerId) {
-        self.producer_network_ids[id.0 as usize] = FluidNetworkId::NONE;
-        self.producer_levels[id.0 as usize] = 0;
-        self.producer_volume_per_cycle[id.0 as usize] = 0;
-        self.producer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
-        self.producer_owners[id.0 as usize] = None;
+        let idx = id.idx();
+        self.producer_network_ids[idx] = FluidNetworkId::NONE;
+        self.producer_levels[idx] = 0;
+        self.producer_volume_per_cycle[idx] = 0;
+        self.producer_wake_thresholds[idx] = THRESHOLD_NONE;
+        self.producer_owners[idx] = None;
+        self.producer_is_alive.clear_bit(idx);
+        self.producer_free_list.push(idx as u32);
     }
 
     // =========================================================================
@@ -378,7 +445,7 @@ impl FluidBufferArrays {
         &mut self,
         id: FluidConsumerId,
     ) -> Option<(FluidNetworkId, CompactFluidVolume)> {
-        let idx = id.0 as usize;
+        let idx = id.idx();
         let network_id = self.consumer_network_ids[idx];
         if network_id.is_none() {
             return None;
@@ -400,7 +467,7 @@ impl FluidBufferArrays {
         network_id: FluidNetworkId,
         fluid_delivered: &[u64],
     ) -> Option<FluidNetworkId> {
-        let idx = id.0 as usize;
+        let idx = id.idx();
         let current = self.consumer_network_ids[idx];
         if !current.is_none() {
             return Some(current);
@@ -424,7 +491,7 @@ impl FluidBufferArrays {
         &mut self,
         id: FluidProducerId,
     ) -> Option<(FluidNetworkId, CompactFluidVolume)> {
-        let idx = id.0 as usize;
+        let idx = id.idx();
         let network_id = self.producer_network_ids[idx];
         if network_id.is_none() {
             return None;
@@ -444,7 +511,7 @@ impl FluidBufferArrays {
         id: FluidProducerId,
         network_id: FluidNetworkId,
     ) -> Option<FluidNetworkId> {
-        let idx = id.0 as usize;
+        let idx = id.idx();
         let current = self.producer_network_ids[idx];
         if !current.is_none() {
             return Some(current);
@@ -464,7 +531,7 @@ impl FluidBufferArrays {
     /// where `delta = fluid_delivered[network] - last_observed_delivery`.
     pub fn flush_consumers(&mut self, consumer_ids: &[FluidConsumerId], fluid_delivered: &[u64]) {
         for &cid in consumer_ids {
-            let i = cid.0 as usize;
+            let i = cid.idx();
             let network_id = self.consumer_network_ids[i];
             if network_id.is_none() {
                 continue;
@@ -518,7 +585,7 @@ impl FluidBufferArrays {
         let mut max_ticks: Ticks = 0;
 
         for &cid in consumer_ids {
-            let i = cid.0 as usize;
+            let i = cid.idx();
             let network_id = self.consumer_network_ids[i];
             if network_id.is_none() {
                 return None;
@@ -564,45 +631,73 @@ impl FluidBufferArrays {
         volume_per_cycle: CompactFluidVolume,
         fluid_type: FluidType,
     ) -> FluidProducerId {
-        let id = FluidProducerId(self.producer_levels.len() as u32);
-        self.producer_levels.push(0);
-        self.producer_capacities.push(capacity);
-        self.producer_volume_per_cycle.push(volume_per_cycle);
-        self.producer_network_ids.push(FluidNetworkId::NONE);
-        self.producer_fluid_types.push(fluid_type);
-        self.producer_wake_thresholds.push(THRESHOLD_NONE);
-        self.producer_owners.push(None);
-        id
+        if let Some(reuse_idx) = self.producer_free_list.pop() {
+            let idx = reuse_idx as usize;
+            let generation = self.producer_generations[idx].wrapping_add(1);
+            self.producer_generations[idx] = generation;
+            self.producer_is_alive.set(idx);
+            self.producer_levels[idx] = 0;
+            self.producer_capacities[idx] = capacity;
+            self.producer_volume_per_cycle[idx] = volume_per_cycle;
+            self.producer_network_ids[idx] = FluidNetworkId::NONE;
+            self.producer_fluid_types[idx] = fluid_type;
+            self.producer_wake_thresholds[idx] = THRESHOLD_NONE;
+            self.producer_owners[idx] = None;
+            FluidProducerId::new(reuse_idx, generation)
+        } else {
+            let idx = self.producer_levels.len();
+            self.producer_is_alive.resize(idx + 1);
+            self.producer_is_alive.set(idx);
+            self.producer_generations.push(0);
+            self.producer_levels.push(0);
+            self.producer_capacities.push(capacity);
+            self.producer_volume_per_cycle.push(volume_per_cycle);
+            self.producer_network_ids.push(FluidNetworkId::NONE);
+            self.producer_fluid_types.push(fluid_type);
+            self.producer_wake_thresholds.push(THRESHOLD_NONE);
+            self.producer_owners.push(None);
+            FluidProducerId::new(idx as u32, 0)
+        }
     }
 
-    /// Returns the number of producer buffers.
+    /// Returns the number of producer buffer slots (including dead/tombstoned).
     pub fn producer_count(&self) -> usize {
         self.producer_levels.len()
     }
 
+    /// Calls `f` for each alive producer with its current valid ID.
+    pub fn for_each_alive_producer(&self, mut f: impl FnMut(FluidProducerId)) {
+        for idx in self.producer_is_alive.iter_set_bits() {
+            f(FluidProducerId::new(
+                idx as u32,
+                self.producer_generations[idx],
+            ));
+        }
+    }
+
     /// Returns the current level of a producer buffer.
     pub fn producer_level(&self, id: FluidProducerId) -> CompactFluidVolume {
-        self.producer_levels[id.0 as usize]
+        self.producer_levels[id.idx()]
     }
 
     /// Returns the capacity of a producer buffer.
     pub fn producer_capacity(&self, id: FluidProducerId) -> CompactFluidVolume {
-        self.producer_capacities[id.0 as usize]
+        self.producer_capacities[id.idx()]
     }
 
     /// Returns the fluid type of a producer buffer.
     pub fn producer_fluid_type(&self, id: FluidProducerId) -> FluidType {
-        self.producer_fluid_types[id.0 as usize]
+        self.producer_fluid_types[id.idx()]
     }
 
     /// Returns the network ID for a producer buffer.
     pub fn producer_network_id(&self, id: FluidProducerId) -> Option<FluidNetworkId> {
-        self.producer_network_ids[id.0 as usize].to_option()
+        self.producer_network_ids[id.idx()].to_option()
     }
 
     /// Returns the volume per cycle of a producer buffer.
     pub fn producer_volume_per_cycle(&self, id: FluidProducerId) -> CompactFluidVolume {
-        self.producer_volume_per_cycle[id.0 as usize]
+        self.producer_volume_per_cycle[id.idx()]
     }
 
     /// Returns a snapshot of a producer buffer's state.
@@ -618,17 +713,17 @@ impl FluidBufferArrays {
 
     /// Returns true if the producer buffer has space for `amount` fluid.
     pub fn producer_has_space(&self, id: FluidProducerId, amount: CompactFluidVolume) -> bool {
-        self.producer_capacities[id.0 as usize] - self.producer_levels[id.0 as usize] >= amount
+        self.producer_capacities[id.idx()] - self.producer_levels[id.idx()] >= amount
     }
 
     /// Registers the factory that owns a producer buffer (for reverse lookup).
     pub fn register_producer_owner(&mut self, id: FluidProducerId, factory: FactoryId) {
-        self.producer_owners[id.0 as usize] = Some(factory);
+        self.producer_owners[id.idx()] = Some(factory);
     }
 
     /// Returns the factory that owns a producer buffer, if registered.
     pub fn producer_owner(&self, id: FluidProducerId) -> Option<FactoryId> {
-        self.producer_owners[id.0 as usize]
+        self.producer_owners[id.idx()]
     }
 
     /// Sets a wake threshold on a producer buffer.
@@ -641,17 +736,17 @@ impl FluidBufferArrays {
         threshold: CompactFluidVolume,
     ) {
         // Clamp silently: u16::MAX is the THRESHOLD_NONE sentinel.
-        self.producer_wake_thresholds[id.0 as usize] = threshold.min(THRESHOLD_NONE - 1);
+        self.producer_wake_thresholds[id.idx()] = threshold.min(THRESHOLD_NONE - 1);
     }
 
     /// Clears the wake threshold on a producer buffer.
     pub(crate) fn clear_producer_wake_threshold(&mut self, id: FluidProducerId) {
-        self.producer_wake_thresholds[id.0 as usize] = THRESHOLD_NONE;
+        self.producer_wake_thresholds[id.idx()] = THRESHOLD_NONE;
     }
 
     /// Returns true if a producer buffer has an active wake threshold.
     pub fn producer_has_wake_threshold(&self, id: FluidProducerId) -> bool {
-        self.producer_wake_thresholds[id.0 as usize] != THRESHOLD_NONE
+        self.producer_wake_thresholds[id.idx()] != THRESHOLD_NONE
     }
 
     /// Predicts how many ticks until all given producer buffers have enough
@@ -672,7 +767,7 @@ impl FluidBufferArrays {
         let mut max_ticks: Ticks = 0;
 
         for &pid in producer_ids {
-            let i = pid.0 as usize;
+            let i = pid.idx();
             let level = self.producer_levels[i] as u32;
             let capacity = self.producer_capacities[i] as u32;
             let vpc = self.producer_volume_per_cycle[i] as u32;
@@ -709,9 +804,9 @@ impl FluidBufferArrays {
     ///
     /// Returns `true` if the deposit succeeded, `false` if the buffer is full.
     pub fn deposit_to_producer(&mut self, id: FluidProducerId, amount: CompactFluidVolume) -> bool {
-        let space = self.producer_capacities[id.0 as usize] - self.producer_levels[id.0 as usize];
+        let space = self.producer_capacities[id.idx()] - self.producer_levels[id.idx()];
         if space >= amount {
-            self.producer_levels[id.0 as usize] += amount;
+            self.producer_levels[id.idx()] += amount;
             true
         } else {
             false
@@ -821,6 +916,7 @@ impl FluidBufferArrays {
         debug_assert_eq!(self.consumer_volume_per_cycle.len(), clen);
         debug_assert_eq!(self.consumer_ticks_per_cycle.len(), clen);
         debug_assert_eq!(self.consumer_last_observed_delivery.len(), clen);
+        debug_assert_eq!(self.consumer_generations.len(), clen);
 
         // Producer parallel arrays
         debug_assert_eq!(self.producer_capacities.len(), plen);
@@ -829,12 +925,27 @@ impl FluidBufferArrays {
         debug_assert_eq!(self.producer_owners.len(), plen);
         debug_assert_eq!(self.producer_wake_thresholds.len(), plen);
         debug_assert_eq!(self.producer_volume_per_cycle.len(), plen);
+        debug_assert_eq!(self.producer_generations.len(), plen);
 
         // Unconnected consumers (network == NONE) must have cleared thresholds.
-        // Two valid states:
-        //   - Tombstoned: owner == None, level == 0
-        //   - Detached:   owner == Some, level may be > 0 (retained on detach)
+        // Three valid states:
+        //   - Tombstoned (dead): !is_alive, owner == None, level == 0
+        //   - Detached (alive):  is_alive, owner == Some, level may be > 0
+        //   - Fresh (alive):     is_alive, owner == None, not yet attached
         for i in 0..clen {
+            if !self.consumer_is_alive.get(i) {
+                // Dead slot: must be fully cleared
+                debug_assert_eq!(
+                    self.consumer_levels[i], 0,
+                    "dead consumer[{}] has nonzero level",
+                    i
+                );
+                debug_assert!(
+                    self.consumer_owners[i].is_none(),
+                    "dead consumer[{}] has owner",
+                    i
+                );
+            }
             if self.consumer_network_ids[i] == FluidNetworkId::NONE {
                 debug_assert_eq!(
                     self.consumer_wake_thresholds[i], THRESHOLD_NONE,
@@ -852,8 +963,21 @@ impl FluidBufferArrays {
         }
 
         // Unconnected producers (network == NONE) must have cleared thresholds.
-        // Same two valid states as consumers.
+        // Same valid states as consumers.
         for i in 0..plen {
+            if !self.producer_is_alive.get(i) {
+                // Dead slot: must be fully cleared
+                debug_assert_eq!(
+                    self.producer_levels[i], 0,
+                    "dead producer[{}] has nonzero level",
+                    i
+                );
+                debug_assert!(
+                    self.producer_owners[i].is_none(),
+                    "dead producer[{}] has owner",
+                    i
+                );
+            }
             if self.producer_network_ids[i] == FluidNetworkId::NONE {
                 debug_assert_eq!(
                     self.producer_wake_thresholds[i], THRESHOLD_NONE,
@@ -882,12 +1006,12 @@ impl FluidBufferArrays {
 impl FluidBufferArrays {
     /// Sets a consumer buffer's level directly. Test-only.
     pub fn set_consumer_level(&mut self, id: FluidConsumerId, level: CompactFluidVolume) {
-        self.consumer_levels[id.0 as usize] = level;
+        self.consumer_levels[id.idx()] = level;
     }
 
     /// Sets a producer buffer's level directly. Test-only.
     pub fn set_producer_level(&mut self, id: FluidProducerId, level: CompactFluidVolume) {
-        self.producer_levels[id.0 as usize] = level;
+        self.producer_levels[id.idx()] = level;
     }
 }
 
@@ -925,7 +1049,7 @@ mod tests {
         assert!(!buffers.consumer_has_fluid(id, 1));
 
         // Manually set level for testing
-        buffers.consumer_levels[id.0 as usize] = 500;
+        buffers.consumer_levels[id.idx()] = 500;
         assert!(buffers.consumer_has_fluid(id, 500));
         assert!(!buffers.consumer_has_fluid(id, 501));
     }
@@ -935,7 +1059,7 @@ mod tests {
         let mut buffers = FluidBufferArrays::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
         buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
-        buffers.consumer_levels[id.0 as usize] = 500;
+        buffers.consumer_levels[id.idx()] = 500;
 
         buffers.consume_from_consumer(id, 200);
         assert_eq!(buffers.consumer_level(id), 300);
@@ -1019,7 +1143,7 @@ mod tests {
         let mut buffers = FluidBufferArrays::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
         buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
-        buffers.consumer_levels[id.0 as usize] = 100; // Already at vpc threshold
+        buffers.consumer_levels[id.idx()] = 100; // Already at vpc threshold
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![5 * 1024];
@@ -1159,7 +1283,7 @@ mod tests {
         let mut buffers = FluidBufferArrays::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
         buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
-        buffers.consumer_levels[id.0 as usize] = 100; // Already at vpc
+        buffers.consumer_levels[id.idx()] = 100; // Already at vpc
         let result = buffers.predict_fill_ticks(&[id], &[FLUID_SCALE]);
         assert_eq!(result, Some(0));
     }
@@ -1187,7 +1311,7 @@ mod tests {
         assert_eq!(result, Some(10));
 
         // Pre-fill c0 to 50 -> deficit 50 -> 5 ticks. c1 still 10 ticks.
-        buffers.consumer_levels[c0.0 as usize] = 50;
+        buffers.consumer_levels[c0.idx()] = 50;
         let result = buffers.predict_fill_ticks(&[c0, c1], &[FLUID_SCALE]);
         assert_eq!(result, Some(10)); // max(5, 10)
     }
@@ -1224,7 +1348,7 @@ mod tests {
         assert!(buffers.producer_has_space(id, 500));
         assert!(!buffers.producer_has_space(id, 501));
 
-        buffers.producer_levels[id.0 as usize] = 300;
+        buffers.producer_levels[id.idx()] = 300;
         assert!(buffers.producer_has_space(id, 200));
         assert!(!buffers.producer_has_space(id, 201));
     }
@@ -1281,7 +1405,7 @@ mod tests {
         buffers.attach_producer(p0, FluidNetworkId(0));
         buffers.attach_producer(_p1, FluidNetworkId(0));
         buffers.deposit_to_producer(p0, 100);
-        buffers.producer_levels[p2.0 as usize] = 50;
+        buffers.producer_levels[p2.idx()] = 50;
 
         let mut totals = vec![0u64; 1];
         buffers.sum_producer_levels_by_network(&mut totals);
@@ -1390,7 +1514,7 @@ mod tests {
     fn proportional_drain_skips_no_network() {
         let mut buffers = FluidBufferArrays::new();
         let p0 = buffers.add_producer(500, 0, WATER);
-        buffers.producer_levels[p0.0 as usize] = 100;
+        buffers.producer_levels[p0.idx()] = 100;
 
         let mut accepted = vec![100u64];
         let mut remaining_total = vec![100u64];
