@@ -12,6 +12,7 @@ pub mod builders;
 pub mod dense_map;
 pub mod flat_vec_map;
 pub mod metrics;
+pub(crate) mod node_graph;
 pub mod packed_bitmap;
 pub mod soa_lifecycle;
 pub(crate) mod soa_macros;
