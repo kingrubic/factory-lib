@@ -259,9 +259,9 @@ pub struct Segment {
 ```rust
 pub type ItemType = u16;   // Item identifier
 pub type Energy = u64;     // Joules
-pub type Power = u64;      // Watts (Joules per tick)
+pub type Power = u64;      // Joules per tick (J/tick)
 pub type Ticks = u32;      // Simulation time
-pub const ITEM_SIZE: u32 = 128;  // Size of one item slot on a belt
+pub const ITEM_SIZE: u16 = 128;  // Size of one item slot on a belt
 ```
 
 ### Node IDs
@@ -307,7 +307,7 @@ All mutable state lives in segments for future parallelism. Power buffers are se
 
 ### Safe Borrowing
 
-Never use `unsafe` for multiple mutable borrows. Use `split_at_mut` or dedicated methods like `connection_pair_mut`.
+Never use `unsafe` for multiple mutable borrows. Use `split_at_mut` or dedicated methods like `get_pair_mut`.
 
 ## SoA Type Placement
 

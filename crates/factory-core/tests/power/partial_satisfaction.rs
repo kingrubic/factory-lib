@@ -193,7 +193,7 @@ fn partial_power_bootstraps_to_full_power() {
 /// Expected behavior:
 /// 1. Initially: satisfaction = 100% (constant gen covers initial demand, no consumer yet)
 /// 2. Fuel flows to generator, generator starts
-/// 3. Power capacity increases (constant + fuel generator)
+/// 3. Power capacity increases (passive + fuel generator)
 /// 4. Even with additional consumers, satisfaction remains high
 #[test]
 fn fuel_generator_adds_capacity() {

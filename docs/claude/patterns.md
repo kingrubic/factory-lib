@@ -20,12 +20,11 @@ for (idx, tag) in indices {
 }
 ```
 
-## Connection pairs from FactoryArrays
-Use the dedicated `connection_pair_mut` method:
+## Connection pairs from ConnectionBufferArrays
+Use the dedicated `get_pair_mut` method:
 ```rust
-let (output_conn, input_conn) = factory_arrays.connection_pair_mut(
-    from_id, from_index,
-    to_id, to_index,
+let (output_conn, input_conn) = buffers.get_pair_mut(
+    from_id, to_id,
 );
 ```
 

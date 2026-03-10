@@ -1695,7 +1695,7 @@ fn power_satisfaction_impact_on_drone_operations() {
 }
 
 // ============================================================================
-// Warp Transport Mode Tests
+// Global Transport Mode Tests
 // ============================================================================
 
 use factory_core::drone::DroneModeConfig;
@@ -1785,7 +1785,7 @@ fn build_global_demander_segment(
 }
 
 // ============================================================================
-// Test 13: Cross-Dimension Transfer Requires Warp
+// Test 13: Cross-Dimension Transfer Requires Global
 // ============================================================================
 
 /// Tests that cross-global-position transfers only work with global drones.
@@ -1850,7 +1850,7 @@ fn cross_global_position_transfer_requires_global_drones() {
 }
 
 // ============================================================================
-// Test 14: Cross-Dimension Transfer Fails Without Warp
+// Test 14: Cross-Dimension Transfer Fails Without Global
 // ============================================================================
 
 /// Tests that cross-global-position transfers fail when only local drones are available.
@@ -1914,7 +1914,7 @@ fn cross_global_position_transfer_fails_without_global_drones() {
 }
 
 // ============================================================================
-// Test 15: Same-Dimension Prefers Regular Over Warp
+// Test 15: Same-Dimension Prefers Local Over Global
 // ============================================================================
 
 /// Tests that same-global-position transfers prefer local drones over global.
@@ -1989,7 +1989,7 @@ fn same_global_position_prefers_local_over_global() {
 }
 
 // ============================================================================
-// Test 16: Warp Fallback When Regular Energy Insufficient
+// Test 16: Global Fallback When Local Energy Insufficient
 // ============================================================================
 
 /// Tests that local trips do NOT fall back to global when local energy is insufficient.
@@ -2011,8 +2011,8 @@ fn no_global_fallback_for_local_trips() {
     let _drone_network = world.add_drone_network();
 
     // Segment 0: Supplier with both drone types
-    // Regular: energy_per_distance = 10, distance 100 = 2000 energy round trip (too expensive)
-    // Warp: fixed cost = 50 energy round trip (affordable)
+    // Local: energy_per_distance = 10, distance 100 = 2000 energy round trip (too expensive)
+    // Global: fixed cost = 50 energy round trip (affordable)
     let mut segment_0 = Segment::with_id(
         SegmentId::new(0, 0),
         vec![],
@@ -2179,7 +2179,7 @@ fn mixed_fleet_cross_and_same_global_position() {
 }
 
 // ============================================================================
-// Test 18: Warp Fixed Travel Time
+// Test 18: Global Fixed Travel Time
 // ============================================================================
 
 /// Tests that global trips use fixed travel time regardless of distance.
@@ -2222,7 +2222,7 @@ fn global_fixed_travel_time() {
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
     // Run just enough ticks for global travel + some scheduling overhead
-    // Warp is 5 ticks one way = 10 ticks round trip
+    // Global is 5 ticks one way = 10 ticks round trip
     // Add ~30 ticks for scheduling and capacity broadcast
     for _ in 0..40 {
         world.run();
@@ -2232,7 +2232,7 @@ fn global_fixed_travel_time() {
     let demander_items = get_station_slot_items(&world, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
-        "Warp should complete quickly regardless of distance, got {} items in 40 ticks",
+        "Global should complete quickly regardless of distance, got {} items in 40 ticks",
         demander_items
     );
 
@@ -2246,7 +2246,7 @@ fn global_fixed_travel_time() {
 }
 
 // ============================================================================
-// Test 19: Warp Drone Return to Correct Pool
+// Test 19: Global Drone Return to Correct Pool
 // ============================================================================
 
 /// Tests that global drones return to the global pool, not the local pool.
@@ -2331,7 +2331,7 @@ fn global_drone_returns_to_global_pool() {
         // Either way, local pool should still be 0
         assert_eq!(
             final_local, 0,
-            "Regular drone pool should remain empty (global drone shouldn't go there)"
+            "Local drone pool should remain empty (global drone shouldn't go there)"
         );
         // Note: final_global is u16, always >= 0, so just verify this executed correctly
         // The real assertion is that the drone returned somewhere (not lost)

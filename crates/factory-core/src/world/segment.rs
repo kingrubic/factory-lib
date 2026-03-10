@@ -257,16 +257,6 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) belt_io_topology_cache: Vec<BeltIoTopologyCacheEntry>,
 
-    // === Router Belt Endpoint Overrides (derived — rebuilt on deserialization) ===
-    /// Explicit source nodes for router input belts (from router EdgeSpecs).
-    /// Used when belts don't appear in regular edges.
-    #[rkyv(with = rkyv::with::Skip)]
-    router_belt_sources: HashMap<BeltId, GraphNode>,
-    /// Explicit destination nodes for router output belts (from router EdgeSpecs).
-    /// Used when belts don't appear in regular edges.
-    #[rkyv(with = rkyv::with::Skip)]
-    router_belt_destinations: HashMap<BeltId, GraphNode>,
-
     // === Per-Tick Sync Bitmaps (derived — rebuilt on deserialization) ===
     /// Factories that executed this tick. Cleared at the start of each run().
     /// Read by batch_exec (for due-set filtering) and by the client caching layer.
@@ -335,7 +325,6 @@ impl PartialEq for Segment {
         // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
         // - belt_has_input_cache, belt_has_output_cache, belt_io_topology_cache (cached topology)
         // - station_slot_* maps (cached topology)
-        // - router_belt_sources, router_belt_destinations (cached topology)
         // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
         // - compiled_state (compilation is deterministic given same input state)
     }
@@ -435,9 +424,6 @@ impl Segment {
             belt_has_input_cache: PackedBitmap::new(belt_count),
             belt_has_output_cache: PackedBitmap::new(belt_count),
             belt_io_topology_cache: vec![BeltIoTopologyCacheEntry::default(); belt_count],
-            // Router belt endpoint overrides (set via set_router_belt_endpoints)
-            router_belt_sources: HashMap::new(),
-            router_belt_destinations: HashMap::new(),
             // Per-tick sync bitmaps (pre-allocated, cleared each run())
             sync_executed_factories: PackedBitmap::new(factory_count),
             sync_executed_belts: PackedBitmap::new(belt_count),
@@ -509,24 +495,6 @@ impl Segment {
 
         // Rebuild execution order, batch schedule, entity-to-belt indices,
         // station slot adjacency, and belt topology caches
-        self.recompute_execution_order();
-    }
-
-    /// Sets explicit source/destination nodes for router belts.
-    ///
-    /// This is used for belts created via router EdgeSpecs where the non-router
-    /// endpoint is known at build time but not discoverable from regular edges.
-    /// After setting, triggers a rebuild of graph edges and execution order.
-    pub fn set_router_belt_endpoints(
-        &mut self,
-        sources: HashMap<BeltId, GraphNode>,
-        destinations: HashMap<BeltId, GraphNode>,
-    ) {
-        self.router_belt_sources = sources;
-        self.router_belt_destinations = destinations;
-        // Mark as dirty to trigger rebuild
-        self.order_dirty = true;
-        // Immediately rebuild (caller expects graph edges to be updated)
         self.recompute_execution_order();
     }
 
@@ -605,11 +573,6 @@ impl Segment {
     /// Returns a reference to the batch execution metrics.
     pub fn batch_metrics(&self) -> &BatchExecutionMetrics {
         &self.batch_metrics
-    }
-
-    /// Resets the batch execution metrics to zero.
-    pub fn reset_batch_metrics(&mut self) {
-        self.batch_metrics.reset();
     }
 
     /// Adds a standalone belt (for router use, without a connecting edge).
