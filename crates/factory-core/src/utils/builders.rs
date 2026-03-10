@@ -18,9 +18,9 @@ use crate::world::graph::{
 };
 use crate::world::segment::Segment;
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, FactoryId, FluidNetworkId,
-    FluidRequirement, FluidType, ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId,
-    PowerNodeId, PowerRole, SegmentId, SlotLimitConfigId, StorageId,
+    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, FactoryId, FluidRequirement, FluidType,
+    ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, PowerRole, SegmentId,
+    SlotLimitConfigId, StorageId,
 };
 
 // =============================================================================
@@ -169,73 +169,37 @@ impl FactoryBuilder {
     }
 
     /// Adds a fluid input requirement to this factory.
+    ///
+    /// The buffer starts unattached. Use the node-based API
+    /// (`attach_fluid_input_to_node`) after segment construction to connect it.
     pub fn with_fluid_input(
         mut self,
         fluid_type: FluidType,
         volume_per_cycle: CompactFluidVolume,
         buffer_capacity: CompactFluidVolume,
-        network_id: FluidNetworkId,
     ) -> Self {
         self.fluid_inputs.push(FluidRequirement {
             fluid_type,
             volume_per_cycle,
             buffer_capacity,
-            network_id: Some(network_id),
-        });
-        self
-    }
-
-    /// Adds a fluid input requirement without attaching to a network.
-    ///
-    /// Use this when the buffer will be attached via the node-based API
-    /// (`attach_fluid_input_to_node`) after segment construction.
-    pub fn with_fluid_input_unattached(
-        mut self,
-        fluid_type: FluidType,
-        volume_per_cycle: CompactFluidVolume,
-        buffer_capacity: CompactFluidVolume,
-    ) -> Self {
-        self.fluid_inputs.push(FluidRequirement {
-            fluid_type,
-            volume_per_cycle,
-            buffer_capacity,
-            network_id: None,
         });
         self
     }
 
     /// Adds a fluid output requirement to this factory.
+    ///
+    /// The buffer starts unattached. Use the node-based API
+    /// (`attach_fluid_output_to_node`) after segment construction to connect it.
     pub fn with_fluid_output(
         mut self,
         fluid_type: FluidType,
         volume_per_cycle: CompactFluidVolume,
         buffer_capacity: CompactFluidVolume,
-        network_id: FluidNetworkId,
     ) -> Self {
         self.fluid_outputs.push(FluidRequirement {
             fluid_type,
             volume_per_cycle,
             buffer_capacity,
-            network_id: Some(network_id),
-        });
-        self
-    }
-
-    /// Adds a fluid output requirement without attaching to a network.
-    ///
-    /// Use this when the buffer will be attached via the node-based API
-    /// (`attach_fluid_output_to_node`) after segment construction.
-    pub fn with_fluid_output_unattached(
-        mut self,
-        fluid_type: FluidType,
-        volume_per_cycle: CompactFluidVolume,
-        buffer_capacity: CompactFluidVolume,
-    ) -> Self {
-        self.fluid_outputs.push(FluidRequirement {
-            fluid_type,
-            volume_per_cycle,
-            buffer_capacity,
-            network_id: None,
         });
         self
     }

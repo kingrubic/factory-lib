@@ -209,9 +209,9 @@ use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidNetworkId, FluidProducerId,
-    FluidRequirement, FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId,
-    PowerRole, ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
+    CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidProducerId, FluidRequirement,
+    FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole,
+    ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -1042,54 +1042,6 @@ impl FactoryArrays {
             if old_network != network {
                 self.set_last_observed_power(id, 0);
             }
-        }
-    }
-
-    // === Fluid Network Sync ===
-
-    /// Sets the fluid network for a specific factory input slot.
-    /// Used when attaching/detaching factory fluid inputs from networks.
-    pub fn set_fluid_input_network(
-        &mut self,
-        id: FactoryId,
-        input_index: usize,
-        network: Option<FluidNetworkId>,
-    ) {
-        debug_assert!(
-            self.configs
-                .get(id.idx())
-                .is_some_and(|c| input_index < c.fluid_inputs.len()),
-            "set_fluid_input_network: invalid factory {:?} or input_index {}",
-            id,
-            input_index,
-        );
-        if let Some(config) = self.configs.get_mut(id.idx())
-            && let Some(req) = config.fluid_inputs.get_mut(input_index)
-        {
-            req.network_id = network;
-        }
-    }
-
-    /// Sets the fluid network for a specific factory output slot.
-    /// Used when attaching/detaching factory fluid outputs from networks.
-    pub fn set_fluid_output_network(
-        &mut self,
-        id: FactoryId,
-        output_index: usize,
-        network: Option<FluidNetworkId>,
-    ) {
-        debug_assert!(
-            self.configs
-                .get(id.idx())
-                .is_some_and(|c| output_index < c.fluid_outputs.len()),
-            "set_fluid_output_network: invalid factory {:?} or output_index {}",
-            id,
-            output_index,
-        );
-        if let Some(config) = self.configs.get_mut(id.idx())
-            && let Some(req) = config.fluid_outputs.get_mut(output_index)
-        {
-            req.network_id = network;
         }
     }
 
@@ -2040,7 +1992,6 @@ impl FactoryArrays {
         // Grow consumer buffers (append inert: no network, vpc=0)
         while self.fluid_consumer_ids.entity_len(idx) < target_consumers {
             let new_id = fluid_buffers.add_consumer(
-                None, // no network
                 consumer_capacity,
                 0, // vpc=0: inert sentinel
                 1, // placeholder tpc (never used with vpc=0)
@@ -2069,7 +2020,6 @@ impl FactoryArrays {
         // Grow producer buffers (append inert: no network)
         while self.fluid_producer_ids.entity_len(idx) < target_producers {
             let new_id = fluid_buffers.add_producer(
-                None, // no network
                 producer_capacity,
                 0, // vpc set when recipe is applied
                 0, // placeholder fluid_type
@@ -2327,7 +2277,6 @@ impl FactoryArrays {
                     fluid_type: batch.fluid_type,
                     volume_per_cycle: batch.volume_per_cycle,
                     buffer_capacity: fluid_buffers.consumer_capacity(cid),
-                    network_id: fluid_buffers.consumer_network_id(cid),
                 }
             })
             .collect();
@@ -2343,7 +2292,6 @@ impl FactoryArrays {
                     fluid_type: batch.fluid_type,
                     volume_per_cycle: batch.volume_per_cycle,
                     buffer_capacity: fluid_buffers.producer_capacity(pid),
-                    network_id: fluid_buffers.producer_network_id(pid),
                 }
             })
             .collect();

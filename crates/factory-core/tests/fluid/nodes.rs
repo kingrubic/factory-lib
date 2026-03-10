@@ -557,7 +557,7 @@ fn world_with_fluid_input_factory() -> (
         .factory(
             FactoryBuilder::source(ITEM_A, 1, tpc)
                 .with_power_consumer(power_node, 100)
-                .with_fluid_input_unattached(WATER, 200, 1000),
+                .with_fluid_input(WATER, 200, 1000),
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
@@ -759,7 +759,7 @@ fn nway_split_updates_buffer_network_ids() {
         .factory(
             FactoryBuilder::source(ITEM_A, 1, 10)
                 .with_power_consumer(power_node, 100)
-                .with_fluid_input_unattached(WATER, 200, 1000),
+                .with_fluid_input(WATER, 200, 1000),
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)

@@ -610,11 +610,6 @@ impl World {
                 segment
                     .fluid_buffers_mut()
                     .sync_consumer_delivery(cid, &self.fluid_scratch_delivered);
-                segment.factory_arrays_mut().set_fluid_input_network(
-                    factory_ref.local,
-                    idx as usize,
-                    Some(new_network),
-                );
             }
             FluidEntityId::FactoryOutput(factory_ref, idx) => {
                 let Some(segment_arc) = self.segments.get(&factory_ref.segment) else {
@@ -628,11 +623,6 @@ impl World {
                 segment
                     .fluid_buffers_mut()
                     .set_producer_network_id(pid, Some(new_network));
-                segment.factory_arrays_mut().set_fluid_output_network(
-                    factory_ref.local,
-                    idx as usize,
-                    Some(new_network),
-                );
             }
             FluidEntityId::Tank(_) | FluidEntityId::PassiveSource(_) => {
                 // No per-entity buffer to update
@@ -1300,13 +1290,6 @@ impl World {
             return Err(FluidNetworkError::AlreadyAttached(existing));
         }
 
-        // Sync factory config
-        segment.factory_arrays_mut().set_fluid_input_network(
-            factory.local,
-            input_index,
-            Some(network_id),
-        );
-
         // Report online if factory is mid-cycle
         if segment.factory_arrays().is_online(factory.local)
             && let Some(rate) = segment
@@ -1343,11 +1326,6 @@ impl World {
             .fluid_buffers_mut()
             .detach_consumer(cid)
             .ok_or(FluidNetworkError::AlreadyDetached)?;
-
-        // Sync factory config
-        segment
-            .factory_arrays_mut()
-            .set_fluid_input_network(factory.local, input_index, None);
 
         // Report offline if factory is mid-cycle
         if segment.factory_arrays().is_online(factory.local)
@@ -1411,13 +1389,6 @@ impl World {
             return Err(FluidNetworkError::AlreadyAttached(existing));
         }
 
-        // Sync factory config
-        segment.factory_arrays_mut().set_fluid_output_network(
-            factory.local,
-            output_index,
-            Some(network_id),
-        );
-
         // Report online if factory is mid-cycle
         if segment.factory_arrays().is_online(factory.local)
             && let Some(rate) = segment
@@ -1454,11 +1425,6 @@ impl World {
             .fluid_buffers_mut()
             .detach_producer(pid)
             .ok_or(FluidNetworkError::AlreadyDetached)?;
-
-        // Sync factory config
-        segment
-            .factory_arrays_mut()
-            .set_fluid_output_network(factory.local, output_index, None);
 
         // Report offline if factory is mid-cycle
         if segment.factory_arrays().is_online(factory.local)

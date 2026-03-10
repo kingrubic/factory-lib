@@ -378,6 +378,7 @@ impl Segment {
                     // Report fluid offline
                     collect_fluid_reports_offline(
                         &self.factory_arrays,
+                        &self.fluid_buffers,
                         &[factory_id],
                         &mut self.fluid_reports,
                     );
@@ -484,12 +485,14 @@ impl Segment {
         if !was_online && is_online {
             collect_fluid_reports_online(
                 &self.factory_arrays,
+                &self.fluid_buffers,
                 &[factory_id],
                 &mut self.fluid_reports,
             );
         } else if was_online && !is_online {
             collect_fluid_reports_offline(
                 &self.factory_arrays,
+                &self.fluid_buffers,
                 &[factory_id],
                 &mut self.fluid_reports,
             );

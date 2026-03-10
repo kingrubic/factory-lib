@@ -82,18 +82,15 @@ impl Segment {
     pub fn factory_fluid_satisfaction(&self, factory_id: FactoryId) -> u64 {
         use crate::fluid::FLUID_SCALE;
 
-        let Some(config) = self.factory_arrays.config(factory_id) else {
-            return FLUID_SCALE;
-        };
-        if config.fluid_inputs.is_empty() {
+        let consumer_ids = self.factory_arrays.fluid_consumer_ids(factory_id);
+        if consumer_ids.is_empty() {
             return FLUID_SCALE;
         }
 
-        config
-            .fluid_inputs
+        consumer_ids
             .iter()
-            .map(|req| {
-                if let Some(network_id) = req.network_id {
+            .map(|&cid| {
+                if let Some(network_id) = self.fluid_buffers.consumer_network_id(cid) {
                     self.fluid_satisfactions
                         .get(network_id.0 as usize)
                         .copied()

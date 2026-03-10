@@ -687,7 +687,8 @@ define_simple_id!(FluidProducerId, u32);
 /// A factory's fluid requirement for one input or output slot.
 ///
 /// Specifies the fluid type, volume consumed/produced per cycle,
-/// local buffer capacity, and which fluid network it connects to.
+/// and local buffer capacity. Network attachment is a separate operation
+/// via the node-based API (`attach_fluid_input_to_node` / `attach_fluid_output_to_node`).
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvDeserialize, RkyvSerialize,
 )]
@@ -695,7 +696,6 @@ pub struct FluidRequirement {
     pub fluid_type: FluidType,
     pub volume_per_cycle: CompactFluidVolume,
     pub buffer_capacity: CompactFluidVolume,
-    pub network_id: Option<FluidNetworkId>,
 }
 
 /// Reference to an entity that can be attached to a fluid node.

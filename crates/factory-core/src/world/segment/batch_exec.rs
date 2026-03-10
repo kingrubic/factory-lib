@@ -839,7 +839,12 @@ impl Segment {
                 }
             }
             // Fluid online
-            collect_fluid_reports_online(&self.factory_arrays, &[fid], &mut self.fluid_reports);
+            collect_fluid_reports_online(
+                &self.factory_arrays,
+                &self.fluid_buffers,
+                &[fid],
+                &mut self.fluid_reports,
+            );
         }
 
         // Report power + fluid offline for factories that transitioned online→offline.
@@ -863,7 +868,12 @@ impl Segment {
                 }
             }
             // Fluid offline
-            collect_fluid_reports_offline(&self.factory_arrays, &[fid], &mut self.fluid_reports);
+            collect_fluid_reports_offline(
+                &self.factory_arrays,
+                &self.fluid_buffers,
+                &[fid],
+                &mut self.fluid_reports,
+            );
         }
 
         // Wake downstream belts for factories that emitted
@@ -1344,6 +1354,7 @@ pub(super) fn consume_fluid_inputs(
 /// online events. These are processed by World after `run()` returns.
 pub(super) fn collect_fluid_reports_online(
     factory_arrays: &crate::production::FactoryArrays,
+    fluid_buffers: &FluidBufferArrays,
     started: &[FactoryId],
     reports: &mut Vec<super::FluidReport>,
 ) {
@@ -1353,27 +1364,27 @@ pub(super) fn collect_fluid_reports_online(
         };
         let tpc = factory_arrays.ticks_per_cycle(fid);
         // Report consumption online for fluid inputs
-        for req in &config.fluid_inputs {
-            if let Some(network_id) = req.network_id {
+        let consumer_ids = factory_arrays.fluid_consumer_ids(fid);
+        debug_assert_eq!(consumer_ids.len(), config.fluid_inputs.len());
+        for (i, &cid) in consumer_ids.iter().enumerate() {
+            if let Some(network_id) = fluid_buffers.consumer_network_id(cid) {
+                let vpc = config.fluid_inputs[i].volume_per_cycle;
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(
-                        req.volume_per_cycle as u64,
-                        tpc as u64,
-                    ),
+                    rate: crate::fluid::fluid_rate_per_tick(vpc as u64, tpc as u64),
                     kind: super::FluidReportKind::ConsumptionOnline,
                 });
             }
         }
         // Report production online for fluid outputs
-        for req in &config.fluid_outputs {
-            if let Some(network_id) = req.network_id {
+        let producer_ids = factory_arrays.fluid_producer_ids(fid);
+        debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
+        for (i, &pid) in producer_ids.iter().enumerate() {
+            if let Some(network_id) = fluid_buffers.producer_network_id(pid) {
+                let vpc = config.fluid_outputs[i].volume_per_cycle;
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(
-                        req.volume_per_cycle as u64,
-                        tpc as u64,
-                    ),
+                    rate: crate::fluid::fluid_rate_per_tick(vpc as u64, tpc as u64),
                     kind: super::FluidReportKind::ProductionOnline,
                 });
             }
@@ -1387,6 +1398,7 @@ pub(super) fn collect_fluid_reports_online(
 /// offline events. These are processed by World after `run()` returns.
 pub(super) fn collect_fluid_reports_offline(
     factory_arrays: &crate::production::FactoryArrays,
+    fluid_buffers: &FluidBufferArrays,
     idle: &[FactoryId],
     reports: &mut Vec<super::FluidReport>,
 ) {
@@ -1396,27 +1408,27 @@ pub(super) fn collect_fluid_reports_offline(
         };
         let tpc = factory_arrays.ticks_per_cycle(fid);
         // Report consumption offline for fluid inputs
-        for req in &config.fluid_inputs {
-            if let Some(network_id) = req.network_id {
+        let consumer_ids = factory_arrays.fluid_consumer_ids(fid);
+        debug_assert_eq!(consumer_ids.len(), config.fluid_inputs.len());
+        for (i, &cid) in consumer_ids.iter().enumerate() {
+            if let Some(network_id) = fluid_buffers.consumer_network_id(cid) {
+                let vpc = config.fluid_inputs[i].volume_per_cycle;
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(
-                        req.volume_per_cycle as u64,
-                        tpc as u64,
-                    ),
+                    rate: crate::fluid::fluid_rate_per_tick(vpc as u64, tpc as u64),
                     kind: super::FluidReportKind::ConsumptionOffline,
                 });
             }
         }
         // Report production offline for fluid outputs
-        for req in &config.fluid_outputs {
-            if let Some(network_id) = req.network_id {
+        let producer_ids = factory_arrays.fluid_producer_ids(fid);
+        debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
+        for (i, &pid) in producer_ids.iter().enumerate() {
+            if let Some(network_id) = fluid_buffers.producer_network_id(pid) {
+                let vpc = config.fluid_outputs[i].volume_per_cycle;
                 reports.push(super::FluidReport {
                     network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(
-                        req.volume_per_cycle as u64,
-                        tpc as u64,
-                    ),
+                    rate: crate::fluid::fluid_rate_per_tick(vpc as u64, tpc as u64),
                     kind: super::FluidReportKind::ProductionOffline,
                 });
             }

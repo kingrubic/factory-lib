@@ -1643,13 +1643,13 @@ impl<'a> SegmentMutation<'a> {
             }
 
             // Allocate fluid buffers in segment's FluidBufferArrays
+            // Buffers start unattached; network attachment is a separate operation.
             if !spec.fluid_inputs.is_empty() {
                 let consumer_ids: Vec<_> = spec
                     .fluid_inputs
                     .iter()
                     .map(|req| {
                         segment.fluid_buffers_mut().add_consumer(
-                            req.network_id,
                             req.buffer_capacity,
                             req.volume_per_cycle,
                             spec.ticks_per_cycle,
@@ -1662,20 +1662,6 @@ impl<'a> SegmentMutation<'a> {
                         .fluid_buffers_mut()
                         .register_consumer_owner(cid, factory_id);
                 }
-                // Sync last_observed_delivery from current network state so
-                // the buffer doesn't catch up on historical delivery.
-                for (i, &cid) in consumer_ids.iter().enumerate() {
-                    if let Some(network_id) = spec.fluid_inputs[i].network_id {
-                        let delivered = segment
-                            .fluid_delivered
-                            .get(network_id.0 as usize)
-                            .copied()
-                            .unwrap_or(0);
-                        segment
-                            .fluid_buffers_mut()
-                            .set_consumer_last_observed_delivery(cid, delivered as u32);
-                    }
-                }
                 segment
                     .factory_arrays_mut()
                     .set_fluid_consumer_ids(factory_id, &consumer_ids);
@@ -1686,7 +1672,6 @@ impl<'a> SegmentMutation<'a> {
                     .iter()
                     .map(|req| {
                         segment.fluid_buffers_mut().add_producer(
-                            req.network_id,
                             req.buffer_capacity,
                             req.volume_per_cycle,
                             req.fluid_type,
@@ -2215,19 +2200,27 @@ impl<'a> SegmentMutation<'a> {
                         && segment.factory_arrays().is_online(id)
                     {
                         let tpc = segment.factory_arrays().ticks_per_cycle(id);
-                        for req in &config.fluid_inputs {
-                            if let Some(network_id) = req.network_id {
+                        let consumer_ids = segment.factory_arrays().fluid_consumer_ids(id);
+                        debug_assert_eq!(consumer_ids.len(), config.fluid_inputs.len());
+                        for (i, &cid) in consumer_ids.iter().enumerate() {
+                            if let Some(network_id) =
+                                segment.fluid_buffers().consumer_network_id(cid)
+                            {
                                 let rate = crate::fluid::fluid_rate_per_tick(
-                                    req.volume_per_cycle as u64,
+                                    config.fluid_inputs[i].volume_per_cycle as u64,
                                     tpc as u64,
                                 );
                                 result.fluid_consumers_offline.push((network_id, rate));
                             }
                         }
-                        for req in &config.fluid_outputs {
-                            if let Some(network_id) = req.network_id {
+                        let producer_ids = segment.factory_arrays().fluid_producer_ids(id);
+                        debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
+                        for (i, &pid) in producer_ids.iter().enumerate() {
+                            if let Some(network_id) =
+                                segment.fluid_buffers().producer_network_id(pid)
+                            {
                                 let rate = crate::fluid::fluid_rate_per_tick(
-                                    req.volume_per_cycle as u64,
+                                    config.fluid_outputs[i].volume_per_cycle as u64,
                                     tpc as u64,
                                 );
                                 result.fluid_producers_offline.push((network_id, rate));
@@ -3052,15 +3045,25 @@ fn collect_fluid_offline_reports(segment: &Segment, id: FactoryId, result: &mut 
         return;
     };
     let tpc = segment.factory_arrays().ticks_per_cycle(id);
-    for req in &config.fluid_inputs {
-        if let Some(network_id) = req.network_id {
-            let rate = crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc as u64);
+    let consumer_ids = segment.factory_arrays().fluid_consumer_ids(id);
+    debug_assert_eq!(consumer_ids.len(), config.fluid_inputs.len());
+    for (i, &cid) in consumer_ids.iter().enumerate() {
+        if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid) {
+            let rate = crate::fluid::fluid_rate_per_tick(
+                config.fluid_inputs[i].volume_per_cycle as u64,
+                tpc as u64,
+            );
             result.fluid_consumers_offline.push((network_id, rate));
         }
     }
-    for req in &config.fluid_outputs {
-        if let Some(network_id) = req.network_id {
-            let rate = crate::fluid::fluid_rate_per_tick(req.volume_per_cycle as u64, tpc as u64);
+    let producer_ids = segment.factory_arrays().fluid_producer_ids(id);
+    debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
+    for (i, &pid) in producer_ids.iter().enumerate() {
+        if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid) {
+            let rate = crate::fluid::fluid_rate_per_tick(
+                config.fluid_outputs[i].volume_per_cycle as u64,
+                tpc as u64,
+            );
             result.fluid_producers_offline.push((network_id, rate));
         }
     }
