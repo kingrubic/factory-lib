@@ -1122,6 +1122,30 @@ impl World {
         Some(network_arc.read().expect("network lock poisoned").stats())
     }
 
+    /// Returns whether passive sources on a fluid network are stalled.
+    ///
+    /// Passive sources stall when the pool is at capacity and passive production
+    /// exceeds consumption. Returns `None` if the network doesn't exist.
+    pub fn fluid_network_passive_stalled(&self, network_id: FluidNetworkId) -> Option<bool> {
+        let network_arc = self.fluid_networks.get(network_id)?;
+        Some(
+            network_arc
+                .read()
+                .expect("network lock poisoned")
+                .passive_stalled(),
+        )
+    }
+
+    /// Returns whether a passive fluid source is stalled.
+    ///
+    /// Looks up the source's node → network → stall flag.
+    /// Returns `None` if the source or its network doesn't exist.
+    pub fn passive_source_stalled(&self, source_id: PassiveFluidSourceId) -> Option<bool> {
+        let node = self.fluid_sources.node(source_id)?;
+        let network_id = self.fluid_node_graph.network_for_node(node)?;
+        self.fluid_network_passive_stalled(network_id)
+    }
+
     /// Sets the fluid type for a network.
     ///
     /// This is `pub(crate)` because network types should normally be set by attaching
@@ -1613,6 +1637,7 @@ impl World {
         }
 
         // Step 2: Deposit aggregated totals to network pools, compute accepted.
+        // Reserve pool space for passive surplus so passive sources have priority.
         for nid in 0..buf_len {
             let total = self.fluid_drain_totals[nid];
             if total == 0 {
@@ -1621,9 +1646,15 @@ impl World {
             let network_id = FluidNetworkId(nid as u32);
             if let Some(network_arc) = self.fluid_networks.get(network_id) {
                 let network = network_arc.read().expect("network lock poisoned");
+                // Reserve pool space for passive surplus (arrives via update_pool each tick)
+                let passive_surplus = network.passive_surplus_per_tick();
+                let pool_space =
+                    (network.pool_capacity() as u64).saturating_sub(network.pool_level() as u64);
+                let factory_space = pool_space.saturating_sub(passive_surplus);
+                let capped_total = total.min(factory_space);
                 // Sum of u16 producer levels fits safely in u32 (FluidVolume).
-                let overflow = network.deposit(total as FluidVolume) as u64;
-                self.fluid_drain_accepted[nid] = total - overflow;
+                let overflow = network.deposit(capped_total as FluidVolume) as u64;
+                self.fluid_drain_accepted[nid] = capped_total - overflow;
             }
             // If network doesn't exist, accepted stays 0 — no fluid is drained
             // from producers (fluid stays in buffers, matching old behavior).

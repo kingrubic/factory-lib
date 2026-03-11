@@ -122,6 +122,10 @@ pub struct FluidNetwork {
     /// Snapshotted pool drain rate from the current update() call.
     current_drain_rate: u64,
 
+    // === Passive Stall Tracking ===
+    /// True when passive sources are stalled (pool at capacity and passive > consumption).
+    passive_stalled: bool,
+
     // === Dirty Flag ===
     /// Set when production or consumption changes.
     /// Atomic because report_*_online/offline use &self.
@@ -158,6 +162,7 @@ impl FluidNetwork {
             regime_transition_tick: None,
             previous_drain_rate: 0,
             current_drain_rate: 0,
+            passive_stalled: false,
             dirty: AtomicBool::new(true), // Start dirty to ensure first update() recalculates
         }
     }
@@ -306,6 +311,11 @@ impl FluidNetwork {
 
         // Snapshot drain rate for transition detection
         self.current_drain_rate = self.pool_net_drain_rate();
+
+        // Track passive stall: pool at capacity and passive production exceeds consumption
+        let pool = self.pool_level.load(Ordering::Acquire);
+        self.passive_stalled = pool >= self.pool_capacity
+            && self.passive_production > self.online_consumption.load(Ordering::Acquire);
     }
 
     // === Satisfaction Queries ===
@@ -387,6 +397,21 @@ impl FluidNetwork {
     /// Returns the raw scaled online consumption rate (for internal transfer).
     pub(crate) fn online_consumption_raw(&self) -> u64 {
         self.online_consumption.load(Ordering::Acquire)
+    }
+
+    /// Returns the per-tick mB surplus of passive production over consumption.
+    ///
+    /// Zero when passive production <= consumption. Used by `fluid_flow_phase()`
+    /// to reserve pool space for passive deposits, giving passive sources priority
+    /// over factory-based producers.
+    pub fn passive_surplus_per_tick(&self) -> u64 {
+        let consumption = self.online_consumption.load(Ordering::Acquire);
+        self.passive_production.saturating_sub(consumption) / FLUID_SCALE
+    }
+
+    /// Returns true if passive sources are stalled (pool at capacity with surplus).
+    pub fn passive_stalled(&self) -> bool {
+        self.passive_stalled
     }
 
     /// Returns the net pool drain rate in FLUID_SCALE units (raw, not divided).
@@ -521,6 +546,7 @@ impl FluidNetwork {
         self.regime_transition_tick = None;
         self.previous_drain_rate = 0;
         self.current_drain_rate = 0;
+        self.passive_stalled = false;
         self.dirty.store(true, Ordering::Release);
         FluidFlushResult { fluid_type, volume }
     }
@@ -537,6 +563,7 @@ impl FluidNetwork {
             production: self.total_production(),
             consumption: self.online_consumption(),
             regime: self.current_regime,
+            passive_stalled: self.passive_stalled,
         }
     }
 
@@ -666,6 +693,8 @@ pub struct FluidNetworkStats {
     pub consumption: FluidRate,
     /// Current satisfaction regime.
     pub regime: FluidRegime,
+    /// True when passive sources are stalled (pool at capacity with surplus).
+    pub passive_stalled: bool,
 }
 
 impl FluidNetworkStats {
@@ -707,6 +736,7 @@ impl Clone for FluidNetwork {
             regime_transition_tick: self.regime_transition_tick,
             previous_drain_rate: self.previous_drain_rate,
             current_drain_rate: self.current_drain_rate,
+            passive_stalled: self.passive_stalled,
             dirty: AtomicBool::new(self.dirty.load(Ordering::Relaxed)),
         }
     }
@@ -1207,6 +1237,7 @@ mod tests {
             production: 100,
             consumption: 50,
             regime: FluidRegime::PoolFilling,
+            passive_stalled: false,
         };
         assert!((stats.pool_fill_ratio() - 0.25).abs() < f32::EPSILON);
     }
@@ -1221,6 +1252,7 @@ mod tests {
             production: 0,
             consumption: 0,
             regime: FluidRegime::PoolEmpty,
+            passive_stalled: false,
         };
         assert_eq!(stats.pool_fill_ratio(), 0.0);
     }
@@ -1337,5 +1369,119 @@ mod tests {
         }
         // 10 ticks of filling at 50/tick = 500
         assert_eq!(network.pool_level(), 500);
+    }
+
+    // =========================================================================
+    // Passive Surplus Per Tick Tests
+    // =========================================================================
+
+    #[test]
+    fn passive_surplus_zero_when_no_passive() {
+        let network = FluidNetwork::new();
+        network.report_consumption_online(100 * FLUID_SCALE);
+        assert_eq!(network.passive_surplus_per_tick(), 0);
+    }
+
+    #[test]
+    fn passive_surplus_zero_when_passive_equals_consumption() {
+        let mut network = FluidNetwork::new();
+        network.add_passive_source(100);
+        network.report_consumption_online(100 * FLUID_SCALE);
+        assert_eq!(network.passive_surplus_per_tick(), 0);
+    }
+
+    #[test]
+    fn passive_surplus_zero_when_passive_below_consumption() {
+        let mut network = FluidNetwork::new();
+        network.add_passive_source(50);
+        network.report_consumption_online(100 * FLUID_SCALE);
+        assert_eq!(network.passive_surplus_per_tick(), 0);
+    }
+
+    #[test]
+    fn passive_surplus_positive_when_passive_exceeds_consumption() {
+        let mut network = FluidNetwork::new();
+        network.add_passive_source(200);
+        network.report_consumption_online(100 * FLUID_SCALE);
+        assert_eq!(network.passive_surplus_per_tick(), 100);
+    }
+
+    #[test]
+    fn passive_surplus_equals_passive_when_no_consumption() {
+        let mut network = FluidNetwork::new();
+        network.add_passive_source(150);
+        assert_eq!(network.passive_surplus_per_tick(), 150);
+    }
+
+    // =========================================================================
+    // Passive Stalled Flag Tests
+    // =========================================================================
+
+    #[test]
+    fn passive_not_stalled_when_pool_below_capacity() {
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(1000);
+        network.add_fluid(500);
+        network.add_passive_source(100);
+        // No consumption, passive > 0, but pool < capacity
+        network.update(1);
+        assert!(!network.passive_stalled());
+    }
+
+    #[test]
+    fn passive_stalled_when_pool_at_capacity_with_surplus() {
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(1000);
+        network.add_fluid(1000);
+        network.add_passive_source(100);
+        // No consumption, pool at capacity, passive > consumption (0)
+        network.update(1);
+        assert!(network.passive_stalled());
+    }
+
+    #[test]
+    fn passive_not_stalled_when_pool_at_capacity_but_no_surplus() {
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(1000);
+        network.add_fluid(1000);
+        network.add_passive_source(100);
+        network.report_consumption_online(100 * FLUID_SCALE);
+        // Pool at capacity but passive == consumption, no surplus
+        network.update(1);
+        assert!(!network.passive_stalled());
+    }
+
+    #[test]
+    fn passive_not_stalled_when_no_passive_production() {
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(1000);
+        network.add_fluid(1000);
+        network.update(1);
+        assert!(!network.passive_stalled());
+    }
+
+    #[test]
+    fn passive_stalled_reset_on_flush() {
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(1000);
+        network.add_fluid(1000);
+        network.add_passive_source(100);
+        network.update(1);
+        assert!(network.passive_stalled());
+
+        network.flush();
+        assert!(!network.passive_stalled());
+    }
+
+    #[test]
+    fn passive_stalled_included_in_stats() {
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(1000);
+        network.add_fluid(1000);
+        network.add_passive_source(100);
+        network.update(1);
+
+        let stats = network.stats();
+        assert!(stats.passive_stalled);
     }
 }

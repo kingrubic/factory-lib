@@ -2948,6 +2948,221 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
     );
 }
 
+// =========================================================================
+// Passive Fluid Priority & Stall Tracking
+// =========================================================================
+
+/// When passive production covers all consumption, factory producers should be
+/// unable to deposit into the pool (space reserved for passive surplus).
+/// Their output buffers fill up, causing factories to stall.
+#[test]
+fn passive_priority_factory_stalls_when_passive_covers_demand() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 1_000_000).unwrap();
+
+    let fluid_net = world.add_fluid_network();
+    // Passive produces 500 mB/tick, consumer needs 100 mB/tick.
+    // Surplus = 400 mB/tick — factory deposits should be limited.
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Consumer factory: needs 100 mB WATER per cycle, tpc=10, vpc=100.
+    let consumer_seg = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::sink(vec![(ITEM_A, 1)], 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 100, 500),
+        )
+        .storage_with_items(cfg, ITEM_A, 10_000)
+        .connect_storage_to_factory(0, 0, 0)
+        .build_with_world(&world);
+    let consumer_sid = world.add_segment(consumer_seg).unwrap();
+    let consumer_ref = FactoryRef::new(consumer_sid, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
+        .unwrap();
+
+    // Producer factory: outputs 50 mB WATER per cycle, tpc=10, vpc=50.
+    let producer_seg = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(WATER, 50, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+    let producer_sid = world.add_segment(producer_seg).unwrap();
+    let producer_ref = FactoryRef::new(producer_sid, FactoryId::new(0, 0));
+    world
+        .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
+        .unwrap();
+
+    // Run simulation — passive surplus should block factory deposits
+    for _ in 0..500 {
+        world.run();
+    }
+
+    // Pool should be at capacity (passive surplus fills it)
+    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    assert_eq!(
+        stats.pool_level, stats.pool_capacity,
+        "Pool should be at capacity from passive surplus"
+    );
+
+    // Passive should be stalled (pool full + surplus)
+    assert!(
+        stats.passive_stalled,
+        "Passive sources should show as stalled when pool is at capacity"
+    );
+
+    // The producer factory's output buffer should be full (or nearly full)
+    // because factory deposits were limited by passive priority.
+    let buf_info = world.factory_fluid_buffer_info(producer_ref).unwrap();
+    let producer_level = buf_info.producers[0].level;
+    assert!(
+        producer_level >= 400,
+        "Producer buffer should be nearly full ({producer_level}/500) since pool is full"
+    );
+}
+
+/// When passive production is insufficient to cover consumption, factory
+/// producers should deposit normally with no restrictions.
+#[test]
+fn passive_priority_factory_produces_when_deficit_exists() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 1_000_000).unwrap();
+
+    let fluid_net = world.add_fluid_network();
+    // Passive produces 50 mB/tick, consumer needs 100 mB/tick.
+    // No surplus — factory deposits should proceed normally.
+    world.add_passive_fluid_source(fluid_net, 50).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Consumer factory: needs 100 mB WATER per cycle, tpc=10, vpc=100.
+    let consumer_seg = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::sink(vec![(ITEM_A, 1)], 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 100, 500),
+        )
+        .storage_with_items(cfg, ITEM_A, 10_000)
+        .connect_storage_to_factory(0, 0, 0)
+        .build_with_world(&world);
+    let consumer_sid = world.add_segment(consumer_seg).unwrap();
+    let consumer_ref = FactoryRef::new(consumer_sid, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
+        .unwrap();
+
+    // Producer factory: outputs 200 mB WATER per cycle, tpc=10, vpc=200.
+    let producer_seg = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_output(WATER, 200, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+    let producer_sid = world.add_segment(producer_seg).unwrap();
+    let producer_ref = FactoryRef::new(producer_sid, FactoryId::new(0, 0));
+    world
+        .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
+        .unwrap();
+
+    // Run simulation — deficit means factory should deposit freely
+    for _ in 0..200 {
+        world.run();
+    }
+
+    // Producer buffer should NOT be full (deposits accepted)
+    let buf_info = world.factory_fluid_buffer_info(producer_ref).unwrap();
+    let producer_level = buf_info.producers[0].level;
+    assert!(
+        producer_level < 400,
+        "Producer buffer should not be full ({producer_level}/500) when deficit exists"
+    );
+
+    // Passive should NOT be stalled (deficit exists)
+    let stalled = world.fluid_network_passive_stalled(fluid_net).unwrap();
+    assert!(
+        !stalled,
+        "Passive sources should not be stalled when there's a deficit"
+    );
+}
+
+/// Verify the passive_source_stalled query API returns correct results.
+#[test]
+fn passive_stalled_query_api() {
+    let mut world = World::new_sequential();
+
+    let (fluid_node, fluid_net) = world.add_fluid_node();
+    world.add_tank_capacity(fluid_net, 1000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 1000).unwrap();
+
+    let source_id = world
+        .add_passive_fluid_source_to_node(fluid_node, 100)
+        .unwrap();
+
+    // No consumption, pool at capacity → stalled
+    world.run();
+
+    assert_eq!(
+        world.fluid_network_passive_stalled(fluid_net),
+        Some(true),
+        "Network-level stall query should return true"
+    );
+    assert_eq!(
+        world.passive_source_stalled(source_id),
+        Some(true),
+        "Source-level stall query should return true"
+    );
+
+    // Add consumption that exceeds passive → no longer stalled.
+    // Passive = 100 mB/tick, so we need consumption > 100 mB/tick.
+    // With vpc=500, tpc=1 → rate = 500 mB/tick (> 100 passive).
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 1_000_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let consumer_seg = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::sink(vec![(ITEM_A, 1)], 1)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 500, 5000),
+        )
+        .storage_with_items(cfg, ITEM_A, 60_000)
+        .connect_storage_to_factory(0, 0, 0)
+        .build_with_world(&world);
+    let consumer_sid = world.add_segment(consumer_seg).unwrap();
+    let consumer_ref = FactoryRef::new(consumer_sid, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
+        .unwrap();
+
+    // Run until pool drains below capacity
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let stalled = world.fluid_network_passive_stalled(fluid_net).unwrap();
+    assert!(
+        !stalled,
+        "Passive should not be stalled when consumption exceeds passive production"
+    );
+}
+
 /// Flushing a network with online production/consumption returns an error.
 #[test]
 fn flush_errors_when_in_use() {
