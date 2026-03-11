@@ -25,7 +25,7 @@ use super::FluidFlushResult;
 use factory_types::{FluidRate, FluidType, FluidVolume, Ticks};
 use rkyv::with::{AtomicLoad, Relaxed};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
 ///
@@ -66,10 +66,10 @@ pub struct FluidNetwork {
     /// Current volume of fluid in the shared pool (mB).
     /// Atomic for concurrent deposit/withdraw from multiple segments.
     #[rkyv(with = AtomicLoad<Relaxed>)]
-    pool_level: AtomicU64,
+    pool_level: AtomicU32,
 
     /// Maximum pool capacity (mB). Sum of all tank capacities on this network.
-    pool_capacity: u64,
+    pool_capacity: FluidVolume,
 
     // === Passive Production ===
     /// Passive fluid production rate in scaled units (mB/tick × FLUID_SCALE).
@@ -148,7 +148,7 @@ impl FluidNetwork {
         Self {
             fluid_type: None,
             current_tick: 0,
-            pool_level: AtomicU64::new(0),
+            pool_level: AtomicU32::new(0),
             pool_capacity: 0,
             passive_production: 0,
             online_production: AtomicU64::new(0),
@@ -194,12 +194,12 @@ impl FluidNetwork {
 
     /// Returns the current pool level (mB).
     pub fn pool_level(&self) -> FluidVolume {
-        self.pool_level.load(Ordering::Acquire) as FluidVolume
+        self.pool_level.load(Ordering::Acquire)
     }
 
     /// Returns the maximum pool capacity (mB).
     pub fn pool_capacity(&self) -> FluidVolume {
-        self.pool_capacity as FluidVolume
+        self.pool_capacity
     }
 
     /// Returns the current satisfaction regime.
@@ -216,7 +216,7 @@ impl FluidNetwork {
 
     /// Adds tank capacity to the network's pool.
     pub fn add_tank_capacity(&mut self, capacity: FluidVolume) {
-        self.pool_capacity += capacity as u64;
+        self.pool_capacity = self.pool_capacity.saturating_add(capacity);
     }
 
     /// Removes tank capacity from the network's pool.
@@ -224,7 +224,7 @@ impl FluidNetwork {
     /// If this reduces capacity below current pool level,
     /// pool level is clamped to the new capacity.
     pub fn remove_tank_capacity(&mut self, capacity: FluidVolume) {
-        self.pool_capacity = self.pool_capacity.saturating_sub(capacity as u64);
+        self.pool_capacity = self.pool_capacity.saturating_sub(capacity);
         // Clamp pool level to new capacity
         let level = self.pool_level.load(Ordering::Acquire);
         if level > self.pool_capacity {
@@ -238,16 +238,16 @@ impl FluidNetwork {
     pub fn add_fluid(&mut self, amount: FluidVolume) -> FluidVolume {
         let level = self.pool_level.load(Ordering::Acquire);
         let space = self.pool_capacity.saturating_sub(level);
-        let added = (amount as u64).min(space);
+        let added = amount.min(space);
         self.pool_level.store(level + added, Ordering::Release);
-        added as FluidVolume
+        added
     }
 
     /// Sets the pool level directly.
     ///
     /// Used during network splits to distribute pool contents.
     /// Clamped to pool capacity.
-    pub fn set_pool_level(&mut self, level: u64) {
+    pub fn set_pool_level(&mut self, level: FluidVolume) {
         let clamped = level.min(self.pool_capacity);
         self.pool_level.store(clamped, Ordering::Release);
     }
@@ -473,11 +473,9 @@ impl FluidNetwork {
         if amount == 0 {
             return 0;
         }
-        let amount = amount as u64;
         loop {
             let current = self.pool_level.load(Ordering::Acquire);
-            let capacity = self.pool_capacity;
-            let space = capacity.saturating_sub(current);
+            let space = self.pool_capacity.saturating_sub(current);
             let accepted = amount.min(space);
             let new_level = current + accepted;
 
@@ -487,7 +485,7 @@ impl FluidNetwork {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return (amount - accepted) as FluidVolume,
+                Ok(_) => return amount - accepted,
                 Err(_) => continue, // Retry on contention
             }
         }
@@ -501,7 +499,6 @@ impl FluidNetwork {
         if amount == 0 {
             return 0;
         }
-        let amount = amount as u64;
         loop {
             let current = self.pool_level.load(Ordering::Acquire);
             let withdrawn = amount.min(current);
@@ -513,7 +510,7 @@ impl FluidNetwork {
                 Ordering::AcqRel,
                 Ordering::Acquire,
             ) {
-                Ok(_) => return withdrawn as FluidVolume,
+                Ok(_) => return withdrawn,
                 Err(_) => continue, // Retry on contention
             }
         }
@@ -535,7 +532,7 @@ impl FluidNetwork {
     /// Returns the fluid type and volume that were displaced.
     pub fn flush(&mut self) -> FluidFlushResult {
         let fluid_type = self.fluid_type.take();
-        let volume = self.pool_level.load(Ordering::Acquire) as FluidVolume;
+        let volume = self.pool_level.load(Ordering::Acquire);
         self.pool_level.store(0, Ordering::Release);
         self.pool_remainder = 0;
         self.current_satisfaction = 0;
@@ -558,8 +555,8 @@ impl FluidNetwork {
         FluidNetworkStats {
             fluid_type: self.fluid_type,
             satisfaction: self.current_satisfaction,
-            pool_level: self.pool_level.load(Ordering::Acquire) as FluidVolume,
-            pool_capacity: self.pool_capacity as FluidVolume,
+            pool_level: self.pool_level.load(Ordering::Acquire),
+            pool_capacity: self.pool_capacity,
             production: self.total_production(),
             consumption: self.online_consumption(),
             regime: self.current_regime,
@@ -609,7 +606,7 @@ impl FluidNetwork {
     fn update_pool(&mut self) {
         let total_prod = self.passive_production + self.online_production.load(Ordering::Acquire);
         let total_cons = self.online_consumption.load(Ordering::Acquire);
-        let current_level = self.pool_level.load(Ordering::Acquire);
+        let current_level = self.pool_level.load(Ordering::Acquire) as u64;
 
         // Net flow in scaled units + fractional remainder from last tick
         let net_scaled = total_prod as i64 - total_cons as i64;
@@ -621,13 +618,13 @@ impl FluidNetwork {
 
         let new_level = if whole_mb >= 0 {
             let unclamped = current_level + whole_mb as u64;
-            if unclamped > self.pool_capacity {
+            if unclamped > self.pool_capacity as u64 {
                 // Overflow clamped: discard fractional remainder to prevent
                 // phantom credit when flow reverses.
                 self.pool_remainder = 0;
                 self.pool_capacity
             } else {
-                unclamped
+                unclamped as FluidVolume
             }
         } else {
             let abs_drain = whole_mb.unsigned_abs();
@@ -637,7 +634,7 @@ impl FluidNetwork {
                 self.pool_remainder = 0;
                 0
             } else {
-                current_level - abs_drain
+                (current_level - abs_drain) as FluidVolume
             }
         };
 
@@ -656,8 +653,8 @@ impl FluidNetwork {
         if total_prod >= total_cons {
             self.current_regime = FluidRegime::PoolFilling;
             if pool < self.pool_capacity && total_prod > total_cons {
-                // Predict when pool reaches capacity
-                let remaining = self.pool_capacity - pool;
+                // Predict when pool reaches capacity (widen to u64 for FLUID_SCALE arithmetic)
+                let remaining = (self.pool_capacity - pool) as u64;
                 let net = total_prod - total_cons;
                 self.regime_transition_tick =
                     Some(self.current_tick + (remaining * FLUID_SCALE / net) as Ticks);
@@ -668,7 +665,7 @@ impl FluidNetwork {
             self.current_regime = FluidRegime::PoolDraining;
             let net_drain = total_cons - total_prod;
             self.regime_transition_tick =
-                Some(self.current_tick + (pool * FLUID_SCALE / net_drain) as Ticks);
+                Some(self.current_tick + (pool as u64 * FLUID_SCALE / net_drain) as Ticks);
         } else {
             self.current_regime = FluidRegime::PoolEmpty;
             self.regime_transition_tick = None;
@@ -722,7 +719,7 @@ impl Clone for FluidNetwork {
         Self {
             fluid_type: self.fluid_type,
             current_tick: self.current_tick,
-            pool_level: AtomicU64::new(self.pool_level.load(Ordering::Relaxed)),
+            pool_level: AtomicU32::new(self.pool_level.load(Ordering::Relaxed)),
             pool_capacity: self.pool_capacity,
             passive_production: self.passive_production,
             online_production: AtomicU64::new(self.online_production.load(Ordering::Relaxed)),

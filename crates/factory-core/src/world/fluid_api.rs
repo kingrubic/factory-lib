@@ -430,7 +430,7 @@ impl World {
             let mut net_a = net_a_arc.write().expect("lock poisoned");
             net_a.remove_tank_capacity(tank_capacity_b);
             net_a.remove_passive_source(source_rate_b);
-            net_a.set_pool_level(level_a);
+            net_a.set_pool_level(level_a as FluidVolume);
         }
 
         // Update network B (set up from scratch)
@@ -438,7 +438,7 @@ impl World {
             let mut net_b = net_b_arc.write().expect("lock poisoned");
             net_b.add_tank_capacity(tank_capacity_b);
             net_b.add_passive_source(source_rate_b);
-            net_b.set_pool_level(level_b);
+            net_b.set_pool_level(level_b as FluidVolume);
             if let Some(ft) = fluid_type {
                 net_b.set_fluid_type(ft);
             }
@@ -539,7 +539,7 @@ impl World {
             let mut net = arc.write().expect("lock poisoned");
             net.add_tank_capacity(tank_caps[i] as FluidVolume);
             net.add_passive_source(source_rates[i]);
-            net.set_pool_level(levels[i]);
+            net.set_pool_level(levels[i] as FluidVolume);
             if let Some(ft) = fluid_type {
                 net.set_fluid_type(ft);
             }
@@ -1649,7 +1649,7 @@ impl World {
                 // Reserve pool space for passive surplus (arrives via update_pool each tick)
                 let passive_surplus = network.passive_surplus_per_tick();
                 let pool_space =
-                    (network.pool_capacity() as u64).saturating_sub(network.pool_level() as u64);
+                    network.pool_capacity().saturating_sub(network.pool_level()) as u64;
                 let factory_space = pool_space.saturating_sub(passive_surplus);
                 let capped_total = total.min(factory_space);
                 // Sum of u16 producer levels fits safely in u32 (FluidVolume).
