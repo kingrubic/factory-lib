@@ -539,15 +539,6 @@ impl World {
     // Power Network CRUD
     // =========================================================================
 
-    /// Adds a power network to the world with an auto-generated ID and returns it.
-    pub fn add_power_network(&mut self, network: PowerNetwork) -> PowerNetworkId {
-        let id = PowerNetworkId(self.next_power_network_id);
-        self.next_power_network_id += 1;
-        self.power_networks
-            .insert(id, Arc::new(RwLock::new(network)));
-        id
-    }
-
     /// Inserts a power network with a specific ID (for client sync).
     pub fn insert_power_network(
         &mut self,

@@ -11,7 +11,6 @@
 use super::super::common::{run_checked, run_checked_multi};
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig};
-use factory_core::power::PowerNetwork;
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::utils::WakeableArrays;
@@ -61,10 +60,10 @@ fn world_runs_segment_without_power() {
 fn world_runs_segment_with_power() {
     let mut world = World::new();
 
-    // Create power network with enough power
-    let mut network = PowerNetwork::new();
-    network.add_passive_generator(200); // 200 J per tick
-    let power_network_id = world.add_power_network(network);
+    // Create power via node-based API
+    let power_node = world.add_power_node();
+    let power_network_id = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 200).unwrap(); // 200 J per tick
 
     // Create a factory that requires power
     let mut factory_arrays = FactoryArrays::new();
@@ -110,9 +109,9 @@ fn world_runs_segment_with_power() {
 fn factory_stalls_without_power() {
     let mut world = World::new();
 
-    // Create power network with NO generators
-    let network = PowerNetwork::new();
-    let power_network_id = world.add_power_network(network);
+    // Create power node with NO generators
+    let power_node = world.add_power_node();
+    let power_network_id = world.network_for_node(power_node).unwrap();
 
     // Create a factory that requires power
     let mut factory_arrays = FactoryArrays::new();
@@ -145,9 +144,9 @@ fn factory_stalls_without_power() {
 fn factory_wakes_when_power_becomes_available() {
     let mut world = World::new();
 
-    // Create power network with NO generators initially
-    let network = PowerNetwork::new();
-    let power_network_id = world.add_power_network(network);
+    // Create power node with NO generators initially
+    let power_node = world.add_power_node();
+    let power_network_id = world.network_for_node(power_node).unwrap();
 
     // Create a factory that requires power
     let mut factory_arrays = FactoryArrays::new();
@@ -235,13 +234,8 @@ fn factory_wakes_when_power_becomes_available() {
         "Network should have 0% satisfaction with no generators"
     );
 
-    // Now add a generator to the power network
-    world
-        .power_network(power_network_id)
-        .unwrap()
-        .write()
-        .unwrap()
-        .add_passive_generator(200);
+    // Now add a generator to the power node
+    world.add_passive_generator(power_node, 200).unwrap();
 
     // With atomic emit+start, a 1-tick cycle needs 2 ticks after power arrives:
     // Tick 2: Power available, factory wakes, starts cycle, remaining = 1
@@ -380,10 +374,10 @@ fn remove_segment_invalid_id_returns_none() {
 fn remove_segment_unregisters_power_consumers() {
     let mut world = World::new();
 
-    // Create power network
-    let mut network = PowerNetwork::new();
-    network.add_passive_generator(200);
-    let power_network_id = world.add_power_network(network);
+    // Create power via node-based API
+    let power_node = world.add_power_node();
+    let power_network_id = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 200).unwrap();
 
     // Create segment with powered factory
     let mut factory_arrays = FactoryArrays::new();
@@ -428,13 +422,14 @@ fn remove_segment_unregisters_power_consumers() {
 fn world_power_network_query_methods() {
     let mut world = World::new();
 
-    // Create a power network with generators
-    let mut network = PowerNetwork::new();
-    network.add_passive_generator(100);
-    network.add_passive_generator(200);
-    // Initialize satisfaction (networks start at 0% until first update)
-    network.update(0, &[]);
-    let network_id = world.add_power_network(network);
+    // Create power via node-based API
+    let power_node = world.add_power_node();
+    let network_id = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 100).unwrap();
+    world.add_passive_generator(power_node, 200).unwrap();
+
+    // Run one tick to update satisfaction
+    world.run();
 
     // Test query methods
     assert_eq!(world.production(network_id), Some(300));
@@ -483,14 +478,16 @@ fn network_stats_returns_bundled_statistics() {
 
     let mut world = World::new();
 
-    // Create a power network with generators and consumers
-    let mut network = PowerNetwork::new();
-    network.add_passive_generator(100);
-    network.add_passive_generator(200);
-    network.register_consumer(50); // Add consumption
-    // Initialize satisfaction (networks start at 0% until first update)
-    network.update(0, &[]);
-    let network_id = world.add_power_network(network);
+    // Create power via node-based API
+    let power_node = world.add_power_node();
+    let network_id = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 100).unwrap();
+    world.add_passive_generator(power_node, 200).unwrap();
+    let consumer = world.add_passive_consumer(50);
+    world.attach_passive_consumer(consumer, power_node).unwrap();
+
+    // Run one tick to update satisfaction
+    world.run();
 
     let stats = world
         .network_stats(network_id)
@@ -577,10 +574,10 @@ fn factory_builder_with_power_consumer() {
 fn drone_logistics_end_to_end() {
     let mut world = World::new();
 
-    // Create power network for drone energy
-    let mut power_network = PowerNetwork::new();
-    power_network.add_passive_generator(1000);
-    let power_network_id = world.add_power_network(power_network);
+    // Create power via node-based API
+    let power_node = world.add_power_node();
+    let power_network_id = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 1000).unwrap();
 
     // Create drone network
     let _drone_network_id = world.add_drone_network();
@@ -696,10 +693,10 @@ fn drone_logistics_end_to_end() {
 fn segment_local_capacity_broadcasting() {
     let mut world = World::new();
 
-    // Create power network
-    let mut power_network = PowerNetwork::new();
-    power_network.add_passive_generator(1000);
-    let power_network_id = world.add_power_network(power_network);
+    // Create power via node-based API
+    let power_node = world.add_power_node();
+    let power_network_id = world.network_for_node(power_node).unwrap();
+    world.add_passive_generator(power_node, 1000).unwrap();
 
     // Create drone network
     let _drone_network_id = world.add_drone_network();
