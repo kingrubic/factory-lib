@@ -863,7 +863,7 @@ mod tests {
         state.add_station(
             segment_id(),
             config,
-            Coordinates::new(0.0, 0.0),
+            Coordinates::new(0, 0),
             DroneNetworkId(0),
             consumer_id,
         )
@@ -1049,7 +1049,7 @@ mod tests {
         let local_id = state.add_station(
             segment_id(),
             config,
-            Coordinates::new(0.0, 0.0),
+            Coordinates::new(0, 0),
             DroneNetworkId(0),
             consumer_id,
         );
@@ -1167,7 +1167,7 @@ mod tests {
         let local_id = state.add_station(
             segment_id(),
             config,
-            Coordinates::new(0.0, 0.0),
+            Coordinates::new(0, 0),
             DroneNetworkId(0),
             consumer_id,
         );
@@ -1287,7 +1287,7 @@ mod tests {
         state.add_station(
             segment_id(),
             config,
-            Coordinates::new(0.0, 0.0),
+            Coordinates::new(0, 0),
             DroneNetworkId(0),
             consumer_id,
         );
@@ -1303,7 +1303,7 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 42,
             available: 200,
-            coordinates: Coordinates::new(10.0, 0.0),
+            coordinates: Coordinates::new(10, 0),
             network_id: DroneNetworkId(0),
             tick: 0,
             push_enabled: false,

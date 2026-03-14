@@ -398,7 +398,7 @@ mod tests {
     #[test]
     fn empty_cache_returns_none() {
         let cache = SupplierCache::new();
-        let result = cache.find_supplier(42, 1, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 1, Coordinates::new(0, 0));
         assert!(result.is_none());
     }
 
@@ -411,13 +411,13 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10.0, 0.0),
+            Coordinates::new(10, 0),
             0,
         )];
 
         cache.apply_updates(&updates, 0);
 
-        let result = cache.find_supplier(42, 1, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 1, Coordinates::new(0, 0));
         assert!(result.is_some());
 
         let (station_id, slot_id, capacity) = result.unwrap();
@@ -436,7 +436,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                Coordinates::new(100.0, 0.0), // Far
+                Coordinates::new(100, 0), // Far
                 0,
             ),
             make_capacity_update(
@@ -444,7 +444,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 50,
-                Coordinates::new(10.0, 0.0), // Close
+                Coordinates::new(10, 0), // Close
                 0,
             ),
         ];
@@ -452,7 +452,7 @@ mod tests {
         cache.apply_updates(&updates, 0);
 
         // Demander at origin should find closer supplier
-        let result = cache.find_supplier(42, 1, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 1, Coordinates::new(0, 0));
         assert!(result.is_some());
 
         let (station_id, _, _) = result.unwrap();
@@ -468,18 +468,18 @@ mod tests {
             StationSlotId(0),
             42,
             10,
-            Coordinates::new(10.0, 0.0),
+            Coordinates::new(10, 0),
             0,
         )];
 
         cache.apply_updates(&updates, 0);
 
         // Should find with min_qty = 10
-        let result = cache.find_supplier(42, 10, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 10, Coordinates::new(0, 0));
         assert!(result.is_some());
 
         // Should not find with min_qty = 11
-        let result = cache.find_supplier(42, 11, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 11, Coordinates::new(0, 0));
         assert!(result.is_none());
     }
 
@@ -493,7 +493,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10.0, 0.0),
+            Coordinates::new(10, 0),
             0,
         )];
         cache.apply_updates(&updates, 0);
@@ -505,7 +505,7 @@ mod tests {
             StationSlotId(0),
             42,
             0,
-            Coordinates::new(10.0, 0.0),
+            Coordinates::new(10, 0),
             1,
         )];
         cache.apply_updates(&updates, 1);
@@ -522,7 +522,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                Coordinates::new(10.0, 0.0),
+                Coordinates::new(10, 0),
                 0,
             ),
             make_capacity_update(
@@ -530,7 +530,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 50,
-                Coordinates::new(20.0, 0.0),
+                Coordinates::new(20, 0),
                 5,
             ),
         ];
@@ -545,7 +545,7 @@ mod tests {
         // First entry (cached at 0) should be removed, second (cached at 5) should remain
         assert_eq!(cache.len(), 1);
 
-        let result = cache.find_supplier(42, 1, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 1, Coordinates::new(0, 0));
         assert!(result.is_some());
         let (station_id, _, _) = result.unwrap();
         assert_eq!(station_id, make_station(1, 0));
@@ -562,7 +562,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                Coordinates::new(10.0, 0.0),
+                Coordinates::new(10, 0),
                 0,
             ),
             make_capacity_update(
@@ -570,7 +570,7 @@ mod tests {
                 StationSlotId(1),
                 42,
                 200,
-                Coordinates::new(10.0, 0.0),
+                Coordinates::new(10, 0),
                 0,
             ),
         ];
@@ -588,7 +588,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10.0, 0.0),
+            Coordinates::new(10, 0),
             0,
         )];
 
@@ -598,13 +598,13 @@ mod tests {
         cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 30);
 
         // Should now have 70 available
-        let result = cache.find_supplier(42, 1, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 1, Coordinates::new(0, 0));
         assert!(result.is_some());
         let (_, _, capacity) = result.unwrap();
         assert_eq!(capacity.available, 70);
 
         // Should not find if we need more than 70
-        let result = cache.find_supplier(42, 71, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 71, Coordinates::new(0, 0));
         assert!(result.is_none());
     }
 
@@ -617,7 +617,7 @@ mod tests {
             StationSlotId(0),
             42,
             50,
-            Coordinates::new(10.0, 0.0),
+            Coordinates::new(10, 0),
             0,
         )];
 
@@ -629,7 +629,7 @@ mod tests {
 
         // Entry should be removed
         assert_eq!(cache.len(), 0);
-        let result = cache.find_supplier(42, 1, Coordinates::new(0.0, 0.0));
+        let result = cache.find_supplier(42, 1, Coordinates::new(0, 0));
         assert!(result.is_none());
     }
 
@@ -642,7 +642,7 @@ mod tests {
             StationSlotId(0),
             42,
             30,
-            Coordinates::new(10.0, 0.0),
+            Coordinates::new(10, 0),
             0,
         )];
 
@@ -690,7 +690,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::with_global(10.0, 0.0, 0, 0, 0), // global position 0
+            Coordinates::with_global(10, 0, 0, 0, 0), // global position 0
             0,
             2, // global drones
         )];
@@ -698,11 +698,8 @@ mod tests {
         cache.apply_updates(&updates, 0);
 
         // Demander in same global position should find it
-        let result = cache.find_supplier_any_global_position(
-            42,
-            1,
-            Coordinates::with_global(0.0, 0.0, 0, 0, 0),
-        );
+        let result =
+            cache.find_supplier_any_global_position(42, 1, Coordinates::with_global(0, 0, 0, 0, 0));
         assert!(result.is_some());
         let (station_id, _, _) = result.unwrap();
         assert_eq!(station_id, make_station(0, 0));
@@ -718,7 +715,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::with_global(10.0, 0.0, 0, 0, 0), // global position 0
+            Coordinates::with_global(10, 0, 0, 0, 0), // global position 0
             0,
             2, // global drones
         )];
@@ -726,11 +723,8 @@ mod tests {
         cache.apply_updates(&updates, 0);
 
         // Demander at global position 1 should find cross-global-position supplier
-        let result = cache.find_supplier_any_global_position(
-            42,
-            1,
-            Coordinates::with_global(0.0, 0.0, 1, 0, 0),
-        );
+        let result =
+            cache.find_supplier_any_global_position(42, 1, Coordinates::with_global(0, 0, 1, 0, 0));
         assert!(
             result.is_some(),
             "Should find cross-global-position supplier for global transport"
@@ -751,7 +745,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::with_global(10.0, 0.0, 0, 0, 0), // global position 0
+            Coordinates::with_global(10, 0, 0, 0, 0), // global position 0
             0,
             0, // NO global drones (but demander might have global drones for PULL)
         )];
@@ -760,11 +754,8 @@ mod tests {
 
         // Demander at global position 1 SHOULD find supplier - drone check is not the cache's job
         // The network determines if PULL/PUSH is feasible based on who has drones.
-        let result = cache.find_supplier_any_global_position(
-            42,
-            1,
-            Coordinates::with_global(0.0, 0.0, 1, 0, 0),
-        );
+        let result =
+            cache.find_supplier_any_global_position(42, 1, Coordinates::with_global(0, 0, 1, 0, 0));
         assert!(
             result.is_some(),
             "Should find cross-global-position supplier (demander might have global drones for PULL)"
@@ -785,7 +776,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                Coordinates::with_global(100.0, 0.0, 0, 0, 0), // global position 0, far
+                Coordinates::with_global(100, 0, 0, 0, 0), // global position 0, far
                 0,
                 2,
             ),
@@ -794,7 +785,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                Coordinates::with_global(10.0, 0.0, 1, 0, 0), // global position 1, close but different global pos
+                Coordinates::with_global(10, 0, 1, 0, 0), // global position 1, close but different global pos
                 0,
                 2,
             ),
@@ -803,11 +794,8 @@ mod tests {
         cache.apply_updates(&updates, 0);
 
         // Demander at global position 0 should prefer same-global-position supplier even if farther
-        let result = cache.find_supplier_any_global_position(
-            42,
-            1,
-            Coordinates::with_global(0.0, 0.0, 0, 0, 0),
-        );
+        let result =
+            cache.find_supplier_any_global_position(42, 1, Coordinates::with_global(0, 0, 0, 0, 0));
         assert!(result.is_some());
         let (station_id, _, _) = result.unwrap();
         assert_eq!(
@@ -827,7 +815,7 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 0,
             available: 0,
-            coordinates: Coordinates::new(0.0, 0.0),
+            coordinates: Coordinates::new(0, 0),
             network_id: DroneNetworkId(0),
             tick: 0,
             push_enabled: true,
@@ -845,9 +833,9 @@ mod tests {
         let updates = vec![CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::with_global(10.0, 0.0, 0, 0, 0), // global position 0
-            available_local_drones: 2,                                 // local drones
-            available_energy: 1000,                                    // enough energy
+            coordinates: Coordinates::with_global(10, 0, 0, 0, 0), // global position 0
+            available_local_drones: 2,                             // local drones
+            available_energy: 1000,                                // enough energy
             ..base_push_capacity_update()
         }];
 
@@ -864,7 +852,7 @@ mod tests {
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
-            Coordinates::with_global(0.0, 0.0, 0, 0, 0),
+            Coordinates::with_global(0, 0, 0, 0, 0),
             round_trip_energy,
         );
         assert_eq!(results.len(), 1);
@@ -879,8 +867,8 @@ mod tests {
         let updates = vec![CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::with_global(10.0, 0.0, 0, 0, 0), // global position 0
-            available_global_drones: 2,                                // global drones available
+            coordinates: Coordinates::with_global(10, 0, 0, 0, 0), // global position 0
+            available_global_drones: 2,                            // global drones available
             available_energy: 500, // enough energy for global round-trip (100 * 2 = 200)
             ..base_push_capacity_update()
         }];
@@ -898,7 +886,7 @@ mod tests {
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
-            Coordinates::with_global(0.0, 0.0, 1, 0, 0), // different global posension
+            Coordinates::with_global(0, 0, 1, 0, 0), // different global posension
             round_trip_energy,
         );
         assert_eq!(
@@ -917,9 +905,9 @@ mod tests {
         let updates = vec![CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::with_global(10.0, 0.0, 0, 0, 0), // global position 0
-            available_local_drones: 2,                                 // local drones only
-            available_energy: 500,                                     // energy
+            coordinates: Coordinates::with_global(10, 0, 0, 0, 0), // global position 0
+            available_local_drones: 2,                             // local drones only
+            available_energy: 500,                                 // energy
             ..base_push_capacity_update()
         }];
 
@@ -936,7 +924,7 @@ mod tests {
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
-            Coordinates::with_global(0.0, 0.0, 1, 0, 0), // different global posension
+            Coordinates::with_global(0, 0, 1, 0, 0), // different global posension
             round_trip_energy,
         );
         assert!(
@@ -953,8 +941,8 @@ mod tests {
         let updates = vec![CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::with_global(10.0, 0.0, 0, 0, 0), // global position 0
-            available_global_drones: 2,                                // global drones
+            coordinates: Coordinates::with_global(10, 0, 0, 0, 0), // global position 0
+            available_global_drones: 2,                            // global drones
             available_energy: 150, // NOT enough for global round-trip (100 * 2 = 200)
             ..base_push_capacity_update()
         }];
@@ -972,7 +960,7 @@ mod tests {
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
-            Coordinates::with_global(0.0, 0.0, 1, 0, 0), // different global posension
+            Coordinates::with_global(0, 0, 1, 0, 0), // different global posension
             round_trip_energy,
         );
         assert!(
@@ -991,18 +979,18 @@ mod tests {
             CapacityUpdate {
                 item_type: 42,
                 available: 100,
-                coordinates: Coordinates::with_global(50.0, 0.0, 0, 0, 0), // global position 0, far
-                available_local_drones: 2,                                 // local drones
-                available_energy: 1000,                                    // energy
+                coordinates: Coordinates::with_global(50, 0, 0, 0, 0), // global position 0, far
+                available_local_drones: 2,                             // local drones
+                available_energy: 1000,                                // energy
                 ..base_push_capacity_update()
             },
             CapacityUpdate {
                 supplier: make_station(1, 0),
                 item_type: 42,
                 available: 100,
-                coordinates: Coordinates::with_global(10.0, 0.0, 1, 0, 0), // global position 1
-                available_global_drones: 2,                                // global drones
-                available_energy: 1000,                                    // energy
+                coordinates: Coordinates::with_global(10, 0, 1, 0, 0), // global position 1
+                available_global_drones: 2,                            // global drones
+                available_energy: 1000,                                // energy
                 ..base_push_capacity_update()
             },
         ];
@@ -1020,7 +1008,7 @@ mod tests {
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
-            Coordinates::with_global(0.0, 0.0, 0, 0, 0),
+            Coordinates::with_global(0, 0, 0, 0, 0),
             round_trip_energy,
         );
         assert_eq!(

@@ -83,8 +83,8 @@ fn transport_cost_config_registry_via_world() {
 #[test]
 fn coordinates_distance_methods() {
     // 3D coordinates: (3, 4, 0) to (0, 0, 0)
-    let coords_a = Coordinates::new_3d(3.0, 4.0, 0.0);
-    let coords_b = Coordinates::new_3d(0.0, 0.0, 0.0);
+    let coords_a = Coordinates::new_3d(3, 4, 0);
+    let coords_b = Coordinates::new_3d(0, 0, 0);
 
     // Euclidean distance: sqrt(3^2 + 4^2 + 0^2) = 5.0
     let euclidean = coords_a.distance_to(&coords_b).unwrap();
@@ -98,8 +98,8 @@ fn coordinates_distance_methods() {
 #[test]
 fn coordinates_3d_distance() {
     // 3D coordinates: (1, 2, 2) to (4, 6, 2)
-    let coords_a = Coordinates::new_3d(1.0, 2.0, 2.0);
-    let coords_b = Coordinates::new_3d(4.0, 6.0, 2.0);
+    let coords_a = Coordinates::new_3d(1, 2, 2);
+    let coords_b = Coordinates::new_3d(4, 6, 2);
 
     // Euclidean distance: sqrt(3^2 + 4^2 + 0^2) = 5.0
     let euclidean = coords_a.distance_to(&coords_b).unwrap();

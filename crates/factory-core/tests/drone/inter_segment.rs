@@ -352,7 +352,7 @@ fn drone_transfers_items_between_segments() {
             node_id: power_node_0,
             network_id: power_net_0,
         },
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         20, // Start with 20 items in supplier
         cfg,
     );
@@ -362,7 +362,7 @@ fn drone_transfers_items_between_segments() {
     let segment_1 = build_demander_segment(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_C, Coordinates::new(50.0, 0.0))],
+        &[(ITEM_C, Coordinates::new(50, 0))],
         cfg,
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
@@ -437,7 +437,7 @@ fn multi_segment_production_chain() {
             node_id: power_node_0,
             network_id: power_net_0,
         },
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         15, // Start with 15 items
         cfg,
     );
@@ -453,7 +453,7 @@ fn multi_segment_production_chain() {
             node_id: power_node_1,
             network_id: power_net_1,
         },
-        Coordinates::new(100.0, 0.0),
+        Coordinates::new(100, 0),
         15, // Start with 15 items
         cfg,
     );
@@ -464,8 +464,8 @@ fn multi_segment_production_chain() {
         SegmentId::new(2, 0),
         power_net_2,
         &[
-            (ITEM_C, Coordinates::new(50.0, 100.0)),
-            (ITEM_F, Coordinates::new(50.0, 100.0)),
+            (ITEM_C, Coordinates::new(50, 100)),
+            (ITEM_F, Coordinates::new(50, 100)),
         ],
         cfg,
     );
@@ -682,7 +682,7 @@ fn pull_mode_multi_segment_transfer() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         50, // initial items
         2,  // drones at supplier (not used in pull mode)
         DroneNetworkId(0),
@@ -693,7 +693,7 @@ fn pull_mode_multi_segment_transfer() {
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_A, Coordinates::new(50.0, 0.0))],
+        &[(ITEM_A, Coordinates::new(50, 0))],
         2, // Demander has drones to pull
         DroneNetworkId(0),
     );
@@ -739,7 +739,7 @@ fn flight_timing_verification() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         50,
         2,
         DroneNetworkId(0),
@@ -750,7 +750,7 @@ fn flight_timing_verification() {
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_A, Coordinates::new(50.0, 0.0))],
+        &[(ITEM_A, Coordinates::new(50, 0))],
         2,
         DroneNetworkId(0),
     );
@@ -825,7 +825,7 @@ fn bidirectional_transfers_between_segments() {
     .with_energy_buffer_capacity(1000);
     let supplier_a_id = segment_0.add_station(
         supplier_a_config,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(power_net_0),
     );
@@ -844,7 +844,7 @@ fn bidirectional_transfers_between_segments() {
     .with_energy_buffer_capacity(1000);
     segment_0.add_station(
         demander_b_config,
-        Coordinates::new(0.0, 10.0),
+        Coordinates::new(0, 10),
         DroneNetworkId(0),
         Some(power_net_0),
     );
@@ -869,7 +869,7 @@ fn bidirectional_transfers_between_segments() {
     .with_energy_buffer_capacity(1000);
     let supplier_b_id = segment_1.add_station(
         supplier_b_config,
-        Coordinates::new(100.0, 0.0),
+        Coordinates::new(100, 0),
         DroneNetworkId(0),
         Some(power_net_1),
     );
@@ -888,7 +888,7 @@ fn bidirectional_transfers_between_segments() {
     .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         demander_a_config,
-        Coordinates::new(100.0, 10.0),
+        Coordinates::new(100, 10),
         DroneNetworkId(0),
         Some(power_net_1),
     );
@@ -936,7 +936,7 @@ fn distance_based_routing_across_segments() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::new(10.0, 0.0),
+        Coordinates::new(10, 0),
         50,
         2,
         DroneNetworkId(0),
@@ -948,7 +948,7 @@ fn distance_based_routing_across_segments() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::new(150.0, 0.0),
+        Coordinates::new(150, 0),
         50,
         2,
         DroneNetworkId(0),
@@ -959,7 +959,7 @@ fn distance_based_routing_across_segments() {
     let segment_2 = build_demander_segment_with_drones(
         SegmentId::new(2, 0),
         power_net_2,
-        &[(ITEM_A, Coordinates::new(0.0, 0.0))],
+        &[(ITEM_A, Coordinates::new(0, 0))],
         1, // Only 1 drone - one trip at a time
         DroneNetworkId(0),
     );
@@ -1019,7 +1019,7 @@ fn multiple_drone_networks_isolation() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         30,
         2,
         DroneNetworkId(0), // Network 0
@@ -1029,7 +1029,7 @@ fn multiple_drone_networks_isolation() {
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_A, Coordinates::new(50.0, 0.0))],
+        &[(ITEM_A, Coordinates::new(50, 0))],
         2,
         DroneNetworkId(0), // Network 0
     );
@@ -1040,7 +1040,7 @@ fn multiple_drone_networks_isolation() {
         SegmentId::new(2, 0),
         ITEM_B,
         power_net_2,
-        Coordinates::new(0.0, 100.0),
+        Coordinates::new(0, 100),
         30,
         2,
         DroneNetworkId(1), // Network 1
@@ -1050,7 +1050,7 @@ fn multiple_drone_networks_isolation() {
     let segment_3 = build_demander_segment_with_drones(
         SegmentId::new(3, 0),
         power_net_3,
-        &[(ITEM_B, Coordinates::new(50.0, 100.0))],
+        &[(ITEM_B, Coordinates::new(50, 100))],
         2,
         DroneNetworkId(1), // Network 1
     );
@@ -1111,7 +1111,7 @@ fn drone_fleet_exhaustion_and_recovery() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         100, // lots of items
         2,   // only 2 drones
         DroneNetworkId(0),
@@ -1122,8 +1122,8 @@ fn drone_fleet_exhaustion_and_recovery() {
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_A, Coordinates::new(100.0, 0.0))], // distance 100 = 10 ticks travel
-        5,                                         // plenty of drones
+        &[(ITEM_A, Coordinates::new(100, 0))], // distance 100 = 10 ticks travel
+        5,                                     // plenty of drones
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
@@ -1211,7 +1211,7 @@ fn energy_depletion_mid_operation() {
     .with_charge_rate(20);
     let supplier_id = segment_0.add_station(
         supplier_config,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(power_net_0),
     );
@@ -1226,7 +1226,7 @@ fn energy_depletion_mid_operation() {
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_A, Coordinates::new(50.0, 0.0))],
+        &[(ITEM_A, Coordinates::new(50, 0))],
         5,
         DroneNetworkId(0),
     );
@@ -1270,7 +1270,7 @@ fn demander_capacity_saturation() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         100, // lots of items
         5,
         DroneNetworkId(0),
@@ -1283,7 +1283,7 @@ fn demander_capacity_saturation() {
         SegmentId::new(1, 0),
         power_net_1,
         ITEM_A,
-        Coordinates::new(50.0, 0.0),
+        Coordinates::new(50, 0),
         50, // slot capacity
         2,  // limit drones to control transfer rate
         DroneNetworkId(0),
@@ -1334,7 +1334,7 @@ fn min_batch_size_threshold() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         5, // only 5 items (below min_batch_size of 10)
         2,
         DroneNetworkId(0),
@@ -1361,7 +1361,7 @@ fn min_batch_size_threshold() {
     .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         demander_config,
-        Coordinates::new(50.0, 0.0),
+        Coordinates::new(50, 0),
         DroneNetworkId(0),
         Some(power_net_1),
     );
@@ -1439,7 +1439,7 @@ fn multi_slot_station_transfers() {
     .with_energy_buffer_capacity(1000);
     let supplier_id = segment_0.add_station(
         multi_supply_config,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(power_net_0),
     );
@@ -1476,7 +1476,7 @@ fn multi_slot_station_transfers() {
     .with_energy_buffer_capacity(1000);
     segment_1.add_station(
         multi_demand_config,
-        Coordinates::new(50.0, 0.0),
+        Coordinates::new(50, 0),
         DroneNetworkId(0),
         Some(power_net_1),
     );
@@ -1543,7 +1543,7 @@ fn production_to_drone_to_consumption_chain() {
             node_id: power_node_0,
             network_id: power_net_0,
         },
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         0, // Start with NO items - must be produced
         cfg,
     );
@@ -1553,7 +1553,7 @@ fn production_to_drone_to_consumption_chain() {
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_C, Coordinates::new(50.0, 0.0))],
+        &[(ITEM_C, Coordinates::new(50, 0))],
         2,
         DroneNetworkId(0),
     );
@@ -1651,7 +1651,7 @@ fn power_satisfaction_impact_on_drone_operations() {
     .with_charge_rate(50);
     let supplier_id = segment_0.add_station(
         supplier_config,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(power_net_0),
     );
@@ -1666,7 +1666,7 @@ fn power_satisfaction_impact_on_drone_operations() {
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_A, Coordinates::new(30.0, 0.0))],
+        &[(ITEM_A, Coordinates::new(30, 0))],
         3,
         DroneNetworkId(0),
     );
@@ -1803,7 +1803,7 @@ fn cross_global_position_transfer_requires_global_drones() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
+        Coordinates::with_global(0, 0, 0, 0, 0), // global position 0
         50,
         DroneFleetConfig {
             local_drones: 0,
@@ -1818,7 +1818,7 @@ fn cross_global_position_transfer_requires_global_drones() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1
+        Coordinates::with_global(50, 0, 1, 0, 0), // global position 1
         DroneFleetConfig {
             local_drones: 0,
             global_drones: 2,
@@ -1867,7 +1867,7 @@ fn cross_global_position_transfer_fails_without_global_drones() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
+        Coordinates::with_global(0, 0, 0, 0, 0), // global position 0
         50,
         DroneFleetConfig {
             local_drones: 2,
@@ -1882,7 +1882,7 @@ fn cross_global_position_transfer_fails_without_global_drones() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1
+        Coordinates::with_global(50, 0, 1, 0, 0), // global position 1
         DroneFleetConfig {
             local_drones: 2,
             global_drones: 0,
@@ -1932,7 +1932,7 @@ fn same_global_position_prefers_local_over_global() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
+        Coordinates::with_global(0, 0, 0, 0, 0), // global position 0
         50,
         DroneFleetConfig {
             local_drones: 2,
@@ -1947,7 +1947,7 @@ fn same_global_position_prefers_local_over_global() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_global(50.0, 0.0, 0, 0, 0), // global position 0 (same!)
+        Coordinates::with_global(50, 0, 0, 0, 0), // global position 0 (same!)
         DroneFleetConfig {
             local_drones: 2,
             global_drones: 2,
@@ -2032,7 +2032,7 @@ fn no_global_fallback_for_local_trips() {
     .with_charge_rate(20);
     let supplier_id = segment_0.add_station(
         supplier_config,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0),
+        Coordinates::with_global(0, 0, 0, 0, 0),
         DroneNetworkId(0),
         Some(power_net_0),
     );
@@ -2063,7 +2063,7 @@ fn no_global_fallback_for_local_trips() {
     .with_charge_rate(20);
     segment_1.add_station(
         demander_config,
-        Coordinates::with_global(100.0, 0.0, 0, 0, 0), // distance 100
+        Coordinates::with_global(100, 0, 0, 0, 0), // distance 100
         DroneNetworkId(0),
         Some(power_net_1),
     );
@@ -2103,7 +2103,7 @@ fn mixed_fleet_cross_and_same_global_position() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0),
+        Coordinates::with_global(0, 0, 0, 0, 0),
         100, // enough items for both demanders
         DroneFleetConfig {
             local_drones: 2,
@@ -2118,7 +2118,7 @@ fn mixed_fleet_cross_and_same_global_position() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_global(50.0, 0.0, 0, 0, 0), // global position 0 (same)
+        Coordinates::with_global(50, 0, 0, 0, 0), // global position 0 (same)
         DroneFleetConfig {
             local_drones: 2,
             global_drones: 2,
@@ -2132,7 +2132,7 @@ fn mixed_fleet_cross_and_same_global_position() {
         SegmentId::new(2, 0),
         ITEM_A,
         power_net_2,
-        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1 (different)
+        Coordinates::with_global(50, 0, 1, 0, 0), // global position 1 (different)
         DroneFleetConfig {
             local_drones: 2,
             global_drones: 2,
@@ -2196,7 +2196,7 @@ fn global_fixed_travel_time() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0),
+        Coordinates::with_global(0, 0, 0, 0, 0),
         50,
         DroneFleetConfig {
             local_drones: 0,
@@ -2212,7 +2212,7 @@ fn global_fixed_travel_time() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_global(1000.0, 0.0, 1, 0, 0), // far away!
+        Coordinates::with_global(1000, 0, 1, 0, 0), // far away!
         DroneFleetConfig {
             local_drones: 0,
             global_drones: 2,
@@ -2263,7 +2263,7 @@ fn global_drone_returns_to_global_pool() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0),
+        Coordinates::with_global(0, 0, 0, 0, 0),
         20,
         DroneFleetConfig {
             local_drones: 0,
@@ -2278,7 +2278,7 @@ fn global_drone_returns_to_global_pool() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1
+        Coordinates::with_global(50, 0, 1, 0, 0), // global position 1
         DroneFleetConfig {
             local_drones: 0,
             global_drones: 1,
@@ -2441,7 +2441,7 @@ fn cross_global_position_push_with_global_drones() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
+        Coordinates::with_global(0, 0, 0, 0, 0), // global position 0
         50,
         DroneFleetConfig {
             local_drones: 0,
@@ -2456,7 +2456,7 @@ fn cross_global_position_push_with_global_drones() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1 (different!)
+        Coordinates::with_global(50, 0, 1, 0, 0), // global position 1 (different!)
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
@@ -2497,7 +2497,7 @@ fn cross_global_position_push_fails_without_global_drones() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::with_global(0.0, 0.0, 0, 0, 0), // global position 0
+        Coordinates::with_global(0, 0, 0, 0, 0), // global position 0
         50,
         DroneFleetConfig {
             local_drones: 2,
@@ -2512,7 +2512,7 @@ fn cross_global_position_push_fails_without_global_drones() {
         SegmentId::new(1, 0),
         ITEM_A,
         power_net_1,
-        Coordinates::with_global(50.0, 0.0, 1, 0, 0), // global position 1 (different!)
+        Coordinates::with_global(50, 0, 1, 0, 0), // global position 1 (different!)
         DroneNetworkId(0),
     );
     let seg_1_id = world.add_segment(segment_1).unwrap();
@@ -2574,7 +2574,7 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         INITIAL_ITEMS,
         2,
         DroneNetworkId(0),
@@ -2586,7 +2586,7 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         SegmentId::new(1, 0),
         ITEM_B,
         power_net_1,
-        Coordinates::new(0.0, 100.0),
+        Coordinates::new(0, 100),
         INITIAL_ITEMS,
         2,
         DroneNetworkId(1),
@@ -2613,7 +2613,7 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         )
         .with_drones(2)
         .with_energy_buffer_capacity(1000),
-        Coordinates::new(50.0, 0.0),
+        Coordinates::new(50, 0),
         DroneNetworkId(0),
         Some(power_net_2),
     );
@@ -2624,7 +2624,7 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         )
         .with_drones(2)
         .with_energy_buffer_capacity(1000),
-        Coordinates::new(50.0, 100.0),
+        Coordinates::new(50, 100),
         DroneNetworkId(1),
         Some(power_net_2),
     );

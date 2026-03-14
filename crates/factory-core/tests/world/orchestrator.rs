@@ -606,7 +606,7 @@ fn drone_logistics_end_to_end() {
     .with_energy_buffer_capacity(1000);
     let supplier_global_id = world.segment(segment).unwrap().lock().unwrap().add_station(
         supplier_config,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(power_network_id),
     );
@@ -630,7 +630,7 @@ fn drone_logistics_end_to_end() {
     .with_energy_buffer_capacity(1000);
     let demander_global_id = world.segment(segment).unwrap().lock().unwrap().add_station(
         demander_config,
-        Coordinates::new(30.0, 40.0),
+        Coordinates::new(30, 40),
         DroneNetworkId(0),
         Some(power_network_id),
     );
@@ -744,7 +744,7 @@ fn segment_local_capacity_broadcasting() {
         .unwrap()
         .add_station(
             supplier_config,
-            Coordinates::new(10.0, 20.0),
+            Coordinates::new(10, 20),
             DroneNetworkId(0),
             Some(power_network_id),
         );
@@ -786,7 +786,7 @@ fn segment_local_capacity_broadcasting() {
         .supplier_cache();
 
     // Try to find the supplier in segment 1's cache
-    let demander_coords = Coordinates::new(50.0, 50.0);
+    let demander_coords = Coordinates::new(50, 50);
     let found = cache.find_supplier(item_type, 1, demander_coords);
 
     assert!(

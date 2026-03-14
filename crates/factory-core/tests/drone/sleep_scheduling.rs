@@ -134,7 +134,7 @@ fn supply_station_spec(
         .with_drones(drones)
         .with_energy_buffer_capacity(10_000)
         .with_charge_rate(1000),
-        coordinates: Coordinates::new(0.0, 0.0),
+        coordinates: Coordinates::new(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: power_network,
     }
@@ -156,7 +156,7 @@ fn demand_station_spec(
         .with_drones(drones)
         .with_energy_buffer_capacity(10_000)
         .with_charge_rate(1000),
-        coordinates: Coordinates::new(10.0, 0.0),
+        coordinates: Coordinates::new(10, 0),
         network_id: DroneNetworkId(0),
         power_network_id: power_network,
     }
@@ -179,7 +179,7 @@ fn multi_slot_demand_station_spec(
             .with_drones(drones)
             .with_energy_buffer_capacity(10_000)
             .with_charge_rate(1000),
-        coordinates: Coordinates::new(10.0, 0.0),
+        coordinates: Coordinates::new(10, 0),
         network_id: DroneNetworkId(0),
         power_network_id: power_network,
     }
@@ -278,7 +278,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
                 .with_drones(2)
                 .with_energy_buffer_capacity(10_000)
                 .with_charge_rate(1000),
-                coordinates: Coordinates::new(0.0, 0.0),
+                coordinates: Coordinates::new(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });

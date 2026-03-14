@@ -585,8 +585,8 @@ mod tests {
     fn local_cost_same_position() {
         let config = test_config();
         // distance = 50
-        let from = Coordinates::new(0.0, 0.0);
-        let to = Coordinates::new(30.0, 40.0);
+        let from = Coordinates::new(0, 0);
+        let to = Coordinates::new(30, 40);
         let distance = from.distance_to(&to);
 
         let cost = config.local_cost(distance);
@@ -599,8 +599,8 @@ mod tests {
     #[test]
     fn local_cost_cross_global_is_impossible() {
         let config = test_config();
-        let from = Coordinates::with_global(0.0, 0.0, 0, 0, 0);
-        let to = Coordinates::with_global(30.0, 40.0, 1, 0, 0);
+        let from = Coordinates::with_global(0, 0, 0, 0, 0);
+        let to = Coordinates::with_global(30, 40, 1, 0, 0);
         let distance = from.distance_to(&to);
 
         let cost = config.local_cost(distance);

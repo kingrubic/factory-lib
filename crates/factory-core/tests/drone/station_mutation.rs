@@ -47,7 +47,7 @@ fn supply_station_spec(item: ItemType) -> StationSpec {
         )
         .with_drones(2)
         .with_energy_buffer_capacity(1000),
-        coordinates: Coordinates::new(0.0, 0.0),
+        coordinates: Coordinates::new(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: None,
     }
@@ -62,7 +62,7 @@ fn demand_station_spec(item: ItemType) -> StationSpec {
         )
         .with_drones(2)
         .with_energy_buffer_capacity(1000),
-        coordinates: Coordinates::new(10.0, 0.0),
+        coordinates: Coordinates::new(10, 0),
         network_id: DroneNetworkId(0),
         power_network_id: None,
     }
@@ -163,7 +163,7 @@ fn station_info_returns_correct_data() {
                 .with_drones(3)
                 .with_energy_buffer_capacity(500)
                 .with_charge_rate(25),
-                coordinates: Coordinates::new(5.0, 10.0),
+                coordinates: Coordinates::new(5, 10),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });
@@ -486,7 +486,7 @@ fn belt_to_station_slot_transfers_items() {
                 )
                 .with_drones(0)
                 .with_energy_buffer_capacity(0),
-                coordinates: Coordinates::new(0.0, 0.0),
+                coordinates: Coordinates::new(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });
@@ -542,7 +542,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
                 )
                 .with_drones(0)
                 .with_energy_buffer_capacity(0),
-                coordinates: Coordinates::new(0.0, 0.0),
+                coordinates: Coordinates::new(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });
@@ -606,7 +606,7 @@ fn manual_add_items_wakes_downstream_belt() {
                 )
                 .with_drones(0)
                 .with_energy_buffer_capacity(0),
-                coordinates: Coordinates::new(0.0, 0.0),
+                coordinates: Coordinates::new(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });

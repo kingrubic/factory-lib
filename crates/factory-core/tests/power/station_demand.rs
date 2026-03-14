@@ -50,7 +50,7 @@ fn station_charging_counts_as_demand() {
     .with_energy_buffer_capacity(1000);
     segment.add_station(
         station_config,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(network_id),
     );
@@ -128,7 +128,7 @@ fn station_demand_causes_brownout() {
     .with_charge_rate(1000);
     segment.add_station(
         station_config,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(network_id),
     );
@@ -182,7 +182,7 @@ fn remove_segment_cleans_up_station_demand() {
     .with_charge_rate(1000);
     segment.add_station(
         station_config,
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(network_id),
     );

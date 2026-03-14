@@ -90,7 +90,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .with_charge_rate(100);
         seg.add_station(
             supplier_config,
-            Coordinates::new(0.0, 0.0),
+            Coordinates::new(0, 0),
             DroneNetworkId(0),
             Some(power_net_0),
         );
@@ -115,7 +115,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     .with_charge_rate(100);
     segment_1.add_station(
         demander_config,
-        Coordinates::new(30.0, 0.0),
+        Coordinates::new(30, 0),
         DroneNetworkId(0),
         Some(power_net_1),
     );
@@ -419,7 +419,7 @@ fn battery_and_drone_station_share_power_network() {
         .with_charge_rate(50);
         seg.add_station(
             station_config,
-            Coordinates::new(0.0, 0.0),
+            Coordinates::new(0, 0),
             DroneNetworkId(0),
             Some(network),
         );
@@ -1311,7 +1311,7 @@ fn three_segment_drone_relay_chain() {
         .with_drones(5)
         .with_energy_buffer_capacity(2000)
         .with_charge_rate(200),
-        Coordinates::new(0.0, 0.0),
+        Coordinates::new(0, 0),
         DroneNetworkId(0),
         Some(power_net),
     );
@@ -1341,7 +1341,7 @@ fn three_segment_drone_relay_chain() {
             .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
-            Coordinates::new(30.0, 0.0),
+            Coordinates::new(30, 0),
             DroneNetworkId(0),
             Some(power_net),
         );
@@ -1355,7 +1355,7 @@ fn three_segment_drone_relay_chain() {
             .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
-            Coordinates::new(30.0, 0.0),
+            Coordinates::new(30, 0),
             DroneNetworkId(1),
             Some(power_net),
         );
@@ -1381,7 +1381,7 @@ fn three_segment_drone_relay_chain() {
         .with_drones(5)
         .with_energy_buffer_capacity(2000)
         .with_charge_rate(200),
-        Coordinates::new(60.0, 0.0),
+        Coordinates::new(60, 0),
         DroneNetworkId(1),
         Some(power_net),
     );
@@ -1518,7 +1518,7 @@ fn router_splits_items_to_drone_supplier_station() {
             .with_drones(3)
             .with_energy_buffer_capacity(1000)
             .with_charge_rate(100),
-            Coordinates::new(0.0, 0.0),
+            Coordinates::new(0, 0),
             DroneNetworkId(0),
             Some(power_net),
         );

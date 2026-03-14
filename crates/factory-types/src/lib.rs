@@ -884,6 +884,8 @@ pub struct ResearchContribution {
     Clone,
     Copy,
     PartialEq,
+    Eq,
+    Hash,
     Default,
     Serialize,
     Deserialize,
@@ -892,12 +894,12 @@ pub struct ResearchContribution {
     RkyvSerialize,
 )]
 pub struct Coordinates {
-    /// Local position (x).
-    pub x: f32,
-    /// Local position (y).
-    pub y: f32,
-    /// Local position (z).
-    pub z: f32,
+    /// Local position (x) on tile grid.
+    pub x: i32,
+    /// Local position (y) on tile grid.
+    pub y: i32,
+    /// Local position (z) on tile grid.
+    pub z: i32,
     /// Global-space position (x) on integer grid.
     pub global_x: i32,
     /// Global-space position (y) on integer grid.
@@ -908,11 +910,11 @@ pub struct Coordinates {
 
 impl Coordinates {
     /// Creates 2D local coordinates at the default global position `(0,0,0)`.
-    pub fn new(x: f32, y: f32) -> Self {
+    pub fn new(x: i32, y: i32) -> Self {
         Self {
             x,
             y,
-            z: 0.0,
+            z: 0,
             global_x: 0,
             global_y: 0,
             global_z: 0,
@@ -920,7 +922,7 @@ impl Coordinates {
     }
 
     /// Creates 3D local coordinates at the default global position `(0,0,0)`.
-    pub fn new_3d(x: f32, y: f32, z: f32) -> Self {
+    pub fn new_3d(x: i32, y: i32, z: i32) -> Self {
         Self {
             x,
             y,
@@ -932,11 +934,11 @@ impl Coordinates {
     }
 
     /// Creates 2D local coordinates at a specific global position.
-    pub fn with_global(x: f32, y: f32, global_x: i32, global_y: i32, global_z: i32) -> Self {
+    pub fn with_global(x: i32, y: i32, global_x: i32, global_y: i32, global_z: i32) -> Self {
         Self {
             x,
             y,
-            z: 0.0,
+            z: 0,
             global_x,
             global_y,
             global_z,
@@ -945,9 +947,9 @@ impl Coordinates {
 
     /// Creates 3D local coordinates at a specific global position.
     pub fn with_global_3d(
-        x: f32,
-        y: f32,
-        z: f32,
+        x: i32,
+        y: i32,
+        z: i32,
         global_x: i32,
         global_y: i32,
         global_z: i32,
@@ -979,9 +981,9 @@ impl Coordinates {
         if !self.same_global_position(other) {
             return None;
         }
-        let dx = self.x - other.x;
-        let dy = self.y - other.y;
-        let dz = self.z - other.z;
+        let dx = (self.x - other.x) as f32;
+        let dy = (self.y - other.y) as f32;
+        let dz = (self.z - other.z) as f32;
         Some((dx * dx + dy * dy + dz * dz).sqrt())
     }
 
@@ -995,7 +997,7 @@ impl Coordinates {
         let dx = (self.x - other.x).abs();
         let dy = (self.y - other.y).abs();
         let dz = (self.z - other.z).abs();
-        Some(dx + dy + dz)
+        Some((dx + dy + dz) as f32)
     }
 
     /// Calculates Euclidean distance between global-space positions.

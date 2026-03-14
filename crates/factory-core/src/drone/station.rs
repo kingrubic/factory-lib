@@ -1625,7 +1625,7 @@ mod tests {
     }
 
     fn test_coords() -> Coordinates {
-        Coordinates::new(10.0, 20.0)
+        Coordinates::new(10, 20)
     }
 
     // ---- add() initializes all fields correctly ----
@@ -1670,7 +1670,7 @@ mod tests {
     #[test]
     fn segment_station_add_initializes_coordinates_and_network() {
         let mut arrays = SegmentStationArrays::new();
-        let coords = Coordinates::new(42.0, 99.0);
+        let coords = Coordinates::new(42, 99);
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 0),

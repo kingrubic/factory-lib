@@ -230,7 +230,7 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 42,
             available: 100,
-            coordinates: Coordinates::new(10.0, 20.0),
+            coordinates: Coordinates::new(10, 20),
             network_id: DroneNetworkId(0),
             tick: 1000,
             push_enabled: true,
