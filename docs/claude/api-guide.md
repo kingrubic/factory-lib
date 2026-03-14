@@ -59,7 +59,7 @@ let mut client = ClientSubsystem::new_offline();
 
 // Add segments and power networks
 let segment_id = client.add_segment(segment)?;
-let network_id = client.add_power_network(network)?;
+client.add_power_network(id, network)?;
 
 // Game loop
 loop {
@@ -149,7 +149,7 @@ let mut world = World::new_sequential();
 // Power setup
 let power_node = world.add_power_node();
 let network_id = world.network_for_node(power_node).unwrap();
-world.add_passive_generator(network_id, 1000)?;
+world.add_passive_generator(power_node, 1000)?;
 
 // Add segment
 let segment_id = world.add_segment(segment)?;
@@ -249,8 +249,7 @@ fn production_chain() {
 
     // Power
     let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(network, 1000).unwrap();
+    world.add_passive_generator(power_node, 1000).unwrap();
 
     // Slot limit config for storages
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -321,7 +320,10 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Add power node | factory-client | `client.add_power_node()` |
 | Remove power node | factory-client | `client.remove_power_node(id)` |
 | Add generator | factory-client | `client.add_passive_generator(node, output_per_tick)` |
-| Remove generator | factory-client | `client.remove_passive_generator(node, output_per_tick)` |
+| Remove generator | factory-client | `client.remove_passive_generator(id)` |
+| Add power cycle | factory-core | `world.add_power_cycle(cycle)` |
+| Add cyclic generator | factory-core | `world.add_cyclic_generator(node, cycle_id, peak_power)` |
+| Remove cyclic generator | factory-core | `world.remove_cyclic_generator(id)` |
 | Add consumer | factory-client | `client.add_passive_consumer(power)` |
 | Remove consumer | factory-client | `client.remove_passive_consumer(id)` |
 | Mutate segment | factory-client | `client.mutate_segment(id, \|m\| { ... })` |
@@ -367,15 +369,11 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Query all research caps | factory-client | `client.research_caps()` |
 | Check if capped | factory-client | `client.is_research_capped(ResearchTypeId)` |
 | **Fluid Networks** | | |
-| Add fluid network | factory-client | `client.add_fluid_network()` |
-| Remove fluid network | factory-client | `client.remove_fluid_network(id)` |
 | List fluid networks | factory-client | `client.fluid_network_ids()` |
 | Fluid satisfaction | factory-client | `client.fluid_satisfaction(network_id)` |
 | Fluid pool level | factory-client | `client.fluid_pool_level(network_id)` |
 | Fluid network stats | factory-client | `client.fluid_network_stats(network_id)` |
-| Add fluid to pool | factory-client | `client.add_fluid_to_pool(network, amount)` |
 | Flush fluid network | factory-client | `client.flush_fluid_network(network_id)` |
-| Set fluid type | factory-client | `client.set_fluid_type(network_id, FluidType)` |
 | **Fluid Nodes** | | |
 | Add fluid node | factory-client | `client.add_fluid_node()` |
 | Remove fluid node | factory-client | `client.remove_fluid_node(node_id)` |

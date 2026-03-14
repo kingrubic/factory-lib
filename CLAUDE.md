@@ -51,9 +51,10 @@ The `stress-tests` feature flag scales up stress test constants (more entities, 
 
 The repository has a pre-commit hook that:
 1. Runs `cargo fmt --all` and stages changes
-2. Runs `cargo clippy` with `-D warnings` (treats warnings as errors)
+2. Runs `cargo clippy` with no features and with all features (`-D warnings`, treats warnings as errors)
+3. Runs `cargo nextest run --features sanity-check`
 
-Both must pass before commits succeed.
+All three must pass before commits succeed.
 
 ## Workspace Structure
 
