@@ -689,6 +689,10 @@ pub struct CommitResult {
     /// Each tuple is (network_id, power_output).
     /// The caller (World) should call `report_capacity_offline` for each.
     pub power_generators_offline: Vec<(PowerNetworkId, Power)>,
+    /// Power consumers that went offline during removal.
+    /// Each tuple is (network_id, power_consumption).
+    /// The caller (World) should call `report_consumer_offline` for each.
+    pub power_consumers_offline: Vec<(PowerNetworkId, Power)>,
     /// Fluid consumers that went offline during removal.
     /// Each tuple is (network_id, per_tick_rate_scaled).
     /// The caller (World) should call `report_consumption_offline` for each.
@@ -1958,7 +1962,8 @@ impl<'a> SegmentMutation<'a> {
                         continue;
                     }
 
-                    // Collect fluid offline reports BEFORE mutation if factory is online
+                    // Collect power and fluid offline reports BEFORE mutation if factory is online
+                    collect_power_offline_reports(segment, id, &mut result);
                     collect_fluid_offline_reports(segment, id, &mut result);
                     let r = segment
                         .set_factory_recipe(id, recipe, ticks_per_cycle, registry)
@@ -2000,7 +2005,8 @@ impl<'a> SegmentMutation<'a> {
                         continue;
                     }
 
-                    // Collect fluid offline reports BEFORE mutation if factory is online
+                    // Collect power and fluid offline reports BEFORE mutation if factory is online
+                    collect_power_offline_reports(segment, id, &mut result);
                     collect_fluid_offline_reports(segment, id, &mut result);
 
                     let displaced = segment.clear_factory_recipe(id).map_err(|source| {
@@ -2186,13 +2192,20 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    // Check for power generator going offline
+                    // Check for power producer/consumer going offline
                     if let Some(config) = segment.factory_arrays().config(id)
-                        && let PowerRole::Producer { power } = config.power_role
                         && let Some(network_id) = config.network_id
                         && segment.factory_arrays().is_online(id)
                     {
-                        result.power_generators_offline.push((network_id, power));
+                        match config.power_role {
+                            PowerRole::Producer { power } => {
+                                result.power_generators_offline.push((network_id, power));
+                            }
+                            PowerRole::Consumer { power } => {
+                                result.power_consumers_offline.push((network_id, power));
+                            }
+                            PowerRole::None => {}
+                        }
                     }
 
                     // Check for fluid consumers/producers going offline
@@ -3037,6 +3050,30 @@ enum RecipeOp {
 /// rates into `result.fluid_consumers_offline` / `fluid_producers_offline`.
 /// The execution path naturally emits online reports with new rates when the
 /// factory next starts a cycle.
+/// Collects power offline reports for a factory that is about to be mutated.
+/// If the factory is online (mid-cycle) and has a power role, records the
+/// offline transition so the caller (World) can update the network.
+fn collect_power_offline_reports(segment: &Segment, id: FactoryId, result: &mut CommitResult) {
+    if !segment.factory_arrays().is_online(id) {
+        return;
+    }
+    let Some(config) = segment.factory_arrays().config(id) else {
+        return;
+    };
+    let Some(network_id) = config.network_id else {
+        return;
+    };
+    match config.power_role {
+        PowerRole::Producer { power } => {
+            result.power_generators_offline.push((network_id, power));
+        }
+        PowerRole::Consumer { power } => {
+            result.power_consumers_offline.push((network_id, power));
+        }
+        PowerRole::None => {}
+    }
+}
+
 fn collect_fluid_offline_reports(segment: &Segment, id: FactoryId, result: &mut CommitResult) {
     if !segment.factory_arrays().is_online(id) {
         return;

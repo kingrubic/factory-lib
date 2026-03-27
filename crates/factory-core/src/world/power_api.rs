@@ -520,7 +520,12 @@ impl World {
     // Sanity Checks
     // =========================================================================
 
-    /// Verifies invariants of all power entity SoA arrays.
+    /// Verifies invariants of all power entity SoA arrays and network bookkeeping.
+    ///
+    /// Recomputes `online_fuel_capacity`, `online_consumption`, `passive_supply`,
+    /// and `passive_consumption` per network from ground truth (iterating all
+    /// factories and registered entities) and asserts they match the network's
+    /// internal counters.  This catches transfer bugs in merge/split paths.
     #[cfg(feature = "sanity-check")]
     pub(super) fn sanity_check_power(&self) {
         self.energy_buffer_arrays.sanity_check();
@@ -528,6 +533,137 @@ impl World {
         self.active_power_buffer_arrays.sanity_check();
         self.passive_generator_arrays.sanity_check();
         self.cyclic_generator_arrays.sanity_check();
+
+        // Recompute per-network bookkeeping from ground truth and compare.
+        use std::collections::HashMap;
+
+        let mut expected_online_consumption: HashMap<PowerNetworkId, Power> = HashMap::new();
+        let mut expected_online_fuel: HashMap<PowerNetworkId, Power> = HashMap::new();
+
+        // Walk all segments' factories to recompute online_consumption and online_fuel_capacity.
+        // Also includes station charging demand and active buffer charging demand.
+        for segment_arc in self.segments.values() {
+            let seg = segment_arc.lock().expect("segment lock poisoned");
+            let fa = seg.factory_arrays();
+            for fid in fa.alive_factory_ids() {
+                let Some(config) = fa.config(fid) else {
+                    continue;
+                };
+                let Some(network_id) = config.network_id else {
+                    continue;
+                };
+                if !fa.is_online(fid) {
+                    continue;
+                }
+                match config.power_role {
+                    PowerRole::Consumer { power } => {
+                        *expected_online_consumption.entry(network_id).or_default() += power;
+                    }
+                    PowerRole::Producer { power } => {
+                        *expected_online_fuel.entry(network_id).or_default() += power;
+                    }
+                    PowerRole::None => {}
+                }
+            }
+
+            // Station charging demand (drone stations consume power while charging)
+            for (network_id, demand) in seg.power_buffers().online_charging_demand() {
+                *expected_online_consumption.entry(network_id).or_default() += demand;
+            }
+        }
+
+        // Active power buffer charging demand
+        for idx in self.active_power_buffer_arrays.is_alive.iter_set_bits() {
+            if self.active_power_buffer_arrays.is_charging_online[idx] {
+                let node_id = self.active_power_buffer_arrays.node[idx];
+                if let Some(network_id) = self.power_node_graph.network_for_node(node_id) {
+                    *expected_online_consumption.entry(network_id).or_default() +=
+                        self.active_power_buffer_arrays.charge_rate[idx] as Power;
+                }
+            }
+        }
+
+        // Recompute passive_supply per network from node_passive_generators
+        let mut expected_passive_supply: HashMap<PowerNetworkId, Power> = HashMap::new();
+        for (node_id, gen_ids) in self.node_passive_generators.iter() {
+            if let Some(network_id) = self.power_node_graph.network_for_node(node_id) {
+                for &gen_id in gen_ids {
+                    if self.passive_generator_arrays.is_alive.get(gen_id.idx()) {
+                        *expected_passive_supply.entry(network_id).or_default() +=
+                            self.passive_generator_arrays.output[gen_id.idx()] as Power;
+                    }
+                }
+            }
+        }
+
+        // Recompute passive_consumption per network from node_passive_consumers
+        let mut expected_passive_consumption: HashMap<PowerNetworkId, Power> = HashMap::new();
+        for (node_id, consumer_ids) in self.node_passive_consumers.iter() {
+            if let Some(network_id) = self.power_node_graph.network_for_node(node_id) {
+                for &cid in consumer_ids {
+                    if self.passive_consumer_arrays.is_alive.get(cid.idx()) {
+                        *expected_passive_consumption.entry(network_id).or_default() +=
+                            self.passive_consumer_arrays.power[cid.idx()] as Power;
+                    }
+                }
+            }
+        }
+
+        // Compare against each live network's internal counters.
+        // Skip dead networks (absorbed during merge, no nodes map to them).
+        let live_networks = self.power_node_graph.all_networks();
+        for (network_id, network_arc) in self.power_networks.iter() {
+            if !live_networks.contains(&network_id) {
+                continue;
+            }
+            let net = network_arc.read().expect("network lock poisoned");
+            let exp_consumption = expected_online_consumption
+                .get(&network_id)
+                .copied()
+                .unwrap_or(0);
+            let exp_fuel = expected_online_fuel.get(&network_id).copied().unwrap_or(0);
+            let exp_passive = expected_passive_supply
+                .get(&network_id)
+                .copied()
+                .unwrap_or(0);
+            let exp_passive_consumption = expected_passive_consumption
+                .get(&network_id)
+                .copied()
+                .unwrap_or(0);
+
+            debug_assert_eq!(
+                net.online_consumption(),
+                exp_consumption,
+                "network {:?}: online_consumption mismatch (expected {} from factories, got {})",
+                network_id,
+                exp_consumption,
+                net.online_consumption()
+            );
+            debug_assert_eq!(
+                net.online_fuel_capacity(),
+                exp_fuel,
+                "network {:?}: online_fuel_capacity mismatch (expected {} from factories, got {})",
+                network_id,
+                exp_fuel,
+                net.online_fuel_capacity()
+            );
+            debug_assert_eq!(
+                net.passive_supply(),
+                exp_passive,
+                "network {:?}: passive_supply mismatch (expected {} from generators, got {})",
+                network_id,
+                exp_passive,
+                net.passive_supply()
+            );
+            debug_assert_eq!(
+                net.passive_consumption(),
+                exp_passive_consumption,
+                "network {:?}: passive_consumption mismatch (expected {} from consumers, got {})",
+                network_id,
+                exp_passive_consumption,
+                net.passive_consumption()
+            );
+        }
     }
 
     /// No-op when sanity-check feature is disabled.

@@ -1265,7 +1265,7 @@ impl World {
         f(&mut mutation);
         let result = mutation.commit_with_registry(&self.slot_limit_registry);
 
-        // Process power generator removals
+        // Process power producer/consumer removals
         if let Ok(ref commit_result) = result {
             for &(network_id, power_output) in &commit_result.power_generators_offline {
                 if let Some(network_arc) = self.power_networks.get(network_id) {
@@ -1273,6 +1273,11 @@ impl World {
                         .read()
                         .unwrap()
                         .report_capacity_offline(power_output);
+                }
+            }
+            for &(network_id, power) in &commit_result.power_consumers_offline {
+                if let Some(network_arc) = self.power_networks.get(network_id) {
+                    network_arc.read().unwrap().report_consumer_offline(power);
                 }
             }
             // Process fluid consumer/producer removals
