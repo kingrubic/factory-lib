@@ -2918,6 +2918,76 @@ mod tests {
         );
     }
 
+    /// When a fuel generator's network is absorbed into a consumer's network,
+    /// the consumer's cache should immediately reflect the improved satisfaction.
+    ///
+    /// This is the tricky case: the consumer's network (lower ID) survives but
+    /// had 0% satisfaction. The merge transfers online_fuel_capacity, but
+    /// `satisfaction()` is a cached value that hasn't been recalculated yet.
+    /// The cache sync must see the updated satisfaction, not the stale value.
+    #[test]
+    fn fuel_generator_merge_cache_syncs_when_consumer_network_survives() {
+        use factory_core::power::POWER_SCALE;
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+        let mut client = ClientSubsystem::new_offline();
+        let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // Consumer's node created FIRST → lower PowerNetworkId → survives merge
+        let consumer_node = client.add_power_node();
+        // Generator's node created second → higher PowerNetworkId → absorbed
+        let generator_node = client.add_power_node();
+
+        // Segment: fuel storage → generator (on generator_node)
+        //          consumer (on consumer_node) → output storage
+        let segment = SegmentBuilder::new()
+            .storage_with_items(cfg, 100, 50) // fuel
+            .factory(
+                FactoryBuilder::sink(vec![(100, 1)], 5).with_power_producer(generator_node, 500),
+            )
+            .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(consumer_node, 100))
+            .storage(1000, cfg)
+            .connect_storage_to_factory(0, 0, 0)
+            .connect_factory_to_storage(1, 1)
+            .build_with_world(client.world());
+
+        let segment_id = SegmentId::new(0, 0);
+        client.insert_segment(segment_id, segment).unwrap();
+
+        let consumer_factory_id = FactoryId::new(1, 0);
+
+        // Observe and run — generator starts consuming fuel on its isolated network
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[consumer_factory_id]);
+        for _ in 0..20 {
+            client.tick();
+        }
+
+        // Consumer should have 0% (no generator on its network)
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(consumer_factory_id).unwrap();
+        assert_eq!(
+            entry.power_satisfaction(),
+            0,
+            "Consumer should have 0% before merge"
+        );
+
+        // Connect nodes — consumer's network survives, gains generator's fuel capacity
+        client
+            .connect_power_nodes(consumer_node, generator_node)
+            .unwrap();
+
+        // Without tick: cache should reflect improved satisfaction immediately
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(consumer_factory_id).unwrap();
+        assert_eq!(
+            entry.power_satisfaction(),
+            POWER_SCALE,
+            "Cache should immediately reflect 100% after fuel generator merge"
+        );
+    }
+
     // =========================================================================
     // Active Power Buffer Cache Tests
     // =========================================================================

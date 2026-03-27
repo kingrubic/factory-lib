@@ -1082,6 +1082,20 @@ impl World {
             // Merge first so all factory configs are remapped to the resulting network
             self.sync_network_merge(absorbed_network, result.resulting_network);
 
+            // Force satisfaction recalculation on the surviving network so that
+            // client cache reads see the post-merge value, not stale satisfaction.
+            // Without this, `collect_network_satisfactions()` would return the
+            // pre-merge cached value (e.g. 0% for an empty consumer network that
+            // just gained a fuel generator via merge).
+            if let Some(net_arc) = self.power_networks.get(result.resulting_network) {
+                let cyclic_multipliers: Vec<u32> =
+                    self.power_cycles.iter().map(|c| c.multiplier()).collect();
+                net_arc
+                    .write()
+                    .expect("network lock poisoned")
+                    .flush_satisfaction(&cyclic_multipliers);
+            }
+
             // Collect ALL consumers on the merged network (both sides).
             // Consumers from the absorbed side may have been stalled at 0%, and
             // consumers on the surviving side may benefit from new production.
@@ -1321,6 +1335,21 @@ impl World {
                     let mut net = new_net.write().expect("network lock poisoned");
                     net.add_buffer_capacity(capacity_moving);
                     net.add_buffer_energy(charge_moving);
+                }
+            }
+        }
+
+        // Force satisfaction recalculation on affected networks so that
+        // client cache reads see post-split values, not stale satisfaction.
+        if result.did_split() {
+            let cyclic_multipliers: Vec<u32> =
+                self.power_cycles.iter().map(|c| c.multiplier()).collect();
+            for network_id in [result.network_a, result.network_b] {
+                if let Some(net_arc) = self.power_networks.get(network_id) {
+                    net_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .flush_satisfaction(&cyclic_multipliers);
                 }
             }
         }

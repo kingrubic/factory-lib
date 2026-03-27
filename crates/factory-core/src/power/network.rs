@@ -285,6 +285,19 @@ impl PowerNetwork {
     /// no power cycles are registered.
     ///
     /// Call this once per tick during the power phase.
+    /// Forces satisfaction recalculation if the network is dirty, without
+    /// advancing the energy pool or changing tick state.
+    ///
+    /// Use this after topology mutations (merge/split) to ensure
+    /// `satisfaction()` reflects transferred production/consumption before
+    /// the next tick. Does nothing if the network isn't dirty.
+    pub fn flush_satisfaction(&mut self, cyclic_multipliers: &[u32]) {
+        if self.dirty.load(Ordering::Acquire) {
+            self.recalculate_satisfaction(cyclic_multipliers);
+            self.dirty.store(false, Ordering::Release);
+        }
+    }
+
     pub fn update(&mut self, current_tick: Ticks, cyclic_multipliers: &[u32]) {
         // Clear transition state from previous tick.
         // If recalculate_satisfaction runs, it will set previous to the pre-change value.
