@@ -772,3 +772,198 @@ fn split_affects_factories_across_segments() {
         "Segment 2 factory should stall (lost generator)"
     );
 }
+
+// =========================================================================
+// Section 5: Fuel Generator Merge (Late Network Join)
+// =========================================================================
+
+const FUEL: ItemType = 100;
+const GENERATOR_POWER: u64 = 500;
+const CONSUMER_POWER: u64 = 100;
+const GENERATOR_CYCLE: u16 = 5;
+const CONSUMER_CYCLE: u16 = 5;
+
+/// A fuel generator and consumer on separate, disconnected power nodes should
+/// produce nothing until connected via `connect_power_nodes`. Once connected,
+/// the consumer should immediately start producing.
+///
+/// This reproduces the player-reported bug where:
+/// 1. Build miner (consumer) on node B
+/// 2. Build biomass generator on node A, hand-feed it fuel
+/// 3. Place power pole connecting A and B
+/// 4. Expected: miner gets power immediately
+///
+/// The root cause was that `sync_network_merge` did not transfer
+/// `online_fuel_capacity` from the absorbed network, and `connect_power_nodes`
+/// only woke consumers on the absorbed network (not the surviving one).
+#[test]
+fn fuel_generator_merge_provides_power_to_consumer() {
+    let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Two disconnected power nodes
+    let node_a = world.add_power_node(); // generator's node
+    let node_b = world.add_power_node(); // consumer's node
+
+    let net_b = world.network_for_node(node_b).unwrap();
+
+    // Segment: fuel storage → fuel generator (on node_a)
+    //          consumer/miner (on node_b) → output storage
+    let segment = SegmentBuilder::new()
+        // Storage 0: fuel source (enough for the full test)
+        .storage_with_items(cfg, FUEL, 100)
+        // Factory 0: fuel generator — consumes fuel, produces power on node_a
+        .factory(
+            FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE)
+                .with_power_producer(node_a, GENERATOR_POWER),
+        )
+        // Factory 1: consumer/miner — produces ITEM_A, needs power from node_b
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE)
+                .with_power_consumer(node_b, CONSUMER_POWER),
+        )
+        // Storage 1: output collection
+        .storage(1000, cfg)
+        // Connect: Storage0 → Generator (input 0)
+        .connect_storage_to_factory(0, 0, 0)
+        // Connect: Consumer → Storage1
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run 20 ticks — generator starts consuming fuel on its isolated network,
+    // consumer has 0% satisfaction (no generators on its network)
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    for _ in 0..20 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    // Consumer should have produced nothing (0% satisfaction)
+    let items_before = world
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .unwrap();
+    assert_eq!(
+        items_before, 0,
+        "Consumer should produce nothing without power connection"
+    );
+    assert_eq!(
+        world.power_satisfaction(net_b),
+        0,
+        "Consumer network should have 0% satisfaction"
+    );
+
+    // Connect the two nodes — merge networks
+    world.connect_power_nodes(node_a, node_b).unwrap();
+
+    // Run 50 more ticks — consumer should now have power and produce items
+    for _ in 0..50 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    let merged_net = world.network_for_node(node_b).unwrap();
+    let sat_after = world.power_satisfaction(merged_net);
+    assert_eq!(
+        sat_after, POWER_SCALE,
+        "Merged network should have 100% satisfaction"
+    );
+
+    let items_after = world
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .unwrap();
+    assert!(
+        items_after >= 5,
+        "Consumer should have produced items after merge, got {}",
+        items_after
+    );
+}
+
+/// After a fuel generator runs out of fuel, satisfaction should drop to 0%
+/// and the consumer should stop producing. This verifies there is no phantom
+/// power from underflowed `online_fuel_capacity`.
+///
+/// The bug was: `sync_network_merge` didn't transfer `online_fuel_capacity`,
+/// so when the generator went offline on the surviving network (which never
+/// had the capacity added), `fetch_sub` wrapped to ~u64::MAX, creating
+/// phantom infinite power.
+#[test]
+fn fuel_generator_merge_power_stops_when_fuel_depleted() {
+    let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Two disconnected power nodes
+    let node_a = world.add_power_node(); // generator's node
+    let node_b = world.add_power_node(); // consumer's node
+
+    // Segment with limited fuel (3 items = 3 generator cycles of 5 ticks each = 15 ticks of power)
+    let segment = SegmentBuilder::new()
+        // Storage 0: limited fuel (3 items)
+        .storage_with_items(cfg, FUEL, 3)
+        // Factory 0: fuel generator on node_a
+        .factory(
+            FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE)
+                .with_power_producer(node_a, GENERATOR_POWER),
+        )
+        // Factory 1: consumer on node_b
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE)
+                .with_power_consumer(node_b, CONSUMER_POWER),
+        )
+        // Storage 1: output collection
+        .storage(1000, cfg)
+        // Connect: Storage0 → Generator
+        .connect_storage_to_factory(0, 0, 0)
+        // Connect: Consumer → Storage1
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run a few ticks to let generator start
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    for _ in 0..10 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    // Connect nodes
+    world.connect_power_nodes(node_a, node_b).unwrap();
+
+    // Run enough ticks for fuel to deplete and power to stop.
+    // 3 fuel items × 5 tick cycle = 15 ticks of generator operation.
+    // Plus belt transit time. Run 200 ticks to be safe.
+    for _ in 0..200 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    // After fuel depletion, satisfaction should be 0%
+    let merged_net = world.network_for_node(node_b).unwrap();
+    let final_sat = world.power_satisfaction(merged_net);
+    assert_eq!(
+        final_sat, 0,
+        "Satisfaction should be 0% after fuel depletion (no phantom power)"
+    );
+
+    // Record items, run more ticks, verify no new production
+    let items_snapshot = world
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .unwrap();
+
+    for _ in 0..50 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    let items_final = world
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .unwrap();
+
+    assert_eq!(
+        items_final, items_snapshot,
+        "Consumer should stop producing after fuel depletion (got {} before, {} after)",
+        items_snapshot, items_final
+    );
+}

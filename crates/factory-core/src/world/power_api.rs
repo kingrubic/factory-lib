@@ -739,17 +739,24 @@ impl World {
                 .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
 
             let mut online_consumption_moving: Power = 0;
+            let mut online_fuel_capacity_moving: Power = 0;
 
             let nodes_in_new = self.power_node_graph.nodes_in_network(new_network);
             for node_id in &nodes_in_new {
                 let entities = self.power_node_graph.entities_on_node(*node_id);
                 for entity in entities {
                     let PoweredEntityId::Factory(factory_ref) = entity;
-                    if let Some(energy) = self.get_factory_consumption(factory_ref)
-                        && energy > 0
-                        && self.is_factory_online(factory_ref)
-                    {
-                        online_consumption_moving += energy;
+                    if self.is_factory_online(factory_ref) {
+                        if let Some(energy) = self.get_factory_consumption(factory_ref)
+                            && energy > 0
+                        {
+                            online_consumption_moving += energy;
+                        }
+                        if let Some(power) = self.get_factory_production(factory_ref)
+                            && power > 0
+                        {
+                            online_fuel_capacity_moving += power;
+                        }
                     }
                     self.sync_factory_network(factory_ref, Some(new_network));
                 }
@@ -782,6 +789,22 @@ impl World {
                         .read()
                         .expect("power network lock poisoned")
                         .report_consumer_online(online_consumption_moving);
+                }
+            }
+
+            // Transfer online fuel capacity (mid-cycle fuel generators)
+            if online_fuel_capacity_moving > 0 {
+                if let Some(old_net) = self.power_networks.get(heir_network) {
+                    old_net
+                        .read()
+                        .expect("power network lock poisoned")
+                        .report_capacity_offline(online_fuel_capacity_moving);
+                }
+                if let Some(new_net) = self.power_networks.get(new_network) {
+                    new_net
+                        .read()
+                        .expect("power network lock poisoned")
+                        .report_capacity_online(online_fuel_capacity_moving);
                 }
             }
 
@@ -918,27 +941,30 @@ impl World {
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
         let result = self.power_node_graph.connect_nodes(a, b)?;
 
-        // Collect affected factories before remapping their network IDs
         let mut affected_factories = Vec::new();
         if let Some(absorbed_network) = result.absorbed_network {
+            // Merge first so all factory configs are remapped to the resulting network
+            self.sync_network_merge(absorbed_network, result.resulting_network);
+
+            // Collect ALL consumers on the merged network (both sides).
+            // Consumers from the absorbed side may have been stalled at 0%, and
+            // consumers on the surviving side may benefit from new production.
             for segment in self.segments.values() {
                 let seg = segment.lock().expect("segment lock poisoned");
                 let segment_id = seg.id();
-                for fid in seg.consumer_factories_on_networks(&[absorbed_network]) {
+                for fid in seg.consumer_factories_on_networks(&[result.resulting_network]) {
                     affected_factories.push(FactoryRef::new(segment_id, fid));
                 }
             }
-            self.sync_network_merge(absorbed_network, result.resulting_network);
 
-            // Wake only the factories that moved from the absorbed network.
-            // They may have been stalled at 0% and need to re-evaluate now
-            // that they're on a powered network.  Skip the wake entirely when
-            // the surviving network has no power — waking would be a no-op.
-            let surviving_has_power = self
+            // Wake consumers if the merged network has any production capacity.
+            // Use total_production() (includes online_fuel_capacity) instead of
+            // satisfaction() which hasn't been recalculated yet.
+            let merged_has_power = self
                 .power_networks
                 .get(result.resulting_network)
-                .is_some_and(|n| n.read().expect("network lock poisoned").satisfaction() > 0);
-            if surviving_has_power {
+                .is_some_and(|n| n.read().expect("network lock poisoned").total_production() > 0);
+            if merged_has_power {
                 for factory_ref in &affected_factories {
                     if let Some(segment_arc) = self.segments.get(&factory_ref.segment) {
                         let mut seg = segment_arc.lock().expect("segment lock poisoned");
@@ -1304,6 +1330,35 @@ impl World {
             }
         }
 
+        // Transfer online fuel capacity from old network to new network
+        // (only mid-cycle fuel generators contribute to online_fuel_capacity)
+        let old_online_fuel = self
+            .power_networks
+            .get(old_network)
+            .map(|n| {
+                n.read()
+                    .expect("network lock poisoned")
+                    .online_fuel_capacity()
+            })
+            .unwrap_or(0);
+
+        if old_online_fuel > 0 {
+            // Add to new network
+            if let Some(new_net) = self.power_networks.get(new_network) {
+                new_net
+                    .read()
+                    .expect("power network lock poisoned")
+                    .report_capacity_online(old_online_fuel);
+            }
+            // Remove from old network
+            if let Some(old_net) = self.power_networks.get(old_network) {
+                old_net
+                    .read()
+                    .expect("power network lock poisoned")
+                    .report_capacity_offline(old_online_fuel);
+            }
+        }
+
         // Transfer energy buffer pool from old network to new network
         let (old_pool_level, old_pool_capacity) = self
             .power_networks
@@ -1395,6 +1450,18 @@ impl World {
         let config = segment.factory_arrays().config(factory_ref.local)?;
         match config.power_role {
             PowerRole::Consumer { power } => Some(power),
+            _ => None,
+        }
+    }
+
+    /// Returns the power production per tick for a factory (producers only).
+    /// Returns None if the segment or factory doesn't exist, or if it's not a producer.
+    pub(super) fn get_factory_production(&self, factory_ref: FactoryRef) -> Option<Power> {
+        let segment = self.segments.get(&factory_ref.segment)?;
+        let segment = segment.lock().expect("segment lock poisoned");
+        let config = segment.factory_arrays().config(factory_ref.local)?;
+        match config.power_role {
+            PowerRole::Producer { power } => Some(power),
             _ => None,
         }
     }
