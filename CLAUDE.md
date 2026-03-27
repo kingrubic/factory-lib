@@ -8,6 +8,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Architecture](docs/claude/architecture.md) — modules, systems, buffer design, SoA placement
 - [Patterns](docs/claude/patterns.md) — safe borrowing patterns
 - [Future Work](docs/claude/future-work.md) — serialization notes
+- [Review Checklists](docs/claude/review-checklists.md) — Rust quality + domain checklists for code review
 
 ## Build and Test Commands
 
