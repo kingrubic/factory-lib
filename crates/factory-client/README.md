@@ -321,18 +321,18 @@ impl FactoryWorld {
 ```rust
 // Resource holding the client
 #[derive(Resource)]
-struct FactorySimulation {
+struct Sim {
     client: ClientSubsystem,
 }
 
 // Fixed timestep system for simulation
-fn run_simulation(mut sim: ResMut<FactorySimulation>) {
+fn run_simulation(mut sim: ResMut<Sim>) {
     sim.client.tick();
 }
 
 // Render system (runs every frame)
 fn render_belts(
-    mut sim: ResMut<FactorySimulation>,
+    mut sim: ResMut<Sim>,
     time: Res<Time>,
     mut query: Query<(&BeltRenderer, &mut Transform)>,
 ) {
