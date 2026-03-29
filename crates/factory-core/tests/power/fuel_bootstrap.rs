@@ -248,3 +248,111 @@ fn consumer_on_empty_network_remains_idle() {
         "No items should be produced without any power generation"
     );
 }
+
+/// Tests the full fuel lifecycle: generator bootstraps power, consumer produces,
+/// fuel depletes, generator goes offline, satisfaction drops to 0%, consumer stops.
+///
+/// This verifies the reverse of `fuel_generator_enables_powered_factories`:
+/// once fuel runs out, the network loses all generation capacity and consumers
+/// go idle with no progress.
+#[test]
+fn fuel_depletion_stops_consumer_production() {
+    let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let power_node_id = world.add_power_node();
+    let network_id = world
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+
+    // Build segment with LIMITED fuel (3 items = 3 generator cycles)
+    let segment = SegmentBuilder::new()
+        // Storage 0: limited fuel (3 items)
+        .storage_with_items(cfg, FUEL, 3)
+        // Factory 0: fuel generator - consumes fuel, produces power
+        .factory(
+            FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE_TICKS)
+                .with_power_producer(power_node_id, GENERATOR_POWER_OUTPUT),
+        )
+        // Factory 1: consumer - produces items, needs power
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE_TICKS)
+                .with_power_consumer(power_node_id, CONSUMER_ENERGY_PER_TICK),
+        )
+        // Storage 1: output collection
+        .storage(1000, cfg)
+        // Connect: Storage0 → Generator (input 0)
+        .connect_storage_to_factory(0, 0, 0)
+        // Connect: Consumer → Storage1
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut saw_full_satisfaction = false;
+    let mut saw_zero_after_full = false;
+
+    // Phase 1: Run through bootstrap, production, and depletion
+    for _ in 0..100 {
+        world.run();
+        checker.verify_world(&world);
+        let satisfaction = world.power_satisfaction(network_id);
+
+        if satisfaction == POWER_SCALE {
+            saw_full_satisfaction = true;
+        }
+        if saw_full_satisfaction && satisfaction == 0 {
+            saw_zero_after_full = true;
+        }
+    }
+
+    assert!(
+        saw_full_satisfaction,
+        "Power should have reached 100% once fuel generator started"
+    );
+    assert!(
+        saw_zero_after_full,
+        "Satisfaction should have dropped to 0% after fuel ran out"
+    );
+
+    // Verify consumer DID produce some items during the powered phase
+    let items_after_depletion = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[1]
+        .total_item_count();
+    assert!(
+        items_after_depletion > 0,
+        "Consumer should have produced items while power was available"
+    );
+
+    // Final satisfaction must be 0
+    assert_eq!(
+        world.power_satisfaction(network_id),
+        0,
+        "Satisfaction should be 0% after fuel depletion"
+    );
+
+    // Phase 2: Verify consumer is truly idle — no new items produced
+    let snapshot = items_after_depletion;
+    for _ in 0..50 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    let items_final = world
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .storages()[1]
+        .total_item_count();
+    assert_eq!(
+        items_final, snapshot,
+        "Consumer should not produce new items after fuel depletion (had {}, now {})",
+        snapshot, items_final
+    );
+}

@@ -1389,8 +1389,23 @@ impl World {
         self.power_node_graph.attach_entity(entity, node)?;
 
         // Sync factory config to the node's network
-        // Note: Consumer registration happens dynamically when factories start cycles
         let network = self.power_node_graph.network_for_node(node).unwrap();
+
+        // If the factory is already mid-cycle, report its capacity/consumption
+        // to the new network. Without this, report_capacity_offline or
+        // report_consumer_offline will later subtract from a network that never
+        // had the value added, causing an underflow.
+        if self.is_factory_online(factory_ref)
+            && let Some(network_arc) = self.power_networks.get(network)
+        {
+            let net = network_arc.read().expect("network lock poisoned");
+            if let Some(power) = self.get_factory_production(factory_ref) {
+                net.report_capacity_online(power);
+            } else if let Some(power) = self.get_factory_consumption(factory_ref) {
+                net.report_consumer_online(power);
+            }
+        }
+
         self.sync_factory_network(factory_ref, Some(network));
 
         Ok(PowerAttachResult { entity, network })

@@ -1521,6 +1521,390 @@ fn no_recipe_factory_syncs_on_observation() {
     );
 }
 
+/// Tests that when a fuel generator runs out of fuel:
+/// 1. Consumer factory transitions from InCycle to NoPower
+/// 2. Factory cache shows 0% power satisfaction
+/// 3. Power node stats show 0% satisfaction on the network
+///
+/// This is the reverse of `factory_status_transitions_no_power_to_in_cycle`:
+/// power starts available, then fuel depletes and everything shuts down.
+///
+/// Uses the mutation API (the real client path) rather than SegmentBuilder.
+#[test]
+fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
+    use factory_core::logistics::stack::Stack;
+    use factory_core::production::FactoryStatus;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::ItemBatch;
+
+    const FUEL: u16 = 50;
+    const ITEM_A: u16 = 1;
+
+    let mut client = ClientSubsystem::new_offline();
+    let power_node_id = client.add_power_node();
+    let network_id = client
+        .network_for_node(power_node_id)
+        .expect("power node should have network");
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Create empty segment, then mutate to add factories and connections
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    let commit = client
+        .mutate_segment(segment_id, |mutation| {
+            // Storage 0: limited fuel (3 items = 3 generator cycles)
+            let fuel_storage = mutation.add_storage(StorageSpec::with_contents(
+                100,
+                cfg,
+                vec![Stack::new(FUEL, 3)],
+            ));
+
+            // Factory 0: fuel generator (consumes fuel, produces power)
+            let mut generator_spec = FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: FUEL,
+                    quantity: 1,
+                }],
+                vec![],
+                5, // 5 ticks per cycle
+                1, // 1 input slot
+                0, // 0 output slots
+                cfg,
+            )
+            .with_power_producer(500);
+            generator_spec.power_node_id = Some(power_node_id);
+            generator_spec.network_id = Some(network_id);
+            let generator = mutation.add_factory(generator_spec);
+
+            // Factory 1: consumer (produces items, needs power)
+            let mut consumer_spec = FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: ITEM_A,
+                    quantity: 1,
+                }],
+                5, // 5 ticks per cycle
+                0, // 0 input slots
+                1, // 1 output slot
+                cfg,
+            )
+            .with_power_consumer(100);
+            consumer_spec.power_node_id = Some(power_node_id);
+            consumer_spec.network_id = Some(network_id);
+            let consumer = mutation.add_factory(consumer_spec);
+
+            // Storage 1: output collection
+            let output_storage = mutation.add_storage(StorageSpec::new(100, cfg));
+
+            // Belt: Storage0 → Generator (input 0)
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(
+                    fuel_storage,
+                    0,
+                )),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(generator, 0)),
+                belt_length: 128,
+                belt_speed: 128,
+            });
+
+            // Belt: Consumer (output 0) → Storage1
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(consumer, 0)),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(
+                    output_storage,
+                    0,
+                )),
+                belt_length: 128,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let consumer_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(1))
+        .unwrap();
+
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[consumer_id]);
+
+    let mut saw_in_cycle = false;
+    let mut saw_no_power_after_in_cycle = false;
+
+    // Run enough ticks for fuel to bootstrap power, consumer to produce, then fuel to deplete
+    for _ in 0..100 {
+        client.tick();
+
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(consumer_id).unwrap();
+        let status = entry.status();
+
+        if status == FactoryStatus::InCycle {
+            saw_in_cycle = true;
+        }
+        if saw_in_cycle && status == FactoryStatus::NoPower {
+            saw_no_power_after_in_cycle = true;
+        }
+    }
+
+    assert!(
+        saw_in_cycle,
+        "consumer should have been InCycle while fuel generator was running"
+    );
+    assert!(
+        saw_no_power_after_in_cycle,
+        "consumer should transition to NoPower after fuel depletion"
+    );
+
+    // Verify final client state: factory cache shows NoPower with 0% satisfaction
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(consumer_id).unwrap();
+    assert_eq!(
+        entry.status(),
+        FactoryStatus::NoPower,
+        "consumer should be NoPower after fuel depletion"
+    );
+    assert_eq!(
+        entry.power_satisfaction(),
+        0,
+        "consumer power satisfaction should be 0% after fuel depletion"
+    );
+
+    // Verify power node stats show 0% satisfaction
+    let node_stats = client
+        .power_node_stats(power_node_id)
+        .expect("power node should have stats");
+    assert_eq!(
+        node_stats.satisfaction, 0,
+        "power node satisfaction should be 0% after fuel depletion"
+    );
+
+    // Also verify via network-level query
+    assert_eq!(
+        client.power_satisfaction(network_id),
+        0,
+        "network satisfaction should be 0% after fuel depletion"
+    );
+
+    // Verify the network has no production
+    let net_stats = client
+        .network_stats(network_id)
+        .expect("network should have stats");
+    assert_eq!(
+        net_stats.production, 0,
+        "network production should be 0 after all generators offline"
+    );
+    assert!(
+        !net_stats.is_full_power(),
+        "network should NOT be at full power"
+    );
+}
+
+/// Tests that attaching a running fuel generator to a power pole correctly
+/// reports its online capacity to the network.
+///
+/// Bug scenario:
+/// 1. Fuel generator created without power node, starts burning fuel (is_online = true)
+/// 2. Generator gets attached to a power pole that has a consumer (miner)
+/// 3. Without the fix: network never gets report_capacity_online, so consumer has 0% power
+/// 4. When fuel runs out, report_capacity_offline subtracts from 0 → underflow → infinite power
+///
+/// With the fix: attach_to_power_node checks is_online and reports capacity,
+/// so the consumer gets power immediately and fuel depletion correctly drops to 0%.
+#[test]
+fn attach_running_generator_to_power_node_reports_online_capacity() {
+    use factory_core::logistics::stack::Stack;
+    use factory_core::power::POWER_SCALE;
+    use factory_core::production::FactoryStatus;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, StorageSpec,
+    };
+    use factory_types::{FactoryRef, ItemBatch, PoweredEntityId};
+
+    const FUEL: u16 = 50;
+    const ITEM_A: u16 = 1;
+
+    let mut client = ClientSubsystem::new_offline();
+
+    // Power pole for the miner (consumer) — generator will be attached here later
+    let miner_node = client.add_power_node();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Create empty segment, then add entities via mutation API
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, empty_segment()).unwrap();
+
+    let miner_network = client
+        .network_for_node(miner_node)
+        .expect("power node should have network");
+
+    let commit = client
+        .mutate_segment(segment_id, |mutation| {
+            // Storage 0: fuel (20 items — enough to outlast the attach + verify phase)
+            let fuel_storage = mutation.add_storage(StorageSpec::with_contents(
+                100,
+                cfg,
+                vec![Stack::new(FUEL, 20)],
+            ));
+
+            // Factory 0: fuel generator — power role set but NO power node yet
+            // (will be attached to the pole later, simulating late wiring)
+            let generator = mutation.add_factory(
+                FactorySpec::simple(
+                    vec![ItemBatch {
+                        item_type: FUEL,
+                        quantity: 1,
+                    }],
+                    vec![],
+                    5,
+                    1,
+                    0,
+                    cfg,
+                )
+                .with_power_producer(500),
+            );
+
+            // Factory 1: consumer (miner) — on the power pole
+            let mut consumer_spec = FactorySpec::simple(
+                vec![],
+                vec![ItemBatch {
+                    item_type: ITEM_A,
+                    quantity: 1,
+                }],
+                5,
+                0,
+                1,
+                cfg,
+            )
+            .with_power_consumer(100);
+            consumer_spec.power_node_id = Some(miner_node);
+            consumer_spec.network_id = Some(miner_network);
+            let consumer = mutation.add_factory(consumer_spec);
+
+            // Storage 1: output collection
+            let output_storage = mutation.add_storage(StorageSpec::new(100, cfg));
+
+            // Belt: fuel storage → generator
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(
+                    fuel_storage,
+                    0,
+                )),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(generator, 0)),
+                belt_length: 128,
+                belt_speed: 128,
+            });
+
+            // Belt: consumer → output storage
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(consumer, 0)),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(
+                    output_storage,
+                    0,
+                )),
+                belt_length: 128,
+                belt_speed: 128,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let generator_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
+        .unwrap();
+    let consumer_id = commit
+        .factory(factory_core::world::mutation::PendingFactoryId(1))
+        .unwrap();
+
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[generator_id, consumer_id]);
+
+    // Phase 1: Let the generator start burning fuel (no power node yet)
+    // Consumer should be NoPower (no generators on its network)
+    for _ in 0..10 {
+        client.tick();
+    }
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let consumer_entry = cache.get(consumer_id).unwrap();
+    assert_eq!(
+        consumer_entry.status(),
+        FactoryStatus::NoPower,
+        "consumer should have NoPower before generator is attached"
+    );
+
+    // Phase 2: Attach the (already running) generator to the miner's power pole
+    let generator_ref = FactoryRef::new(segment_id, generator_id);
+    client
+        .attach_to_power_node(PoweredEntityId::Factory(generator_ref), miner_node)
+        .expect("attach should succeed");
+
+    // After attaching, the generator's online capacity should be reported
+    // to the network — consumer should get power within a few ticks
+    let network_id = client.network_for_node(miner_node).unwrap();
+    let mut saw_full_satisfaction = false;
+    let mut saw_consumer_powered = false;
+    for _ in 0..20 {
+        client.tick();
+        let satisfaction = client.power_satisfaction(network_id);
+        if satisfaction == POWER_SCALE {
+            saw_full_satisfaction = true;
+        }
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(consumer_id).unwrap();
+        if saw_full_satisfaction && entry.status() != FactoryStatus::NoPower {
+            saw_consumer_powered = true;
+        }
+    }
+
+    assert!(
+        saw_full_satisfaction,
+        "network should reach 100% satisfaction after attaching running generator"
+    );
+    assert!(
+        saw_consumer_powered,
+        "consumer should get power after generator is attached"
+    );
+
+    // Phase 3: Let fuel deplete — satisfaction should drop to 0, NOT overflow
+    // 20 fuel items × 5 tick cycle = ~100 ticks. Run 200 to be safe.
+    for _ in 0..200 {
+        client.tick();
+    }
+
+    let final_satisfaction = client.power_satisfaction(network_id);
+    assert_eq!(
+        final_satisfaction, 0,
+        "satisfaction should be 0% after fuel depletion, not overflowed to infinite"
+    );
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let consumer_entry = cache.get(consumer_id).unwrap();
+    assert_eq!(
+        consumer_entry.status(),
+        FactoryStatus::NoPower,
+        "consumer should be NoPower after fuel depletion"
+    );
+    assert_eq!(
+        consumer_entry.power_satisfaction(),
+        0,
+        "consumer satisfaction should be 0% after fuel depletion"
+    );
+
+    let node_stats = client
+        .power_node_stats(miner_node)
+        .expect("power node should have stats");
+    assert_eq!(
+        node_stats.satisfaction, 0,
+        "power pole should show 0% satisfaction after fuel depletion"
+    );
+}
+
 // =========================================================================
 // Belt Drain Rate Tests (Mutation API + Belt Cache)
 // =========================================================================
