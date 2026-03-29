@@ -484,7 +484,7 @@ impl World {
         let Some(old_arc) = self.fluid_networks.get(old_network) else {
             return;
         };
-        let (pre_level, pre_capacity, fluid_type) = {
+        let (pre_level, _pre_capacity, fluid_type) = {
             let old = old_arc.read().expect("lock poisoned");
             (
                 old.pool_level() as u64,
@@ -563,7 +563,7 @@ impl World {
                 "pool level must be conserved across N-way split"
             );
             debug_assert_eq!(
-                total_cap, pre_capacity,
+                total_cap, _pre_capacity,
                 "pool capacity must be conserved across N-way split"
             );
         }
