@@ -176,13 +176,18 @@ impl Segment {
         buffer_config: FactoryBufferConfig,
         slot_limit_config: &SlotLimitConfig,
     ) -> FactoryId {
-        self.factory_arrays.add_with_buffers(
+        let id = self.factory_arrays.add_with_buffers(
             config,
             ticks_per_cycle,
             buffer_config,
             slot_limit_config,
             &mut self.connection_buffers,
-        )
+        );
+        // Clear stale emission_pending bit in case this slot was reused from a
+        // tombstoned factory that had a pending emission when it was removed.
+        self.emission_pending.grow(self.factory_arrays.len());
+        self.emission_pending.remove(id.idx());
+        id
     }
 
     /// Resizes factory buffers to the target counts.

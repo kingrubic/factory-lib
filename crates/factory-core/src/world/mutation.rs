@@ -2606,6 +2606,7 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
+                    segment.emission_pending.remove(id.idx());
                     segment.factory_arrays.remove(id);
                     result.removed_factories.push(id);
                 }

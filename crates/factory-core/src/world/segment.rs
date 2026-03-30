@@ -330,7 +330,8 @@ impl PartialEq for Segment {
         // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
         // - belt_has_input_cache, belt_has_output_cache, belt_io_topology_cache (cached topology)
         // - station_slot_* maps (cached topology)
-        // - ff_completed_scratch, factory_*_scratch, emission_pending (reusable scratch buffers, not state)
+        // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
+        // - emission_pending (transient cross-tick state, reset on reattach — not persistent)
         // - compiled_state (compilation is deterministic given same input state)
     }
 }
