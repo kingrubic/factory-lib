@@ -3200,7 +3200,7 @@ fn mixed_input_factory_blocked_without_fluid() {
     let segment_id = world.add_segment(segment).unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
     world
-        .attach_fluid_input_to_node(factory_ref, 0, fluid_node)
+        .connect_fluid_input(factory_ref, 0, fluid_node)
         .unwrap();
 
     // Run 200 ticks — factory has items but no fluid

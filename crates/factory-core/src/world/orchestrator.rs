@@ -21,10 +21,10 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, Coordinates, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryId, FactoryRef, FluidNetworkId, ItemType, PassiveConsumerId,
-    PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId,
-    RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
-    TransportCostConfigId, TransportMode,
+    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, ItemType,
+    PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
+    Ticks, TransportCostConfigId, TransportMode,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -1276,12 +1276,17 @@ impl World {
         F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
     {
         let segment_arc = self.segments.get(&segment)?.clone();
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        let mut mutation = segment.begin_mutation();
-        f(&mut mutation);
-        let result = mutation.commit(&self.slot_limit_registry);
 
-        // Process power producer/consumer removals
+        // Commit mutation while segment is locked, then drop the lock before
+        // processing side effects (fluid node cleanup needs to lock segments).
+        let result = {
+            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+            let mut mutation = seg.begin_mutation();
+            f(&mut mutation);
+            mutation.commit(&self.slot_limit_registry)
+        };
+
+        // Process side effects (segment lock is released)
         if let Ok(ref commit_result) = result {
             for &(network_id, power_output) in &commit_result.power_generators_offline {
                 if let Some(network_arc) = self.power_networks.get(network_id) {
@@ -1311,6 +1316,30 @@ impl World {
                         .read()
                         .expect("network lock poisoned")
                         .report_production_offline(rate);
+                }
+            }
+            // Detach fluid entities from node graph and remove implicit nodes
+            for &(factory_id, num_inputs, num_outputs) in
+                &commit_result.fluid_port_factories_removed
+            {
+                let factory_ref = FactoryRef::new(segment, factory_id);
+                for i in 0..num_inputs {
+                    let entity = FluidEntityId::FactoryInput(factory_ref, i);
+                    if let Some(node) = self.fluid_node_graph.node_for_entity(entity) {
+                        let _ = self.fluid_node_graph.detach_entity(entity);
+                        if self.fluid_node_graph.entities_on_node(node).is_empty() {
+                            let _ = self.remove_fluid_node(node);
+                        }
+                    }
+                }
+                for i in 0..num_outputs {
+                    let entity = FluidEntityId::FactoryOutput(factory_ref, i);
+                    if let Some(node) = self.fluid_node_graph.node_for_entity(entity) {
+                        let _ = self.fluid_node_graph.detach_entity(entity);
+                        if self.fluid_node_graph.entities_on_node(node).is_empty() {
+                            let _ = self.remove_fluid_node(node);
+                        }
+                    }
                 }
             }
         }

@@ -392,12 +392,10 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Remove passive source | factory-client | `client.remove_passive_fluid_source_from_node(source_id)` |
 | Query source rate | factory-client | `client.passive_source_rate(source_id)` |
 | **Fluid Factory Ports** | | |
-| Attach fluid input to node | factory-client | `client.attach_fluid_input_to_node(factory, idx, node)` |
-| Attach fluid output to node | factory-client | `client.attach_fluid_output_to_node(factory, idx, node)` |
-| Detach fluid input | factory-client | `client.detach_fluid_input_from_node(factory, idx)` |
-| Detach fluid output | factory-client | `client.detach_fluid_output_from_node(factory, idx)` |
-| Query fluid input node | factory-client | `client.fluid_input_node(factory, idx)` |
-| Query fluid output node | factory-client | `client.fluid_output_node(factory, idx)` |
+| Connect fluid input to junction | factory-client | `client.connect_fluid_input(factory, idx, junction)` |
+| Connect fluid output to junction | factory-client | `client.connect_fluid_output(factory, idx, junction)` |
+| Disconnect fluid input | factory-client | `client.disconnect_fluid_input(factory, idx)` |
+| Disconnect fluid output | factory-client | `client.disconnect_fluid_output(factory, idx)` |
 | Query fluid buffers | factory-client | `client.factory_fluid_buffer_info(FactoryRef)` |
 | **Drone Networks** | | |
 | Add drone network | factory-client | `client.add_drone_network()` |

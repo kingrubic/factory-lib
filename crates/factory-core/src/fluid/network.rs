@@ -239,7 +239,14 @@ impl FluidNetwork {
         let level = self.pool_level.load(Ordering::Acquire);
         let space = self.pool_capacity.saturating_sub(level);
         let added = amount.min(space);
-        self.pool_level.store(level + added, Ordering::Release);
+        if added > 0 {
+            self.pool_level.store(level + added, Ordering::Release);
+            // Mark dirty when pool crosses from empty to non-empty so
+            // satisfaction is recalculated on the next update.
+            if level == 0 {
+                self.dirty.store(true, Ordering::Release);
+            }
+        }
         added
     }
 

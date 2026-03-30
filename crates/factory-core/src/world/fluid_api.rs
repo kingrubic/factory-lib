@@ -1038,14 +1038,130 @@ impl World {
     }
 
     // =========================================================================
-    // Fluid Factory Port Attachment to Nodes
+    // Fluid Factory Port Connection (Public API)
+    // =========================================================================
+
+    /// Connect a factory's fluid input port to a pipe junction.
+    ///
+    /// Internally creates an implicit node for the port, attaches the entity,
+    /// and connects it to the target junction. The caller never manages the
+    /// implicit node.
+    ///
+    /// Returns the resulting network and affected factories (for cache sync).
+    pub fn connect_fluid_input(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+        junction: FluidNodeId,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        // Create implicit node for this factory port
+        let (implicit_node, _implicit_net) = self.add_fluid_node();
+
+        // Attach factory buffer to the implicit node
+        if let Err(e) = self.attach_fluid_input_to_node(factory, input_index, implicit_node) {
+            // Clean up the implicit node on failure
+            let _ = self.remove_fluid_node(implicit_node);
+            return Err(e);
+        }
+
+        // Connect the implicit node to the target junction (merges networks)
+        match self.connect_fluid_nodes(implicit_node, junction) {
+            Ok(result) => Ok(result),
+            Err(e) => {
+                // Clean up: detach entity + remove implicit node
+                let _ = self.detach_fluid_input_from_node(factory, input_index);
+                let _ = self.remove_fluid_node(implicit_node);
+                Err(e)
+            }
+        }
+    }
+
+    /// Disconnect a factory's fluid input port from its pipe junction.
+    ///
+    /// Removes the implicit node and detaches the entity from the network.
+    /// Returns the removal result with affected factories (for cache sync).
+    pub fn disconnect_fluid_input(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        let entity = FluidEntityId::FactoryInput(factory, input_index as u8);
+        let implicit_node = self
+            .fluid_node_graph
+            .node_for_entity(entity)
+            .ok_or(FluidNodeError::EntityNotFound)?;
+
+        // Detach entity from node and network
+        self.detach_fluid_input_from_node(factory, input_index)?;
+
+        // Remove the now entity-free implicit node (handles disconnection + splits)
+        self.remove_fluid_node(implicit_node)
+    }
+
+    /// Connect a factory's fluid output port to a pipe junction.
+    ///
+    /// Internally creates an implicit node for the port, attaches the entity,
+    /// and connects it to the target junction. The caller never manages the
+    /// implicit node.
+    ///
+    /// Returns the resulting network and affected factories (for cache sync).
+    pub fn connect_fluid_output(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+        junction: FluidNodeId,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        // Create implicit node for this factory port
+        let (implicit_node, _implicit_net) = self.add_fluid_node();
+
+        // Attach factory buffer to the implicit node
+        if let Err(e) = self.attach_fluid_output_to_node(factory, output_index, implicit_node) {
+            let _ = self.remove_fluid_node(implicit_node);
+            return Err(e);
+        }
+
+        // Connect the implicit node to the target junction (merges networks)
+        match self.connect_fluid_nodes(implicit_node, junction) {
+            Ok(result) => Ok(result),
+            Err(e) => {
+                let _ = self.detach_fluid_output_from_node(factory, output_index);
+                let _ = self.remove_fluid_node(implicit_node);
+                Err(e)
+            }
+        }
+    }
+
+    /// Disconnect a factory's fluid output port from its pipe junction.
+    ///
+    /// Removes the implicit node and detaches the entity from the network.
+    /// Returns the removal result with affected factories (for cache sync).
+    pub fn disconnect_fluid_output(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        let entity = FluidEntityId::FactoryOutput(factory, output_index as u8);
+        let implicit_node = self
+            .fluid_node_graph
+            .node_for_entity(entity)
+            .ok_or(FluidNodeError::EntityNotFound)?;
+
+        // Detach entity from node and network
+        self.detach_fluid_output_from_node(factory, output_index)?;
+
+        // Remove the now entity-free implicit node (handles disconnection + splits)
+        self.remove_fluid_node(implicit_node)
+    }
+
+    // =========================================================================
+    // Fluid Factory Port Attachment to Nodes (Internal)
     // =========================================================================
 
     /// Attach a factory's fluid input buffer to a fluid node.
     ///
     /// The buffer will be connected to the node's network. Validates type
     /// compatibility and registers the entity in the node graph.
-    pub fn attach_fluid_input_to_node(
+    fn attach_fluid_input_to_node(
         &mut self,
         factory: FactoryRef,
         input_index: usize,
@@ -1072,7 +1188,7 @@ impl World {
     /// Detach a factory's fluid input buffer from its fluid node.
     ///
     /// The buffer is detached from both the node graph and the network.
-    pub fn detach_fluid_input_from_node(
+    fn detach_fluid_input_from_node(
         &mut self,
         factory: FactoryRef,
         input_index: usize,
@@ -1091,7 +1207,7 @@ impl World {
     ///
     /// The buffer will be connected to the node's network. Validates type
     /// compatibility and registers the entity in the node graph.
-    pub fn attach_fluid_output_to_node(
+    fn attach_fluid_output_to_node(
         &mut self,
         factory: FactoryRef,
         output_index: usize,
@@ -1118,7 +1234,7 @@ impl World {
     /// Detach a factory's fluid output buffer from its fluid node.
     ///
     /// The buffer is detached from both the node graph and the network.
-    pub fn detach_fluid_output_from_node(
+    fn detach_fluid_output_from_node(
         &mut self,
         factory: FactoryRef,
         output_index: usize,

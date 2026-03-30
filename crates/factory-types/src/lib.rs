@@ -688,7 +688,7 @@ define_generational_id!(FluidProducerId, ord);
 ///
 /// Specifies the fluid type, volume consumed/produced per cycle,
 /// and local buffer capacity. Network attachment is a separate operation
-/// via the node-based API (`attach_fluid_input_to_node` / `attach_fluid_output_to_node`).
+/// via `connect_fluid_input` / `connect_fluid_output`.
 #[derive(
     Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Archive, RkyvDeserialize, RkyvSerialize,
 )]

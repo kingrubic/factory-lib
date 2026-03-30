@@ -170,8 +170,8 @@ impl FactoryBuilder {
 
     /// Adds a fluid input requirement to this factory.
     ///
-    /// The buffer starts unattached. Use the node-based API
-    /// (`attach_fluid_input_to_node`) after segment construction to connect it.
+    /// The buffer starts unattached. Use `connect_fluid_input` after segment
+    /// construction to connect it to a pipe junction.
     pub fn with_fluid_input(
         mut self,
         fluid_type: FluidType,
@@ -188,8 +188,8 @@ impl FactoryBuilder {
 
     /// Adds a fluid output requirement to this factory.
     ///
-    /// The buffer starts unattached. Use the node-based API
-    /// (`attach_fluid_output_to_node`) after segment construction to connect it.
+    /// The buffer starts unattached. Use `connect_fluid_output` after segment
+    /// construction to connect it to a pipe junction.
     pub fn with_fluid_output(
         mut self,
         fluid_type: FluidType,

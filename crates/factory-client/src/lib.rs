@@ -99,10 +99,9 @@ pub use factory_types;
 // Re-export commonly used types for convenience
 pub use factory_core::drone::{DroneError, StationInfo, StationSlotInfo};
 pub use factory_core::fluid::{
-    FactoryFluidBufferInfo, FluidAttachResult, FluidBufferSlotInfo, FluidConnectionMutationResult,
-    FluidConnectionResult, FluidDetachResult, FluidDisconnectionMutationResult,
-    FluidDisconnectionResult, FluidFlushResult, FluidNetworkError, FluidNetworkStats,
-    FluidNodeError, FluidNodeRemovalResult,
+    FactoryFluidBufferInfo, FluidBufferSlotInfo, FluidConnectionMutationResult,
+    FluidConnectionResult, FluidDisconnectionMutationResult, FluidDisconnectionResult,
+    FluidFlushResult, FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
 };
 pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -837,73 +836,69 @@ impl ClientSubsystem {
         self.world.passive_source_node(source_id)
     }
 
-    // === Fluid Factory Port Attachment (Node-based) ===
+    // === Fluid Factory Port Connection ===
 
-    /// Attach a factory's fluid input buffer to a fluid node.
+    /// Connect a factory's fluid input port to a pipe junction.
     ///
-    /// The buffer will be connected to the node's network.
-    pub fn attach_fluid_input_to_node(
+    /// Creates an implicit node internally and connects it to the junction.
+    /// Syncs caches for factories affected by network merge.
+    pub fn connect_fluid_input(
         &mut self,
         factory: FactoryRef,
         input_index: usize,
-        node: FluidNodeId,
-    ) -> Result<FluidAttachResult, FluidNodeError> {
-        self.world
-            .attach_fluid_input_to_node(factory, input_index, node)
+        junction: FluidNodeId,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        let result = self
+            .world
+            .connect_fluid_input(factory, input_index, junction)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
     }
 
-    /// Detach a factory's fluid input buffer from its fluid node.
-    pub fn detach_fluid_input_from_node(
+    /// Disconnect a factory's fluid input port from its pipe junction.
+    ///
+    /// Removes the implicit node and detaches the buffer from the network.
+    /// Syncs caches for factories affected by network split.
+    pub fn disconnect_fluid_input(
         &mut self,
         factory: FactoryRef,
         input_index: usize,
-    ) -> Result<FluidDetachResult, FluidNodeError> {
-        self.world
-            .detach_fluid_input_from_node(factory, input_index)
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        let result = self.world.disconnect_fluid_input(factory, input_index)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
     }
 
-    /// Attach a factory's fluid output buffer to a fluid node.
+    /// Connect a factory's fluid output port to a pipe junction.
     ///
-    /// The buffer will be connected to the node's network.
-    pub fn attach_fluid_output_to_node(
+    /// Creates an implicit node internally and connects it to the junction.
+    /// Syncs caches for factories affected by network merge.
+    pub fn connect_fluid_output(
         &mut self,
         factory: FactoryRef,
         output_index: usize,
-        node: FluidNodeId,
-    ) -> Result<FluidAttachResult, FluidNodeError> {
-        self.world
-            .attach_fluid_output_to_node(factory, output_index, node)
+        junction: FluidNodeId,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        let result = self
+            .world
+            .connect_fluid_output(factory, output_index, junction)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
     }
 
-    /// Detach a factory's fluid output buffer from its fluid node.
-    pub fn detach_fluid_output_from_node(
+    /// Disconnect a factory's fluid output port from its pipe junction.
+    ///
+    /// Removes the implicit node and detaches the buffer from the network.
+    /// Syncs caches for factories affected by network split.
+    pub fn disconnect_fluid_output(
         &mut self,
         factory: FactoryRef,
         output_index: usize,
-    ) -> Result<FluidDetachResult, FluidNodeError> {
-        self.world
-            .detach_fluid_output_from_node(factory, output_index)
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        let result = self.world.disconnect_fluid_output(factory, output_index)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
     }
-
-    /// Returns the node a factory fluid input is attached to.
-    pub fn fluid_input_node(&self, factory: FactoryRef, input_index: usize) -> Option<FluidNodeId> {
-        self.world.fluid_input_node(factory, input_index)
-    }
-
-    /// Returns the node a factory fluid output is attached to.
-    pub fn fluid_output_node(
-        &self,
-        factory: FactoryRef,
-        output_index: usize,
-    ) -> Option<FluidNodeId> {
-        self.world.fluid_output_node(factory, output_index)
-    }
-
-    // Old network-direct APIs (add_passive_fluid_source, remove_passive_fluid_source,
-    // add_tank_capacity, remove_tank_capacity, attach_fluid_input_to_network,
-    // detach_fluid_input, attach_fluid_output_to_network, detach_fluid_output,
-    // add_fluid_network, remove_fluid_network, add_fluid_to_pool) have been removed.
-    // Use the node-based APIs instead.
 
     // === Storage Access ===
 
@@ -3037,7 +3032,7 @@ mod tests {
         let factory_id = FactoryId::new(0, 0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
         client
-            .attach_fluid_input_to_node(factory_ref, 0, consumer_node)
+            .connect_fluid_input(factory_ref, 0, consumer_node)
             .unwrap();
 
         // Observe and run — factory is on consumer network (no source)
@@ -3109,7 +3104,7 @@ mod tests {
         let factory_id = FactoryId::new(0, 0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
         client
-            .attach_fluid_input_to_node(factory_ref, 0, fluid_node)
+            .connect_fluid_input(factory_ref, 0, fluid_node)
             .unwrap();
 
         // Observe and run

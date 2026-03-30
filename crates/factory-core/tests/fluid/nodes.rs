@@ -570,7 +570,7 @@ fn world_with_fluid_input_factory() -> (
 
     // Attach the factory port to the node graph
     world
-        .attach_fluid_input_to_node(factory_ref, 0, fluid_node)
+        .connect_fluid_input(factory_ref, 0, fluid_node)
         .unwrap();
 
     (world, fluid_node, fluid_net, factory_ref, segment_id)
@@ -769,9 +769,7 @@ fn nway_split_updates_buffer_network_ids() {
     let factory_ref =
         factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0, 0));
 
-    world
-        .attach_fluid_input_to_node(factory_ref, 0, node_a)
-        .unwrap();
+    world.connect_fluid_input(factory_ref, 0, node_a).unwrap();
 
     // Remove bridge node B — splits into {A} and {C}
     // First detach B's tank
@@ -835,15 +833,17 @@ fn merge_affected_factories_correct() {
 fn entities_visibility_apis() {
     let (world, node_a, net_a, factory_ref, _) = world_with_fluid_input_factory();
 
-    // entities_on_fluid_node should include our factory input
-    let entities = world.entities_on_fluid_node(node_a);
     let expected = FluidEntityId::FactoryInput(factory_ref, 0);
+
+    // Factory entity is on an implicit node (not the pipe junction node_a),
+    // so entities_on_fluid_node(node_a) should NOT contain it.
+    let entities = world.entities_on_fluid_node(node_a);
     assert!(
-        entities.contains(&expected),
-        "entities_on_node should contain factory input"
+        !entities.contains(&expected),
+        "pipe junction should not directly contain factory entity (it's on an implicit node)"
     );
 
-    // entities_in_fluid_network should include the same entity
+    // But entities_in_fluid_network should include it (implicit node is in same network)
     let entities = world.entities_in_fluid_network(net_a);
     assert!(
         entities.contains(&expected),
@@ -900,9 +900,7 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
 
     let segment_id = world.add_segment(segment).unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
-    world
-        .attach_fluid_input_to_node(factory_ref, 0, node_a)
-        .unwrap();
+    world.connect_fluid_input(factory_ref, 0, node_a).unwrap();
 
     // Run a few ticks to establish steady state
     for _ in 0..20 {

@@ -703,6 +703,11 @@ pub struct CommitResult {
     /// Each tuple is (network_id, per_tick_rate_scaled).
     /// The caller (World) should call `report_production_offline` for each.
     pub fluid_producers_offline: Vec<(FluidNetworkId, u64)>,
+    /// Factories removed that had fluid ports.
+    /// Each entry is (factory_id, num_fluid_inputs, num_fluid_outputs).
+    /// The caller (World) should detach these entities from the fluid node
+    /// graph and remove their implicit nodes.
+    pub fluid_port_factories_removed: Vec<(FactoryId, u8, u8)>,
     /// Recipe changes applied during this mutation.
     pub recipe_changes: Vec<RecipeChangeInfo>,
     /// Belt modifications applied during this mutation.
@@ -2594,6 +2599,17 @@ impl<'a> SegmentMutation<'a> {
                                 );
                                 result.fluid_producers_offline.push((network_id, rate));
                             }
+                        }
+                    }
+
+                    // Record fluid port info for node graph cleanup (before tombstoning)
+                    if let Some(config) = segment.factory_arrays().config(id) {
+                        let num_inputs = config.fluid_inputs.len() as u8;
+                        let num_outputs = config.fluid_outputs.len() as u8;
+                        if num_inputs > 0 || num_outputs > 0 {
+                            result
+                                .fluid_port_factories_removed
+                                .push((id, num_inputs, num_outputs));
                         }
                     }
 
