@@ -9,16 +9,17 @@
 
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{
-    Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
+    Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig,
+    SlotLimitConfigRegistry, Storage,
 };
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
-use factory_core::world::World;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
+use factory_core::world::{StationSpec, World};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
     PowerNetworkId, PowerNodeId, SegmentId, SegmentLocalStationId, SlotLimitConfigId,
@@ -36,6 +37,15 @@ const ITEM_F: ItemType = 6;
 // Factory timing
 const CYCLE_TICKS: u16 = 5;
 const ENERGY_PER_TICK: u64 = 100;
+
+/// Build a test registry with enough unlimited entries to cover the given config ID.
+fn build_test_registry(max_id: SlotLimitConfigId) -> SlotLimitConfigRegistry {
+    let mut registry = SlotLimitConfigRegistry::new();
+    for _ in 0..=max_id.0 {
+        registry.add(SlotLimitConfig::unlimited());
+    }
+    registry
+}
 
 /// Power node + network pair for a segment.
 struct PowerSetup {
@@ -275,17 +285,21 @@ fn build_producer_segment_with_supplier(
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    let supplier_id = segment.add_station(
-        supplier_config,
-        station_coords,
-        DroneNetworkId(0),
-        Some(power.network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    let pending_supplier = mutation.add_station(StationSpec {
+        config: supplier_config,
+        coordinates: station_coords,
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power.network_id),
+    });
+    let registry = build_test_registry(cfg);
+    let result = mutation.commit(&registry).unwrap();
+    let supplier_local = result.station(pending_supplier).unwrap();
 
     // Add initial items to supplier station
     if initial_items > 0 {
         segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_id.local,
+            supplier_local,
             StationSlotId(0),
             initial_items,
         );
@@ -319,12 +333,15 @@ fn build_demander_segment(
         )
         .with_drones(2)
         .with_energy_buffer_capacity(1000);
-        segment.add_station(
-            demander_config,
-            *coords,
-            DroneNetworkId(0),
-            Some(network_id),
-        );
+        let mut mutation = segment.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: demander_config,
+            coordinates: *coords,
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(network_id),
+        });
+        let registry = build_test_registry(cfg);
+        mutation.commit(&registry).unwrap();
     }
 
     segment
@@ -552,17 +569,20 @@ fn build_push_supplier_segment(
     ) // push_enabled = true
     .with_drones(num_drones)
     .with_energy_buffer_capacity(1000);
-    let supplier_id = segment.add_station(
-        supplier_config,
-        station_coords,
-        drone_network,
-        Some(network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    let pending_supplier = mutation.add_station(StationSpec {
+        config: supplier_config,
+        coordinates: station_coords,
+        network_id: drone_network,
+        power_network_id: Some(network_id),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_local = result.station(pending_supplier).unwrap();
 
     // Add initial items to supplier station
     if initial_items > 0 {
         segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_id.local,
+            supplier_local,
             StationSlotId(0),
             initial_items,
         );
@@ -596,7 +616,14 @@ fn build_demander_segment_with_drones(
         )
         .with_drones(num_drones)
         .with_energy_buffer_capacity(1000);
-        segment.add_station(demander_config, *coords, drone_network, Some(network_id));
+        let mut mutation = segment.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: demander_config,
+            coordinates: *coords,
+            network_id: drone_network,
+            power_network_id: Some(network_id),
+        });
+        mutation.commit_default().unwrap();
     }
 
     segment
@@ -628,7 +655,14 @@ fn build_demander_segment_with_capacity(
     )
     .with_drones(num_drones)
     .with_energy_buffer_capacity(1000);
-    segment.add_station(demander_config, coords, drone_network, Some(network_id));
+    let mut mutation = segment.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: demander_config,
+        coordinates: coords,
+        network_id: drone_network,
+        power_network_id: Some(network_id),
+    });
+    mutation.commit_default().unwrap();
 
     segment
 }
@@ -823,14 +857,17 @@ fn bidirectional_transfers_between_segments() {
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    let supplier_a_id = segment_0.add_station(
-        supplier_a_config,
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(power_net_0),
-    );
+    let mut mutation = segment_0.begin_mutation();
+    let pending_supplier_a = mutation.add_station(StationSpec {
+        config: supplier_a_config,
+        coordinates: Coordinates::new(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_0),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_a_local = result.station(pending_supplier_a).unwrap();
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_a_id.local,
+        supplier_a_local,
         StationSlotId(0),
         30,
     );
@@ -842,12 +879,14 @@ fn bidirectional_transfers_between_segments() {
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    segment_0.add_station(
-        demander_b_config,
-        Coordinates::new(0, 10),
-        DroneNetworkId(0),
-        Some(power_net_0),
-    );
+    let mut mutation = segment_0.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: demander_b_config,
+        coordinates: Coordinates::new(0, 10),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_0),
+    });
+    mutation.commit_default().unwrap();
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Supplies ITEM_B, demands ITEM_A
@@ -867,14 +906,17 @@ fn bidirectional_transfers_between_segments() {
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    let supplier_b_id = segment_1.add_station(
-        supplier_b_config,
-        Coordinates::new(100, 0),
-        DroneNetworkId(0),
-        Some(power_net_1),
-    );
+    let mut mutation = segment_1.begin_mutation();
+    let pending_supplier_b = mutation.add_station(StationSpec {
+        config: supplier_b_config,
+        coordinates: Coordinates::new(100, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_1),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_b_local = result.station(pending_supplier_b).unwrap();
     segment_1.drone_state_mut().station_arrays_mut().add_items(
-        supplier_b_id.local,
+        supplier_b_local,
         StationSlotId(0),
         30,
     );
@@ -886,12 +928,14 @@ fn bidirectional_transfers_between_segments() {
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    segment_1.add_station(
-        demander_a_config,
-        Coordinates::new(100, 10),
-        DroneNetworkId(0),
-        Some(power_net_1),
-    );
+    let mut mutation = segment_1.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: demander_a_config,
+        coordinates: Coordinates::new(100, 10),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_1),
+    });
+    mutation.commit_default().unwrap();
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
     // Run simulation
@@ -1209,14 +1253,17 @@ fn energy_depletion_mid_operation() {
     .with_drones(5) // lots of drones
     .with_energy_buffer_capacity(200)
     .with_charge_rate(20);
-    let supplier_id = segment_0.add_station(
-        supplier_config,
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(power_net_0),
-    );
+    let mut mutation = segment_0.begin_mutation();
+    let pending_supplier = mutation.add_station(StationSpec {
+        config: supplier_config,
+        coordinates: Coordinates::new(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_0),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_local = result.station(pending_supplier).unwrap();
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local,
+        supplier_local,
         StationSlotId(0),
         100,
     );
@@ -1359,12 +1406,14 @@ fn min_batch_size_threshold() {
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    segment_1.add_station(
-        demander_config,
-        Coordinates::new(50, 0),
-        DroneNetworkId(0),
-        Some(power_net_1),
-    );
+    let mut mutation = segment_1.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: demander_config,
+        coordinates: Coordinates::new(50, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_1),
+    });
+    mutation.commit_default().unwrap();
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
     // Run simulation - supplier has only 5 items, threshold is 10
@@ -1437,19 +1486,22 @@ fn multi_slot_station_transfers() {
     )
     .with_drones(4)
     .with_energy_buffer_capacity(1000);
-    let supplier_id = segment_0.add_station(
-        multi_supply_config,
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(power_net_0),
-    );
+    let mut mutation = segment_0.begin_mutation();
+    let pending_supplier = mutation.add_station(StationSpec {
+        config: multi_supply_config,
+        coordinates: Coordinates::new(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_0),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_local = result.station(pending_supplier).unwrap();
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local,
+        supplier_local,
         StationSlotId(0),
         30,
     );
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local,
+        supplier_local,
         StationSlotId(1),
         30,
     );
@@ -1474,12 +1526,14 @@ fn multi_slot_station_transfers() {
     )
     .with_drones(4)
     .with_energy_buffer_capacity(1000);
-    segment_1.add_station(
-        multi_demand_config,
-        Coordinates::new(50, 0),
-        DroneNetworkId(0),
-        Some(power_net_1),
-    );
+    let mut mutation = segment_1.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: multi_demand_config,
+        coordinates: Coordinates::new(50, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_1),
+    });
+    mutation.commit_default().unwrap();
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
     // Run simulation
@@ -1649,14 +1703,17 @@ fn power_satisfaction_impact_on_drone_operations() {
     .with_drones(3)
     .with_energy_buffer_capacity(500)
     .with_charge_rate(50);
-    let supplier_id = segment_0.add_station(
-        supplier_config,
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(power_net_0),
-    );
+    let mut mutation = segment_0.begin_mutation();
+    let pending_supplier = mutation.add_station(StationSpec {
+        config: supplier_config,
+        coordinates: Coordinates::new(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_0),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_local = result.station(pending_supplier).unwrap();
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local,
+        supplier_local,
         StationSlotId(0),
         50,
     );
@@ -1729,16 +1786,19 @@ fn build_global_supplier_segment(
     .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000)
     .with_charge_rate(200);
-    let supplier_id = segment.add_station(
-        supplier_config,
-        station_coords,
-        drone_network,
-        Some(network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    let pending_supplier = mutation.add_station(StationSpec {
+        config: supplier_config,
+        coordinates: station_coords,
+        network_id: drone_network,
+        power_network_id: Some(network_id),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_local = result.station(pending_supplier).unwrap();
 
     if initial_items > 0 {
         segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_id.local,
+            supplier_local,
             StationSlotId(0),
             initial_items,
         );
@@ -1774,12 +1834,14 @@ fn build_global_demander_segment(
     .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000)
     .with_charge_rate(200);
-    segment.add_station(
-        demander_config,
-        station_coords,
-        drone_network,
-        Some(network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: demander_config,
+        coordinates: station_coords,
+        network_id: drone_network,
+        power_network_id: Some(network_id),
+    });
+    mutation.commit_default().unwrap();
 
     segment
 }
@@ -2030,14 +2092,17 @@ fn no_global_fallback_for_local_trips() {
     .with_global_drones(DroneModeConfig::new(2))
     .with_energy_buffer_capacity(200)
     .with_charge_rate(20);
-    let supplier_id = segment_0.add_station(
-        supplier_config,
-        Coordinates::with_global(0, 0, 0, 0, 0),
-        DroneNetworkId(0),
-        Some(power_net_0),
-    );
+    let mut mutation = segment_0.begin_mutation();
+    let pending_supplier = mutation.add_station(StationSpec {
+        config: supplier_config,
+        coordinates: Coordinates::with_global(0, 0, 0, 0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_0),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_local = result.station(pending_supplier).unwrap();
     segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_id.local,
+        supplier_local,
         StationSlotId(0),
         50,
     );
@@ -2061,12 +2126,14 @@ fn no_global_fallback_for_local_trips() {
     .with_global_drones(DroneModeConfig::new(2))
     .with_energy_buffer_capacity(200)
     .with_charge_rate(20);
-    segment_1.add_station(
-        demander_config,
-        Coordinates::with_global(100, 0, 0, 0, 0), // distance 100
-        DroneNetworkId(0),
-        Some(power_net_1),
-    );
+    let mut mutation = segment_1.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: demander_config,
+        coordinates: Coordinates::with_global(100, 0, 0, 0, 0), // distance 100
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(power_net_1),
+    });
+    mutation.commit_default().unwrap();
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
     // Run simulation
@@ -2372,16 +2439,19 @@ fn build_global_push_supplier_segment(
     .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000)
     .with_charge_rate(200);
-    let supplier_id = segment.add_station(
-        supplier_config,
-        station_coords,
-        drone_network,
-        Some(network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    let pending_supplier = mutation.add_station(StationSpec {
+        config: supplier_config,
+        coordinates: station_coords,
+        network_id: drone_network,
+        power_network_id: Some(network_id),
+    });
+    let result = mutation.commit_default().unwrap();
+    let supplier_local = result.station(pending_supplier).unwrap();
 
     if initial_items > 0 {
         segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_id.local,
+            supplier_local,
             StationSlotId(0),
             initial_items,
         );
@@ -2416,12 +2486,14 @@ fn build_no_drone_demander_segment(
     .with_drones(0) // NO drones!
     .with_energy_buffer_capacity(100)
     .with_charge_rate(10);
-    segment.add_station(
-        demander_config,
-        station_coords,
-        drone_network,
-        Some(network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: demander_config,
+        coordinates: station_coords,
+        network_id: drone_network,
+        power_network_id: Some(network_id),
+    });
+    mutation.commit_default().unwrap();
 
     segment
 }
@@ -2606,28 +2678,36 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    seg_2.add_station(
-        StationConfig::new(
-            vec![StationSlotConfig::demand(ITEM_A, SLOT_CAPACITY)],
-            SlotLimitConfigId(0),
-        )
-        .with_drones(2)
-        .with_energy_buffer_capacity(1000),
-        Coordinates::new(50, 0),
-        DroneNetworkId(0),
-        Some(power_net_2),
-    );
-    seg_2.add_station(
-        StationConfig::new(
-            vec![StationSlotConfig::demand(ITEM_B, SLOT_CAPACITY)],
-            SlotLimitConfigId(0),
-        )
-        .with_drones(2)
-        .with_energy_buffer_capacity(1000),
-        Coordinates::new(50, 100),
-        DroneNetworkId(1),
-        Some(power_net_2),
-    );
+    {
+        let mut mutation = seg_2.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::demand(ITEM_A, SLOT_CAPACITY)],
+                SlotLimitConfigId(0),
+            )
+            .with_drones(2)
+            .with_energy_buffer_capacity(1000),
+            coordinates: Coordinates::new(50, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_net_2),
+        });
+        mutation.commit_default().unwrap();
+    }
+    {
+        let mut mutation = seg_2.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::demand(ITEM_B, SLOT_CAPACITY)],
+                SlotLimitConfigId(0),
+            )
+            .with_drones(2)
+            .with_energy_buffer_capacity(1000),
+            coordinates: Coordinates::new(50, 100),
+            network_id: DroneNetworkId(1),
+            power_network_id: Some(power_net_2),
+        });
+        mutation.commit_default().unwrap();
+    }
     let seg_2_id = world.add_segment(seg_2).unwrap();
 
     // Run for enough ticks for both networks to dispatch and complete deliveries.

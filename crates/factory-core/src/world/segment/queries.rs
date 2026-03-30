@@ -4,19 +4,16 @@
 //! connection buffers. Includes recipe management, buffer push/pull, and
 //! storage slot operations.
 
-use crate::logistics::buffer::{BufferRef, BufferSlotInfo, ConnectionBuffer, ConnectionBufferId};
+use crate::logistics::buffer::{BufferRef, BufferSlotInfo, ConnectionBufferId};
 use crate::logistics::config::SlotLimitConfig;
-use crate::logistics::{
-    MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack, Storage, StorageMode,
-};
+use crate::logistics::{ObservedStorageState, SlotLimitConfigRegistry, Storage};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
-    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryBufferPort,
-    FactoryConfig, FactoryStatus, FluidBufferResizeResult, Recipe, RecipeChangeError,
-    SetRecipeResult,
+    BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryConfig,
+    FactoryStatus, FluidBufferResizeResult, Recipe, RecipeChangeError, SetRecipeResult,
 };
 use crate::utils::{TombstonedArrays, WakeableArrays};
-use factory_types::{CompactFluidVolume, FactoryId, SlotLimitConfigId, StorageId};
+use factory_types::{CompactFluidVolume, FactoryId, PowerNetworkId, SlotLimitConfigId, StorageId};
 
 use super::Segment;
 
@@ -34,7 +31,7 @@ impl Segment {
     ///
     /// Returns the StorageId for the newly added storage.
     /// This marks the execution order as dirty.
-    pub fn add_storage(&mut self, storage: Storage) -> StorageId {
+    pub(in crate::world) fn add_storage(&mut self, storage: Storage) -> StorageId {
         let id = StorageId::new(self.storages.len() as u32, 0);
         self.storages.push(storage);
         self.order_dirty = true;
@@ -50,62 +47,6 @@ impl Segment {
             .map(|s| s.observe(storage_id))
     }
 
-    /// Places a stack at a specific slot index, returning any displaced or overflow stack.
-    ///
-    /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
-    /// Handles transition flags for wake propagation on the next tick.
-    ///
-    /// Returns `None` if the storage ID is out of range.
-    pub fn storage_set_slot(
-        &mut self,
-        storage_id: StorageId,
-        index: usize,
-        stack: Stack,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.storages.get_mut(storage_id.idx())?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_empty = storage.is_empty();
-        let was_full = storage.is_full();
-        let result = storage.set_slot(index, stack, config);
-        if was_empty && !storage.is_empty() {
-            storage.set_became_non_empty();
-        }
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        Some(result)
-    }
-
-    /// Removes and returns the stack at a specific slot index.
-    ///
-    /// Handles transition flags for wake propagation on the next tick.
-    ///
-    /// Returns outer `None` if the storage ID is out of range.
-    /// Returns inner `None` if the slot index is empty.
-    pub fn storage_take_slot(
-        &mut self,
-        storage_id: StorageId,
-        index: usize,
-    ) -> Option<Option<Stack>> {
-        let storage = self.storages.get_mut(storage_id.idx())?;
-        let was_full = storage.is_full();
-        let result = storage.take_slot(index);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        Some(result)
-    }
-
-    /// Sets the extraction mode (FIFO or LIFO) for a storage.
-    ///
-    /// Returns `None` if the storage ID is out of range.
-    pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
-        let storage = self.storages.get_mut(storage_id.idx())?;
-        storage.set_mode(mode);
-        Some(())
-    }
-
     /// Returns the slot limit config ID for a storage.
     pub fn storage_slot_limit_config_id(&self, storage_id: StorageId) -> Option<SlotLimitConfigId> {
         self.storages
@@ -113,103 +54,8 @@ impl Segment {
             .map(|s| s.slot_limit_config_id())
     }
 
-    /// Sets the slot limit config ID for a storage (e.g., for tier upgrades).
-    pub fn set_storage_slot_limit_config_id(
-        &mut self,
-        storage_id: StorageId,
-        config_id: SlotLimitConfigId,
-    ) -> Option<()> {
-        let storage = self.storages.get_mut(storage_id.idx())?;
-        storage.set_slot_limit_config_id(config_id);
-        Some(())
-    }
-
-    /// Moves a stack from one slot to another within a storage.
-    ///
-    /// Same-type merges (overflow stays at source), different-type swaps, moves to empty.
-    /// A full merge frees a slot, so we set `became_non_full` if the storage was full.
-    ///
-    /// Returns `None` if the storage ID is out of range.
-    pub fn storage_move_stack(
-        &mut self,
-        storage_id: StorageId,
-        from: usize,
-        to: usize,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.storages.get_mut(storage_id.idx())?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_full = storage.is_full();
-        let result = storage.move_stack(from, to, config);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        Some(result)
-    }
-
-    /// Splits items from one slot into another within a storage.
-    ///
-    /// Fails silently if: from is empty, count >= from.item_count, to has different type.
-    /// Merges into same-type target up to stack limit.
-    /// No transition flags — this is a rearrangement, not an item count change.
-    ///
-    /// Returns `None` if the storage ID is out of range.
-    pub fn storage_split_stack(
-        &mut self,
-        storage_id: StorageId,
-        from: usize,
-        count: u16,
-        to: usize,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.storages.get_mut(storage_id.idx())?;
-        let config = registry.get(storage.slot_limit_config_id());
-        Some(storage.split_stack(from, count, to, config))
-    }
-
-    /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
-    ///
-    /// Handles transition flags for wake propagation on the next tick.
-    ///
-    /// Returns `None` if the storage ID is out of range.
-    pub fn storage_push_stacks(
-        &mut self,
-        storage_id: StorageId,
-        stacks: &[Stack],
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Vec<Stack>> {
-        let storage = self.storages.get_mut(storage_id.idx())?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_empty = storage.is_empty();
-        let result = storage.push_stacks(stacks, config);
-        if was_empty && !storage.is_empty() {
-            storage.set_became_non_empty();
-        }
-        Some(result)
-    }
-
-    /// Pulls items from storage as stacks.
-    ///
-    /// Handles transition flags for wake propagation on the next tick.
-    ///
-    /// Returns `None` if the storage ID is out of range.
-    pub fn storage_pull(
-        &mut self,
-        storage_id: StorageId,
-        max_stacks: u32,
-        stack_size: u16,
-    ) -> Option<Vec<MultiStack>> {
-        let storage = self.storages.get_mut(storage_id.idx())?;
-        let was_full = storage.is_full();
-        let result = storage.pull(max_stacks, stack_size);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        Some(result)
-    }
-
     // =========================================================================
-    // Factory Buffer Query and Mutation APIs
+    // Factory Buffer Query APIs
     // =========================================================================
 
     /// Returns per-buffer information for a factory's input and output connections.
@@ -284,72 +130,6 @@ impl Segment {
         Some(FactoryStatus::Ready)
     }
 
-    /// Pushes a stack into a factory's connection buffer.
-    ///
-    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index),
-    /// which matches recipe slot ordering.
-    ///
-    /// Respects the buffer's item filter — returns the full item count as leftover
-    /// if the filter rejects the item type. Wakes the factory on the next tick so it
-    /// can re-evaluate whether to start a cycle.
-    ///
-    /// Returns the number of items that could **not** fit (0 = fully accepted).
-    /// Returns `None` if the factory doesn't exist or the port index is out of range.
-    pub fn factory_buffer_push(
-        &mut self,
-        factory_id: FactoryId,
-        port: FactoryBufferPort,
-        stack: Stack,
-    ) -> Option<u16> {
-        let buffer_id = self.factory_arrays.resolve_buffer_port(factory_id, port)?;
-        let buf = self.connection_buffers.get_mut(buffer_id)?;
-        let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => b.inc_item_count(stack.item_type, stack.item_count),
-            ConnectionBuffer::OutputItem(b) => b.inc_item_count(stack.item_type, stack.item_count),
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
-        };
-        self.factory_arrays.wake(factory_id, self.current_tick + 1);
-        Some(leftover)
-    }
-
-    /// Pulls items from a factory's connection buffer.
-    ///
-    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index),
-    /// which matches recipe slot ordering.
-    ///
-    /// Returns the pulled `Stack`, or `None` (inner) if the buffer is empty.
-    /// Returns `None` (outer) if the factory doesn't exist or the port index is out of range.
-    ///
-    /// Wakes the factory on the next tick so it can re-evaluate its state.
-    pub fn factory_buffer_pull(
-        &mut self,
-        factory_id: FactoryId,
-        port: FactoryBufferPort,
-        count: u16,
-    ) -> Option<Option<Stack>> {
-        let buffer_id = self.factory_arrays.resolve_buffer_port(factory_id, port)?;
-        let buf = self.connection_buffers.get_mut(buffer_id)?;
-        let item_type = match buf {
-            ConnectionBuffer::InputItem(b) => b.current_item_type(),
-            ConnectionBuffer::OutputItem(b) => b.current_item_type(),
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
-        };
-        let Some(item_type) = item_type else {
-            return Some(None);
-        };
-        let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => b.dec_item_count(count),
-            ConnectionBuffer::OutputItem(b) => b.dec_item_count(count),
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => unreachable!(),
-        };
-        let pulled = count - leftover;
-        if pulled == 0 {
-            return Some(None);
-        }
-        self.factory_arrays.wake(factory_id, self.current_tick + 1);
-        Some(Some(Stack::new(item_type, pulled)))
-    }
-
     // =========================================================================
     // Factory Arrays Accessors
     // =========================================================================
@@ -359,9 +139,17 @@ impl Segment {
         &self.factory_arrays
     }
 
-    /// Returns a mutable reference to the segment's factory arrays.
-    pub fn factory_arrays_mut(&mut self) -> &mut FactoryArrays {
-        &mut self.factory_arrays
+    /// Sets the power network ID for a factory.
+    ///
+    /// Used by `SegmentBuilder::build_with_world` and `World::add_segment`
+    /// to resolve network IDs after segment construction.
+    pub(crate) fn set_factory_network(
+        &mut self,
+        factory_id: FactoryId,
+        network_id: Option<PowerNetworkId>,
+    ) {
+        self.factory_arrays
+            .set_factory_network(factory_id, network_id);
     }
 
     // =========================================================================
@@ -381,7 +169,7 @@ impl Segment {
     ///
     /// # Returns
     /// The `FactoryId` of the newly created factory.
-    pub fn add_factory_with_buffers(
+    pub(in crate::world) fn add_factory_with_buffers(
         &mut self,
         config: FactoryConfig,
         ticks_per_cycle: u16,
@@ -404,7 +192,7 @@ impl Segment {
     ///
     /// # Errors
     /// Returns `RecipeChangeError::InvalidFactory` if the factory ID is invalid.
-    pub fn resize_factory_buffers(
+    pub(in crate::world) fn resize_factory_buffers(
         &mut self,
         id: FactoryId,
         target_inputs: usize,
@@ -428,7 +216,7 @@ impl Segment {
     ///
     /// # Errors
     /// Returns `RecipeChangeError::InvalidFactory` if the factory ID is invalid.
-    pub fn resize_fluid_buffers(
+    pub(in crate::world) fn resize_fluid_buffers(
         &mut self,
         id: FactoryId,
         target_consumers: usize,
@@ -459,7 +247,7 @@ impl Segment {
     /// - `InsufficientOutputBuffers` if not enough output buffers
     /// - `InsufficientFluidConsumerBuffers` if not enough fluid consumer buffers
     /// - `InsufficientFluidProducerBuffers` if not enough fluid producer buffers
-    pub fn set_factory_recipe(
+    pub(in crate::world) fn set_factory_recipe(
         &mut self,
         id: FactoryId,
         recipe: Recipe,
@@ -497,7 +285,7 @@ impl Segment {
     /// # Errors
     /// - `InvalidFactory` if the factory ID is invalid
     /// - `NoRecipeToChange` if the factory has no recipe
-    pub fn clear_factory_recipe(
+    pub(in crate::world) fn clear_factory_recipe(
         &mut self,
         id: FactoryId,
     ) -> Result<Vec<super::DisplacedStack>, RecipeChangeError> {

@@ -863,7 +863,7 @@ impl World {
         // Remap all factories on the heir network (old_network → heir_network)
         for segment in self.segments.values() {
             let mut seg = segment.lock().expect("segment lock poisoned");
-            seg.factory_arrays_mut()
+            seg.factory_arrays
                 .remap_power_network(old_network, heir_network);
         }
 
@@ -1119,7 +1119,7 @@ impl World {
                     if let Some(segment_arc) = self.segments.get(&factory_ref.segment) {
                         let mut seg = segment_arc.lock().expect("segment lock poisoned");
                         let next_tick = seg.current_tick() + 1;
-                        seg.factory_arrays_mut().wake(factory_ref.local, next_tick);
+                        seg.factory_arrays.wake(factory_ref.local, next_tick);
                     }
                 }
             }
@@ -1600,7 +1600,7 @@ impl World {
         // Remap factory configs
         for segment in self.segments.values() {
             let mut seg = segment.lock().expect("segment lock poisoned");
-            seg.factory_arrays_mut()
+            seg.factory_arrays
                 .remap_power_network(old_network, new_network);
         }
     }
@@ -1617,7 +1617,7 @@ impl World {
             segment
                 .lock()
                 .expect("segment lock poisoned")
-                .factory_arrays_mut()
+                .factory_arrays
                 .set_factory_network(factory_ref.local, network);
         }
     }

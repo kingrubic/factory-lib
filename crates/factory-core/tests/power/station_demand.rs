@@ -4,8 +4,8 @@ use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
-use factory_core::world::World;
 use factory_core::world::segment::Segment;
+use factory_core::world::{StationSpec, World};
 use factory_types::{Coordinates, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId};
 
 const ITEM_A: ItemType = 1;
@@ -48,12 +48,14 @@ fn station_charging_counts_as_demand() {
     )
     .with_drones(1)
     .with_energy_buffer_capacity(1000);
-    segment.add_station(
-        station_config,
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: station_config,
+        coordinates: Coordinates::new(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(network_id),
+    });
+    mutation.commit(world.slot_limit_registry()).unwrap();
 
     world.add_segment(segment).unwrap();
 
@@ -126,12 +128,14 @@ fn station_demand_causes_brownout() {
     .with_drones(1)
     .with_energy_buffer_capacity(10000)
     .with_charge_rate(1000);
-    segment.add_station(
-        station_config,
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: station_config,
+        coordinates: Coordinates::new(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(network_id),
+    });
+    mutation.commit(world.slot_limit_registry()).unwrap();
 
     world.add_segment(segment).unwrap();
 
@@ -180,12 +184,14 @@ fn remove_segment_cleans_up_station_demand() {
     .with_drones(1)
     .with_energy_buffer_capacity(10000)
     .with_charge_rate(1000);
-    segment.add_station(
-        station_config,
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(network_id),
-    );
+    let mut mutation = segment.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: station_config,
+        coordinates: Coordinates::new(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: Some(network_id),
+    });
+    mutation.commit(world.slot_limit_registry()).unwrap();
 
     let segment_id = world.add_segment(segment).unwrap();
 

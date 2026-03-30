@@ -16,7 +16,7 @@ use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::{factories_only_segment, powered_source_factory, source_factory};
 use factory_core::world::World;
-use factory_core::world::mutation::FactorySpec;
+use factory_core::world::mutation::{FactorySpec, StationSpec};
 use factory_core::world::segment::Segment;
 use factory_types::{
     Coordinates, DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, PowerRole,
@@ -601,12 +601,23 @@ fn drone_logistics_end_to_end() {
     )
     .with_drones(1)
     .with_energy_buffer_capacity(1000);
-    let supplier_global_id = world.segment(segment).unwrap().lock().unwrap().add_station(
-        supplier_config,
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(power_network_id),
-    );
+    let supplier_global_id = {
+        let seg_arc = world.segment(segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        let pending = mutation.add_station(StationSpec {
+            config: supplier_config,
+            coordinates: Coordinates::new(0, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_network_id),
+        });
+        let result = mutation.commit_default().unwrap();
+        let local = result.station(pending).unwrap();
+        factory_types::StationRef {
+            segment: SegmentId::new(0, 0),
+            local,
+        }
+    };
 
     // Add items to supplier
     world
@@ -625,12 +636,23 @@ fn drone_logistics_end_to_end() {
     )
     .with_drones(1)
     .with_energy_buffer_capacity(1000);
-    let demander_global_id = world.segment(segment).unwrap().lock().unwrap().add_station(
-        demander_config,
-        Coordinates::new(30, 40),
-        DroneNetworkId(0),
-        Some(power_network_id),
-    );
+    let demander_global_id = {
+        let seg_arc = world.segment(segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        let pending = mutation.add_station(StationSpec {
+            config: demander_config,
+            coordinates: Coordinates::new(30, 40),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_network_id),
+        });
+        let result = mutation.commit_default().unwrap();
+        let local = result.station(pending).unwrap();
+        factory_types::StationRef {
+            segment: SegmentId::new(0, 0),
+            local,
+        }
+    };
 
     // Initial state: demander has no items
     assert_eq!(
@@ -734,17 +756,23 @@ fn segment_local_capacity_broadcasting() {
     .with_energy_buffer_capacity(1000);
 
     // Get mutable segment and add station
-    let supplier_global_id = world
-        .segment(segment_0_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .add_station(
-            supplier_config,
-            Coordinates::new(10, 20),
-            DroneNetworkId(0),
-            Some(power_network_id),
-        );
+    let supplier_global_id = {
+        let seg_arc = world.segment(segment_0_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        let pending = mutation.add_station(StationSpec {
+            config: supplier_config,
+            coordinates: Coordinates::new(10, 20),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_network_id),
+        });
+        let result = mutation.commit_default().unwrap();
+        let local = result.station(pending).unwrap();
+        factory_types::StationRef {
+            segment: SegmentId::new(0, 0),
+            local,
+        }
+    };
 
     // Add some items to the supplier slot
     world

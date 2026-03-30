@@ -378,9 +378,7 @@ impl World {
 
             // Set network_id for power network participation (consumption or production)
             let factory_id = FactoryId::new(*idx as u32, 0);
-            segment
-                .factory_arrays_mut()
-                .set_factory_network(factory_id, Some(network_id));
+            segment.set_factory_network(factory_id, Some(network_id));
         }
 
         // Sync fluid consumer buffers so they don't backfill historical
@@ -610,10 +608,13 @@ impl World {
         port: FactoryBufferPort,
         stack: Stack,
     ) -> Result<u16, SegmentEntityError> {
-        self.segment(factory.segment)
+        let seg = self
+            .segment(factory.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .factory_buffer_push(factory.local, port, stack)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -630,10 +631,13 @@ impl World {
         port: FactoryBufferPort,
         count: u16,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.segment(factory.segment)
+        let seg = self
+            .segment(factory.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .factory_buffer_pull(factory.local, port, count)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -702,10 +706,13 @@ impl World {
         storage: StorageRef,
         mode: crate::logistics::StorageMode,
     ) -> Result<(), SegmentEntityError> {
-        self.segment(storage.segment)
+        let seg = self
+            .segment(storage.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .set_storage_mode(storage.local, mode)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -724,10 +731,13 @@ impl World {
         storage: StorageRef,
         config_id: SlotLimitConfigId,
     ) -> Result<(), SegmentEntityError> {
-        self.segment(storage.segment)
+        let seg = self
+            .segment(storage.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .set_storage_slot_limit_config_id(storage.local, config_id)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -744,10 +754,13 @@ impl World {
         index: usize,
         stack: Stack,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.segment(storage.segment)
+        let seg = self
+            .segment(storage.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .storage_set_slot(storage.local, index, stack, &self.slot_limit_registry)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -761,10 +774,13 @@ impl World {
         storage: StorageRef,
         index: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.segment(storage.segment)
+        let seg = self
+            .segment(storage.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .storage_take_slot(storage.local, index)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -778,10 +794,13 @@ impl World {
         from: usize,
         to: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.segment(storage.segment)
+        let seg = self
+            .segment(storage.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .storage_move_stack(storage.local, from, to, &self.slot_limit_registry)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -796,10 +815,13 @@ impl World {
         count: u16,
         to: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.segment(storage.segment)
+        let seg = self
+            .segment(storage.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .storage_split_stack(storage.local, from, count, to, &self.slot_limit_registry)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -812,10 +834,13 @@ impl World {
         storage: StorageRef,
         stacks: &[Stack],
     ) -> Result<Vec<Stack>, SegmentEntityError> {
-        self.segment(storage.segment)
+        let seg = self
+            .segment(storage.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .storage_push_stacks(storage.local, stacks, &self.slot_limit_registry)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -829,10 +854,13 @@ impl World {
         max_stacks: u32,
         stack_size: u16,
     ) -> Result<Vec<MultiStack>, SegmentEntityError> {
-        self.segment(storage.segment)
+        let seg = self
+            .segment(storage.segment)
             .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .lock()
-            .expect("segment lock poisoned")
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation
             .storage_pull(storage.local, max_stacks, stack_size)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
@@ -927,10 +955,9 @@ impl World {
     /// This is a convenience wrapper that delegates to the segment containing the station.
     pub fn set_station_coords(&mut self, station: StationRef, coords: Coordinates) {
         if let Some(segment) = self.segments.get(&station.segment) {
-            segment
-                .lock()
-                .unwrap()
-                .set_station_coords(station.local, coords);
+            let mut seg = segment.lock().unwrap();
+            let mut mutation = seg.begin_mutation();
+            mutation.set_station_coords(station.local, coords);
         }
     }
 
@@ -943,12 +970,14 @@ impl World {
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, crate::drone::DroneError> {
-        self.segments
+        let seg = self
+            .segments
             .get(&station.segment)
             .ok_or(crate::drone::DroneError::StationNotFound)?
-            .lock()
-            .expect("segment lock poisoned")
-            .set_station_drone_count(station.local, mode, count)
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation.set_station_drone_count(station.local, mode, count)
     }
 
     /// Gets the coordinates of a drone station.
@@ -1014,11 +1043,10 @@ impl World {
         slot: StationSlotId,
         quantity: u16,
     ) -> Option<u16> {
-        self.segments
-            .get(&station.segment)?
-            .lock()
-            .unwrap()
-            .station_slot_add_items(station.local, slot, quantity)
+        let seg = self.segments.get(&station.segment)?.clone();
+        let mut seg = seg.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.station_slot_add_items(station.local, slot, quantity)
     }
 
     /// Removes items from a station slot. Returns number actually removed.
@@ -1029,11 +1057,10 @@ impl World {
         slot: StationSlotId,
         quantity: u16,
     ) -> Option<u16> {
-        self.segments
-            .get(&station.segment)?
-            .lock()
-            .unwrap()
-            .station_slot_remove_items(station.local, slot, quantity)
+        let seg = self.segments.get(&station.segment)?.clone();
+        let mut seg = seg.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.station_slot_remove_items(station.local, slot, quantity)
     }
 
     /// Increases drone count for a station. Returns new total. Wakes the station.
@@ -1043,11 +1070,10 @@ impl World {
         mode: TransportMode,
         count: u16,
     ) -> Option<u16> {
-        self.segments
-            .get(&station.segment)?
-            .lock()
-            .unwrap()
-            .add_station_drones(station.local, mode, count)
+        let seg = self.segments.get(&station.segment)?.clone();
+        let mut seg = seg.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.add_station_drones(station.local, mode, count)
     }
 
     /// Decreases drone count for a station. Returns new total.
@@ -1057,12 +1083,14 @@ impl World {
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, crate::drone::DroneError> {
-        self.segments
+        let seg = self
+            .segments
             .get(&station.segment)
             .ok_or(crate::drone::DroneError::StationNotFound)?
-            .lock()
-            .expect("segment lock poisoned")
-            .remove_station_drones(station.local, mode, count)
+            .clone();
+        let mut seg = seg.lock().expect("segment lock poisoned");
+        let mut mutation = seg.begin_mutation();
+        mutation.remove_station_drones(station.local, mode, count)
     }
 
     /// Returns the current world tick.
@@ -1263,7 +1291,7 @@ impl World {
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let mut mutation = segment.begin_mutation();
         f(&mut mutation);
-        let result = mutation.commit_with_registry(&self.slot_limit_registry);
+        let result = mutation.commit(&self.slot_limit_registry);
 
         // Process power producer/consumer removals
         if let Ok(ref commit_result) = result {

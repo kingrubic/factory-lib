@@ -1491,7 +1491,7 @@ fn no_recipe_factory_syncs_on_observation() {
             0,
             SlotLimitConfigId(0),
         ));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 

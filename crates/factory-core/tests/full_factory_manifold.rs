@@ -116,7 +116,7 @@ fn test_simple_factory_chain_exact_saturation() {
         belt_speed: 128,
     });
 
-    let _result = mutation.commit().unwrap();
+    let _result = mutation.commit_default().unwrap();
 
     // Build flow graph and validate
     let flow_graph = FlowGraph::build(&segment);
@@ -181,7 +181,7 @@ fn test_simple_chain_undersized_belt_fails() {
         belt_speed: 128,
     });
 
-    mutation.commit().unwrap();
+    mutation.commit_default().unwrap();
 
     let flow_graph = FlowGraph::build(&segment);
     let errors = factory_core::world::validation::validate_throughput(&flow_graph);
@@ -250,7 +250,7 @@ fn test_simple_chain_oversized_belt_passes() {
         belt_speed: 128, // Oversized: provides 1 item/tick when only 0.25 needed
     });
 
-    mutation.commit().unwrap();
+    mutation.commit_default().unwrap();
 
     let flow_graph = FlowGraph::build(&segment);
     let errors = factory_core::world::validation::validate_throughput(&flow_graph);
@@ -347,7 +347,7 @@ fn test_multi_stage_processing_chain() {
         belt_speed: 128,
     });
 
-    mutation.commit().unwrap();
+    mutation.commit_default().unwrap();
 
     let flow_graph = FlowGraph::build(&segment);
     let errors = factory_core::world::validation::validate_throughput(&flow_graph);

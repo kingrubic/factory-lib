@@ -1099,7 +1099,7 @@ impl SegmentBuilder {
 
         // Commit all entities atomically
         mutation
-            .commit_with_registry(registry)
+            .commit(registry)
             .expect("SegmentBuilder mutation should not fail");
 
         segment
@@ -1137,9 +1137,7 @@ impl SegmentBuilder {
                 && config.network_id.is_none()
                 && let Some(network_id) = world.network_for_node(power_node_id)
             {
-                segment
-                    .factory_arrays_mut()
-                    .set_factory_network(factory_id, Some(network_id));
+                segment.set_factory_network(factory_id, Some(network_id));
             }
         }
 

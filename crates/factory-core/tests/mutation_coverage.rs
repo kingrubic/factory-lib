@@ -87,7 +87,7 @@ fn test_remove_storage_reports_item_loss() {
                 item_count: 25,
             }],
         ));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.storage(pending).unwrap()
     };
 
@@ -95,7 +95,7 @@ fn test_remove_storage_reports_item_loss() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_storage(storage_id);
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
 
         // Check item loss report
         assert!(result.item_loss.has_losses());
@@ -145,7 +145,7 @@ fn test_add_router_via_mutation() {
         belt_speed: 100,
     });
 
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     assert!(result.router(router).is_some());
     assert_eq!(segment.router_arrays().len(), 1);
@@ -176,7 +176,7 @@ fn test_remove_router_cascade() {
             belt_speed: 100,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.router(router).unwrap()
     };
 
@@ -184,7 +184,7 @@ fn test_remove_router_cascade() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_router(router_id);
-        let _result = mutation.commit().unwrap();
+        let _result = mutation.commit_default().unwrap();
 
         // Router should be marked as invalid
         assert!(!segment.router_arrays().is_valid(router_id));
@@ -218,7 +218,7 @@ fn test_remove_router_only() {
             belt_speed: 100,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.router(router).unwrap()
     };
 
@@ -226,7 +226,7 @@ fn test_remove_router_only() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_router_only(router_id);
-        let _result = mutation.commit().unwrap();
+        let _result = mutation.commit_default().unwrap();
 
         // Router should be invalid
         assert!(!segment.router_arrays().is_valid(router_id));
@@ -258,7 +258,7 @@ fn test_invalid_edge_endpoint_pending_factory() {
         belt_speed: 100,
     });
 
-    let result = mutation.commit();
+    let result = mutation.commit_default();
     assert!(result.is_err());
 
     if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
@@ -288,7 +288,7 @@ fn test_invalid_edge_endpoint_pending_storage() {
         belt_speed: 100,
     });
 
-    let result = mutation.commit();
+    let result = mutation.commit_default();
     assert!(result.is_err());
 
     if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
@@ -318,7 +318,7 @@ fn test_storage_not_found_error() {
         belt_speed: 100,
     });
 
-    let result = mutation.commit();
+    let result = mutation.commit_default();
     assert!(result.is_err());
 
     if let Err(MutationError::StorageNotFound(id)) = result {
@@ -345,7 +345,7 @@ fn test_factory_not_found_error() {
         belt_speed: 100,
     });
 
-    let result = mutation.commit();
+    let result = mutation.commit_default();
     assert!(result.is_err());
 
     if let Err(MutationError::FactoryNotFound(id)) = result {
@@ -459,7 +459,7 @@ fn test_remove_storage_only() {
             belt_speed: 100,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         (
             result.storage(storage).unwrap(),
             result.factory(factory).unwrap(),
@@ -470,7 +470,7 @@ fn test_remove_storage_only() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_storage_only(storage_id);
-        let _result = mutation.commit().unwrap();
+        let _result = mutation.commit_default().unwrap();
 
         // Belt should still exist (no cascade)
         assert_eq!(segment.belts().len(), 1);
@@ -498,7 +498,7 @@ fn test_remove_factory_only() {
             belt_speed: 100,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(factory).unwrap()
     };
 
@@ -506,7 +506,7 @@ fn test_remove_factory_only() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_factory_only(factory_id);
-        let _result = mutation.commit().unwrap();
+        let _result = mutation.commit_default().unwrap();
 
         // Factory should be invalid
         assert!(!segment.factory_arrays().is_valid(factory_id));
@@ -537,7 +537,7 @@ fn test_remove_belt() {
             belt_speed: 100,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.belt(belt).unwrap()
     };
 
@@ -545,7 +545,7 @@ fn test_remove_belt() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_belt(belt_id);
-        let _result = mutation.commit().unwrap();
+        let _result = mutation.commit_default().unwrap();
 
         // Belt should be marked as invalid
         assert!(!segment.belt_sleep_arrays().is_valid(belt_id));
@@ -596,7 +596,7 @@ fn test_create_no_recipe_factory() {
     let factory_id = {
         let mut mutation = segment.begin_mutation();
         let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 
@@ -630,7 +630,7 @@ fn test_set_factory_recipe_via_mutation() {
     let factory_id = {
         let mut mutation = segment.begin_mutation();
         let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1, cfg));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 
@@ -670,7 +670,7 @@ fn test_set_factory_recipe_via_mutation() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.set_factory_recipe(factory_id, recipe.clone(), 10);
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
 
         // Check recipe change was reported
         assert_eq!(result.recipe_changes.len(), 1);
@@ -714,7 +714,7 @@ fn test_clear_factory_recipe_via_mutation() {
             1,
             cfg,
         ));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 
@@ -731,7 +731,7 @@ fn test_clear_factory_recipe_via_mutation() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.clear_factory_recipe(factory_id);
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
 
         // Check recipe change was reported
         assert_eq!(result.recipe_changes.len(), 1);
@@ -789,7 +789,7 @@ fn test_change_factory_recipe_via_mutation() {
             1,
             cfg,
         ));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 
@@ -822,7 +822,7 @@ fn test_change_factory_recipe_via_mutation() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.set_factory_recipe_with_buffers(factory_id, new_recipe.clone(), 20, 0, 0);
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
 
         // Check buffer resize, fluid buffer resize, and recipe set were reported
         assert_eq!(result.recipe_changes.len(), 3);
@@ -886,7 +886,7 @@ fn add_dangling_belt_fully_disconnected() {
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     let belt_id = result.belt(pending).unwrap();
     assert_eq!(
@@ -910,7 +910,7 @@ fn add_dangling_belt_from_factory() {
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     let belt_id = result.belt(belt).unwrap();
     assert_eq!(
@@ -936,7 +936,7 @@ fn add_dangling_belt_to_factory() {
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     let belt_id = result.belt(belt).unwrap();
     assert!(!segment.belt_has_input(belt_id));
@@ -955,13 +955,13 @@ fn extend_dangling_belt_back() {
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Extend back
     let mut mutation = segment.begin_mutation();
     mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     assert_eq!(
         segment.belts()[belt_id.idx()].length(),
@@ -991,13 +991,13 @@ fn extend_connected_end_errors() {
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(belt).unwrap();
 
     // Try to extend the connected (back/source) end — should error
     let mut mutation = segment.begin_mutation();
     mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance);
-    let err = mutation.commit().unwrap_err();
+    let err = mutation.commit_default().unwrap_err();
     assert!(matches!(
         err,
         MutationError::CannotExtendConnectedEnd { .. }
@@ -1006,7 +1006,7 @@ fn extend_connected_end_errors() {
     // Extending the dangling (front) end should succeed
     let mut mutation = segment.begin_mutation();
     mutation.extend_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance);
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     assert_eq!(result.belt_modifications.len(), 1);
 }
 
@@ -1022,7 +1022,7 @@ fn shrink_belt_displaces_items() {
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Add an item to the belt
@@ -1031,7 +1031,7 @@ fn shrink_belt_displaces_items() {
     // Shrink from back — should displace the item
     let mut mutation = segment.begin_mutation();
     mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance);
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     assert_eq!(result.belt_modifications.len(), 1);
     assert_eq!(
@@ -1060,13 +1060,13 @@ fn shrink_exceeds_length_errors() {
         belt_length: ITEM_SIZE as BeltDistance * 2,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Try to shrink more than belt length
     let mut mutation = segment.begin_mutation();
     mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance * 2);
-    let err = mutation.commit().unwrap_err();
+    let err = mutation.commit_default().unwrap_err();
     assert!(matches!(err, MutationError::ShrinkExceedsBeltLength { .. }));
 }
 
@@ -1088,7 +1088,7 @@ fn dangling_belt_ticks_without_panic() {
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Add one item (add_item sets empty_space_back=0, so only one at a time)
@@ -1096,7 +1096,10 @@ fn dangling_belt_ticks_without_panic() {
     assert_eq!(segment.belts()[belt_id.idx()].item_count(), 1);
 
     // Wake the belt so it actually runs during tick
-    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_belt(belt_id, 0);
+    }
 
     // Tick multiple times — should not panic
     run_segment_checked(&mut segment, &[], 20);
@@ -1237,7 +1240,7 @@ fn extend_belt_then_tick() {
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Add an item
@@ -1247,7 +1250,7 @@ fn extend_belt_then_tick() {
     // Extend from back
     let mut mutation = segment.begin_mutation();
     mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
-    mutation.commit().unwrap();
+    mutation.commit_default().unwrap();
 
     assert_eq!(
         segment.belts()[belt_id.idx()].length(),
@@ -1255,7 +1258,10 @@ fn extend_belt_then_tick() {
     );
 
     // Wake belt and tick — should not panic, item should remain (stalled at front)
-    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_belt(belt_id, 0);
+    }
     run_segment_checked(&mut segment, &[], 10);
 
     // Item should still be on the belt (no output to drain to)
@@ -1275,7 +1281,7 @@ fn shrink_belt_then_tick() {
         belt_length: ITEM_SIZE as BeltDistance * 6,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Add one item (only one fits at back without advancing)
@@ -1285,7 +1291,7 @@ fn shrink_belt_then_tick() {
     // Shrink from back by enough to displace the item
     let mut mutation = segment.begin_mutation();
     mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     // Should have modification info
     assert!(!result.belt_modifications.is_empty());
@@ -1295,7 +1301,10 @@ fn shrink_belt_then_tick() {
     );
 
     // Wake the belt and tick — should not panic regardless of item state
-    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_belt(belt_id, 0);
+    }
     run_segment_checked(&mut segment, &[], 10);
 }
 
@@ -1318,12 +1327,15 @@ fn shrink_displaces_multiple_items() {
         belt_length: ITEM_SIZE as BeltDistance * 8,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Add item, wake belt, advance, add another, repeat to spread items across belt
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(1, 1)));
-    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_belt(belt_id, 0);
+    }
     // Advance 2 ticks so item moves forward and frees back space
     segment.prepare_sync_bitmaps();
     segment.run(&[], &config, &registry);
@@ -1332,7 +1344,10 @@ fn shrink_displaces_multiple_items() {
 
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(2, 1)));
     let tick = segment.current_tick();
-    segment.belt_sleep_arrays_mut().wake(belt_id, tick);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_belt(belt_id, tick);
+    }
     segment.prepare_sync_bitmaps();
     segment.run(&[], &config, &registry);
     segment.prepare_sync_bitmaps();
@@ -1346,7 +1361,7 @@ fn shrink_displaces_multiple_items() {
     // Shrink from back by 3 item slots — should displace the rearmost items
     let mut mutation = segment.begin_mutation();
     mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 3);
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     let total_displaced: u32 = result.belt_modifications[0]
         .displaced_items
@@ -1381,7 +1396,10 @@ fn shrink_displaces_multiple_items() {
 
     // Remaining items should be valid (no panic on tick)
     let tick = segment.current_tick();
-    segment.belt_sleep_arrays_mut().wake(belt_id, tick);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_belt(belt_id, tick);
+    }
     run_segment_checked(&mut segment, &[], 5);
 }
 
@@ -1398,12 +1416,15 @@ fn shrink_from_front_displaces_items() {
         belt_length: ITEM_SIZE as BeltDistance * 6,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
     let belt_id = result.belt(pending).unwrap();
 
     // Add one item and advance it to the front
     assert!(segment.belts_mut()[belt_id.idx()].add_item(Stack::new(1, 1)));
-    segment.belt_sleep_arrays_mut().wake(belt_id, 0);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_belt(belt_id, 0);
+    }
 
     // Run belt until item reaches the front (stalls there since no output)
     run_segment_checked(&mut segment, &[], 10);
@@ -1417,7 +1438,7 @@ fn shrink_from_front_displaces_items() {
     // Shrink from front — should displace the item at the front
     let mut mutation = segment.begin_mutation();
     mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance * 2);
-    let result = mutation.commit().unwrap();
+    let result = mutation.commit_default().unwrap();
 
     let total_displaced: u32 = result.belt_modifications[0]
         .displaced_items
@@ -1444,7 +1465,10 @@ fn shrink_from_front_displaces_items() {
 
     // Belt ticks cleanly after shrink
     let tick = segment.current_tick();
-    segment.belt_sleep_arrays_mut().wake(belt_id, tick);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_belt(belt_id, tick);
+    }
     run_segment_checked(&mut segment, &[], 5);
 }
 
@@ -2070,7 +2094,7 @@ fn test_remove_factory_reports_buffer_item_loss() {
             1,
             cfg,
         ));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 
@@ -2085,9 +2109,10 @@ fn test_remove_factory_reports_buffer_item_loss() {
             segment.connection_buffers().is_input_item(input_ids[0]),
             "expected InputItem buffer for factory input"
         );
-        let leftover = segment
-            .connection_buffers_mut()
-            .inc_item_count(input_ids[0], 1, 5);
+        let leftover = {
+            let mut mutation = segment.begin_mutation();
+            mutation.buffer_inc_item_count(input_ids[0], 1, 5).unwrap()
+        };
         assert_eq!(leftover, 0, "should accept all items");
     }
 
@@ -2102,9 +2127,10 @@ fn test_remove_factory_reports_buffer_item_loss() {
             segment.connection_buffers().is_output_item(output_ids[0]),
             "expected OutputItem buffer for factory output"
         );
-        let leftover = segment
-            .connection_buffers_mut()
-            .inc_item_count(output_ids[0], 2, 3);
+        let leftover = {
+            let mut mutation = segment.begin_mutation();
+            mutation.buffer_inc_item_count(output_ids[0], 2, 3).unwrap()
+        };
         assert_eq!(leftover, 0, "should accept all items");
     }
 
@@ -2112,7 +2138,7 @@ fn test_remove_factory_reports_buffer_item_loss() {
     let result = {
         let mut mutation = segment.begin_mutation();
         mutation.remove_factory(factory_id);
-        mutation.commit().unwrap()
+        mutation.commit_default().unwrap()
     };
 
     // Check item loss report
@@ -2159,7 +2185,7 @@ fn test_remove_router_reports_buffer_item_loss() {
             belt_speed: 100,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         let rid = result.router(router).unwrap();
         let b1 = result.belt(belt1).unwrap();
         let b2 = result.belt(belt2).unwrap();
@@ -2183,9 +2209,10 @@ fn test_remove_router_reports_buffer_item_loss() {
             "expected InputStack buffer for router input"
         );
         assert!(
-            segment
-                .connection_buffers_mut()
-                .stack_buffer_put(input_buffers[0], Stack::new(1, 7)),
+            {
+                let mut mutation = segment.begin_mutation();
+                mutation.buffer_stack_put(input_buffers[0], Stack::new(1, 7))
+            },
             "should accept stack"
         );
     }
@@ -2194,7 +2221,7 @@ fn test_remove_router_reports_buffer_item_loss() {
     let result = {
         let mut mutation = segment.begin_mutation();
         mutation.remove_router(router_id);
-        mutation.commit().unwrap()
+        mutation.commit_default().unwrap()
     };
 
     // Check item loss report
@@ -2239,7 +2266,7 @@ fn test_remove_factory_deallocates_connection_buffers() {
             1,
             cfg,
         ));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 
@@ -2259,7 +2286,7 @@ fn test_remove_factory_deallocates_connection_buffers() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_factory(factory_id);
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     let buffers_after = segment.connection_buffers().len();
@@ -2310,7 +2337,7 @@ fn test_remove_router_deallocates_connection_buffers() {
             belt_speed: 100,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.router(router).unwrap()
     };
 
@@ -2334,7 +2361,7 @@ fn test_remove_router_deallocates_connection_buffers() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_router(router_id);
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     let buffers_after = segment.connection_buffers().len();
@@ -2371,7 +2398,7 @@ fn test_factory_create_remove_create_reuses_slots() {
             0,
             cfg,
         ));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 
@@ -2382,7 +2409,7 @@ fn test_factory_create_remove_create_reuses_slots() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_factory(factory_id_1);
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     assert!(!segment.factory_arrays().is_valid(factory_id_1));
@@ -2391,7 +2418,7 @@ fn test_factory_create_remove_create_reuses_slots() {
     let factory_id_2 = {
         let mut mutation = segment.begin_mutation();
         let pending = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg));
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.factory(pending).unwrap()
     };
 
@@ -2432,7 +2459,7 @@ fn test_router_create_remove_create_reuses_slots() {
             priority_output_count: 0,
             rr_output_count: 0,
         });
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.router(router).unwrap()
     };
 
@@ -2443,7 +2470,7 @@ fn test_router_create_remove_create_reuses_slots() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.remove_router(router_id_1);
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     assert!(!segment.router_arrays().is_valid(router_id_1));
@@ -2457,7 +2484,7 @@ fn test_router_create_remove_create_reuses_slots() {
             priority_output_count: 0,
             rr_output_count: 0,
         });
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.router(router).unwrap()
     };
 

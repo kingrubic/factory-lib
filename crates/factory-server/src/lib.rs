@@ -740,13 +740,13 @@ impl FactorySubsystem {
         {
             let mut m = segment.begin_mutation();
             apply_ops_to_mutation(&mut m, &pending.operations);
-            let _ = m.commit_with_registry(registry);
+            let _ = m.commit(registry);
         }
 
         // Validate the new ops against the projected state.
         let mut m = segment.begin_mutation();
         apply_ops_to_mutation(&mut m, new_ops);
-        m.commit_with_registry(registry)
+        m.commit(registry)
             .map(|_| ())
             .map_err(mutation_error_to_kind)
     }

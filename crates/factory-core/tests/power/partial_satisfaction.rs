@@ -360,10 +360,10 @@ fn fuel_generator_increases_capacity_headroom() {
 /// This differs from `PowerRole::None` which runs at full speed.
 #[test]
 fn consumer_without_network_is_no_power() {
-    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig};
-    use factory_core::production::factory::FactoryBufferConfig;
-    use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus, Recipe};
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+    use factory_core::production::{FactoryArrays, FactoryStatus};
     use factory_core::world::Segment;
+    use factory_core::world::mutation::FactorySpec;
     use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
 
     // Create a segment directly with a consumer factory that has no network_id
@@ -376,29 +376,28 @@ fn consumer_without_network_is_no_power() {
         vec![],
     );
 
-    let config = FactoryConfig {
-        recipe: Some(Recipe::new(
-            vec![],
-            vec![ItemBatch {
-                item_type: ITEM_A,
-                quantity: 1,
-            }],
-        )),
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_factory(FactorySpec {
+        input_requirements: Some(vec![]),
+        output_products: Some(vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }]),
         power_role: PowerRole::consumer(100), // Is a consumer
         power_node_id: None,                  // But has no power node
         network_id: None,                     // And no network
+        ticks_per_cycle: 5,
+        num_inputs: 0,
+        num_outputs: 1,
+        slot_limit_config_id: SlotLimitConfigId(0),
+        output_stack_size: None,
+        input_filters: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
         research_contribution: None,
-    };
-
-    let unlimited = SlotLimitConfig::unlimited();
-    let factory_id = segment.add_factory_with_buffers(
-        config,
-        5, // 5 ticks per cycle
-        FactoryBufferConfig::new(SlotLimitConfigId(0), None),
-        &unlimited,
-    );
+    });
+    let result = mutation.commit_default().unwrap();
+    let factory_id = result.factory(pending).unwrap();
 
     // Run some ticks
     let networks = [];
@@ -436,10 +435,10 @@ fn consumer_without_network_is_no_power() {
 /// run at 100% satisfaction, even if they have no network_id.
 #[test]
 fn power_role_none_runs_at_full_speed() {
-    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig};
-    use factory_core::production::factory::FactoryBufferConfig;
-    use factory_core::production::{FactoryArrays, FactoryConfig, FactoryStatus, Recipe};
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+    use factory_core::production::{FactoryArrays, FactoryStatus};
     use factory_core::world::Segment;
+    use factory_core::world::mutation::FactorySpec;
     use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
 
     // Create a segment directly with a factory that has PowerRole::None
@@ -452,29 +451,28 @@ fn power_role_none_runs_at_full_speed() {
         vec![],
     );
 
-    let config = FactoryConfig {
-        recipe: Some(Recipe::new(
-            vec![],
-            vec![ItemBatch {
-                item_type: ITEM_A,
-                quantity: 1,
-            }],
-        )),
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_factory(FactorySpec {
+        input_requirements: Some(vec![]),
+        output_products: Some(vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }]),
         power_role: PowerRole::None, // Not a consumer
         power_node_id: None,
         network_id: None,
+        ticks_per_cycle: 5,
+        num_inputs: 0,
+        num_outputs: 1,
+        slot_limit_config_id: SlotLimitConfigId(0),
+        output_stack_size: None,
+        input_filters: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
         research_contribution: None,
-    };
-
-    let unlimited = SlotLimitConfig::unlimited();
-    let factory_id = segment.add_factory_with_buffers(
-        config,
-        5, // 5 ticks per cycle
-        FactoryBufferConfig::new(SlotLimitConfigId(0), None),
-        &unlimited,
-    );
+    });
+    let result = mutation.commit_default().unwrap();
+    let factory_id = result.factory(pending).unwrap();
 
     // Factory satisfaction should be 100% (POWER_SCALE)
     let satisfaction = segment.factory_satisfaction(factory_id);

@@ -101,7 +101,7 @@ fn mutation_created_router_has_correct_info() {
             belt_speed: BELT_SPEED,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.router(router).unwrap()
     };
 
@@ -145,7 +145,7 @@ fn connect_belt_to_router_updates_info() {
             belt_speed: BELT_SPEED,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         (
             result.router(router).unwrap(),
             result.belt(extra_belt).unwrap(),
@@ -166,7 +166,7 @@ fn connect_belt_to_router_updates_info() {
             router_id,
             RouterPortKind::Priority,
         );
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Verify updated state: 1 priority input, 1 priority output
@@ -208,7 +208,7 @@ fn disconnect_belt_from_router_updates_info() {
             belt_speed: BELT_SPEED,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         (result.router(router).unwrap(), result.belt(belt1).unwrap())
     };
 
@@ -220,7 +220,7 @@ fn disconnect_belt_from_router_updates_info() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.disconnect_belt_end(belt1_id, BeltEnd::Front);
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Verify: 1 priority input remaining
@@ -252,7 +252,7 @@ fn disconnect_belt_from_router_reports_buffered_item() {
             belt_speed: BELT_SPEED,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         (result.router(router).unwrap(), result.belt(belt).unwrap())
     };
 
@@ -267,20 +267,23 @@ fn disconnect_belt_from_router_reports_buffered_item() {
             Some(BufferRef::Buffer(id)) => id,
             _ => panic!("expected a connection buffer on the belt's sink"),
         };
-        assert!(segment.connection_buffers_mut().stack_buffer_put(
-            buffer_id,
-            Stack {
-                item_type: ITEM_A,
-                item_count: 5,
-            },
-        ));
+        {
+            let mut mutation = segment.begin_mutation();
+            assert!(mutation.buffer_stack_put(
+                buffer_id,
+                Stack {
+                    item_type: ITEM_A,
+                    item_count: 5
+                }
+            ));
+        }
     }
 
     // Disconnect the belt from the router
     let commit_result = {
         let mut mutation = segment.begin_mutation();
         mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
-        mutation.commit().unwrap()
+        mutation.commit_default().unwrap()
     };
 
     // The item loss report should contain the stack that was in the buffer
@@ -314,7 +317,7 @@ fn disconnect_belt_from_router_empty_buffer_no_loss() {
             belt_speed: BELT_SPEED,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.belt(belt).unwrap()
     };
 
@@ -322,7 +325,7 @@ fn disconnect_belt_from_router_empty_buffer_no_loss() {
     let commit_result = {
         let mut mutation = segment.begin_mutation();
         mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
-        mutation.commit().unwrap()
+        mutation.commit_default().unwrap()
     };
 
     assert!(!commit_result.item_loss.has_losses());
@@ -436,7 +439,7 @@ fn belt_connected_to_existing_router_rr() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.router(router).unwrap()
     };
 
@@ -455,7 +458,7 @@ fn belt_connected_to_existing_router_rr() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Router should now have 1 RR input + 1 RR output
@@ -489,7 +492,7 @@ fn belt_connected_to_existing_router_priority_insert() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         result.router(router).unwrap()
     };
 
@@ -510,7 +513,7 @@ fn belt_connected_to_existing_router_priority_insert() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     assert_eq!(
@@ -538,7 +541,7 @@ fn disconnect_after_priority_insert() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         (result.router(router).unwrap(), result.belt(belt).unwrap())
     };
 
@@ -554,7 +557,7 @@ fn disconnect_after_priority_insert() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     assert_eq!(
@@ -567,7 +570,7 @@ fn disconnect_after_priority_insert() {
     let commit_result = {
         let mut mutation = segment.begin_mutation();
         mutation.disconnect_belt_end(original_belt_id, BeltEnd::Front);
-        mutation.commit().unwrap()
+        mutation.commit_default().unwrap()
     };
 
     assert!(!commit_result.item_loss.has_losses());
@@ -608,7 +611,7 @@ fn existing_router_belt_both_ends() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         (result.router(ra).unwrap(), result.router(rb).unwrap())
     };
 
@@ -627,7 +630,7 @@ fn existing_router_belt_both_ends() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Router A: 1 priority input (original) + 1 RR input (new)
@@ -659,7 +662,10 @@ fn setup_sleeping_router_with_storages() -> (Segment, RouterId) {
     let router_id = RouterId::new(0, 0);
 
     // Wake the router and run until all items have been routed and it sleeps
-    segment.router_arrays_mut().wake(router_id, 1);
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.wake_router(router_id, 1);
+    }
     run_segment_checked(&mut segment, &[], 2000);
 
     // Verify router has gone to sleep
@@ -721,7 +727,7 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
             belt_speed: BELT_SPEED,
         });
 
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Verify the router was woken
@@ -762,7 +768,7 @@ fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
             belt_speed: BELT_SPEED,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         (
             result.belt(belt).unwrap(),
             result.storage(new_dest).unwrap(),
@@ -785,7 +791,7 @@ fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
             router_id,
             RouterPortKind::RoundRobin,
         );
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Verify the router was woken
@@ -835,7 +841,7 @@ fn mutation_created_router_processes_items_without_manual_wake() {
             belt_speed: BELT_SPEED,
         });
 
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Do NOT manually wake the router — the mutation should have handled it

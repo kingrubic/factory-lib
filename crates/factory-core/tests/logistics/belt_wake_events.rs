@@ -142,7 +142,11 @@ fn belt_sleeps_on_filter_rejection() {
 
     // Clear sink recipe (also sets buffers to reject-all)
     let sink_id = FactoryId::new(1, 0);
-    segment.clear_factory_recipe(sink_id).unwrap();
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.clear_factory_recipe(sink_id);
+        mutation.commit_default().unwrap();
+    }
 
     // Run until source produces items and they pile up on the belt
     run_segment_checked(&mut segment, &[], 50);
@@ -383,7 +387,11 @@ fn filter_mutation_wakes_blocked_belt() {
 
     // Clear sink recipe (also sets buffers to reject-all)
     let sink_id = FactoryId::new(1, 0);
-    segment.clear_factory_recipe(sink_id).unwrap();
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.clear_factory_recipe(sink_id);
+        mutation.commit_default().unwrap();
+    }
     let input_buffer_id = segment.factory_arrays().input_buffer_ids(sink_id)[0];
 
     // Run until items pile up
@@ -423,7 +431,7 @@ fn filter_mutation_wakes_blocked_belt() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.set_factory_recipe(sink_id, sink_recipe, 5);
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Belt should now be scheduled to wake
@@ -467,7 +475,11 @@ fn recipe_change_wakes_blocked_belt() {
 
     // Clear sink recipe (also sets buffers to reject-all)
     let sink_id = FactoryId::new(1, 0);
-    segment.clear_factory_recipe(sink_id).unwrap();
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.clear_factory_recipe(sink_id);
+        mutation.commit_default().unwrap();
+    }
 
     // Run until items pile up on belt
     run_segment_checked(&mut segment, &[], 50);
@@ -493,7 +505,7 @@ fn recipe_change_wakes_blocked_belt() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.set_factory_recipe(sink_id, sink_recipe, 5);
-        mutation.commit().unwrap();
+        mutation.commit_default().unwrap();
     }
 
     // Belt should now be scheduled to wake
@@ -541,7 +553,11 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
 
     // Clear sink recipe (also sets buffers to reject-all) so items can't exit belt.
     let sink_id = FactoryId::new(1, 0);
-    segment.clear_factory_recipe(sink_id).unwrap();
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.clear_factory_recipe(sink_id);
+        mutation.commit(&registry).unwrap();
+    }
 
     // Phase 1: Run until items pile up on belt and belt sleeps.
     // Must use the limited registry so the source factory stalls when its output buffer fills.
@@ -578,7 +594,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
     {
         let mut mutation = segment.begin_mutation();
         mutation.set_factory_recipe(sink_id, sink_recipe, 60);
-        mutation.commit_with_registry(&registry).unwrap();
+        mutation.commit(&registry).unwrap();
     }
 
     // Phase 3: Run tick-by-tick and verify delivery rate via last_run_front_consumed.

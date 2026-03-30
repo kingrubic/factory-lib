@@ -24,7 +24,7 @@
 //! mutation.remove_factory(old_factory_id);
 //!
 //! // Apply all changes atomically
-//! let result = mutation.commit()?;
+//! let result = mutation.commit(&registry)?;
 //! ```
 //!
 //! # No-Recipe Factories
@@ -36,13 +36,13 @@
 //! // Create factory without recipe (idle until recipe is set)
 //! let mut mutation = segment.begin_mutation();
 //! let pending = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 1, config_id));
-//! let result = mutation.commit()?;
+//! let result = mutation.commit(&registry)?;
 //! let factory_id = result.factory(pending).unwrap();
 //!
 //! // Later, set a recipe to activate the factory
 //! let mut mutation = segment.begin_mutation();
 //! mutation.set_factory_recipe(factory_id, recipe, ticks_per_cycle);
-//! let result = mutation.commit()?;
+//! let result = mutation.commit(&registry)?;
 //! // result.recipe_changes contains info about allocated buffers
 //! ```
 //!
@@ -57,13 +57,15 @@
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
-use crate::drone::StationConfig;
-use crate::logistics::buffer::BufferFilter;
+use crate::drone::{DroneError, StationConfig};
+use crate::logistics::buffer::{BufferFilter, ConnectionBuffer};
 use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, RouterPort, RouterPortKind,
     SlotLimitConfigRegistry, Stack, Storage, StorageMode,
 };
-use crate::production::factory::{DisplacedFluid, DisplacedStack, FactoryBufferConfig};
+use crate::production::factory::{
+    DisplacedFluid, DisplacedStack, FactoryBufferConfig, FactoryBufferPort,
+};
 use crate::production::{BufferParams, FactoryConfig, Recipe, RecipeChangeError};
 use crate::utils::TombstonedArrays;
 use crate::utils::soa_lifecycle::WakeableArrays;
@@ -76,7 +78,7 @@ use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, Coordinates, DroneNetworkId, FactoryId,
     FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, ItemBatch, NodeId, Power,
     PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId, SegmentLocalStationId,
-    SlotLimitConfigId, StationSlotId, StorageId,
+    SlotLimitConfigId, StationSlotId, StorageId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashMap;
@@ -1439,6 +1441,354 @@ impl<'a> SegmentMutation<'a> {
     }
 
     // =========================================================================
+    // Immediate Storage Operations (not queued — execute directly)
+    // =========================================================================
+
+    /// Places a stack at a specific slot index, returning any displaced or overflow stack.
+    ///
+    /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
+    /// Handles transition flags for wake propagation on the next tick.
+    pub fn storage_set_slot(
+        &mut self,
+        storage_id: StorageId,
+        index: usize,
+        stack: Stack,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Option<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let config = registry.get(storage.slot_limit_config_id());
+        let was_empty = storage.is_empty();
+        let was_full = storage.is_full();
+        let result = storage.set_slot(index, stack, config);
+        if was_empty && !storage.is_empty() {
+            storage.set_became_non_empty();
+        }
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        Some(result)
+    }
+
+    /// Removes and returns the stack at a specific slot index.
+    ///
+    /// Handles transition flags for wake propagation on the next tick.
+    pub fn storage_take_slot(
+        &mut self,
+        storage_id: StorageId,
+        index: usize,
+    ) -> Option<Option<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let was_full = storage.is_full();
+        let result = storage.take_slot(index);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        Some(result)
+    }
+
+    /// Sets the extraction mode (FIFO or LIFO) for a storage.
+    pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
+        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        storage.set_mode(mode);
+        Some(())
+    }
+
+    /// Sets the slot limit config ID for a storage (e.g., for tier upgrades).
+    pub fn set_storage_slot_limit_config_id(
+        &mut self,
+        storage_id: StorageId,
+        config_id: SlotLimitConfigId,
+    ) -> Option<()> {
+        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        storage.set_slot_limit_config_id(config_id);
+        Some(())
+    }
+
+    /// Moves a stack from one slot to another within a storage.
+    ///
+    /// Same-type merges (overflow stays at source), different-type swaps, moves to empty.
+    pub fn storage_move_stack(
+        &mut self,
+        storage_id: StorageId,
+        from: usize,
+        to: usize,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Option<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let config = registry.get(storage.slot_limit_config_id());
+        let was_full = storage.is_full();
+        let result = storage.move_stack(from, to, config);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        Some(result)
+    }
+
+    /// Splits items from one slot into another within a storage.
+    pub fn storage_split_stack(
+        &mut self,
+        storage_id: StorageId,
+        from: usize,
+        count: u16,
+        to: usize,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Option<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let config = registry.get(storage.slot_limit_config_id());
+        Some(storage.split_stack(from, count, to, config))
+    }
+
+    /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
+    pub fn storage_push_stacks(
+        &mut self,
+        storage_id: StorageId,
+        stacks: &[Stack],
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Vec<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let config = registry.get(storage.slot_limit_config_id());
+        let was_empty = storage.is_empty();
+        let result = storage.push_stacks(stacks, config);
+        if was_empty && !storage.is_empty() {
+            storage.set_became_non_empty();
+        }
+        Some(result)
+    }
+
+    /// Pulls items from storage as stacks.
+    pub fn storage_pull(
+        &mut self,
+        storage_id: StorageId,
+        max_stacks: u32,
+        stack_size: u16,
+    ) -> Option<Vec<MultiStack>> {
+        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let was_full = storage.is_full();
+        let result = storage.pull(max_stacks, stack_size);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        Some(result)
+    }
+
+    // =========================================================================
+    // Immediate Factory Buffer Operations (not queued — execute directly)
+    // =========================================================================
+
+    /// Pushes a stack into a factory's connection buffer.
+    ///
+    /// Respects the buffer's item filter. Wakes the factory on the next tick.
+    /// Returns the number of items that could not fit (0 = fully accepted).
+    pub fn factory_buffer_push(
+        &mut self,
+        factory_id: FactoryId,
+        port: FactoryBufferPort,
+        stack: Stack,
+    ) -> Option<u16> {
+        let buffer_id = self
+            .segment
+            .factory_arrays
+            .resolve_buffer_port(factory_id, port)?;
+        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
+        let leftover = match buf {
+            ConnectionBuffer::InputItem(b) => b.inc_item_count(stack.item_type, stack.item_count),
+            ConnectionBuffer::OutputItem(b) => b.inc_item_count(stack.item_type, stack.item_count),
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
+        };
+        self.segment
+            .factory_arrays
+            .wake(factory_id, self.segment.current_tick + 1);
+        Some(leftover)
+    }
+
+    /// Pulls items from a factory's connection buffer.
+    ///
+    /// Returns the pulled `Stack`, or `None` (inner) if the buffer is empty.
+    /// Wakes the factory on the next tick.
+    pub fn factory_buffer_pull(
+        &mut self,
+        factory_id: FactoryId,
+        port: FactoryBufferPort,
+        count: u16,
+    ) -> Option<Option<Stack>> {
+        let buffer_id = self
+            .segment
+            .factory_arrays
+            .resolve_buffer_port(factory_id, port)?;
+        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
+        let item_type = match buf {
+            ConnectionBuffer::InputItem(b) => b.current_item_type(),
+            ConnectionBuffer::OutputItem(b) => b.current_item_type(),
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
+        };
+        let Some(item_type) = item_type else {
+            return Some(None);
+        };
+        let leftover = match buf {
+            ConnectionBuffer::InputItem(b) => b.dec_item_count(count),
+            ConnectionBuffer::OutputItem(b) => b.dec_item_count(count),
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => unreachable!(),
+        };
+        let pulled = count - leftover;
+        if pulled == 0 {
+            return Some(None);
+        }
+        self.segment
+            .factory_arrays
+            .wake(factory_id, self.segment.current_tick + 1);
+        Some(Some(Stack::new(item_type, pulled)))
+    }
+
+    // =========================================================================
+    // Immediate Station Operations (not queued — execute directly)
+    // =========================================================================
+
+    /// Sets the coordinates for a station in this segment.
+    pub fn set_station_coords(&mut self, station_id: SegmentLocalStationId, coords: Coordinates) {
+        self.segment
+            .drone_state
+            .station_arrays_mut()
+            .set_coordinates(station_id, coords);
+    }
+
+    /// Sets the total drone count for a station.
+    ///
+    /// Adjusts available drones by the delta. Returns the previous total count.
+    pub fn set_station_drone_count(
+        &mut self,
+        station_id: SegmentLocalStationId,
+        mode: TransportMode,
+        count: u16,
+    ) -> Result<u16, DroneError> {
+        self.segment
+            .drone_state
+            .station_arrays_mut()
+            .set_drone_count(station_id, mode, count)
+    }
+
+    /// Adds items to a station slot. Returns the new item count, or None if invalid.
+    /// Wakes the station so it can evaluate dispatch opportunities.
+    pub fn station_slot_add_items(
+        &mut self,
+        id: SegmentLocalStationId,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        let si = id.0 as usize;
+        let sl = slot.0 as usize;
+        let arrays = self.segment.drone_state.station_arrays_mut();
+        let count_before = arrays.slot_states().item_count(si, sl)?;
+        arrays.add_items(id, slot, quantity);
+        arrays.wake(id);
+        Some(count_before + quantity)
+    }
+
+    /// Removes items from a station slot. Returns the number actually removed, or None if invalid.
+    /// Wakes the station so it can re-evaluate demand.
+    pub fn station_slot_remove_items(
+        &mut self,
+        id: SegmentLocalStationId,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        let si = id.0 as usize;
+        let sl = slot.0 as usize;
+        let arrays = self.segment.drone_state.station_arrays_mut();
+        let count = arrays.slot_states().item_count(si, sl)?;
+        let removed = quantity.min(count);
+        arrays.remove_items(id, slot, removed);
+        arrays.wake(id);
+        Some(removed)
+    }
+
+    /// Increases drone count for a station. Returns new total. Wakes the station.
+    pub fn add_station_drones(
+        &mut self,
+        id: SegmentLocalStationId,
+        mode: TransportMode,
+        count: u16,
+    ) -> Option<u16> {
+        let arrays = self.segment.drone_state.station_arrays_mut();
+        if (id.0 as usize) >= arrays.len() {
+            return None;
+        }
+        let available = arrays.available_drones_for_mode(id, mode);
+        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
+        let new_total = available + in_flight + count;
+        arrays
+            .set_drone_count(id, mode, new_total)
+            .expect("new_total >= in_flight is guaranteed when adding drones");
+        arrays.wake(id);
+        Some(new_total)
+    }
+
+    /// Decreases drone count for a station. Returns new total.
+    pub fn remove_station_drones(
+        &mut self,
+        id: SegmentLocalStationId,
+        mode: TransportMode,
+        count: u16,
+    ) -> Result<u16, DroneError> {
+        let arrays = self.segment.drone_state.station_arrays_mut();
+        if (id.0 as usize) >= arrays.len() {
+            return Err(DroneError::StationNotFound);
+        }
+        let available = arrays.available_drones_for_mode(id, mode);
+        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
+        if count > available {
+            return Err(DroneError::InsufficientAvailableDrones {
+                available,
+                requested: count,
+            });
+        }
+        let new_total = available + in_flight - count;
+        arrays.set_drone_count(id, mode, new_total)?;
+        Ok(new_total)
+    }
+
+    // =========================================================================
+    // Test Support Methods (direct buffer/array access for test setup)
+    // =========================================================================
+
+    /// Pushes items into a connection buffer by raw buffer ID.
+    ///
+    /// Returns the number of items that could not fit (0 = fully accepted).
+    /// Intended for test setup where buffer IDs are known.
+    pub fn buffer_inc_item_count(
+        &mut self,
+        buffer_id: ConnectionBufferId,
+        item_type: factory_types::ItemType,
+        count: u16,
+    ) -> Option<u16> {
+        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
+        let leftover = match buf {
+            ConnectionBuffer::InputItem(b) => b.inc_item_count(item_type, count),
+            ConnectionBuffer::OutputItem(b) => b.inc_item_count(item_type, count),
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
+        };
+        Some(leftover)
+    }
+
+    /// Places a stack into a stack buffer by raw buffer ID.
+    ///
+    /// Returns true if successful. Intended for test setup.
+    pub fn buffer_stack_put(&mut self, buffer_id: ConnectionBufferId, stack: Stack) -> bool {
+        self.segment
+            .connection_buffers
+            .stack_buffer_put(buffer_id, stack)
+    }
+
+    /// Wakes a belt so it executes on the given tick.
+    pub fn wake_belt(&mut self, belt_id: BeltId, tick: factory_types::Ticks) {
+        self.segment.belt_sleep_arrays.wake(belt_id, tick);
+    }
+
+    /// Wakes a router so it executes on the given tick.
+    pub fn wake_router(&mut self, router_id: RouterId, tick: factory_types::Ticks) {
+        self.segment.router_arrays.wake(router_id, tick);
+    }
+
+    // =========================================================================
     // Commit / Discard
     // =========================================================================
 
@@ -1457,32 +1807,32 @@ impl<'a> SegmentMutation<'a> {
         // Just drop self - pending operations are discarded
     }
 
+    /// Convenience commit using an unlimited slot-limit registry.
+    ///
+    /// Suitable for tests and examples that only use `SlotLimitConfigId(0)`.
+    /// Panics under `--features sanity-check` if the segment contains entities
+    /// with other config IDs. Prefer [`commit`] with the real registry in
+    /// production code and tests that register custom configs.
+    pub fn commit_default(self) -> Result<CommitResult, MutationError> {
+        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+        self.commit(&registry)
+    }
+
     /// Applies all pending changes atomically.
     ///
-    /// Returns a commit result with ID mappings, or an error if validation fails.
+    /// The `registry` is used to resolve slot limit configs for initial storage
+    /// contents and sanity checking. Use `world.slot_limit_registry()` in
+    /// production, or the registry used to build the segment in tests.
     ///
     /// On success:
     /// - All additions are applied first (factories, storages, edges, routers)
     /// - All removals are applied second
-    /// - The segment's execution order is marked dirty
+    /// - The segment's execution order is recomputed
     ///
     /// On error:
     /// - No changes are applied
     /// - The mutation handle is consumed (changes are lost)
-    pub fn commit(self) -> Result<CommitResult, MutationError> {
-        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
-        self.commit_with_registry(&registry)
-    }
-
-    /// Commits all pending operations, using the provided registry to resolve
-    /// slot limit configs for initial storage contents and sanity checking.
-    ///
-    /// `World::mutate_segment` calls this with the world's registry so that
-    /// registered configs are properly respected.
-    pub fn commit_with_registry(
-        self,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Result<CommitResult, MutationError> {
+    pub fn commit(self, registry: &SlotLimitConfigRegistry) -> Result<CommitResult, MutationError> {
         let mut result = CommitResult::default();
         let segment = self.segment;
         let pending = self.pending;
@@ -1606,7 +1956,7 @@ impl<'a> SegmentMutation<'a> {
                 let extra_count = spec.num_inputs - recipe_inputs;
                 let mut extra_ids: Vec<_> = (0..extra_count)
                     .map(|_| {
-                        segment.connection_buffers_mut().allocate_input_item(
+                        segment.connection_buffers.allocate_input_item(
                             spec.slot_limit_config_id,
                             slot_limit_config,
                             BufferFilter::RejectAll,
@@ -1620,14 +1970,14 @@ impl<'a> SegmentMutation<'a> {
                     .to_vec();
                 all_ids.append(&mut extra_ids);
                 segment
-                    .factory_arrays_mut()
+                    .factory_arrays
                     .set_input_buffer_ids(factory_id, &all_ids);
             }
             if spec.num_outputs > recipe_outputs {
                 let extra_count = spec.num_outputs - recipe_outputs;
                 let mut extra_ids: Vec<_> = (0..extra_count)
                     .map(|_| {
-                        segment.connection_buffers_mut().allocate_output_item(
+                        segment.connection_buffers.allocate_output_item(
                             spec.slot_limit_config_id,
                             slot_limit_config,
                             spec.output_stack_size.map(|s| s as u16),
@@ -1642,7 +1992,7 @@ impl<'a> SegmentMutation<'a> {
                     .to_vec();
                 all_ids.append(&mut extra_ids);
                 segment
-                    .factory_arrays_mut()
+                    .factory_arrays
                     .set_output_buffer_ids(factory_id, &all_ids);
             }
 
@@ -1667,7 +2017,7 @@ impl<'a> SegmentMutation<'a> {
                         .register_consumer_owner(cid, factory_id);
                 }
                 segment
-                    .factory_arrays_mut()
+                    .factory_arrays
                     .set_fluid_consumer_ids(factory_id, &consumer_ids);
             }
             if !spec.fluid_outputs.is_empty() {
@@ -1688,7 +2038,7 @@ impl<'a> SegmentMutation<'a> {
                         .register_producer_owner(pid, factory_id);
                 }
                 segment
-                    .factory_arrays_mut()
+                    .factory_arrays
                     .set_fluid_producer_ids(factory_id, &producer_ids);
             }
 
@@ -1731,7 +2081,7 @@ impl<'a> SegmentMutation<'a> {
         // in `RouterArrays::preallocated_buffers` so they persist for later runtime
         // connection. Ports are only registered (via append_port) when a belt connects.
         for (pending_id, spec) in router_adds {
-            let router_id = segment.router_arrays_mut().add_buffer_only();
+            let router_id = segment.router_arrays.add_buffer_only();
 
             // Pre-allocate stack buffers and store them in the router
             let port_groups: [(RouterPort, usize); 4] = [
@@ -1743,12 +2093,12 @@ impl<'a> SegmentMutation<'a> {
             for (port, count) in port_groups {
                 for _ in 0..count {
                     let buffer_id = if port.is_input() {
-                        segment.connection_buffers_mut().allocate_input_stack()
+                        segment.connection_buffers.allocate_input_stack()
                     } else {
-                        segment.connection_buffers_mut().allocate_output_stack()
+                        segment.connection_buffers.allocate_output_stack()
                     };
                     segment
-                        .router_arrays_mut()
+                        .router_arrays
                         .store_preallocated_buffer(router_id, port, buffer_id);
                 }
             }
@@ -1879,7 +2229,7 @@ impl<'a> SegmentMutation<'a> {
                                     edge.disconnect_sink();
                                 }
                             }
-                            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
+                            segment.belt_sleep_arrays.wake(belt_id, next_tick);
                         }
                     }
 
@@ -2108,7 +2458,7 @@ impl<'a> SegmentMutation<'a> {
 
             // Wake the modified belt so it executes next tick and cache syncs
             let next_tick = segment.current_tick + 1;
-            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
+            segment.belt_sleep_arrays.wake(belt_id, next_tick);
         }
 
         // Phase 2: Apply removals
@@ -2141,7 +2491,7 @@ impl<'a> SegmentMutation<'a> {
                                     result.item_loss.belt_items.push((belt_id, items));
                                 }
                             }
-                            segment.belt_sleep_arrays_mut().remove(belt_id);
+                            segment.belt_sleep_arrays.remove(belt_id);
                             result.removed_belts.push(belt_id);
                         }
                     } else {
@@ -2168,7 +2518,7 @@ impl<'a> SegmentMutation<'a> {
                                     edge.disconnect_sink();
                                 }
                             }
-                            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
+                            segment.belt_sleep_arrays.wake(belt_id, next_tick);
                         }
                     }
 
@@ -2179,7 +2529,7 @@ impl<'a> SegmentMutation<'a> {
                         let output_ids: Vec<_> =
                             segment.factory_arrays().output_buffer_ids(id).to_vec();
                         let mut lost_stacks = Vec::new();
-                        let buffers = segment.connection_buffers_mut();
+                        let buffers = &mut segment.connection_buffers;
                         for buffer_id in input_ids.iter().chain(output_ids.iter()) {
                             // drain_and_remove always removes the slot (if valid),
                             // returning Some(stack) only when the buffer had items.
@@ -2256,7 +2606,7 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    segment.factory_arrays_mut().remove(id);
+                    segment.factory_arrays.remove(id);
                     result.removed_factories.push(id);
                 }
                 RemovalOp::Storage(id, cascade) => {
@@ -2285,7 +2635,7 @@ impl<'a> SegmentMutation<'a> {
                                     result.item_loss.belt_items.push((belt_id, items));
                                 }
                             }
-                            segment.belt_sleep_arrays_mut().remove(belt_id);
+                            segment.belt_sleep_arrays.remove(belt_id);
                             result.removed_belts.push(belt_id);
                         }
                     } else {
@@ -2311,7 +2661,7 @@ impl<'a> SegmentMutation<'a> {
                                     edge.disconnect_sink();
                                 }
                             }
-                            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
+                            segment.belt_sleep_arrays.wake(belt_id, next_tick);
                         }
                     }
 
@@ -2352,7 +2702,7 @@ impl<'a> SegmentMutation<'a> {
                                     result.item_loss.belt_items.push((belt_id, items));
                                 }
                             }
-                            segment.belt_sleep_arrays_mut().remove(belt_id);
+                            segment.belt_sleep_arrays.remove(belt_id);
                             result.removed_belts.push(belt_id);
                         }
                     } else {
@@ -2378,13 +2728,13 @@ impl<'a> SegmentMutation<'a> {
                                     edge.disconnect_sink();
                                 }
                             }
-                            segment.belt_sleep_arrays_mut().wake(belt_id, next_tick);
+                            segment.belt_sleep_arrays.wake(belt_id, next_tick);
                         }
                     }
 
                     // Remove router and drain its connection buffers
-                    if let Some(buffer_ids) = segment.router_arrays_mut().remove(id) {
-                        let buffers = segment.connection_buffers_mut();
+                    if let Some(buffer_ids) = segment.router_arrays.remove(id) {
+                        let buffers = &mut segment.connection_buffers;
                         for buffer_id in &buffer_ids {
                             if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
                                 result.item_loss.router_buffers.push((id, stack));
@@ -2407,7 +2757,7 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    segment.belt_sleep_arrays_mut().remove(id);
+                    segment.belt_sleep_arrays.remove(id);
                     result.removed_belts.push(id);
                 }
             }
@@ -2558,14 +2908,12 @@ impl<'a> SegmentMutation<'a> {
                     let port = RouterPort::new(kind, PortDirection::Output);
                     let graph_node: GraphNode = NodeId::Router(router_id).into();
                     let buffer_id = segment
-                        .router_arrays_mut()
+                        .router_arrays
                         .claim_preallocated_buffer(router_id, port)
-                        .unwrap_or_else(|| {
-                            segment.connection_buffers_mut().allocate_output_stack()
-                        });
+                        .unwrap_or_else(|| segment.connection_buffers.allocate_output_stack());
                     let graph_kind = GraphConnectionKind::from(port);
                     let port_index = segment
-                        .router_arrays_mut()
+                        .router_arrays
                         .append_port(router_id, port, buffer_id);
                     let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
                     segment
@@ -2600,12 +2948,12 @@ impl<'a> SegmentMutation<'a> {
                     let port = RouterPort::new(kind, PortDirection::Input);
                     let graph_node: GraphNode = NodeId::Router(router_id).into();
                     let buffer_id = segment
-                        .router_arrays_mut()
+                        .router_arrays
                         .claim_preallocated_buffer(router_id, port)
-                        .unwrap_or_else(|| segment.connection_buffers_mut().allocate_input_stack());
+                        .unwrap_or_else(|| segment.connection_buffers.allocate_input_stack());
                     let graph_kind = GraphConnectionKind::from(port);
                     let port_index = segment
-                        .router_arrays_mut()
+                        .router_arrays
                         .append_port(router_id, port, buffer_id);
                     let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
                     segment
@@ -2634,21 +2982,19 @@ impl<'a> SegmentMutation<'a> {
 
             // Wake belt so it resumes execution
             let next_tick = segment.current_tick + 1;
-            segment
-                .belt_sleep_arrays_mut()
-                .wake(resolved.belt_id, next_tick);
+            segment.belt_sleep_arrays.wake(resolved.belt_id, next_tick);
         }
 
         // Wake all routers that had ports connected in this mutation
         {
             let next_tick = segment.current_tick + 1;
             for router_id in &routers_to_wake {
-                segment.router_arrays_mut().wake(*router_id, next_tick);
+                segment.router_arrays.wake(*router_id, next_tick);
             }
             // Wake factories whose output buffers got new belt connections.
             // They may be sleeping (output-blocked) and need to re-evaluate.
             for factory_id in &factories_to_wake {
-                segment.factory_arrays_mut().wake(*factory_id, next_tick);
+                segment.factory_arrays.wake(*factory_id, next_tick);
             }
         }
 
@@ -2696,11 +3042,11 @@ fn disconnect_source_with_router_cleanup(
     // Remove the router port and drain the buffer if this was a router connection
     let lost_item = if let Some((router_id, port, buffer_id)) = router_cleanup {
         let removed = segment
-            .router_arrays_mut()
+            .router_arrays
             .remove_port_by_buffer(router_id, port, buffer_id);
         removed.and_then(|id| {
             segment
-                .connection_buffers_mut()
+                .connection_buffers
                 .get_mut(id)
                 .and_then(|buf| buf.take_stack())
                 .map(|stack| (router_id, stack))
@@ -2746,11 +3092,11 @@ fn disconnect_sink_with_router_cleanup(
     // Remove the router port and drain the buffer if this was a router connection
     let lost_item = if let Some((router_id, port, buffer_id)) = router_cleanup {
         let removed = segment
-            .router_arrays_mut()
+            .router_arrays
             .remove_port_by_buffer(router_id, port, buffer_id);
         removed.and_then(|id| {
             segment
-                .connection_buffers_mut()
+                .connection_buffers
                 .get_mut(id)
                 .and_then(|buf| buf.take_stack())
                 .map(|stack| (router_id, stack))
@@ -2908,12 +3254,12 @@ fn allocate_buffer_for_node(
                     .map_or(BufferFilter::RejectAll, BufferFilter::Typed);
                 let config = registry.get(config_id);
                 let id = segment
-                    .connection_buffers_mut()
+                    .connection_buffers
                     .allocate_input_item(config_id, config, filter);
                 BufferRef::Buffer(id)
             }
             NodeId::Router(_) => {
-                let id = segment.connection_buffers_mut().allocate_input_stack();
+                let id = segment.connection_buffers.allocate_input_stack();
                 BufferRef::Buffer(id)
             }
         }
@@ -2938,7 +3284,7 @@ fn allocate_buffer_for_node(
                     .and_then(|s| s.item_type)
                     .map_or(BufferFilter::RejectAll, BufferFilter::Typed);
                 let config = registry.get(config_id);
-                let id = segment.connection_buffers_mut().allocate_output_item(
+                let id = segment.connection_buffers.allocate_output_item(
                     config_id,
                     config,
                     Some(DEFAULT_OUTPUT_STACK_SIZE),
@@ -2947,7 +3293,7 @@ fn allocate_buffer_for_node(
                 BufferRef::Buffer(id)
             }
             NodeId::Router(_) => {
-                let id = segment.connection_buffers_mut().allocate_output_stack();
+                let id = segment.connection_buffers.allocate_output_stack();
                 BufferRef::Buffer(id)
             }
         }
@@ -2986,17 +3332,17 @@ fn resolve_belt_endpoint(
 
             // Claim a pre-allocated buffer if available, otherwise allocate a new one
             let buffer_id = if let Some(buf) = segment
-                .router_arrays_mut()
+                .router_arrays
                 .claim_preallocated_buffer(router_id, port)
             {
                 buf
             } else if is_sink {
-                segment.connection_buffers_mut().allocate_input_stack()
+                segment.connection_buffers.allocate_input_stack()
             } else {
-                segment.connection_buffers_mut().allocate_output_stack()
+                segment.connection_buffers.allocate_output_stack()
             };
             let port_index = segment
-                .router_arrays_mut()
+                .router_arrays
                 .append_port(router_id, port, buffer_id);
 
             let graph_node = GraphNode::Router(router_id);
@@ -3291,7 +3637,7 @@ mod tests {
         assert_eq!(pending.0, 0);
         assert_eq!(mutation.pending_count(), 1);
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         assert!(result.factory(pending).is_some());
         assert_eq!(segment.factory_arrays().len(), 1);
     }
@@ -3305,7 +3651,7 @@ mod tests {
         let pending = mutation.add_storage(StorageSpec::new(100, cfg));
         assert_eq!(pending.0, 0);
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         assert!(result.storage(pending).is_some());
         assert_eq!(segment.storages().len(), 1);
     }
@@ -3338,7 +3684,7 @@ mod tests {
             belt_speed: 100,
         });
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
 
         // Verify all entities were created
         assert!(result.factory(factory).is_some());
@@ -3375,7 +3721,7 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            mutation.commit().unwrap();
+            mutation.commit_default().unwrap();
         }
 
         assert_eq!(segment.factory_arrays().len(), 1);
@@ -3386,7 +3732,7 @@ mod tests {
             let factory_id = FactoryId::new(0, 0);
             let mut mutation = segment.begin_mutation();
             mutation.remove_factory(factory_id);
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
 
             // Factory should be marked as dead
             assert!(!segment.factory_arrays().is_valid(factory_id));
@@ -3423,7 +3769,7 @@ mod tests {
                 0,
                 TEST_CONFIG_ID,
             ));
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (result.factory(f1).unwrap(), result.factory(f2).unwrap())
         };
 
@@ -3436,7 +3782,7 @@ mod tests {
         {
             let mut mutation = segment.begin_mutation();
             mutation.remove_factory(factory1);
-            mutation.commit().unwrap();
+            mutation.commit_default().unwrap();
         }
 
         assert!(!segment.factory_arrays().is_valid(factory1));
@@ -3453,7 +3799,7 @@ mod tests {
                 0,
                 TEST_CONFIG_ID,
             ));
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             result.factory(f3).unwrap()
         };
 
@@ -3498,7 +3844,7 @@ mod tests {
         let mutation = segment.begin_mutation();
         assert!(mutation.is_empty());
 
-        let result = mutation.commit().unwrap();
+        let result = mutation.commit_default().unwrap();
         assert!(result.factory_id_map.is_empty());
         assert!(result.storage_id_map.is_empty());
     }
@@ -3530,7 +3876,7 @@ mod tests {
                 belt_speed: 100,
             });
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (
                 result.factory(factory).unwrap(),
                 result.belt(belt).unwrap(),
@@ -3551,7 +3897,7 @@ mod tests {
                 BeltEnd::Front,
                 ConnectionTarget::storage(storage_id, 0),
             );
-            mutation.commit().unwrap();
+            mutation.commit_default().unwrap();
         }
 
         // Verify belt is now fully connected
@@ -3587,7 +3933,7 @@ mod tests {
                 1,
                 TEST_CONFIG_ID,
             ));
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (
                 result.factory(factory).unwrap(),
                 result.belt(belt).unwrap(),
@@ -3608,7 +3954,7 @@ mod tests {
                 BeltEnd::Back,
                 ConnectionTarget::factory(factory_id, 0),
             );
-            mutation.commit().unwrap();
+            mutation.commit_default().unwrap();
         }
 
         // Verify belt is now fully connected
@@ -3644,7 +3990,7 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (result.belt(belt).unwrap(), result.storage(storage).unwrap())
         };
 
@@ -3657,7 +4003,7 @@ mod tests {
         {
             let mut mutation = segment.begin_mutation();
             mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
-            mutation.commit().unwrap();
+            mutation.commit_default().unwrap();
         }
 
         // Verify front is now dangling
@@ -3691,7 +4037,7 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             result.belt(belt).unwrap()
         };
 
@@ -3699,7 +4045,7 @@ mod tests {
         let another_storage = {
             let mut mutation = segment.begin_mutation();
             let s = mutation.add_storage(StorageSpec::new(100, cfg));
-            mutation.commit().unwrap().storage(s).unwrap()
+            mutation.commit_default().unwrap().storage(s).unwrap()
         };
 
         {
@@ -3709,7 +4055,7 @@ mod tests {
                 BeltEnd::Front,
                 ConnectionTarget::storage(another_storage, 0),
             );
-            let err = mutation.commit().unwrap_err();
+            let err = mutation.commit_default().unwrap_err();
             assert!(matches!(
                 err,
                 MutationError::BeltEndNotDangling {
@@ -3733,14 +4079,14 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            mutation.commit().unwrap().belt(belt).unwrap()
+            mutation.commit_default().unwrap().belt(belt).unwrap()
         };
 
         // Try to disconnect the already-dangling back end
         {
             let mut mutation = segment.begin_mutation();
             mutation.disconnect_belt_end(belt_id, BeltEnd::Back);
-            let err = mutation.commit().unwrap_err();
+            let err = mutation.commit_default().unwrap_err();
             assert!(matches!(
                 err,
                 MutationError::BeltEndAlreadyDangling {
@@ -3774,7 +4120,7 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (
                 result.factory(factory).unwrap(),
                 result.belt(belt).unwrap(),
@@ -3786,7 +4132,7 @@ mod tests {
         {
             let mut mutation = segment.begin_mutation();
             mutation.remove_factory_only(factory_id);
-            mutation.commit().unwrap();
+            mutation.commit_default().unwrap();
         }
 
         // Add a new factory and reconnect the dangling back end
@@ -3805,7 +4151,7 @@ mod tests {
                 BeltEnd::Back,
                 ConnectionTarget::pending_factory(new_factory, 0),
             );
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             result.factory(new_factory).unwrap()
         };
 
@@ -3846,7 +4192,7 @@ mod tests {
                 TEST_CONFIG_ID,
             ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (
                 result.belt(belt).unwrap(),
                 result.factory(factory).unwrap(),
@@ -3867,7 +4213,7 @@ mod tests {
                 EndpointChange::Connect(ConnectionTarget::factory(factory_id, 0)),
                 EndpointChange::Connect(ConnectionTarget::storage(storage_id, 0)),
             );
-            mutation.commit().unwrap();
+            mutation.commit_default().unwrap();
         }
 
         // Verify fully connected
@@ -3923,7 +4269,7 @@ mod tests {
                 belt_speed: 100,
             });
 
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (
                 result.belt(belt).unwrap(),
                 result.belt(belt2).unwrap(),
@@ -3990,7 +4336,7 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (result.factory(factory).unwrap(), result.belt(belt).unwrap())
         };
 
@@ -4012,7 +4358,7 @@ mod tests {
                 BeltEnd::Back,
                 ConnectionTarget::pending_factory(new_factory, 0),
             );
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             result.factory(new_factory).unwrap()
         };
 
@@ -4073,7 +4419,7 @@ mod tests {
 
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
 
-            let result = mutation.commit().unwrap();
+            let result = mutation.commit_default().unwrap();
             (
                 result.factory(source).unwrap(),
                 result.belt(belt).unwrap(),

@@ -126,7 +126,7 @@ pub struct Segment {
 
     // === Segment-Local Drone Logistics (for parallel execution) ===
     /// Segment-local drone logistics state (stations, queues, pending requests).
-    drone_state: SegmentDroneState,
+    pub(super) drone_state: SegmentDroneState,
 
     // === Batch Execution (derived — rebuilt on deserialization) ===
     /// Pre-computed batch schedule for grouping independent components.
@@ -538,16 +538,6 @@ impl Segment {
         &self.router_arrays
     }
 
-    /// Returns a mutable reference to the router arrays in this segment.
-    pub fn router_arrays_mut(&mut self) -> &mut RouterArrays {
-        &mut self.router_arrays
-    }
-
-    /// Returns a mutable reference to the connection buffer arrays.
-    pub fn connection_buffers_mut(&mut self) -> &mut ConnectionBufferArrays {
-        &mut self.connection_buffers
-    }
-
     /// Returns a reference to the connection buffer arrays.
     pub fn connection_buffers(&self) -> &ConnectionBufferArrays {
         &self.connection_buffers
@@ -566,7 +556,7 @@ impl Segment {
     /// let factory = mutation.add_factory(spec);
     /// let storage = mutation.add_storage(StorageSpec::new(100, slot_limit_config_id));
     /// mutation.add_edge(PendingEdgeSpec { ... });
-    /// let result = mutation.commit()?;
+    /// let result = mutation.commit(&registry)?;
     /// ```
     pub fn begin_mutation(&mut self) -> super::mutation::SegmentMutation<'_> {
         super::mutation::SegmentMutation::new(self)
@@ -584,7 +574,7 @@ impl Segment {
 
     /// Adds a standalone belt (for router use, without a connecting edge).
     /// Returns the belt ID.
-    pub fn add_belt(&mut self, belt: Belt) -> BeltId {
+    pub(in crate::world) fn add_belt(&mut self, belt: Belt) -> BeltId {
         let belt_id = self.belt_sleep_arrays.add(self.current_tick);
         let idx = belt_id.idx();
         if idx < self.belts.len() {
@@ -602,7 +592,7 @@ impl Segment {
     ///
     /// This is the preferred method for the graph-unified model, as it directly
     /// creates a GraphEdge without going through the legacy Edge type.
-    pub fn add_graph_edge(&mut self, graph_edge: GraphEdge) {
+    pub(in crate::world) fn add_graph_edge(&mut self, graph_edge: GraphEdge) {
         let belt_id = graph_edge.belt;
         let edge_idx = self.graph_edges.len();
         if belt_id.idx() >= self.belt_to_graph_edge.len() {
@@ -829,7 +819,7 @@ impl Segment {
     /// 1. Registers a power consumer for the station with segment power buffers
     /// 2. Adds the station to segment-local station arrays
     /// 3. Returns the StationRef for network communication
-    pub fn add_station(
+    pub(in crate::world) fn add_station(
         &mut self,
         config: StationConfig,
         coordinates: Coordinates,
@@ -1278,27 +1268,6 @@ impl Segment {
         self.drone_state.station_arrays_mut().wake(station_id);
     }
 
-    /// Sets the coordinates for a station in this segment.
-    pub fn set_station_coords(&mut self, station_id: SegmentLocalStationId, coords: Coordinates) {
-        self.drone_state
-            .station_arrays_mut()
-            .set_coordinates(station_id, coords);
-    }
-
-    /// Sets the total drone count for a station in this segment.
-    ///
-    /// Adjusts available drones by the delta. Returns the previous total count.
-    pub fn set_station_drone_count(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        mode: TransportMode,
-        count: u16,
-    ) -> Result<u16, crate::drone::DroneError> {
-        self.drone_state
-            .station_arrays_mut()
-            .set_drone_count(station_id, mode, count)
-    }
-
     /// Gets the coordinates of a station in this segment.
     ///
     /// Returns None if the station does not exist.
@@ -1368,86 +1337,6 @@ impl Segment {
         Some((available, in_flight, available + in_flight))
     }
 
-    /// Adds items to a station slot. Returns the new item count, or None if invalid.
-    /// Wakes the station so it can evaluate dispatch opportunities.
-    pub fn station_slot_add_items(
-        &mut self,
-        id: SegmentLocalStationId,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let si = id.0 as usize;
-        let sl = slot.0 as usize;
-        let arrays = self.drone_state.station_arrays_mut();
-        let count_before = arrays.slot_states().item_count(si, sl)?;
-        arrays.add_items(id, slot, quantity);
-        arrays.wake(id);
-        Some(count_before + quantity)
-    }
-
-    /// Removes items from a station slot. Returns the number actually removed, or None if invalid.
-    /// Wakes the station so it can re-evaluate demand.
-    pub fn station_slot_remove_items(
-        &mut self,
-        id: SegmentLocalStationId,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let si = id.0 as usize;
-        let sl = slot.0 as usize;
-        let arrays = self.drone_state.station_arrays_mut();
-        let count = arrays.slot_states().item_count(si, sl)?;
-        let removed = quantity.min(count);
-        arrays.remove_items(id, slot, removed);
-        arrays.wake(id);
-        Some(removed)
-    }
-
-    /// Increases drone count for a station. Returns new total. Wakes the station.
-    pub fn add_station_drones(
-        &mut self,
-        id: SegmentLocalStationId,
-        mode: TransportMode,
-        count: u16,
-    ) -> Option<u16> {
-        let arrays = self.drone_state.station_arrays_mut();
-        if (id.0 as usize) >= arrays.len() {
-            return None;
-        }
-        let available = arrays.available_drones_for_mode(id, mode);
-        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
-        let new_total = available + in_flight + count;
-        arrays
-            .set_drone_count(id, mode, new_total)
-            .expect("new_total >= in_flight is guaranteed when adding drones");
-        arrays.wake(id);
-        Some(new_total)
-    }
-
-    /// Decreases drone count for a station. Returns new total.
-    pub fn remove_station_drones(
-        &mut self,
-        id: SegmentLocalStationId,
-        mode: TransportMode,
-        count: u16,
-    ) -> Result<u16, crate::drone::DroneError> {
-        let arrays = self.drone_state.station_arrays_mut();
-        if (id.0 as usize) >= arrays.len() {
-            return Err(crate::drone::DroneError::StationNotFound);
-        }
-        let available = arrays.available_drones_for_mode(id, mode);
-        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
-        if count > available {
-            return Err(crate::drone::DroneError::InsufficientAvailableDrones {
-                available,
-                requested: count,
-            });
-        }
-        let new_total = available + in_flight - count;
-        arrays.set_drone_count(id, mode, new_total)?;
-        Ok(new_total)
-    }
-
     /// Clears and resizes all per-tick sync bitmaps to match current entity counts.
     ///
     /// Must be called at the start of each tick, before the power phase sets
@@ -1500,11 +1389,6 @@ impl Segment {
     /// Returns a reference to the segment's belt sleep arrays (SoA execution state).
     pub fn belt_sleep_arrays(&self) -> &BeltSleepArrays {
         &self.belt_sleep_arrays
-    }
-
-    /// Returns a mutable reference to the segment's belt sleep arrays.
-    pub fn belt_sleep_arrays_mut(&mut self) -> &mut BeltSleepArrays {
-        &mut self.belt_sleep_arrays
     }
 
     /// Returns the current simulation tick.

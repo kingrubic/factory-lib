@@ -24,8 +24,8 @@ use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
-use factory_core::world::World;
 use factory_core::world::segment::Segment;
+use factory_core::world::{StationSpec, World};
 use factory_types::{
     Coordinates, DroneNetworkId, ItemType, SegmentId, SegmentLocalStationId, SlotLimitConfigId,
     StationSlotId,
@@ -88,12 +88,14 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .with_drones(3)
         .with_energy_buffer_capacity(1000)
         .with_charge_rate(100);
-        seg.add_station(
-            supplier_config,
-            Coordinates::new(0, 0),
-            DroneNetworkId(0),
-            Some(power_net_0),
-        );
+        let mut mutation = seg.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: supplier_config,
+            coordinates: Coordinates::new(0, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_net_0),
+        });
+        mutation.commit(world.slot_limit_registry()).unwrap();
     }
 
     // Segment 1: Demander station for ITEM_A
@@ -113,12 +115,16 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     .with_drones(3)
     .with_energy_buffer_capacity(1000)
     .with_charge_rate(100);
-    segment_1.add_station(
-        demander_config,
-        Coordinates::new(30, 0),
-        DroneNetworkId(0),
-        Some(power_net_1),
-    );
+    {
+        let mut mutation = segment_1.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: demander_config,
+            coordinates: Coordinates::new(30, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_net_1),
+        });
+        mutation.commit(world.slot_limit_registry()).unwrap();
+    }
     let seg_1_id = world.add_segment(segment_1).unwrap();
 
     // Phase 1: Run with full power — factory produces, items flow to storage
@@ -417,12 +423,14 @@ fn battery_and_drone_station_share_power_network() {
         .with_drones(2)
         .with_energy_buffer_capacity(500)
         .with_charge_rate(50);
-        seg.add_station(
-            station_config,
-            Coordinates::new(0, 0),
-            DroneNetworkId(0),
-            Some(network),
-        );
+        let mut mutation = seg.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: station_config,
+            coordinates: Coordinates::new(0, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(network),
+        });
+        mutation.commit(world.slot_limit_registry()).unwrap();
     }
 
     for _ in 0..100 {
@@ -1303,18 +1311,24 @@ fn three_segment_drone_relay_chain() {
     let seg0_id = world.add_segment(seg0).unwrap();
 
     // Add supplier station to seg0 (drone network 0)
-    world.segment(seg0_id).unwrap().lock().unwrap().add_station(
-        StationConfig::new(
-            vec![StationSlotConfig::supply(ITEM_A, 100, true)],
-            SlotLimitConfigId(0),
-        )
-        .with_drones(5)
-        .with_energy_buffer_capacity(2000)
-        .with_charge_rate(200),
-        Coordinates::new(0, 0),
-        DroneNetworkId(0),
-        Some(power_net),
-    );
+    {
+        let seg_arc = world.segment(seg0_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::supply(ITEM_A, 100, true)],
+                SlotLimitConfigId(0),
+            )
+            .with_drones(5)
+            .with_energy_buffer_capacity(2000)
+            .with_charge_rate(200),
+            coordinates: Coordinates::new(0, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_net),
+        });
+        mutation.commit(world.slot_limit_registry()).unwrap();
+    }
 
     // Segment 1: Demander (from net 0) + supplier (on net 1) — relay point
     let seg1 = Segment::with_id(
@@ -1332,33 +1346,34 @@ fn three_segment_drone_relay_chain() {
         let seg_arc = world.segment(seg1_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
 
+        let mut mutation = seg.begin_mutation();
         // Demander on drone network 0
-        seg.add_station(
-            StationConfig::new(
+        mutation.add_station(StationSpec {
+            config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_A, 100)],
                 SlotLimitConfigId(0),
             )
             .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
-            Coordinates::new(30, 0),
-            DroneNetworkId(0),
-            Some(power_net),
-        );
-
+            coordinates: Coordinates::new(30, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_net),
+        });
         // Supplier on drone network 1
-        seg.add_station(
-            StationConfig::new(
+        mutation.add_station(StationSpec {
+            config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             )
             .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
-            Coordinates::new(30, 0),
-            DroneNetworkId(1),
-            Some(power_net),
-        );
+            coordinates: Coordinates::new(30, 0),
+            network_id: DroneNetworkId(1),
+            power_network_id: Some(power_net),
+        });
+        mutation.commit(world.slot_limit_registry()).unwrap();
     }
 
     // Segment 2: Demander (from net 1) — final destination
@@ -1373,18 +1388,24 @@ fn three_segment_drone_relay_chain() {
     );
     let seg2_id = world.add_segment(seg2).unwrap();
 
-    world.segment(seg2_id).unwrap().lock().unwrap().add_station(
-        StationConfig::new(
-            vec![StationSlotConfig::demand(ITEM_A, 100)],
-            SlotLimitConfigId(0),
-        )
-        .with_drones(5)
-        .with_energy_buffer_capacity(2000)
-        .with_charge_rate(200),
-        Coordinates::new(60, 0),
-        DroneNetworkId(1),
-        Some(power_net),
-    );
+    {
+        let seg_arc = world.segment(seg2_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::demand(ITEM_A, 100)],
+                SlotLimitConfigId(0),
+            )
+            .with_drones(5)
+            .with_energy_buffer_capacity(2000)
+            .with_charge_rate(200),
+            coordinates: Coordinates::new(60, 0),
+            network_id: DroneNetworkId(1),
+            power_network_id: Some(power_net),
+        });
+        mutation.commit(world.slot_limit_registry()).unwrap();
+    }
 
     // Phase 1: Produce items
     for _ in 0..60 {
@@ -1505,23 +1526,24 @@ fn router_splits_items_to_drone_supplier_station() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Add a station to receive items that accumulate in S1
-    world
-        .segment(segment_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .add_station(
-            StationConfig::new(
+    {
+        let seg_arc = world.segment(segment_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.add_station(StationSpec {
+            config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_A, 200, true)],
                 SlotLimitConfigId(0),
             )
             .with_drones(3)
             .with_energy_buffer_capacity(1000)
             .with_charge_rate(100),
-            Coordinates::new(0, 0),
-            DroneNetworkId(0),
-            Some(power_net),
-        );
+            coordinates: Coordinates::new(0, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_net),
+        });
+        mutation.commit(world.slot_limit_registry()).unwrap();
+    }
 
     for _ in 0..200 {
         world.run();
