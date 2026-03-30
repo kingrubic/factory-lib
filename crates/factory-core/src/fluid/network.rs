@@ -318,6 +318,19 @@ impl FluidNetwork {
             && self.passive_production > self.online_consumption.load(Ordering::Acquire);
     }
 
+    /// Forces satisfaction recalculation if the network is dirty, without
+    /// advancing the pool or changing tick state.
+    ///
+    /// Use this after topology mutations (merge/split) to ensure
+    /// `satisfaction()` reflects transferred production/consumption before
+    /// the next tick. Does nothing if the network isn't dirty.
+    pub fn flush_satisfaction(&mut self) {
+        if self.dirty.load(Ordering::Acquire) {
+            self.recalculate_satisfaction();
+            self.dirty.store(false, Ordering::Release);
+        }
+    }
+
     // === Satisfaction Queries ===
 
     /// Returns the current satisfaction ratio (0-1024, where 1024 = 100%).

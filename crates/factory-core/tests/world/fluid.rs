@@ -3163,6 +3163,60 @@ fn passive_stalled_query_api() {
     );
 }
 
+// =========================================================================
+// Mixed-Input Blocking
+// =========================================================================
+
+/// A factory requiring both item AND fluid inputs must not produce
+/// when fluid is unavailable (empty network, no source, no pool).
+/// Items are plentiful but the fluid network has zero satisfaction.
+#[test]
+fn mixed_input_factory_blocked_without_fluid() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+
+    // Fluid network with tank but NO source and NO pool fluid
+    let (fluid_node, _fluid_net) = world.add_fluid_node();
+    world.add_tank(fluid_node, 10_000).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc = 5;
+    let vpc: u16 = 50;
+    let segment = SegmentBuilder::new()
+        .storage_with_items(cfg, ITEM_A, 100) // plenty of item input
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_factory_to_storage(0, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_node(factory_ref, 0, fluid_node)
+        .unwrap();
+
+    // Run 200 ticks — factory has items but no fluid
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let output_items = seg.storages()[1].total_item_count();
+    assert_eq!(
+        output_items, 0,
+        "Factory with items but NO fluid should not produce, got {output_items}"
+    );
+}
+
 /// Flushing a network with online production/consumption returns an error.
 #[test]
 fn flush_errors_when_in_use() {

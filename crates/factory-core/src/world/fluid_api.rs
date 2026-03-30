@@ -287,7 +287,7 @@ impl World {
         // Perform the graph connection
         let result = self.fluid_node_graph.connect_nodes(a, b)?;
 
-        let mut affected_factories = Vec::new();
+        let mut affected_factories_set = HashSet::new();
 
         // If networks merged, handle the merge
         if let Some(absorbed_network) = result.absorbed_network {
@@ -307,18 +307,49 @@ impl World {
             // Update buffer network IDs for entities that moved
             for entity in absorbed_entities {
                 self.sync_fluid_entity_network(entity, result.resulting_network);
+            }
+
+            // Collect ALL factories on the merged network (both sides).
+            // Factories from the absorbed side may have been stalled at 0%, and
+            // factories on the surviving side may benefit from new production/pool.
+            for entity in entities_a.iter().chain(entities_b.iter()) {
                 if let Some(factory_ref) = entity_factory_ref(entity) {
-                    affected_factories.push(factory_ref);
+                    affected_factories_set.insert(factory_ref);
                 }
             }
 
             // Merge the FluidNetwork objects (pool, capacity, passive sources)
             self.merge_fluid_networks(result.resulting_network, absorbed_network);
+
+            // Force satisfaction recalculation on the surviving network so that
+            // client cache reads see the post-merge value, not stale satisfaction.
+            // Without this, `collect_fluid_satisfactions()` would return the
+            // pre-merge cached value (e.g. 0% for an empty consumer network that
+            // just gained a passive source via merge).
+            if let Some(net_arc) = self.fluid_networks.get(result.resulting_network) {
+                net_arc
+                    .write()
+                    .expect("network lock poisoned")
+                    .flush_satisfaction();
+            }
+
+            // Wake fluid-blocked consumers on the merged network so the
+            // simulation reacts promptly to the new production/pool.
+            let merged_has_fluid = self
+                .fluid_networks
+                .get(result.resulting_network)
+                .is_some_and(|n| {
+                    let net = n.read().expect("network lock poisoned");
+                    net.total_production() > 0 || net.pool_level() > 0
+                });
+            if merged_has_fluid {
+                self.targeted_fluid_wake(result.resulting_network);
+            }
         }
 
         Ok(FluidConnectionMutationResult {
             connection: result,
-            affected_factories,
+            affected_factories: affected_factories_set.into_iter().collect(),
         })
     }
 
@@ -337,7 +368,7 @@ impl World {
             self.fluid_node_graph
                 .disconnect_nodes(a, b, &mut self.next_fluid_network_id)?;
 
-        let mut affected_factories = Vec::new();
+        let mut affected_factories_set = HashSet::new();
 
         if result.did_split() {
             // Create the new network object (ID already allocated by graph)
@@ -356,18 +387,48 @@ impl World {
             for entity in &entities_b {
                 self.transfer_fluid_entity_online_rate(entity, result.network_a, result.network_b);
                 self.sync_fluid_entity_network(entity, result.network_b);
+            }
+
+            // Collect ALL factories on both halves — satisfaction changes on
+            // both sides (network_a loses production/pool, network_b is new).
+            let entities_a = self.fluid_node_graph.entities_in_network(result.network_a);
+            for entity in entities_a.iter().chain(entities_b.iter()) {
                 if let Some(factory_ref) = entity_factory_ref(entity) {
-                    affected_factories.push(factory_ref);
+                    affected_factories_set.insert(factory_ref);
                 }
             }
 
             // Distribute pool capacity and level proportionally
             self.split_fluid_network(result.network_a, result.network_b);
+
+            // Force satisfaction recalculation on both halves so that
+            // client cache reads see post-split values, not stale satisfaction.
+            for &network_id in &[result.network_a, result.network_b] {
+                if let Some(net_arc) = self.fluid_networks.get(network_id) {
+                    net_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .flush_satisfaction();
+                }
+            }
+
+            // Wake fluid-blocked consumers on both halves — satisfaction on
+            // network_b may have increased if it retained more production
+            // than consumption after the split.
+            for &network_id in &[result.network_a, result.network_b] {
+                let has_fluid = self.fluid_networks.get(network_id).is_some_and(|n| {
+                    let net = n.read().expect("network lock poisoned");
+                    net.total_production() > 0 || net.pool_level() > 0
+                });
+                if has_fluid {
+                    self.targeted_fluid_wake(network_id);
+                }
+            }
         }
 
         Ok(FluidDisconnectionMutationResult {
             disconnection: result,
-            affected_factories,
+            affected_factories: affected_factories_set.into_iter().collect(),
         })
     }
 
@@ -1100,6 +1161,22 @@ impl World {
             .get(network_id)
             .map(|n| n.read().expect("network lock poisoned").satisfaction())
             .unwrap_or(0)
+    }
+
+    /// Returns a snapshot of all fluid network satisfactions, indexed by
+    /// `FluidNetworkId`. Missing networks default to `FLUID_SCALE` (100%).
+    ///
+    /// Use with `Segment::set_fluid_satisfactions` for client-side cache sync.
+    pub fn collect_fluid_network_satisfactions(&self) -> Vec<u64> {
+        let max_id = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0);
+        let mut satisfactions: Vec<u64> = vec![crate::fluid::FLUID_SCALE; max_id as usize + 1];
+        for (id, network) in &self.fluid_networks {
+            satisfactions[id.0 as usize] = network
+                .read()
+                .expect("network lock poisoned")
+                .satisfaction();
+        }
+        satisfactions
     }
 
     /// Returns the pool level and capacity for a fluid network.

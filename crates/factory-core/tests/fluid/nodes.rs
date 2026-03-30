@@ -1,10 +1,10 @@
 //! Integration tests for fluid node graph API.
 
-use factory_core::fluid::FluidNodeError;
+use factory_core::fluid::{FLUID_SCALE, FluidNodeError};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
-use factory_types::FluidEntityId;
+use factory_types::{FactoryId, FactoryRef, FluidEntityId};
 
 // =========================================================================
 // Node CRUD Tests
@@ -815,14 +815,13 @@ fn merge_affected_factories_correct() {
 
     let result = world.connect_fluid_nodes(node_a, node_b).unwrap();
 
-    // If a network was absorbed, check that affected_factories is populated
-    // when the factory was on the absorbed side
-    if let Some(absorbed) = result.connection.absorbed_network {
-        let net_a = world.network_for_fluid_node(node_a).unwrap();
-        if net_a == result.connection.resulting_network && absorbed != net_a {
-            // Factory was on surviving side, absorbed side had no factories
-            assert!(result.affected_factories.is_empty());
-        }
+    // After merge, affected_factories should include all factories on the
+    // resulting network (both surviving and absorbed sides) so that client
+    // caches can sync satisfaction changes.
+    if result.connection.absorbed_network.is_some() {
+        // Factory on node_a survives the merge — it should still be in
+        // affected_factories since its satisfaction may have changed.
+        assert_eq!(result.affected_factories.len(), 1);
     }
 
     // Basic sanity: no duplicates
@@ -856,5 +855,76 @@ fn entities_visibility_apis() {
     assert!(
         ids.contains(&net_a),
         "fluid_network_ids should contain net_a"
+    );
+}
+
+// =========================================================================
+// Merge Satisfaction Flush
+// =========================================================================
+
+/// When a consumer network merges with a producer network via
+/// `connect_fluid_nodes`, the surviving network's satisfaction should
+/// be correct immediately — without requiring `world.run()`.
+#[test]
+fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+
+    // Node A: consumer side — factory consuming fluid, no source
+    let (node_a, _net_a) = world.add_fluid_node();
+    world.add_tank(node_a, 10_000).unwrap();
+
+    // Node B: producer side — passive source, no consumer
+    let (node_b, _net_b) = world.add_fluid_node();
+    world.add_passive_fluid_source_to_node(node_b, 500).unwrap();
+    world.add_tank(node_b, 10_000).unwrap();
+    world
+        .add_fluid_to_pool(world.network_for_fluid_node(node_b).unwrap(), 5_000)
+        .unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc = 10;
+    let vpc: u16 = 100;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_node(factory_ref, 0, node_a)
+        .unwrap();
+
+    // Run a few ticks to establish steady state
+    for _ in 0..20 {
+        world.run();
+    }
+
+    // Before merge: consumer network has no production → 0% satisfaction
+    let net_a = world.network_for_fluid_node(node_a).unwrap();
+    let sat_before = world.fluid_satisfaction(net_a);
+    assert_eq!(
+        sat_before, 0,
+        "Consumer network should have 0% satisfaction before merge"
+    );
+
+    // Connect nodes — consumer's network gains producer's passive source + pool
+    world.connect_fluid_nodes(node_a, node_b).unwrap();
+
+    // WITHOUT running another tick, check satisfaction on the surviving network
+    let surviving_net = world.network_for_fluid_node(node_a).unwrap();
+    let sat_after = world.fluid_satisfaction(surviving_net);
+    assert_eq!(
+        sat_after, FLUID_SCALE,
+        "Satisfaction should be 100% immediately after merge with producer"
     );
 }

@@ -1441,7 +1441,8 @@ impl ClientSubsystem {
         }
 
         // Collect satisfactions once for the entire batch
-        let satisfactions = self.world.collect_network_satisfactions();
+        let power_satisfactions = self.world.collect_network_satisfactions();
+        let fluid_satisfactions = self.world.collect_fluid_network_satisfactions();
 
         // Group factory IDs by segment to minimize segment locks
         let mut by_segment: HashMap<SegmentId, Vec<FactoryId>> = HashMap::new();
@@ -1455,7 +1456,8 @@ impl ClientSubsystem {
         for (segment_id, factory_ids) in by_segment {
             if let Some(segment_arc) = self.world.segment(segment_id) {
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
-                segment.set_network_satisfactions(&satisfactions);
+                segment.set_network_satisfactions(&power_satisfactions);
+                segment.set_fluid_satisfactions(&fluid_satisfactions);
                 for &factory_id in &factory_ids {
                     self.services.sync_factory(
                         factory_id,
@@ -2985,6 +2987,155 @@ mod tests {
             entry.power_satisfaction(),
             POWER_SCALE,
             "Cache should immediately reflect 100% after fuel generator merge"
+        );
+    }
+
+    // =========================================================================
+    // Fluid Network Cache Tests
+    // =========================================================================
+
+    /// When a fluid consumer network merges with a producer network,
+    /// the client cache should immediately reflect the improved satisfaction
+    /// without requiring an intervening tick.
+    #[test]
+    fn fluid_merge_cache_syncs_when_consumer_network_survives() {
+        use factory_core::fluid::FLUID_SCALE;
+        use factory_core::utils::builders::FactoryBuilder;
+
+        let mut client = ClientSubsystem::new_offline();
+        let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // Consumer's node created FIRST → lower FluidNetworkId → survives merge
+        let (consumer_node, _consumer_net) = client.add_fluid_node();
+        client.add_tank(consumer_node, 100_000).unwrap();
+
+        // Producer's node created second → higher FluidNetworkId → absorbed
+        let (producer_node, _producer_net) = client.add_fluid_node();
+        client
+            .add_passive_fluid_source_to_node(producer_node, 500)
+            .unwrap();
+        client.add_tank(producer_node, 100_000).unwrap();
+        let power_node = client.add_power_node();
+        client.add_passive_generator(power_node, 10_000).unwrap();
+
+        // Segment: source factory with fluid input on consumer_node → output storage
+        let tpc = 10u16;
+        let vpc = 100u16;
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(1, 1, tpc)
+                    .with_power_consumer(power_node, 100)
+                    .with_fluid_input(1 /* WATER */, vpc, 500),
+            )
+            .storage(1000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(client.world());
+
+        let segment_id = SegmentId::new(0, 0);
+        client.insert_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+        let factory_ref = FactoryRef::new(segment_id, factory_id);
+        client
+            .attach_fluid_input_to_node(factory_ref, 0, consumer_node)
+            .unwrap();
+
+        // Observe and run — factory is on consumer network (no source)
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        for _ in 0..20 {
+            client.tick();
+        }
+
+        // Consumer should have 0% fluid satisfaction (no source on its network)
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(
+            entry.fluid_satisfaction(),
+            0,
+            "Consumer should have 0% fluid satisfaction before merge"
+        );
+
+        // Connect nodes — consumer's network survives, gains producer's passive source + pool
+        client
+            .connect_fluid_nodes(consumer_node, producer_node)
+            .unwrap();
+
+        // Without tick: cache should reflect improved satisfaction immediately
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(
+            entry.fluid_satisfaction(),
+            FLUID_SCALE,
+            "Cache should immediately reflect 100% fluid satisfaction after merge"
+        );
+    }
+
+    /// A mixed-input factory observable via client cache should not show
+    /// production when fluid is unavailable.
+    #[test]
+    fn mixed_input_factory_no_progress_without_fluid_client() {
+        use factory_core::utils::builders::FactoryBuilder;
+
+        let mut client = ClientSubsystem::new_offline();
+        let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let power_node = client.add_power_node();
+        client.add_passive_generator(power_node, 10_000).unwrap();
+
+        // Fluid network with tank but NO source and NO pool
+        let (fluid_node, _fluid_net) = client.add_fluid_node();
+        client.add_tank(fluid_node, 10_000).unwrap();
+
+        // Segment: item storage → processor (needs items + fluid) → output storage
+        let tpc = 5u16;
+        let vpc = 50u16;
+        let segment = SegmentBuilder::new()
+            .storage_with_items(cfg, 100, 50) // item input
+            .factory(
+                FactoryBuilder::processor(vec![(100, 1)], vec![(200, 1)], tpc)
+                    .with_power_consumer(power_node, 100)
+                    .with_fluid_input(1 /* WATER */, vpc, 500),
+            )
+            .storage(1000, cfg)
+            .connect_storage_to_factory(0, 0, 0)
+            .connect_factory_to_storage(0, 1)
+            .build_with_world(client.world());
+
+        let segment_id = SegmentId::new(0, 0);
+        client.insert_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+        let factory_ref = FactoryRef::new(segment_id, factory_id);
+        client
+            .attach_fluid_input_to_node(factory_ref, 0, fluid_node)
+            .unwrap();
+
+        // Observe and run
+        client
+            .services_mut()
+            .set_observed_factories(segment_id, &[factory_id]);
+        for _ in 0..100 {
+            client.tick();
+        }
+
+        // Factory should have 0% fluid satisfaction
+        let cache = client.services().factory_cache(segment_id).unwrap();
+        let entry = cache.get(factory_id).unwrap();
+        assert_eq!(
+            entry.fluid_satisfaction(),
+            0,
+            "Factory should have 0% fluid satisfaction with no source"
+        );
+
+        // Output storage should be empty — factory shouldn't have produced
+        let seg = client.world().segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let output_items = seg.storages()[1].total_item_count();
+        assert_eq!(
+            output_items, 0,
+            "Factory with items but NO fluid should not produce, got {output_items}"
         );
     }
 
