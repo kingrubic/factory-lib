@@ -182,6 +182,11 @@ pub struct Segment {
     pub(super) factory_no_power_scratch: Vec<FactoryId>,
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) factory_mid_cycle_sat_scratch: Vec<(FactoryId, u64)>,
+    /// Factories that completed their cycle but couldn't emit (output blocked).
+    /// Persists across ticks so the partition logic routes them back to
+    /// `completing_this_tick` for emission retry instead of `process_idle_factories`.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) emission_pending: FixedBitSet,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -325,7 +330,7 @@ impl PartialEq for Segment {
         // - graph_edges, belt_to_graph_edge (topology, should be same by construction)
         // - belt_has_input_cache, belt_has_output_cache, belt_io_topology_cache (cached topology)
         // - station_slot_* maps (cached topology)
-        // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
+        // - ff_completed_scratch, factory_*_scratch, emission_pending (reusable scratch buffers, not state)
         // - compiled_state (compilation is deterministic given same input state)
     }
 }
@@ -402,6 +407,7 @@ impl Segment {
             factory_mid_cycle_scratch: Vec::new(),
             factory_no_power_scratch: Vec::new(),
             factory_mid_cycle_sat_scratch: Vec::new(),
+            emission_pending: FixedBitSet::new(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
@@ -482,6 +488,7 @@ impl Segment {
         self.sync_executed_belts = PackedBitmap::new(belt_count);
         self.sync_executed_routers = PackedBitmap::new(router_count);
         self.sync_satisfaction_changed = PackedBitmap::new(factory_count);
+        self.emission_pending = FixedBitSet::new();
 
         // Mark topology as dirty so recompute_execution_order runs fully
         self.order_dirty = true;

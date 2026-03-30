@@ -612,6 +612,9 @@ impl Segment {
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
 
+        // Ensure emission_pending bitmap is large enough for all factory indices.
+        self.emission_pending.grow(self.factory_arrays.len());
+
         // Filter to only due factories (from drain_due_factories at tick start)
         let filter_due_span = tracing::trace_span!("filter_due_factories").entered();
         let due_factories: Vec<FactoryId> = batch
@@ -705,8 +708,11 @@ impl Segment {
             if remaining == 0 {
                 if satisfaction == 0 {
                     no_power.push(fid);
-                } else if self.ff_completed_scratch.contains(fid.idx()) {
-                    // Just completed via fast-forward — needs emission
+                } else if self.ff_completed_scratch.contains(fid.idx())
+                    || self.emission_pending.contains(fid.idx())
+                {
+                    // Just completed via fast-forward, or completed previously
+                    // but couldn't emit (output blocked) — needs emission retry
                     completing_this_tick.push(fid);
                 } else {
                     // Was already at 0 (never started, or previously blocked)
@@ -898,16 +904,24 @@ impl Segment {
         }
         wake_downstream_span.exit();
 
-        // Wake upstream belts for factories that started (may pull more items)
-        let wake_upstream_span = tracing::trace_span!("wake_upstream_belts").entered();
+        // Wake upstream AND downstream belts for factories that started.
+        // Upstream: factory consumed inputs, upstream belt should push more.
+        // Downstream: output buffer may have items from a previous cycle that
+        // a sleeping belt should pull. Matches scalar path (scalar_exec.rs:507-518).
+        let wake_started_span = tracing::trace_span!("wake_started_belts").entered();
         for &fid in &result.started {
             for &belt in factory_to_upstream.get(fid.idx()) {
                 belt_sleep.wake(belt, next_tick);
                 metrics.wake_events_emitted += 1;
                 metrics.belts_event_wakes += 1;
             }
+            for &belt in factory_to_downstream.get(fid.idx()) {
+                belt_sleep.wake(belt, next_tick);
+                metrics.wake_events_emitted += 1;
+                metrics.belts_event_wakes += 1;
+            }
         }
-        wake_upstream_span.exit();
+        wake_started_span.exit();
 
         // Restore scratch vectors (preserves heap capacity for next batch)
         self.factory_completing_scratch = completing_this_tick;
@@ -970,6 +984,14 @@ impl Segment {
                 .set_output_wake_thresholds_batch(&output_blocked, &mut self.connection_buffers);
             self.factory_arrays
                 .set_fluid_producer_wake_thresholds_batch(&output_blocked, &mut self.fluid_buffers);
+            // Mark ff-completed output-blocked factories as having a pending emission.
+            // Without this, remaining=0 causes them to fall into process_idle_factories
+            // next tick, which skips emission and loses the completed cycle's products.
+            for &fid in &output_blocked {
+                if self.factory_arrays.remaining_ticks_in_cycle(fid) == 0 {
+                    self.emission_pending.insert(fid.idx());
+                }
+            }
         }
 
         // Step B: Emit outputs for factories with space (items + fluids)
@@ -984,6 +1006,10 @@ impl Segment {
         };
         // Deposit fluid outputs for emitted factories
         deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &emitted);
+        // Clear emission_pending for factories that successfully emitted
+        for &fid in &emitted {
+            self.emission_pending.remove(fid.idx());
+        }
 
         // Accumulate research points for factories that completed a cycle
         for &fid in &emitted {

@@ -400,6 +400,137 @@ fn input_threshold_sink_factory() {
     // Success = no panics from run_checked (belt FIFO invariant holds)
 }
 
+// =========================================================================
+// Miner Downstream Wake + Throughput Tests
+// =========================================================================
+
+/// Miner → short belt → small storage → belt → large storage.
+///
+/// The small storage creates intermittent backpressure. When it drains,
+/// the miner restarts from idle. The short belt between miner and small
+/// storage must be woken when the miner starts so it can pull existing
+/// buffered items. Without the downstream wake fix, the belt sleeps
+/// during the miner's cycle, reducing throughput.
+#[test]
+fn miner_downstream_wake_on_restart_from_idle() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let small_cfg = world.add_slot_limit_config(SlotLimitConfig::new(5));
+    let large_cfg = world.add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
+
+    // Miner produces 2 ITEM_A per 5-tick cycle.
+    // Short belt (1 slot) to small storage (capacity 5).
+    // Long belt (8 slots) drains small storage to large storage.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 2, 5).with_power_consumer(power_node, 100))
+        .storage(5, small_cfg)
+        .storage(1000, large_cfg)
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance, ITEM_SIZE as BeltSpeed),
+        )
+        .edge(
+            EdgeSpec::new(Endpoint::storage(0), Endpoint::storage(1))
+                .with_belt(ITEM_SIZE as BeltDistance * 8, ITEM_SIZE as BeltSpeed),
+        )
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    run_checked(&mut world, segment_id, 500);
+
+    // Theoretical max: 500 / 5 * 2 = 200 items (minus pipeline startup).
+    // With the bug, throughput is significantly lower because the belt sleeps
+    // for ticks_per_cycle ticks each time the miner restarts from idle.
+    let items_small = storage_items(&world, segment_id, 0);
+    let items_large = storage_items(&world, segment_id, 1);
+    let total = items_small + items_large;
+    assert!(
+        total >= 140,
+        "Miner throughput too low ({total} items in 500 ticks, expected ≥140). \
+         Downstream belt may not be woken when miner restarts from idle."
+    );
+}
+
+/// Miner → short belt → tiny storage (capacity 2) → belt → large storage.
+///
+/// The tiny storage causes frequent output blocking. When a factory completes
+/// via fast-forward and can't emit (output blocked), its products must not
+/// be lost. Without the fix, remaining=0 causes the factory to enter
+/// process_idle_factories which skips emission entirely.
+#[test]
+fn miner_no_item_loss_after_ff_output_blocked() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let tiny_cfg = world.add_slot_limit_config(SlotLimitConfig::new(2));
+    let large_cfg = world.add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
+
+    // Miner produces 2 ITEM_A per 10-tick cycle.
+    // Short belt to tiny storage (capacity 2) — fills in 1 cycle.
+    // Long belt drains tiny storage to large storage (1000 capacity).
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node, 100))
+        .storage(2, tiny_cfg)
+        .storage(1000, large_cfg)
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance, ITEM_SIZE as BeltSpeed),
+        )
+        .edge(
+            EdgeSpec::new(Endpoint::storage(0), Endpoint::storage(1))
+                .with_belt(ITEM_SIZE as BeltDistance * 8, ITEM_SIZE as BeltSpeed),
+        )
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    run_checked(&mut world, segment_id, 500);
+
+    // Theoretical max: 500 / 10 * 2 = 100 items (minus pipeline overhead).
+    // With the bug, each output-blocked fast-forward completion loses 2 items.
+    let items_tiny = storage_items(&world, segment_id, 0);
+    let items_large = storage_items(&world, segment_id, 1);
+    let total = items_tiny + items_large;
+    assert!(
+        total >= 70,
+        "Miner lost items due to ff-completed output-blocked emission skip \
+         ({total} items in 500 ticks, expected ≥70)."
+    );
+}
+
+/// Simple miner → belt → storage throughput regression test.
+///
+/// Verifies steady-state miner throughput matches expectations with no
+/// backpressure. Guards against future regressions in the wake system.
+#[test]
+fn miner_steady_state_throughput() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
+
+    // Miner produces 1 ITEM_A per 5-tick cycle → large storage.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node, 100))
+        .storage(1000, cfg)
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed),
+        )
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    run_checked(&mut world, segment_id, 1000);
+
+    // Theoretical: 1000 / 5 * 1 = 200 items. Allow startup + pipeline latency.
+    let items = storage_items(&world, segment_id, 0);
+    assert!(
+        items >= 190,
+        "Miner steady-state throughput too low ({items} items in 1000 ticks, expected ≥190)."
+    );
+}
+
+// =========================================================================
+// Late Belt Connection Tests
+// =========================================================================
+
 /// Factory output buffer fills up (no belt connected), then a belt is added
 /// via mutation. Items should drain gradually (one per tick at belt speed),
 /// NOT burst onto the belt all at once.
