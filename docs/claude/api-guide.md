@@ -178,23 +178,22 @@ client.mutate_segment(segment_id, |mutation| {
         outputs: vec![(ItemType(2), 1)],
         power_role: PowerRole::consumer(100),
         power_node_id: Some(power_node),
-    })?;
+    });
 
     // Add storage
     let storage = mutation.add_storage(StorageSpec {
         capacity: 1000,
         ..Default::default()
-    })?;
+    });
 
     // Connect them
     mutation.add_edge(PendingEdgeSpec {
         from: PendingNode::Factory { id: factory, port: 0 },
         to: PendingNode::Storage { id: storage },
         belt_length: 512,
-    })?;
-
-    mutation.commit()
-})?;
+    });
+    // commit() is called automatically by mutate_segment
+});
 ```
 
 ### Router Mutation
@@ -227,12 +226,12 @@ world.mutate_segment(segment_id, |mutation| {
 // Connect an existing dangling belt to an existing router at runtime
 let mut mutation = segment.begin_mutation();
 mutation.connect_belt_to_router(belt_id, BeltEnd::Front, router_id, RouterPortKind::RoundRobin);
-let result = mutation.commit().unwrap();
+let result = mutation.commit(&registry).unwrap();
 
 // Disconnect reports any items lost from the connection buffer
 let mut mutation = segment.begin_mutation();
 mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
-let result = mutation.commit().unwrap();
+let result = mutation.commit(&registry).unwrap();
 if result.item_loss.has_losses() {
     // result.item_loss.router_buffers contains (RouterId, Stack) pairs
 }

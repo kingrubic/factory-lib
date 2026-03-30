@@ -298,11 +298,8 @@ fn build_producer_segment_with_supplier(
 
     // Add initial items to supplier station
     if initial_items > 0 {
-        segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_local,
-            StationSlotId(0),
-            initial_items,
-        );
+        let mut mutation = segment.begin_mutation();
+        mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
     }
 
     segment
@@ -581,11 +578,8 @@ fn build_push_supplier_segment(
 
     // Add initial items to supplier station
     if initial_items > 0 {
-        segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_local,
-            StationSlotId(0),
-            initial_items,
-        );
+        let mut mutation = segment.begin_mutation();
+        mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
     }
 
     segment
@@ -866,11 +860,10 @@ fn bidirectional_transfers_between_segments() {
     });
     let result = mutation.commit_default().unwrap();
     let supplier_a_local = result.station(pending_supplier_a).unwrap();
-    segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_a_local,
-        StationSlotId(0),
-        30,
-    );
+    {
+        let mut mutation = segment_0.begin_mutation();
+        mutation.station_slot_add_items(supplier_a_local, StationSlotId(0), 30);
+    }
 
     // Add demander station for ITEM_B
     let demander_b_config = StationConfig::new(
@@ -915,11 +908,10 @@ fn bidirectional_transfers_between_segments() {
     });
     let result = mutation.commit_default().unwrap();
     let supplier_b_local = result.station(pending_supplier_b).unwrap();
-    segment_1.drone_state_mut().station_arrays_mut().add_items(
-        supplier_b_local,
-        StationSlotId(0),
-        30,
-    );
+    {
+        let mut mutation = segment_1.begin_mutation();
+        mutation.station_slot_add_items(supplier_b_local, StationSlotId(0), 30);
+    }
 
     // Add demander station for ITEM_A
     let demander_a_config = StationConfig::new(
@@ -1262,11 +1254,10 @@ fn energy_depletion_mid_operation() {
     });
     let result = mutation.commit_default().unwrap();
     let supplier_local = result.station(pending_supplier).unwrap();
-    segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_local,
-        StationSlotId(0),
-        100,
-    );
+    {
+        let mut mutation = segment_0.begin_mutation();
+        mutation.station_slot_add_items(supplier_local, StationSlotId(0), 100);
+    }
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Demander at distance 50 (energy cost = 50 * 2 * 10 = 1000 round trip)
@@ -1435,9 +1426,8 @@ fn min_batch_size_threshold() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state_mut()
-        .station_arrays_mut()
-        .add_items(SegmentLocalStationId(0), StationSlotId(0), 20);
+        .begin_mutation()
+        .station_slot_add_items(SegmentLocalStationId(0), StationSlotId(0), 20);
 
     // Run more ticks
     for _ in 0..50 {
@@ -1495,16 +1485,11 @@ fn multi_slot_station_transfers() {
     });
     let result = mutation.commit_default().unwrap();
     let supplier_local = result.station(pending_supplier).unwrap();
-    segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_local,
-        StationSlotId(0),
-        30,
-    );
-    segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_local,
-        StationSlotId(1),
-        30,
-    );
+    {
+        let mut mutation = segment_0.begin_mutation();
+        mutation.station_slot_add_items(supplier_local, StationSlotId(0), 30);
+        mutation.station_slot_add_items(supplier_local, StationSlotId(1), 30);
+    }
     let seg_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Station with multiple demand slots
@@ -1642,9 +1627,8 @@ fn production_to_drone_to_consumption_chain() {
             .unwrap()
             .lock()
             .unwrap()
-            .drone_state_mut()
-            .station_arrays_mut()
-            .add_items(
+            .begin_mutation()
+            .station_slot_add_items(
                 SegmentLocalStationId(0),
                 StationSlotId(0),
                 storage_items.min(20) as u16,
@@ -1712,11 +1696,10 @@ fn power_satisfaction_impact_on_drone_operations() {
     });
     let result = mutation.commit_default().unwrap();
     let supplier_local = result.station(pending_supplier).unwrap();
-    segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_local,
-        StationSlotId(0),
-        50,
-    );
+    {
+        let mut mutation = segment_0.begin_mutation();
+        mutation.station_slot_add_items(supplier_local, StationSlotId(0), 50);
+    }
     let _seg_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Demander with full power
@@ -1797,11 +1780,8 @@ fn build_global_supplier_segment(
     let supplier_local = result.station(pending_supplier).unwrap();
 
     if initial_items > 0 {
-        segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_local,
-            StationSlotId(0),
-            initial_items,
-        );
+        let mut mutation = segment.begin_mutation();
+        mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
     }
 
     segment
@@ -2101,11 +2081,10 @@ fn no_global_fallback_for_local_trips() {
     });
     let result = mutation.commit_default().unwrap();
     let supplier_local = result.station(pending_supplier).unwrap();
-    segment_0.drone_state_mut().station_arrays_mut().add_items(
-        supplier_local,
-        StationSlotId(0),
-        50,
-    );
+    {
+        let mut mutation = segment_0.begin_mutation();
+        mutation.station_slot_add_items(supplier_local, StationSlotId(0), 50);
+    }
     let _seg_0_id = world.add_segment(segment_0).unwrap();
 
     // Segment 1: Demander at distance 100 with same config
@@ -2450,11 +2429,8 @@ fn build_global_push_supplier_segment(
     let supplier_local = result.station(pending_supplier).unwrap();
 
     if initial_items > 0 {
-        segment.drone_state_mut().station_arrays_mut().add_items(
-            supplier_local,
-            StationSlotId(0),
-            initial_items,
-        );
+        let mut mutation = segment.begin_mutation();
+        mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
     }
 
     segment

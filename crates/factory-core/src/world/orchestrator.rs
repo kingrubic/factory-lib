@@ -610,8 +610,7 @@ impl World {
     ) -> Result<u16, SegmentEntityError> {
         let seg = self
             .segment(factory.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -633,8 +632,7 @@ impl World {
     ) -> Result<Option<Stack>, SegmentEntityError> {
         let seg = self
             .segment(factory.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -708,8 +706,7 @@ impl World {
     ) -> Result<(), SegmentEntityError> {
         let seg = self
             .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -733,8 +730,7 @@ impl World {
     ) -> Result<(), SegmentEntityError> {
         let seg = self
             .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -756,8 +752,7 @@ impl World {
     ) -> Result<Option<Stack>, SegmentEntityError> {
         let seg = self
             .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -776,8 +771,7 @@ impl World {
     ) -> Result<Option<Stack>, SegmentEntityError> {
         let seg = self
             .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -796,8 +790,7 @@ impl World {
     ) -> Result<Option<Stack>, SegmentEntityError> {
         let seg = self
             .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -817,8 +810,7 @@ impl World {
     ) -> Result<Option<Stack>, SegmentEntityError> {
         let seg = self
             .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -836,8 +828,7 @@ impl World {
     ) -> Result<Vec<Stack>, SegmentEntityError> {
         let seg = self
             .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -856,8 +847,7 @@ impl World {
     ) -> Result<Vec<MultiStack>, SegmentEntityError> {
         let seg = self
             .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?
-            .clone();
+            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
@@ -970,12 +960,11 @@ impl World {
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, crate::drone::DroneError> {
-        let seg = self
+        let seg_arc = self
             .segments
             .get(&station.segment)
-            .ok_or(crate::drone::DroneError::StationNotFound)?
-            .clone();
-        let mut seg = seg.lock().expect("segment lock poisoned");
+            .ok_or(crate::drone::DroneError::StationNotFound)?;
+        let mut seg = seg_arc.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation.set_station_drone_count(station.local, mode, count)
     }
@@ -1083,12 +1072,11 @@ impl World {
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, crate::drone::DroneError> {
-        let seg = self
+        let seg_arc = self
             .segments
             .get(&station.segment)
-            .ok_or(crate::drone::DroneError::StationNotFound)?
-            .clone();
-        let mut seg = seg.lock().expect("segment lock poisoned");
+            .ok_or(crate::drone::DroneError::StationNotFound)?;
+        let mut seg = seg_arc.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation.remove_station_drones(station.local, mode, count)
     }

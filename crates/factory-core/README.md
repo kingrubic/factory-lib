@@ -48,11 +48,10 @@ let factory_power = world.factory_satisfaction(FactoryRef::new(segment_id, Facto
 
 ```rust
 world.mutate_segment(segment_id, |mutation| {
-    let factory = mutation.add_factory(FactorySpec { ... })?;
-    let storage = mutation.add_storage(StorageSpec { ... })?;
-    mutation.add_edge(PendingEdgeSpec { ... })?;
-    mutation.commit()
-})?;
+    let factory = mutation.add_factory(FactorySpec { ... });
+    let storage = mutation.add_storage(StorageSpec { ... });
+    mutation.add_edge(PendingEdgeSpec { ... });
+});
 ```
 
 ### When to Access Internals

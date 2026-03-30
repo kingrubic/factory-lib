@@ -669,7 +669,7 @@ impl Segment {
     }
 
     /// Returns a mutable reference to the segment-local drone state.
-    pub fn drone_state_mut(&mut self) -> &mut SegmentDroneState {
+    pub(super) fn drone_state_mut(&mut self) -> &mut SegmentDroneState {
         &mut self.drone_state
     }
 

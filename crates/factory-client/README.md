@@ -279,11 +279,10 @@ client.remove_energy_buffer(buffer_id)?;
 
 ```rust
 client.mutate_segment(segment_id, |mutation| {
-    let factory = mutation.add_factory(FactorySpec { ... })?;
-    let storage = mutation.add_storage(StorageSpec { ... })?;
-    mutation.add_edge(PendingEdgeSpec { ... })?;
-    mutation.commit()
-})?;
+    let factory = mutation.add_factory(FactorySpec { ... });
+    let storage = mutation.add_storage(StorageSpec { ... });
+    mutation.add_edge(PendingEdgeSpec { ... });
+});
 ```
 
 Direct segment access via `client.world().segment(id)` is available for advanced use cases but should be avoided when a `ClientSubsystem` method exists.

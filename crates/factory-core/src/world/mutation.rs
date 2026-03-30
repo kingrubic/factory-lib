@@ -1103,8 +1103,14 @@ pub(crate) enum PendingOperation {
 
 /// Handle for batched modifications to a segment.
 ///
-/// All changes are queued and applied atomically on `commit()`.
-/// If dropped without committing, all changes are discarded.
+/// Supports two kinds of operations:
+///
+/// - **Queued operations** (add, remove, reconnect, recipe changes, belt
+///   extend/shrink) are buffered and applied atomically on [`commit()`].
+///   If dropped without committing, queued changes are discarded.
+/// - **Immediate operations** (storage slot manipulation, factory buffer
+///   push/pull, station item/drone changes, coordinate updates) execute
+///   directly on the segment and are **not** reversible on drop.
 pub struct SegmentMutation<'a> {
     segment: &'a mut Segment,
     pending: Vec<PendingOperation>,

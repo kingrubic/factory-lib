@@ -625,9 +625,8 @@ fn drone_logistics_end_to_end() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state_mut()
-        .station_arrays_mut()
-        .add_items(supplier_global_id.local, StationSlotId(0), 50);
+        .begin_mutation()
+        .station_slot_add_items(supplier_global_id.local, StationSlotId(0), 50);
 
     // Create demander station at (30, 40) - distance 50
     let demander_config = StationConfig::new(
@@ -780,9 +779,8 @@ fn segment_local_capacity_broadcasting() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state_mut()
-        .station_arrays_mut()
-        .add_items(supplier_global_id.local, StationSlotId(0), 50);
+        .begin_mutation()
+        .station_slot_add_items(supplier_global_id.local, StationSlotId(0), 50);
 
     // Verify initial state: segment 1's cache should be empty
     assert!(
