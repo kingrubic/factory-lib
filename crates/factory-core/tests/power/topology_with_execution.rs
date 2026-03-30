@@ -11,7 +11,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
-use factory_types::{FactoryId, ItemType, StorageId, StorageRef};
+use factory_types::{FactoryId, FactoryRef, ItemType, PoweredEntityId, StorageId, StorageRef};
 
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
@@ -966,4 +966,165 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
         "Consumer should stop producing after fuel depletion (got {} before, {} after)",
         items_snapshot, items_final
     );
+}
+
+// =========================================================================
+// Section 6: Detach / Disconnect with Running Fuel Generators
+// =========================================================================
+
+/// Detaching a running fuel generator from its power node should correctly
+/// report its capacity offline, causing satisfaction to drop to 0%.
+///
+/// Without the fix, `detach_from_power` only reported consumers offline,
+/// so detaching a mid-cycle producer left its capacity on the network.
+/// When the generator later went idle, `report_capacity_offline` subtracted
+/// from a network that no longer had the matching `report_capacity_online`,
+/// causing an atomic underflow to `u64::MAX` (phantom infinite power).
+#[test]
+fn detach_running_fuel_generator_reports_capacity_offline() {
+    let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let node = world.add_power_node();
+    let network = world.network_for_node(node).unwrap();
+
+    // Segment: fuel storage → fuel generator (on node)
+    //          consumer (on node) → output storage
+    let segment = SegmentBuilder::new()
+        .storage_with_items(cfg, FUEL, 100)
+        .factory(
+            FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE)
+                .with_power_producer(node, GENERATOR_POWER),
+        )
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE)
+                .with_power_consumer(node, CONSUMER_POWER),
+        )
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run until generator is mid-cycle and satisfaction is 100%
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    for _ in 0..30 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    assert_eq!(
+        world.power_satisfaction(network),
+        POWER_SCALE,
+        "Network should be at 100% satisfaction before detach"
+    );
+
+    // Detach the running generator
+    let gen_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .detach_from_power(PoweredEntityId::Factory(gen_ref))
+        .expect("detach should succeed");
+
+    // Run a few ticks for satisfaction to recalculate
+    for _ in 0..5 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    let sat_after = world.power_satisfaction(network);
+    assert_eq!(
+        sat_after, 0,
+        "Satisfaction should be 0% after detaching generator (got {}, not u64::MAX underflow)",
+        sat_after
+    );
+
+    // Run more ticks to confirm stability (no panics from underflow)
+    for _ in 0..50 {
+        world.run();
+        checker.verify_world(&world);
+    }
+}
+
+/// Disconnecting two power nodes that splits a running fuel generator away
+/// from a consumer should transfer the generator's online capacity to the
+/// new network, leaving the consumer's network at 0% satisfaction.
+///
+/// Without the fix, `disconnect_power_nodes` only transferred online
+/// consumption but not online fuel capacity, causing the old network to
+/// retain phantom capacity from the departed generator.
+#[test]
+fn disconnect_splits_network_with_running_fuel_generator() {
+    let mut world = World::new();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Two connected nodes — one network
+    let node_gen = world.add_power_node();
+    let node_con = world.add_power_node();
+    world.connect_power_nodes(node_gen, node_con).unwrap();
+
+    // Segment: fuel storage → fuel generator (on node_gen)
+    //          consumer (on node_con) → output storage
+    let segment = SegmentBuilder::new()
+        .storage_with_items(cfg, FUEL, 100)
+        .factory(
+            FactoryBuilder::sink(vec![(FUEL, 1)], GENERATOR_CYCLE)
+                .with_power_producer(node_gen, GENERATOR_POWER),
+        )
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CONSUMER_CYCLE)
+                .with_power_consumer(node_con, CONSUMER_POWER),
+        )
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run until generator is mid-cycle and consumer is producing
+    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    for _ in 0..30 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    let merged_net = world.network_for_node(node_con).unwrap();
+    assert_eq!(
+        world.power_satisfaction(merged_net),
+        POWER_SCALE,
+        "Merged network should have 100% satisfaction before disconnect"
+    );
+
+    // Disconnect — splits generator and consumer into separate networks
+    world.disconnect_power_nodes(node_gen, node_con).unwrap();
+
+    // Run a few ticks for satisfaction to recalculate
+    for _ in 0..5 {
+        world.run();
+        checker.verify_world(&world);
+    }
+
+    // Consumer's network (node_con) should have 0% — no generators
+    let consumer_net = world.network_for_node(node_con).unwrap();
+    let consumer_sat = world.power_satisfaction(consumer_net);
+    assert_eq!(
+        consumer_sat, 0,
+        "Consumer network should be 0% after split (got {}, not u64::MAX underflow)",
+        consumer_sat
+    );
+
+    // Generator's network (node_gen) should retain capacity
+    let gen_net = world.network_for_node(node_gen).unwrap();
+    let gen_sat = world.power_satisfaction(gen_net);
+    assert_eq!(
+        gen_sat, POWER_SCALE,
+        "Generator network should be at 100% (no consumers, fully satisfied)"
+    );
+
+    // Run more ticks to confirm stability
+    for _ in 0..50 {
+        world.run();
+        checker.verify_world(&world);
+    }
 }

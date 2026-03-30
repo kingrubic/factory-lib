@@ -1150,6 +1150,7 @@ impl World {
         // and transfer their online consumption to the new network
         if result.did_split() {
             let mut online_consumption_moving: Power = 0;
+            let mut online_fuel_capacity_moving: Power = 0;
 
             // Get all entities that are now on network_b (the new network)
             let nodes_in_new_network = self.power_node_graph.nodes_in_network(result.network_b);
@@ -1157,12 +1158,18 @@ impl World {
                 let entities = self.power_node_graph.entities_on_node(*node_id);
                 for entity in entities {
                     let PoweredEntityId::Factory(factory_ref) = entity;
-                    // Track online consumption for mid-cycle factories moving to new network
-                    if let Some(energy) = self.get_factory_consumption(factory_ref)
-                        && energy > 0
-                        && self.is_factory_online(factory_ref)
-                    {
-                        online_consumption_moving += energy;
+                    // Track online consumption/capacity for mid-cycle factories moving
+                    if self.is_factory_online(factory_ref) {
+                        if let Some(energy) = self.get_factory_consumption(factory_ref)
+                            && energy > 0
+                        {
+                            online_consumption_moving += energy;
+                        }
+                        if let Some(power) = self.get_factory_production(factory_ref)
+                            && power > 0
+                        {
+                            online_fuel_capacity_moving += power;
+                        }
                     }
                     self.sync_factory_network(factory_ref, Some(result.network_b));
                     affected_factories.push(factory_ref);
@@ -1201,6 +1208,27 @@ impl World {
                         .read()
                         .expect("power network lock poisoned")
                         .report_consumer_online(online_consumption_moving);
+                }
+            }
+
+            // Transfer online fuel capacity from old network (network_a) to new network (network_b)
+            if online_fuel_capacity_moving > 0 {
+                // Remove from old network
+                if let Some(old_net) = self.power_networks.get(result.network_a) {
+                    old_net
+                        .read()
+                        .expect("power network lock poisoned")
+                        .report_capacity_offline(online_fuel_capacity_moving);
+                }
+                // Add to new network (create it if needed)
+                self.power_networks
+                    .entry(result.network_b)
+                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+                if let Some(new_net) = self.power_networks.get(result.network_b) {
+                    new_net
+                        .read()
+                        .expect("power network lock poisoned")
+                        .report_capacity_online(online_fuel_capacity_moving);
                 }
             }
 
@@ -1424,17 +1452,19 @@ impl World {
 
         // Sync factory config to unpowered and report offline if mid-cycle
         let PoweredEntityId::Factory(factory_ref) = entity;
-        // Report offline if factory was mid-cycle
-        if let (Some(network_id), Some(energy)) =
-            (previous_network, self.get_factory_consumption(factory_ref))
-            && energy > 0
+        // Report offline if factory was mid-cycle (producer OR consumer)
+        if let Some(network_id) = previous_network
             && self.is_factory_online(factory_ref)
             && let Some(network_arc) = self.power_networks.get(network_id)
         {
-            network_arc
-                .read()
-                .expect("network lock poisoned")
-                .report_consumer_offline(energy);
+            let net = network_arc.read().expect("network lock poisoned");
+            if let Some(power) = self.get_factory_production(factory_ref) {
+                net.report_capacity_offline(power);
+            } else if let Some(energy) = self.get_factory_consumption(factory_ref)
+                && energy > 0
+            {
+                net.report_consumer_offline(energy);
+            }
         }
 
         self.sync_factory_network(factory_ref, None);
