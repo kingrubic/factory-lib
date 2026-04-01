@@ -2628,7 +2628,9 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    segment.emission_pending.remove(id.idx());
+                    if id.idx() < segment.emission_pending.len() {
+                        segment.emission_pending.clear_bit(id.idx());
+                    }
                     segment.factory_arrays.remove(id);
                     result.removed_factories.push(id);
                 }

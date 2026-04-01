@@ -3,11 +3,15 @@
 //! Tests that a World can be snapshotted, serialized with rkyv, deserialized,
 //! and restored such that continued execution produces identical results.
 
-use factory_core::utils::{FactoryBuilder, SegmentBuilder};
+use factory_core::logistics::StorageMode;
+use factory_core::power::PowerCycle;
+use factory_core::utils::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::{World, WorldSnapshot};
-use factory_types::{ResearchTypeId, StorageId, StorageRef};
+use factory_types::{FactoryId, FactoryRef, FluidType, ResearchTypeId, StorageId, StorageRef};
 
 use super::super::common::{ITEM_A, ITEM_B, setup_powered_world, slot_cfg};
+
+const WATER: FluidType = 1;
 
 /// Serialize + deserialize a WorldSnapshot via rkyv.
 fn roundtrip_snapshot(snapshot: WorldSnapshot) -> WorldSnapshot {
@@ -335,6 +339,585 @@ fn long_run_deterministic_after_roundtrip() {
                 .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
                 .unwrap();
             assert_eq!(orig, rest, "divergence at tick {}", tick + 1);
+        }
+    }
+}
+
+// =========================================================================
+// Emission Pending Survives Roundtrip (Priority 1)
+// =========================================================================
+
+/// A factory that completed its cycle but is output-blocked should retry
+/// emission after snapshot restore, not lose its products.
+#[test]
+fn emission_pending_survives_roundtrip() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+
+    // Use a slot limit of 1 so each storage slot holds exactly 1 item.
+    // Storage has capacity=2 → holds 2 items max. Source produces 2 per cycle
+    // → fills on the first cycle, then the factory is output-blocked.
+    let cfg_tiny = slot_cfg(&mut world, 1);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node, 100))
+        .storage(2, cfg_tiny)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let seg_id = world.add_segment(segment).unwrap();
+    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+
+    // Run enough ticks for the storage to fill and the factory to be output-blocked
+    // with a completed cycle (emission_pending set).
+    for _ in 0..30 {
+        world.run();
+    }
+
+    let items_before = world.storage_item_count(sref).unwrap();
+    assert_eq!(items_before, 2, "storage should be full");
+
+    // Snapshot while factory is output-blocked.
+    let mut restored = snapshot_roundtrip(&world);
+
+    // Run both worlds 200 more ticks. They should stay identical.
+    for tick in 0..200 {
+        world.run();
+        restored.run();
+
+        if tick % 50 == 49 {
+            let orig = world.storage_item_count(sref).unwrap();
+            let rest = restored.storage_item_count(sref).unwrap();
+            assert_eq!(
+                orig,
+                rest,
+                "emission_pending divergence at tick {}",
+                tick + 1
+            );
+        }
+    }
+}
+
+// =========================================================================
+// Fluid Network Roundtrip (Priority 1)
+// =========================================================================
+
+/// Fluid network with passive source, tank, and consuming factory survives
+/// roundtrip with pool level and factory output matching.
+#[test]
+fn fluid_network_roundtrip() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network();
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Factory with fluid input: vpc=100, tpc=10 → fills in 10 ticks.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 100, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let seg_id = world.add_segment(segment).unwrap();
+    let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
+        .unwrap();
+
+    // Run 200 ticks to produce items and consume fluid.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+    let items_before = world.storage_item_count(sref).unwrap();
+    assert!(items_before > 0, "factory should have produced items");
+
+    let (pool_before, _cap) = world.fluid_pool_level(fluid_net).unwrap();
+
+    // Snapshot roundtrip.
+    let mut restored = snapshot_roundtrip(&world);
+
+    // Verify pool level matches immediately.
+    let (pool_restored, _) = restored.fluid_pool_level(fluid_net).unwrap();
+    assert_eq!(pool_before, pool_restored, "pool level should match");
+
+    // Run both 200 more ticks and compare.
+    for _ in 0..200 {
+        world.run();
+        restored.run();
+    }
+
+    let orig_items = world.storage_item_count(sref).unwrap();
+    let rest_items = restored.storage_item_count(sref).unwrap();
+    assert_eq!(
+        orig_items, rest_items,
+        "fluid factory output should match after restore"
+    );
+
+    let (orig_pool, _) = world.fluid_pool_level(fluid_net).unwrap();
+    let (rest_pool, _) = restored.fluid_pool_level(fluid_net).unwrap();
+    assert_eq!(
+        orig_pool, rest_pool,
+        "fluid pool level should match after restore"
+    );
+}
+
+// =========================================================================
+// Fluid Brownout Roundtrip (Priority 1)
+// =========================================================================
+
+/// Snapshot during pool draining — pool continues draining identically.
+#[test]
+fn fluid_brownout_roundtrip() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+
+    // Small passive source (10 mB/tick) with large consumption.
+    let fluid_net = world.add_fluid_network();
+    world.add_passive_fluid_source(fluid_net, 10).unwrap();
+    world.add_tank_capacity(fluid_net, 10_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 5_000).unwrap();
+
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Factory consumes vpc=200 per cycle of 10 ticks = 20 mB/tick drain > 10 mB/tick source.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 10)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 200, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let seg_id = world.add_segment(segment).unwrap();
+    let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
+        .unwrap();
+
+    // Run until pool is draining.
+    for _ in 0..100 {
+        world.run();
+    }
+
+    // Snapshot during pool drain.
+    let mut restored = snapshot_roundtrip(&world);
+
+    // Run both 300 more ticks (pool may empty, satisfaction drops).
+    for tick in 0..300 {
+        world.run();
+        restored.run();
+
+        if tick % 100 == 99 {
+            let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+            let orig = world.storage_item_count(sref).unwrap();
+            let rest = restored.storage_item_count(sref).unwrap();
+            assert_eq!(orig, rest, "fluid brownout divergence at tick {}", tick + 1);
+        }
+    }
+}
+
+// =========================================================================
+// Router Round-Robin State Roundtrip (Priority 1)
+// =========================================================================
+
+/// 1:2 splitter with non-zero round-robin index at snapshot time.
+/// Distribution pattern continues correctly after restore.
+#[test]
+fn router_round_robin_roundtrip() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Source → Router (splitter) → Storage A, Storage B
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
+        .storage(5000, cfg) // Storage 0
+        .storage(5000, cfg) // Storage 1
+        .splitter(
+            Endpoint::factory(0),
+            0,
+            [Endpoint::storage(0), Endpoint::storage(1)],
+        )
+        .build_with_world(&world);
+
+    let seg_id = world.add_segment(segment).unwrap();
+    let sref0 = StorageRef::new(seg_id, StorageId::new(0, 0));
+    let sref1 = StorageRef::new(seg_id, StorageId::new(1, 0));
+
+    // Run 200 ticks so router has distributed items unevenly
+    // (round-robin index is non-zero).
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let s0_before = world.storage_item_count(sref0).unwrap();
+    let s1_before = world.storage_item_count(sref1).unwrap();
+    assert!(
+        s0_before + s1_before > 0,
+        "router should have distributed items"
+    );
+
+    // Roundtrip.
+    let mut restored = snapshot_roundtrip(&world);
+
+    // Run both 300 more ticks.
+    for tick in 0..300 {
+        world.run();
+        restored.run();
+
+        if tick % 100 == 99 {
+            let orig0 = world.storage_item_count(sref0).unwrap();
+            let rest0 = restored.storage_item_count(sref0).unwrap();
+            let orig1 = world.storage_item_count(sref1).unwrap();
+            let rest1 = restored.storage_item_count(sref1).unwrap();
+            assert_eq!(
+                orig0,
+                rest0,
+                "router RR divergence (storage 0) at tick {}",
+                tick + 1
+            );
+            assert_eq!(
+                orig1,
+                rest1,
+                "router RR divergence (storage 1) at tick {}",
+                tick + 1
+            );
+        }
+    }
+}
+
+// =========================================================================
+// Energy Buffer Roundtrip (Priority 2)
+// =========================================================================
+
+/// Energy buffer with partial charge survives roundtrip.
+#[test]
+fn energy_buffer_roundtrip() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+
+    // Add an energy buffer with large capacity, attach to power node.
+    let buffer_id = world.add_energy_buffer(50_000);
+    world.attach_energy_buffer(buffer_id, power_node).unwrap();
+
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Factory consumes some power, leaving surplus to charge the buffer.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 100))
+        .storage(5000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    world.add_segment(segment).unwrap();
+
+    // Run to charge the buffer.
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let charge_before = world.energy_buffer_charge(buffer_id).unwrap();
+    assert!(charge_before > 0, "buffer should have charged");
+
+    // Roundtrip.
+    let mut restored = snapshot_roundtrip(&world);
+
+    let charge_restored = restored.energy_buffer_charge(buffer_id).unwrap();
+    assert_eq!(
+        charge_before, charge_restored,
+        "buffer charge should match after roundtrip"
+    );
+
+    // Run both 200 more ticks.
+    for _ in 0..200 {
+        world.run();
+        restored.run();
+    }
+
+    let orig_charge = world.energy_buffer_charge(buffer_id).unwrap();
+    let rest_charge = restored.energy_buffer_charge(buffer_id).unwrap();
+    assert_eq!(
+        orig_charge, rest_charge,
+        "buffer charge should track identically"
+    );
+}
+
+// =========================================================================
+// Cyclic Generator Roundtrip (Priority 2)
+// =========================================================================
+
+/// Solar-style cyclic generator position survives roundtrip.
+#[test]
+fn cyclic_generator_roundtrip() {
+    let mut world = World::new_sequential();
+    let power_node = world.add_power_node();
+    let _network = world.network_for_node(power_node).unwrap();
+
+    // Day/night cycle: 100 ticks, ramp at 10-20 and 80-90.
+    let solar = PowerCycle::solar(100, 10, 20, 80, 90, 5);
+    let cycle_id = world.add_power_cycle(solar);
+
+    // Add cyclic generator (peak 5000).
+    world
+        .add_cyclic_generator(power_node, cycle_id, 5000)
+        .unwrap();
+
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Factory consuming power from cyclic network.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 100))
+        .storage(5000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let seg_id = world.add_segment(segment).unwrap();
+    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+
+    // Run to mid-cycle (tick 55 = in the "day" plateau).
+    for _ in 0..55 {
+        world.run();
+    }
+
+    // Roundtrip.
+    let mut restored = snapshot_roundtrip(&world);
+    assert_eq!(world.current_tick(), restored.current_tick());
+
+    // Run both through a full day/night cycle and compare.
+    for tick in 0..200 {
+        world.run();
+        restored.run();
+
+        if tick % 50 == 49 {
+            let orig = world.storage_item_count(sref).unwrap();
+            let rest = restored.storage_item_count(sref).unwrap();
+            assert_eq!(
+                orig,
+                rest,
+                "cyclic generator divergence at tick {}",
+                tick + 1
+            );
+        }
+    }
+}
+
+// =========================================================================
+// Active Power Buffer Roundtrip (Priority 2)
+// =========================================================================
+
+/// Active power buffer with charge_rate continues charging identically.
+#[test]
+fn active_power_buffer_roundtrip() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+
+    // Active buffer: capacity=10000, charge_rate=100.
+    let buffer_id = world.add_active_power_buffer(10_000, 100);
+    world
+        .attach_active_power_buffer(buffer_id, power_node)
+        .unwrap();
+
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 100))
+        .storage(5000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    world.add_segment(segment).unwrap();
+
+    // Run to partially charge the buffer.
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let charge_before = world.active_power_buffer_charge(buffer_id).unwrap();
+    assert!(charge_before > 0, "active buffer should have charged");
+
+    // Roundtrip.
+    let mut restored = snapshot_roundtrip(&world);
+
+    let charge_restored = restored.active_power_buffer_charge(buffer_id).unwrap();
+    assert_eq!(
+        charge_before, charge_restored,
+        "active buffer charge should match"
+    );
+
+    // Run both 200 more ticks.
+    for _ in 0..200 {
+        world.run();
+        restored.run();
+    }
+
+    let orig = world.active_power_buffer_charge(buffer_id).unwrap();
+    let rest = restored.active_power_buffer_charge(buffer_id).unwrap();
+    assert_eq!(
+        orig, rest,
+        "active buffer should charge identically after restore"
+    );
+}
+
+// =========================================================================
+// Passive Consumer Roundtrip (Priority 2)
+// =========================================================================
+
+/// Passive consumer drain continues correctly after roundtrip.
+#[test]
+fn passive_consumer_roundtrip() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+
+    // Passive consumer draining 5000 from a 10000 generator → 50% satisfaction.
+    let consumer_id = world.add_passive_consumer(5_000);
+    world
+        .attach_passive_consumer(consumer_id, power_node)
+        .unwrap();
+
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Factory on the same network.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 5_000))
+        .storage(5000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let seg_id = world.add_segment(segment).unwrap();
+    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+
+    for _ in 0..200 {
+        world.run();
+    }
+
+    // Roundtrip.
+    let mut restored = snapshot_roundtrip(&world);
+
+    // Run both 200 more ticks.
+    for _ in 0..200 {
+        world.run();
+        restored.run();
+    }
+
+    let orig = world.storage_item_count(sref).unwrap();
+    let rest = restored.storage_item_count(sref).unwrap();
+    assert_eq!(
+        orig, rest,
+        "passive consumer power sharing should be identical"
+    );
+}
+
+// =========================================================================
+// Storage LIFO Roundtrip (Priority 2)
+// =========================================================================
+
+/// LIFO storage drain order is preserved across roundtrip.
+#[test]
+fn storage_lifo_roundtrip() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Source → LIFO storage.
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
+        .storage_with_mode(1000, cfg, StorageMode::Lifo)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let seg_id = world.add_segment(segment).unwrap();
+    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+
+    // Fill some items.
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let items_before = world.storage_item_count(sref).unwrap();
+    assert!(items_before > 0, "LIFO storage should have items");
+
+    // Roundtrip.
+    let mut restored = snapshot_roundtrip(&world);
+
+    let items_restored = restored.storage_item_count(sref).unwrap();
+    assert_eq!(
+        items_before, items_restored,
+        "LIFO storage item count should match"
+    );
+
+    // Run both 200 more ticks.
+    for _ in 0..200 {
+        world.run();
+        restored.run();
+    }
+
+    let orig = world.storage_item_count(sref).unwrap();
+    let rest = restored.storage_item_count(sref).unwrap();
+    assert_eq!(
+        orig, rest,
+        "LIFO storage should produce identically after restore"
+    );
+}
+
+// =========================================================================
+// Belt Sleep/Wake State Roundtrip (Priority 2)
+// =========================================================================
+
+/// Belt sleep/wake scheduling survives roundtrip — sleeping belts wake
+/// at the correct future tick.
+#[test]
+fn belt_sleep_wake_roundtrip() {
+    let (mut world, power_node, _network) = setup_powered_world(10_000);
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Source → Processor → Storage, with belts that will alternate
+    // between active (items flowing) and sleeping (idle).
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 100))
+        .factory(
+            FactoryBuilder::processor(vec![(ITEM_A, 1)], vec![(ITEM_B, 1)], 60)
+                .with_power_consumer(power_node, 100),
+        )
+        .storage(5000, cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_factory_to_storage(1, 0)
+        .build_with_world(&world);
+
+    let seg_id = world.add_segment(segment).unwrap();
+    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+
+    // Run to establish sleep/wake patterns.
+    for _ in 0..150 {
+        world.run();
+    }
+
+    // Roundtrip.
+    let mut restored = snapshot_roundtrip(&world);
+
+    // Run both 500 more ticks — belt wake scheduling must match exactly.
+    for tick in 0..500 {
+        world.run();
+        restored.run();
+
+        if tick % 100 == 99 {
+            let orig = world.storage_item_count(sref).unwrap();
+            let rest = restored.storage_item_count(sref).unwrap();
+            assert_eq!(
+                orig,
+                rest,
+                "belt sleep/wake divergence at tick {}",
+                tick + 1
+            );
         }
     }
 }

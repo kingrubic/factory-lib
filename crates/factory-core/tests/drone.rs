@@ -8,5 +8,6 @@ mod drone {
     mod drone_coordinates;
     mod inter_segment;
     mod sleep_scheduling;
+    mod snapshot;
     mod station_mutation;
 }

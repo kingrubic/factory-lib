@@ -185,8 +185,10 @@ impl Segment {
         );
         // Clear stale emission_pending bit in case this slot was reused from a
         // tombstoned factory that had a pending emission when it was removed.
-        self.emission_pending.grow(self.factory_arrays.len());
-        self.emission_pending.remove(id.idx());
+        if self.emission_pending.len() < self.factory_arrays.len() {
+            self.emission_pending.resize(self.factory_arrays.len());
+        }
+        self.emission_pending.clear_bit(id.idx());
         id
     }
 

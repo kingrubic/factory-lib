@@ -185,8 +185,8 @@ pub struct Segment {
     /// Factories that completed their cycle but couldn't emit (output blocked).
     /// Persists across ticks so the partition logic routes them back to
     /// `completing_this_tick` for emission retry instead of `process_idle_factories`.
-    #[rkyv(with = rkyv::with::Skip)]
-    pub(super) emission_pending: FixedBitSet,
+    /// Serialized (not skipped) because losing it causes product loss on restore.
+    pub(super) emission_pending: PackedBitmap,
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
@@ -331,7 +331,7 @@ impl PartialEq for Segment {
         // - belt_has_input_cache, belt_has_output_cache, belt_io_topology_cache (cached topology)
         // - station_slot_* maps (cached topology)
         // - ff_completed_scratch, factory_*_scratch (reusable scratch buffers, not state)
-        // - emission_pending (transient cross-tick state, reset on reattach — not persistent)
+        // - emission_pending is NOT skipped — it is persistent cross-tick state (serialized)
         // - compiled_state (compilation is deterministic given same input state)
     }
 }
@@ -408,7 +408,7 @@ impl Segment {
             factory_mid_cycle_scratch: Vec::new(),
             factory_no_power_scratch: Vec::new(),
             factory_mid_cycle_sat_scratch: Vec::new(),
-            emission_pending: FixedBitSet::new(),
+            emission_pending: PackedBitmap::default(),
             // Power satisfaction (populated by World before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
@@ -489,7 +489,6 @@ impl Segment {
         self.sync_executed_belts = PackedBitmap::new(belt_count);
         self.sync_executed_routers = PackedBitmap::new(router_count);
         self.sync_satisfaction_changed = PackedBitmap::new(factory_count);
-        self.emission_pending = FixedBitSet::new();
 
         // Mark topology as dirty so recompute_execution_order runs fully
         self.order_dirty = true;

@@ -613,7 +613,9 @@ impl Segment {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
 
         // Ensure emission_pending bitmap is large enough for all factory indices.
-        self.emission_pending.grow(self.factory_arrays.len());
+        if self.emission_pending.len() < self.factory_arrays.len() {
+            self.emission_pending.resize(self.factory_arrays.len());
+        }
 
         // Filter to only due factories (from drain_due_factories at tick start)
         let filter_due_span = tracing::trace_span!("filter_due_factories").entered();
@@ -709,7 +711,7 @@ impl Segment {
                 if satisfaction == 0 {
                     no_power.push(fid);
                 } else if self.ff_completed_scratch.contains(fid.idx())
-                    || self.emission_pending.contains(fid.idx())
+                    || self.emission_pending.get(fid.idx())
                 {
                     // Just completed via fast-forward, or completed previously
                     // but couldn't emit (output blocked) — needs emission retry
@@ -989,7 +991,7 @@ impl Segment {
             // next tick, which skips emission and loses the completed cycle's products.
             for &fid in &output_blocked {
                 if self.factory_arrays.remaining_ticks_in_cycle(fid) == 0 {
-                    self.emission_pending.insert(fid.idx());
+                    self.emission_pending.set(fid.idx());
                 }
             }
         }
@@ -1008,7 +1010,7 @@ impl Segment {
         deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &emitted);
         // Clear emission_pending for factories that successfully emitted
         for &fid in &emitted {
-            self.emission_pending.remove(fid.idx());
+            self.emission_pending.clear_bit(fid.idx());
         }
 
         // Accumulate research points for factories that completed a cycle
