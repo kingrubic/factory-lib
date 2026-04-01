@@ -35,7 +35,6 @@ fn mid_cycle_resets_progress_on_recipe_change() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     // Allocate buffers manually
@@ -105,7 +104,6 @@ fn fluid_type_change_displaces_consumer() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     let factory_id = factory_arrays.add_from_config(config, 60, TEST_CONFIG_ID);
@@ -181,7 +179,6 @@ fn fluid_type_change_displaces_producer() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     let factory_id = factory_arrays.add_from_config(config, 60, TEST_CONFIG_ID);
@@ -255,7 +252,6 @@ fn same_fluid_type_preserves_level() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     let factory_id = factory_arrays.add_from_config(config, 60, TEST_CONFIG_ID);
@@ -324,7 +320,6 @@ fn resize_below_active_recipe_rejected_items() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     let factory_id = factory_arrays.add_from_config(config, 60, TEST_CONFIG_ID);
@@ -402,7 +397,6 @@ fn resize_below_active_recipe_rejected_fluids() {
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     let factory_id = factory_arrays.add_from_config(config, 60, TEST_CONFIG_ID);

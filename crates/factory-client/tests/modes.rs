@@ -2657,6 +2657,7 @@ fn factory_cache_after_set_recipe_with_buffers() {
         }],
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contributions: Vec::new(),
     };
     client
         .mutate_segment(segment_id, |mutation| {
@@ -3215,6 +3216,7 @@ fn recipe_change_buffer_correctness() {
         }],
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contributions: Vec::new(),
     };
     client
         .mutate_segment(segment_id, |mutation| {

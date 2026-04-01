@@ -821,7 +821,7 @@ pub struct FactorySpec {
     /// Fluid outputs produced per production cycle.
     pub fluid_outputs: Vec<FluidRequirement>,
     /// Research points contributed per cycle completion.
-    pub research_contribution: Option<ResearchContribution>,
+    pub research_contributions: Vec<ResearchContribution>,
 }
 
 impl FactorySpec {
@@ -848,7 +848,7 @@ impl FactorySpec {
             input_filters: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
-            research_contribution: None,
+            research_contributions: Vec::new(),
         }
     }
 
@@ -876,7 +876,7 @@ impl FactorySpec {
             input_filters: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
-            research_contribution: None,
+            research_contributions: Vec::new(),
         }
     }
 
@@ -916,7 +916,11 @@ impl FactorySpec {
     pub(crate) fn to_config(&self) -> FactoryConfig {
         use crate::production::factory::Recipe;
         let recipe = match (&self.input_requirements, &self.output_products) {
-            (Some(inputs), Some(outputs)) => Some(Recipe::new(inputs.clone(), outputs.clone())),
+            (Some(inputs), Some(outputs)) => {
+                let mut r = Recipe::new(inputs.clone(), outputs.clone());
+                r.research_contributions = self.research_contributions.clone();
+                Some(r)
+            }
             _ => None,
         };
         FactoryConfig {
@@ -926,7 +930,6 @@ impl FactorySpec {
             network_id: self.network_id,
             fluid_inputs: self.fluid_inputs.clone(),
             fluid_outputs: self.fluid_outputs.clone(),
-            research_contribution: self.research_contribution,
         }
     }
 
@@ -4431,7 +4434,7 @@ mod tests {
                 input_filters: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
-                research_contribution: None,
+                research_contributions: Vec::new(),
             });
 
             // Belt from source, dangling at front

@@ -449,15 +449,13 @@ impl Segment {
             deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &[factory_id]);
 
             // Accumulate research points for completed cycle
-            if let Some(contrib) = self
-                .factory_arrays
-                .config(factory_id)
-                .and_then(|c| c.research_contribution)
-            {
-                *self
-                    .research_counters
-                    .entry(contrib.research_type)
-                    .or_insert(0) += contrib.amount as u64;
+            if let Some(config) = self.factory_arrays.config(factory_id) {
+                for contrib in config.research_contributions() {
+                    *self
+                        .research_counters
+                        .entry(contrib.research_type)
+                        .or_insert(0) += contrib.amount as u64;
+                }
             }
         }
 

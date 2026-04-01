@@ -527,10 +527,11 @@ impl Segment {
         if !self.research_blocked.any() {
             return false;
         }
-        self.factory_arrays
-            .config(fid)
-            .and_then(|c| c.research_contribution)
-            .is_some_and(|contrib| self.research_blocked.get(contrib.research_type.0 as usize))
+        self.factory_arrays.config(fid).is_some_and(|c| {
+            c.research_contributions()
+                .iter()
+                .any(|contrib| self.research_blocked.get(contrib.research_type.0 as usize))
+        })
     }
 
     /// Returns a reference to the router arrays in this segment.
@@ -1046,15 +1047,13 @@ impl Segment {
                 }
 
                 // Accumulate research points for completed cycle
-                if let Some(contrib) = self
-                    .factory_arrays
-                    .config(fid)
-                    .and_then(|c| c.research_contribution)
-                {
-                    *self
-                        .research_counters
-                        .entry(contrib.research_type)
-                        .or_insert(0) += contrib.amount as u64;
+                if let Some(config) = self.factory_arrays.config(fid) {
+                    for contrib in config.research_contributions() {
+                        *self
+                            .research_counters
+                            .entry(contrib.research_type)
+                            .or_insert(0) += contrib.amount as u64;
+                    }
                 }
 
                 // Start new cycle

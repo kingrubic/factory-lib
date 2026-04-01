@@ -4,9 +4,10 @@
 //! Points accumulate in segment-local counters, merged by World after each tick.
 
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::production::Recipe;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
-use factory_types::{ItemType, ResearchTypeId};
+use factory_types::{ItemBatch, ItemType, ResearchContribution, ResearchTypeId};
 
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
@@ -694,5 +695,286 @@ fn research_slightly_overshoots_cap() {
     assert!(
         points <= 30,
         "Overshoot should be bounded (at most one extra cycle), got {points}"
+    );
+}
+
+// =========================================================================
+// Mutation API Tests — verifying research works when set via set_factory_recipe
+// =========================================================================
+
+/// Helper: create a World with power, add a no-recipe factory via mutation API,
+/// return (world, segment_id, factory_id).
+fn setup_no_recipe_factory() -> (World, factory_types::SegmentId, factory_types::FactoryId) {
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let _network = world.network_for_node(power_node).unwrap();
+    world
+        .add_passive_generator(power_node, WATTS as u32)
+        .unwrap();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Create segment with a storage (output sink) and a no-recipe factory
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CYCLE_TICKS).with_power_consumer(power_node, WATTS),
+        )
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Get the factory ID (first factory in the segment)
+    let factory_id = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.factory_arrays()
+            .alive_factories()
+            .next()
+            .expect("should have a factory")
+    };
+
+    (world, segment_id, factory_id)
+}
+
+#[test]
+fn set_recipe_with_research_generates_points() {
+    let (mut world, segment_id, factory_id) = setup_no_recipe_factory();
+
+    // Set a recipe WITH research via mutation API
+    let recipe = Recipe::new(
+        vec![],
+        vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+    )
+    .with_research(vec![ResearchContribution {
+        research_type: RESEARCH_RED,
+        amount: 10,
+    }]);
+
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.set_factory_recipe(factory_id, recipe, CYCLE_TICKS);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run enough ticks for cycles to complete
+    for _ in 0..30 {
+        world.run();
+    }
+
+    let points = world.research_points(RESEARCH_RED);
+    assert!(
+        points > 0,
+        "Research should accumulate when set via mutation API, got {points}"
+    );
+}
+
+#[test]
+fn change_recipe_changes_research_type() {
+    let (mut world, segment_id, factory_id) = setup_no_recipe_factory();
+
+    // Set recipe with RESEARCH_RED
+    let recipe_red = Recipe::new(
+        vec![],
+        vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+    )
+    .with_research(vec![ResearchContribution {
+        research_type: RESEARCH_RED,
+        amount: 10,
+    }]);
+
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.set_factory_recipe(factory_id, recipe_red, CYCLE_TICKS);
+        })
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..30 {
+        world.run();
+    }
+
+    let red_before = world.research_points(RESEARCH_RED);
+    assert!(red_before > 0, "Red should accumulate first");
+
+    // Drain to reset
+    world.drain_research();
+
+    // Change recipe to RESEARCH_BLUE
+    let recipe_blue = Recipe::new(
+        vec![],
+        vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+    )
+    .with_research(vec![ResearchContribution {
+        research_type: RESEARCH_BLUE,
+        amount: 25,
+    }]);
+
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.set_factory_recipe(factory_id, recipe_blue, CYCLE_TICKS);
+        })
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..30 {
+        world.run();
+    }
+
+    let red_after = world.research_points(RESEARCH_RED);
+    let blue_after = world.research_points(RESEARCH_BLUE);
+    assert_eq!(
+        red_after, 0,
+        "Red should stop accumulating after recipe change"
+    );
+    assert!(
+        blue_after > 0,
+        "Blue should accumulate after recipe change, got {blue_after}"
+    );
+}
+
+#[test]
+fn clear_recipe_stops_research() {
+    let (mut world, segment_id, factory_id) = setup_no_recipe_factory();
+
+    // Set recipe with research
+    let recipe = Recipe::new(
+        vec![],
+        vec![ItemBatch {
+            item_type: ITEM_A,
+            quantity: 1,
+        }],
+    )
+    .with_research(vec![ResearchContribution {
+        research_type: RESEARCH_RED,
+        amount: 10,
+    }]);
+
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.set_factory_recipe(factory_id, recipe, CYCLE_TICKS);
+        })
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..30 {
+        world.run();
+    }
+
+    let points_before = world.research_points(RESEARCH_RED);
+    assert!(points_before > 0, "Should accumulate before clear");
+
+    // Drain and clear recipe
+    world.drain_research();
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.clear_factory_recipe(factory_id);
+        })
+        .unwrap()
+        .unwrap();
+
+    for _ in 0..30 {
+        world.run();
+    }
+
+    let points_after = world.research_points(RESEARCH_RED);
+    assert_eq!(
+        points_after, 0,
+        "No research should accumulate after clearing recipe"
+    );
+}
+
+#[test]
+fn multiple_research_contributions_per_recipe() {
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let _network = world.network_for_node(power_node).unwrap();
+    world
+        .add_passive_generator(power_node, WATTS as u32)
+        .unwrap();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Use builder with chained with_research calls for multiple types
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CYCLE_TICKS)
+                .with_power_consumer(power_node, WATTS)
+                .with_research(RESEARCH_RED, 10)
+                .with_research(RESEARCH_BLUE, 25),
+        )
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    world.add_segment(segment).unwrap();
+
+    for _ in 0..30 {
+        world.run();
+    }
+
+    let red = world.research_points(RESEARCH_RED);
+    let blue = world.research_points(RESEARCH_BLUE);
+    assert!(red > 0, "Red should accumulate, got {red}");
+    assert!(blue > 0, "Blue should accumulate, got {blue}");
+    assert!(
+        blue > red,
+        "Blue (25/cycle) should be greater than red (10/cycle), got blue={blue}, red={red}"
+    );
+}
+
+#[test]
+fn research_blocked_any_type_blocks_factory() {
+    let mut world = World::new();
+    let power_node = world.add_power_node();
+    let _network = world.network_for_node(power_node).unwrap();
+    world
+        .add_passive_generator(power_node, WATTS as u32)
+        .unwrap();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Factory produces both red and blue research
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, CYCLE_TICKS)
+                .with_power_consumer(power_node, WATTS)
+                .with_research(RESEARCH_RED, 10)
+                .with_research(RESEARCH_BLUE, 10),
+        )
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    world.add_segment(segment).unwrap();
+
+    // Cap only RED at a very low value
+    world.set_research_cap(RESEARCH_RED, 10);
+    // Blue is uncapped
+
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let red = world.research_points(RESEARCH_RED);
+    let blue = world.research_points(RESEARCH_BLUE);
+
+    // Red should be capped (at most one overshoot cycle)
+    assert!(
+        red <= 20,
+        "Red should be capped near 10 (with possible overshoot), got {red}"
+    );
+    // Blue should also be limited because the factory blocks when ANY type is capped
+    assert!(
+        blue <= 20,
+        "Blue should also be limited since factory blocks when red is capped, got {blue}"
     );
 }

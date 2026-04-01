@@ -1186,12 +1186,11 @@ impl World {
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             for fid in segment.factory_arrays.alive_factories().collect::<Vec<_>>() {
-                if segment
-                    .factory_arrays
-                    .config(fid)
-                    .and_then(|c| c.research_contribution)
-                    .is_some_and(|contrib| contrib.research_type == rt)
-                {
+                if segment.factory_arrays.config(fid).is_some_and(|c| {
+                    c.research_contributions()
+                        .iter()
+                        .any(|contrib| contrib.research_type == rt)
+                }) {
                     segment.factory_arrays.wake(fid, next_tick);
                 }
             }

@@ -273,7 +273,7 @@ mod tests {
                 input_filters: None,
                 fluid_inputs: vec![],
                 fluid_outputs: vec![],
-                research_contribution: None,
+                research_contributions: vec![],
             },
         };
         let rt = roundtrip!(op, MutationOp);
@@ -359,6 +359,7 @@ mod tests {
                 }],
                 fluid_inputs: vec![],
                 fluid_outputs: vec![],
+                research_contributions: vec![],
             },
             ticks_per_cycle: 120,
         };

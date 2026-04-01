@@ -1527,6 +1527,7 @@ fn recipe_change_swaps_fluid_type() {
             volume_per_cycle: vpc,
         }],
         fluid_outputs: vec![],
+        research_contributions: vec![],
     };
 
     let result = world
@@ -1617,6 +1618,7 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
             volume_per_cycle: 100,
         }],
         fluid_outputs: vec![],
+        research_contributions: vec![],
     };
 
     world

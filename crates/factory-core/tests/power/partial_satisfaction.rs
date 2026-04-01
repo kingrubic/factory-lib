@@ -394,7 +394,7 @@ fn consumer_without_network_is_no_power() {
         input_filters: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
+        research_contributions: Vec::new(),
     });
     let result = mutation.commit_default().unwrap();
     let factory_id = result.factory(pending).unwrap();
@@ -469,7 +469,7 @@ fn power_role_none_runs_at_full_speed() {
         input_filters: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
+        research_contributions: Vec::new(),
     });
     let result = mutation.commit_default().unwrap();
     let factory_id = result.factory(pending).unwrap();

@@ -44,7 +44,6 @@ fn sample_factory(
         network_id: None,
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     let fid = fixture
@@ -87,7 +86,6 @@ fn consumer_factory(
         network_id: Some(PowerNetworkId(0)),
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     let fid = fixture
@@ -130,7 +128,6 @@ fn producer_factory(
         network_id: Some(PowerNetworkId(0)),
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
-        research_contribution: None,
     };
 
     let fid = fixture

@@ -665,6 +665,7 @@ fn test_set_factory_recipe_via_mutation() {
         }],
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contributions: Vec::new(),
     };
 
     {
@@ -817,6 +818,7 @@ fn test_change_factory_recipe_via_mutation() {
         ],
         fluid_inputs: Vec::new(),
         fluid_outputs: Vec::new(),
+        research_contributions: Vec::new(),
     };
 
     {

@@ -230,6 +230,8 @@ pub struct Recipe {
     pub fluid_inputs: Vec<FluidBatch>,
     /// Fluids produced per production cycle.
     pub fluid_outputs: Vec<FluidBatch>,
+    /// Research points contributed when a factory completes a production cycle.
+    pub research_contributions: Vec<ResearchContribution>,
 }
 
 impl Recipe {
@@ -266,6 +268,7 @@ impl Recipe {
             output_products,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
+            research_contributions: Vec::new(),
         }
     }
 
@@ -288,7 +291,14 @@ impl Recipe {
             output_products,
             fluid_inputs,
             fluid_outputs,
+            research_contributions: Vec::new(),
         }
+    }
+
+    /// Returns a new recipe with the given research contributions.
+    pub fn with_research(mut self, contributions: Vec<ResearchContribution>) -> Self {
+        self.research_contributions = contributions;
+        self
     }
 
     /// Returns true if this is an "empty" recipe (no solid or fluid inputs/outputs).
@@ -332,9 +342,6 @@ pub struct FactoryConfig {
     /// Each entry specifies a fluid type, volume per cycle, buffer capacity,
     /// and which fluid network to deposit into.
     pub fluid_outputs: Vec<FluidRequirement>,
-    /// Research points contributed when this factory completes a production cycle.
-    /// `None` means factory does not contribute research.
-    pub research_contribution: Option<ResearchContribution>,
 }
 
 impl FactoryConfig {
@@ -353,7 +360,6 @@ impl FactoryConfig {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
-            research_contribution: None,
         }
     }
 
@@ -371,7 +377,6 @@ impl FactoryConfig {
             network_id,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
-            research_contribution: None,
         }
     }
 
@@ -391,6 +396,14 @@ impl FactoryConfig {
             .as_ref()
             .expect("input_requirements() called on factory without recipe")
             .input_requirements
+    }
+
+    /// Returns the research contributions for this factory's recipe.
+    /// Returns an empty slice if no recipe is set.
+    pub fn research_contributions(&self) -> &[ResearchContribution] {
+        self.recipe
+            .as_ref()
+            .map_or(&[], |r| &r.research_contributions)
     }
 
     /// Returns the output products.
@@ -1704,7 +1717,6 @@ impl FactoryArrays {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
-            research_contribution: None,
         };
         let id = self.add(config, 1, slot_limit_config_id); // ticks_per_cycle=1 (unused until recipe set)
         self.wake_at_tick[id.idx()] = TICK_NEVER;
@@ -3420,7 +3432,6 @@ pub(crate) mod tests {
                 network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
-                research_contribution: None,
             },
             ticks_per_cycle,
             TEST_CONFIG_ID,
@@ -3552,7 +3563,6 @@ pub(crate) mod tests {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
-            research_contribution: None,
         };
         let fid = arrays.add(config, 10, TEST_CONFIG_ID);
         // Set up mid-cycle state: remaining=5, wake at tick 100, last computed at 95
@@ -3583,7 +3593,6 @@ pub(crate) mod tests {
             network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
-            research_contribution: None,
         };
         let fid = arrays.add(config, 10, TEST_CONFIG_ID);
         arrays.set_remaining_ticks_in_cycle(fid, 5);
@@ -3884,7 +3893,6 @@ pub(crate) mod tests {
                 network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
-                research_contribution: None,
             },
             10,
             TEST_CONFIG_ID,
@@ -3928,7 +3936,6 @@ pub(crate) mod tests {
                 network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
-                research_contribution: None,
             },
             10,
             TEST_CONFIG_ID,

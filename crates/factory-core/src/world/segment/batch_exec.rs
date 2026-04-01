@@ -1015,15 +1015,13 @@ impl Segment {
 
         // Accumulate research points for factories that completed a cycle
         for &fid in &emitted {
-            if let Some(contrib) = self
-                .factory_arrays
-                .config(fid)
-                .and_then(|c| c.research_contribution)
-            {
-                *self
-                    .research_counters
-                    .entry(contrib.research_type)
-                    .or_insert(0) += contrib.amount as u64;
+            if let Some(config) = self.factory_arrays.config(fid) {
+                for contrib in config.research_contributions() {
+                    *self
+                        .research_counters
+                        .entry(contrib.research_type)
+                        .or_insert(0) += contrib.amount as u64;
+                }
             }
         }
 
