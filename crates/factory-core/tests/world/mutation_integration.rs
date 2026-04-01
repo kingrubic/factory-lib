@@ -1,0 +1,328 @@
+//! Integration tests for mutations applied through `World::mutate_segment`.
+//!
+//! These tests verify that belt topology mutations (extend, shrink) and
+//! factory removal with combined power+fluid cleanup work correctly when
+//! executed through the World API path rather than direct Segment access.
+
+use super::super::common::{ITEM_A, ITEM_B, run_checked, with_segment};
+use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::World;
+use factory_core::world::mutation::BeltEnd;
+use factory_types::{
+    BeltDistance, BeltId, BeltSpeed, FactoryId, FactoryRef, FluidType, ITEM_SIZE, StorageRef,
+};
+
+const WATER: FluidType = 1;
+
+// =========================================================================
+// Belt Extend / Shrink Through World
+// =========================================================================
+
+/// Extending a belt mid-simulation: disconnect the source end, extend, reconnect.
+///
+/// Source -> Belt -> Storage; disconnect back end, extend, reconnect, verify flow resumes.
+#[test]
+fn extend_belt_mid_simulation_preserves_flow() {
+    use factory_core::world::mutation::ConnectionTarget;
+
+    let mut world = World::new_sequential();
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node, 100))
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0, 0));
+    let belt_id = BeltId::new(0, 0);
+
+    // Run 50 ticks — items flow to storage
+    run_checked(&mut world, segment_id, 50);
+    let items_before = world.storage_item_count(storage).unwrap();
+    assert!(items_before > 0, "items should flow to storage");
+
+    // Disconnect back end (factory side), extend, then reconnect
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.disconnect_belt_end(belt_id, BeltEnd::Back);
+        })
+        .unwrap()
+        .unwrap();
+
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
+        })
+        .unwrap()
+        .unwrap();
+
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.connect_dangling_end(
+                belt_id,
+                BeltEnd::Back,
+                ConnectionTarget::factory(FactoryId::new(0, 0), 0),
+            );
+        })
+        .unwrap()
+        .unwrap();
+
+    // Verify belt is longer
+    let new_length = with_segment(&world, segment_id, |seg| {
+        seg.belts()[belt_id.idx()].length()
+    });
+    // Original was ITEM_SIZE (from SegmentBuilder default), now +2*ITEM_SIZE
+    assert_eq!(
+        new_length,
+        ITEM_SIZE as BeltDistance * 3,
+        "belt should be extended"
+    );
+
+    // Run 50 more ticks — items should continue flowing
+    run_checked(&mut world, segment_id, 50);
+    let items_after = world.storage_item_count(storage).unwrap();
+    assert!(
+        items_after > items_before,
+        "items should continue flowing after extend: before={items_before}, after={items_after}"
+    );
+}
+
+/// Shrinking a belt mid-simulation displaces items but flow resumes.
+///
+/// Source -> long Belt -> Storage; shrink the belt, verify items continue.
+#[test]
+fn shrink_belt_mid_simulation_resumes_flow() {
+    let mut world = World::new_sequential();
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Use a longer belt so shrinking doesn't remove the whole thing
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node, 100))
+        .storage(10_000, cfg)
+        .edge(
+            factory_core::utils::builders::EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance * 6, ITEM_SIZE as BeltSpeed),
+        )
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0, 0));
+    let belt_id = BeltId::new(0, 0);
+
+    // Run 50 ticks — items flow to storage
+    run_checked(&mut world, segment_id, 50);
+    let items_before = world.storage_item_count(storage).unwrap();
+    assert!(items_before > 0, "items should flow to storage");
+
+    // Shrink the belt from the back by 2 item slots
+    let commit = world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
+        })
+        .unwrap()
+        .unwrap();
+
+    // Verify belt is shorter
+    let new_length = with_segment(&world, segment_id, |seg| {
+        seg.belts()[belt_id.idx()].length()
+    });
+    assert_eq!(
+        new_length,
+        ITEM_SIZE as BeltDistance * 4,
+        "belt should be shrunk"
+    );
+
+    // Any displaced items are reported in belt_modifications
+    // (they might be empty if no items were in the shrunk region)
+    let _ = &commit.belt_modifications;
+
+    // Run 100 more ticks — items should continue flowing
+    run_checked(&mut world, segment_id, 100);
+    let items_after = world.storage_item_count(storage).unwrap();
+    assert!(
+        items_after > items_before,
+        "items should continue flowing after shrink: before={items_before}, after={items_after}"
+    );
+}
+
+// =========================================================================
+// Factory Removal: Combined Power + Fluid Cleanup
+// =========================================================================
+
+/// Removing a factory with both power consumption and fluid consumption
+/// correctly cleans up fluid network stats and the remaining factory
+/// continues producing with both power and fluid.
+#[test]
+fn remove_factory_cleans_up_power_and_fluid() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    world.add_passive_generator(power_node, 10_000).unwrap();
+
+    let fluid_net = world.add_fluid_network();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let power_per_factory: u64 = 200;
+    let tpc = 10;
+    let vpc = 100;
+
+    // Two factories, each with power AND fluid requirements
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, power_per_factory)
+                .with_fluid_input(WATER, vpc, 500),
+        )
+        .factory(
+            FactoryBuilder::source(ITEM_B, 1, tpc)
+                .with_power_consumer(power_node, power_per_factory)
+                .with_fluid_input(WATER, vpc, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+    let f0 = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let f1 = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    world
+        .attach_fluid_input_to_network(f0, 0, fluid_net)
+        .unwrap();
+    world
+        .attach_fluid_input_to_network(f1, 0, fluid_net)
+        .unwrap();
+
+    // Run until factories are online and producing
+    for _ in 0..30 {
+        world.run();
+    }
+
+    // Snapshot fluid stats before removal
+    let fluid_stats_before = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(
+        fluid_stats_before.consumption > 0,
+        "should have fluid consumption from 2 factories"
+    );
+
+    // Verify both factories are producing
+    let items_before_removal = world
+        .storage_item_count(StorageRef::new(
+            segment_id,
+            factory_types::StorageId::new(0, 0),
+        ))
+        .unwrap();
+    assert!(
+        items_before_removal > 0,
+        "factories should have produced items"
+    );
+
+    // Remove factory 0
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_factory(FactoryId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Run a tick to process side effects
+    world.run();
+
+    // Fluid consumption should decrease (one consumer removed)
+    let fluid_stats_after = world.fluid_network_stats(fluid_net).unwrap();
+    assert!(
+        fluid_stats_after.consumption < fluid_stats_before.consumption,
+        "fluid consumption should decrease: before={}, after={}",
+        fluid_stats_before.consumption,
+        fluid_stats_after.consumption
+    );
+
+    // Remaining factory (factory 1) should continue producing with both power and fluid
+    let items_before = world
+        .storage_item_count(StorageRef::new(
+            segment_id,
+            factory_types::StorageId::new(0, 0),
+        ))
+        .unwrap();
+    for _ in 0..50 {
+        world.run();
+    }
+    let items_after = world
+        .storage_item_count(StorageRef::new(
+            segment_id,
+            factory_types::StorageId::new(0, 0),
+        ))
+        .unwrap();
+    assert!(
+        items_after > items_before,
+        "remaining factory should continue producing: before={items_before}, after={items_after}"
+    );
+}
+
+/// Removing a power-producing factory (fuel generator) correctly reports
+/// capacity offline to the power network.
+#[test]
+fn remove_fuel_generator_reports_offline() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let power_network = world.network_for_node(power_node).unwrap();
+    // No passive generator — only the fuel generator supplies power
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let generator_power: u64 = 500;
+
+    // Factory 0: fuel generator (power producer, source factory)
+    // Factory 1: consumer that depends on the generator
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, 10).with_power_producer(power_node, generator_power),
+        )
+        .factory(FactoryBuilder::source(ITEM_B, 1, 10).with_power_consumer(power_node, 100))
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Run until the generator is online
+    for _ in 0..30 {
+        world.run();
+    }
+
+    let stats_before = world.network_stats(power_network).unwrap();
+    assert!(
+        stats_before.production > 0,
+        "fuel generator should contribute production"
+    );
+
+    // Remove the fuel generator
+    world
+        .mutate_segment(segment_id, |mutation| {
+            mutation.remove_factory(FactoryId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    world.run();
+
+    let stats_after = world.network_stats(power_network).unwrap();
+    assert!(
+        stats_after.production < stats_before.production,
+        "production should decrease after removing generator: before={}, after={}",
+        stats_before.production,
+        stats_after.production
+    );
+}
