@@ -2021,8 +2021,10 @@ fn parallel_execution_with_fluid() {
         par_consumption > 0,
         "Parallel should have consumption: {par_consumption}"
     );
+    // Capacity = explicit tank (100_000) + implicit passive source capacity (500)
+    let expected_capacity = 100_500;
     assert!(
-        seq_level <= 100_000 && par_level <= 100_000,
+        seq_level <= expected_capacity && par_level <= expected_capacity,
         "Pool levels should be within capacity: seq={seq_level}, par={par_level}"
     );
 }
@@ -3310,6 +3312,266 @@ fn mixed_input_factory_blocked_without_fluid() {
     assert_eq!(
         output_items, 0,
         "Factory with items but NO fluid should not produce, got {output_items}"
+    );
+}
+
+// =========================================================================
+// Steady-State: Coal Miner + Coal Generator with Passive Water Source
+// =========================================================================
+
+/// A coal generator consumes coal (items) and water (fluid) to produce power,
+/// which in turn powers a coal miner that feeds coal back to the generator.
+/// The water comes from a passive source with NO explicit tank — capacity is
+/// provided implicitly by the passive source's rate. Runs 2000 ticks to
+/// validate steady-state behavior.
+///
+/// Setup:
+///   Storage0 (coal) ←→ CoalGenerator (power producer, water consumer)
+///                   ←   CoalMiner (power consumer, coal producer)
+///   WaterNetwork (passive source, no tank) → CoalGenerator fluid input
+///   PowerNetwork ← CoalGenerator (producer) → CoalMiner (consumer)
+#[test]
+fn coal_generator_with_passive_water_steady_state() {
+    let mut world = World::new_sequential();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Power network — no passive generator; power comes from the coal generator.
+    let power_node = world.add_power_node();
+
+    // Water network — passive source only, NO explicit tank.
+    // Implicit capacity = rate = 500 mB. This is the feature under test.
+    let water_net = world.add_fluid_network();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
+    // Intentionally no add_tank_capacity or add_fluid_to_pool.
+
+    let coal: ItemType = 20;
+    let generator_power: u64 = 5_000;
+    let miner_power: u64 = 100;
+    let tpc: u16 = 10;
+    let vpc: u16 = 100; // 100 mB water per generator cycle → 10 mB/tick
+
+    let segment = SegmentBuilder::new()
+        // Storage 0: shared coal buffer, seeded with coal to bootstrap
+        .storage_with_items(cfg, coal, 50)
+        // Factory 0: coal generator — consumes coal + water, produces power
+        .factory(
+            FactoryBuilder::sink(vec![(coal, 1)], tpc)
+                .with_power_producer(power_node, generator_power)
+                .with_fluid_input(WATER, vpc, 500),
+        )
+        // Factory 1: coal miner — produces coal, needs power
+        .factory(FactoryBuilder::source(coal, 1, tpc).with_power_consumer(power_node, miner_power))
+        // Connect: Storage0 → Generator (input 0 = coal)
+        .connect_storage_to_factory(0, 0, 0)
+        // Connect: Miner → Storage0 (coal loops back)
+        .connect_factory_to_storage(1, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Attach generator's fluid input to water network
+    let generator_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(generator_ref, 0, water_net)
+        .unwrap();
+
+    // Verify implicit capacity was applied
+    let (_, capacity) = world.fluid_pool_level(water_net).unwrap();
+    assert_eq!(
+        capacity, 500,
+        "Passive source with rate 500 should contribute 500 mB implicit capacity"
+    );
+
+    // Run for 2000 ticks to reach and validate steady state.
+    for _ in 0..2_000 {
+        world.run();
+    }
+
+    // Pool level must stay within bounds (no overflow from implicit capacity).
+    let (level, capacity) = world.fluid_pool_level(water_net).unwrap();
+    assert!(
+        level <= capacity,
+        "Pool level must not exceed capacity: level={level}, capacity={capacity}"
+    );
+
+    // The generator should have consumed coal (it ran).
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let remaining_coal = seg.storages()[0].total_item_count();
+    drop(seg);
+
+    // Either the miner replenished coal, or the generator consumed some of the seed.
+    // With 50 seed + miner output over 2k ticks, this should be well above 0
+    // if the system is running, or below 50 if generator consumed any seed.
+    // The key assertion: the system is not deadlocked.
+    assert!(
+        remaining_coal != 50,
+        "Coal count unchanged at seed value — system appears deadlocked"
+    );
+
+    // Water network should show consumption from the generator.
+    let stats = world.fluid_network_stats(water_net).unwrap();
+    assert!(
+        stats.satisfaction > 0,
+        "Water network should have non-zero satisfaction"
+    );
+}
+
+/// Active water extractor (factory fluid output) + coal miner + coal generator
+/// with power bootstrap removal. Verifies that factory-produced fluid sustains
+/// steady-state operation after the passive power bootstrap is removed.
+///
+/// Phase 1 (bootstrap): Passive generator provides power so the water extractor
+///   and coal miner can start. Coal generator comes online as fuel arrives.
+/// Phase 2 (self-sustaining): Passive generator is removed. The coal generator
+///   must sustain the network using coal from the miner and water from the extractor.
+///
+/// Setup:
+///   Storage0 (coal seed) ←→ CoalGenerator (power producer, water consumer)
+///                         ←  CoalMiner (power consumer, coal source)
+///   WaterExtractor (power consumer, water producer) → WaterNetwork → CoalGenerator
+///   PowerNetwork ← CoalGenerator + PassiveGen(bootstrap) → all consumers
+#[test]
+fn active_water_extractor_with_power_bootstrap_removal() {
+    let mut world = World::new_sequential();
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Power network — passive generator bootstraps, removed later.
+    let power_node = world.add_power_node();
+    let bootstrap_gen = world.add_passive_generator(10_000);
+    world
+        .attach_passive_generator(bootstrap_gen, power_node)
+        .unwrap();
+
+    // Water network — NO passive source, NO tank beyond what's needed for
+    // the factory producer buffer to drain into the pool.
+    let water_net = world.add_fluid_network();
+    // Small tank: just enough for the producer-to-pool transit buffer.
+    // In a real game the network would have pipe/junction capacity; here we
+    // use a modest tank to keep the pool functional for active-only production.
+    world.add_tank_capacity(water_net, 5_000).unwrap();
+
+    let coal: ItemType = 20;
+    let generator_power: u64 = 5_000;
+    let miner_power: u64 = 100;
+    let extractor_power: u64 = 100;
+    let tpc: u16 = 10;
+    let water_vpc: u16 = 100; // 100 mB water per cycle
+
+    let segment = SegmentBuilder::new()
+        // Storage 0: shared coal buffer, generously seeded so the generator
+        // always has fuel available during and after the bootstrap phase.
+        .storage_with_items(cfg, coal, 200)
+        // Factory 0: coal generator — consumes coal + water, produces power
+        .factory(
+            FactoryBuilder::sink(vec![(coal, 1)], tpc)
+                .with_power_producer(power_node, generator_power)
+                .with_fluid_input(WATER, water_vpc, 500),
+        )
+        // Factory 1: coal miner — produces coal, needs power
+        .factory(FactoryBuilder::source(coal, 1, tpc).with_power_consumer(power_node, miner_power))
+        // Factory 2: water extractor — produces water (fluid output), needs power
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, extractor_power)
+                .with_fluid_output(WATER, water_vpc, 500),
+        )
+        // Storage 1: extractor item output (unused but required by source)
+        .storage(1_000, cfg)
+        // Connect: Storage0 → Generator (coal input)
+        .connect_storage_to_factory(0, 0, 0)
+        // Connect: Miner → Storage0 (coal loops back)
+        .connect_factory_to_storage(1, 0)
+        // Connect: Extractor → Storage1 (item output)
+        .connect_factory_to_storage(2, 1)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Attach fluid ports
+    let generator_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let extractor_ref = FactoryRef::new(segment_id, FactoryId::new(2, 0));
+    world
+        .attach_fluid_input_to_network(generator_ref, 0, water_net)
+        .unwrap();
+    world
+        .attach_fluid_output_to_network(extractor_ref, 0, water_net)
+        .unwrap();
+
+    // === Phase 1: Bootstrap with passive power (200 ticks) ===
+    for _ in 0..200 {
+        world.run();
+    }
+
+    // Verify the system is running: coal generator consumed some seed coal.
+    let coal_after_bootstrap = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert!(
+        coal_after_bootstrap != 200,
+        "System should have consumed seed coal during bootstrap phase"
+    );
+
+    // Water network should have active production from the extractor.
+    let stats = world.fluid_network_stats(water_net).unwrap();
+    assert!(
+        stats.production > 0,
+        "Water network should have active production from extractor: {stats:?}"
+    );
+    assert!(
+        stats.consumption > 0,
+        "Water network should have consumption from generator: {stats:?}"
+    );
+
+    // === Phase 2: Remove bootstrap power — system must self-sustain ===
+    world.remove_passive_generator(bootstrap_gen).unwrap();
+
+    // Snapshot coal count before self-sustaining phase.
+    let coal_before_phase2 = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+
+    // Run 2000 more ticks — the coal generator must keep the network alive
+    // using coal from the miner and water from the extractor.
+    for _ in 0..2_000 {
+        world.run();
+    }
+
+    // Pool level must stay within bounds.
+    let (level, capacity) = world.fluid_pool_level(water_net).unwrap();
+    assert!(
+        level <= capacity,
+        "Pool level must not exceed capacity: level={level}, capacity={capacity}"
+    );
+
+    // The coal miner should still be producing (power network is live).
+    // Coal count should have changed during the self-sustaining phase.
+    let coal_after_phase2 = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert!(
+        coal_after_phase2 != coal_before_phase2,
+        "Coal count unchanged during self-sustaining phase — system appears deadlocked \
+         (before={coal_before_phase2}, after={coal_after_phase2})"
+    );
+
+    // Water network should still show active production and consumption.
+    let stats = world.fluid_network_stats(water_net).unwrap();
+    assert!(
+        stats.production > 0,
+        "Water extractor should still be producing after bootstrap removal: {stats:?}"
+    );
+    assert!(
+        stats.consumption > 0,
+        "Generator should still be consuming water after bootstrap removal: {stats:?}"
     );
 }
 

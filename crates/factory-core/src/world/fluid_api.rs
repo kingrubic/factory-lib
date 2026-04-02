@@ -451,13 +451,14 @@ impl World {
             .into_iter()
             .collect();
 
-        // Calculate tank capacity on each side
-        let tank_capacity_a = self.fluid_tanks.total_capacity_on_nodes(&nodes_a);
-        let tank_capacity_b = self.fluid_tanks.total_capacity_on_nodes(&nodes_b);
-        let total_tank_capacity = tank_capacity_a as u64 + tank_capacity_b as u64;
-
         // Calculate passive source rates on each side
+        let source_rate_a = self.fluid_sources.total_rate_on_nodes(&nodes_a);
         let source_rate_b = self.fluid_sources.total_rate_on_nodes(&nodes_b);
+
+        // Calculate total capacity on each side (tanks + passive source implicit capacity)
+        let tank_capacity_a = self.fluid_tanks.total_capacity_on_nodes(&nodes_a) + source_rate_a;
+        let tank_capacity_b = self.fluid_tanks.total_capacity_on_nodes(&nodes_b) + source_rate_b;
+        let total_tank_capacity = tank_capacity_a as u64 + tank_capacity_b as u64;
 
         // Get original network state
         let Some(net_a_arc) = self.fluid_networks.get(network_a) else {
@@ -566,8 +567,8 @@ impl World {
                 .nodes_in_network(net_id)
                 .into_iter()
                 .collect();
-            let cap = self.fluid_tanks.total_capacity_on_nodes(&nodes) as u64;
             let rate = self.fluid_sources.total_rate_on_nodes(&nodes);
+            let cap = self.fluid_tanks.total_capacity_on_nodes(&nodes) as u64 + rate as u64;
             tank_caps.push(cap);
             source_rates.push(rate);
             total_tank_cap += cap;
@@ -975,14 +976,13 @@ impl World {
                 .fluid_node_graph
                 .detach_entity(FluidEntityId::PassiveSource(source_id));
 
-            // Remove production rate from the network
+            // Remove production rate and implicit capacity from the network
             if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id)
                 && let Some(network_arc) = self.fluid_networks.get(network_id)
             {
-                network_arc
-                    .write()
-                    .expect("lock poisoned")
-                    .remove_passive_source(rate);
+                let mut network = network_arc.write().expect("lock poisoned");
+                network.remove_passive_source(rate);
+                network.remove_tank_capacity(rate);
             }
         }
 
@@ -1019,12 +1019,11 @@ impl World {
         self.fluid_node_graph
             .attach_entity(FluidEntityId::PassiveSource(source_id), node)?;
 
-        // Add production rate to the network
+        // Add production rate and implicit capacity to the network
         if let Some(network_arc) = self.fluid_networks.get(network_id) {
-            network_arc
-                .write()
-                .expect("lock poisoned")
-                .add_passive_source(rate);
+            let mut network = network_arc.write().expect("lock poisoned");
+            network.add_passive_source(rate);
+            network.add_tank_capacity(rate);
         }
 
         self.fluid_sources.node[idx] = node;
@@ -1053,14 +1052,13 @@ impl World {
             .fluid_node_graph
             .detach_entity(FluidEntityId::PassiveSource(source_id));
 
-        // Remove production rate from the network
+        // Remove production rate and implicit capacity from the network
         if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id)
             && let Some(network_arc) = self.fluid_networks.get(network_id)
         {
-            network_arc
-                .write()
-                .expect("lock poisoned")
-                .remove_passive_source(rate);
+            let mut network = network_arc.write().expect("lock poisoned");
+            network.remove_passive_source(rate);
+            network.remove_tank_capacity(rate);
         }
         Ok(())
     }
@@ -1431,9 +1429,9 @@ impl World {
             .fluid_networks
             .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
-        net.write()
-            .expect("network lock poisoned")
-            .add_passive_source(rate);
+        let mut network = net.write().expect("network lock poisoned");
+        network.add_passive_source(rate);
+        network.add_tank_capacity(rate);
         Ok(())
     }
 
@@ -1449,9 +1447,9 @@ impl World {
             .fluid_networks
             .get(network_id)
             .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
-        net.write()
-            .expect("network lock poisoned")
-            .remove_passive_source(rate);
+        let mut network = net.write().expect("network lock poisoned");
+        network.remove_passive_source(rate);
+        network.remove_tank_capacity(rate);
         Ok(())
     }
 
