@@ -1489,12 +1489,12 @@ impl World {
     ///
     /// After `run()`, per-tick sync bitmaps are available on each segment:
     /// - `executed_factories_bitmap()` / `executed_belts_bitmap()` / `executed_routers_bitmap()`
-    /// - `satisfaction_changed_bitmap()` — factories with power satisfaction changes
+    /// - `satisfaction_changed_bitmap()` — factories with power or fluid satisfaction changes
     pub fn run(&mut self) {
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
-        // Must happen before the power phase, which sets satisfaction_changed bits.
+        // Must happen before the power/fluid phases, which set satisfaction_changed bits.
         for arc in self.segments.values() {
             arc.lock()
                 .expect("segment lock poisoned")
@@ -1580,6 +1580,29 @@ impl World {
             for network_id in fluid_networks_to_wake {
                 self.targeted_fluid_wake(network_id);
             }
+
+            // Mark factories on networks with any satisfaction change (increase
+            // or decrease) in the sync bitmap, so client caches resync fill rates
+            // even for idle factories without wake thresholds.
+            let fluid_networks_changed: Vec<_> = self
+                .fluid_networks
+                .iter()
+                .filter(|(_, n)| {
+                    n.read()
+                        .expect("network lock poisoned")
+                        .satisfaction_changed()
+                })
+                .map(|(id, _)| id)
+                .collect();
+
+            if !fluid_networks_changed.is_empty() {
+                for segment_arc in self.segments.values() {
+                    segment_arc
+                        .lock()
+                        .expect("segment lock poisoned")
+                        .collect_fluid_satisfaction_changed(&fluid_networks_changed);
+                }
+            }
         }
 
         // =====================================================================
@@ -1606,10 +1629,10 @@ impl World {
         // - sync_satisfaction_changed
         //   (populated by wake_and_collect_power_changes during Phase 1)
         //
-        // Note: Only *power* satisfaction changes are tracked in the bitmap.
-        // Fluid satisfaction changes are handled differently — `targeted_fluid_wake`
-        // (Phase 1b) wakes affected factories, which then appear in the
-        // executed_factories bitmap. Client cache sync happens through that path.
+        // Note: Both power and fluid satisfaction changes are tracked in the
+        // sync_satisfaction_changed bitmap. Power changes are set by
+        // wake_and_collect_power_changes (Phase 1); fluid changes are set by
+        // collect_fluid_satisfaction_changed (Phase 1b).
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs

@@ -76,7 +76,7 @@ impl FluidBufferCacheEntry {
         self.consumers.clear();
         self.consumers.reserve(consumer_ids.len());
         for &cid in consumer_ids {
-            let level = fb.consumer_level(cid) as f32;
+            let level = segment.flushed_consumer_level(cid) as f32;
             let capacity = fb.consumer_capacity(cid) as f32;
             let vpc = fb.consumer_volume_per_cycle(cid) as f32;
             let tpc = fb.consumer_ticks_per_cycle(cid) as f32;

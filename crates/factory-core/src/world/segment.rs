@@ -273,7 +273,7 @@ pub struct Segment {
     /// Routers that executed this tick. Cleared at the start of each run().
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_executed_routers: PackedBitmap,
-    /// Factories whose power satisfaction changed this tick (may overlap with executed).
+    /// Factories whose power or fluid satisfaction changed this tick (may overlap with executed).
     /// Set by the power phase before run(), cleared at the start of each run().
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_satisfaction_changed: PackedBitmap,
@@ -920,7 +920,7 @@ impl Segment {
     /// - [`executed_factories_bitmap()`] — factories that ran this tick
     /// - [`executed_belts_bitmap()`] — belts that ran this tick
     /// - [`executed_routers_bitmap()`] — routers that ran this tick
-    /// - [`satisfaction_changed_bitmap()`] — factories with power satisfaction changes
+    /// - [`satisfaction_changed_bitmap()`] — factories with power or fluid satisfaction changes
     pub fn run(
         &mut self,
         networks: &[&PowerNetwork],
@@ -1338,8 +1338,8 @@ impl Segment {
 
     /// Clears and resizes all per-tick sync bitmaps to match current entity counts.
     ///
-    /// Must be called at the start of each tick, before the power phase sets
-    /// bits on `sync_satisfaction_changed` and before `run()` populates the
+    /// Must be called at the start of each tick, before the power/fluid phases
+    /// set bits on `sync_satisfaction_changed` and before `run()` populates the
     /// executed bitmaps. Handles entities added via mutation since the last tick.
     pub fn prepare_sync_bitmaps(&mut self) {
         self.sync_executed_factories
@@ -1415,10 +1415,11 @@ impl Segment {
         &self.sync_executed_routers
     }
 
-    /// Returns the bitmap of factories whose power satisfaction changed this tick.
+    /// Returns the bitmap of factories whose power or fluid satisfaction changed
+    /// this tick.
     ///
-    /// Set by the World power phase before `run()`. May overlap with
-    /// `executed_factories_bitmap()`.
+    /// Set by the World power phase (Phase 1) and fluid phase (Phase 1b)
+    /// before `run()`. May overlap with `executed_factories_bitmap()`.
     pub fn satisfaction_changed_bitmap(&self) -> &PackedBitmap {
         &self.sync_satisfaction_changed
     }

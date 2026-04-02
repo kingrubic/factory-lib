@@ -216,6 +216,44 @@ impl FluidBufferArrays {
         self.consumer_levels[id.idx()]
     }
 
+    /// Returns what the consumer level would be after flushing delivery, without
+    /// mutating any state.
+    ///
+    /// Same math as [`flush_consumers`] but read-only. Used by observation code
+    /// that needs the "true" level for idle factories whose SoA level is stale.
+    pub fn consumer_level_flushed(
+        &self,
+        id: FluidConsumerId,
+        fluid_delivered: &[u64],
+    ) -> CompactFluidVolume {
+        let i = id.idx();
+        let network_id = self.consumer_network_ids[i];
+        if network_id.is_none() {
+            return self.consumer_levels[i];
+        }
+
+        let delivered = fluid_delivered
+            .get(network_id.0 as usize)
+            .copied()
+            .unwrap_or(0);
+        let last_observed = self.consumer_last_observed_delivery[i];
+        let delta = delivered.saturating_sub(last_observed);
+        if delta == 0 {
+            return self.consumer_levels[i];
+        }
+
+        let vpc = self.consumer_volume_per_cycle[i];
+        let tpc = self.consumer_ticks_per_cycle[i];
+        let divisor = tpc as u64 * FLUID_SCALE;
+        if divisor == 0 || vpc == 0 {
+            return self.consumer_levels[i];
+        }
+
+        let fill = (delta * vpc as u64) / divisor;
+        let capacity = self.consumer_capacities[i];
+        (self.consumer_levels[i] as u64 + fill).min(capacity as u64) as CompactFluidVolume
+    }
+
     /// Returns the capacity of a consumer buffer.
     pub fn consumer_capacity(&self, id: FluidConsumerId) -> CompactFluidVolume {
         self.consumer_capacities[id.idx()]
@@ -1118,6 +1156,62 @@ mod tests {
 
         // fill = (102400 * 500) / (10 * 1024) = 5000, but capped at 100
         assert_eq!(buffers.consumer_level(id), 100);
+    }
+
+    #[test]
+    fn flush_consumers_overfill_steady_state() {
+        let mut buffers = FluidBufferArrays::new();
+        // capacity=200, vpc=100, tpc=10 → 10 mB/tick at 100%
+        let id = buffers.add_consumer(200, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.set_consumer_last_observed_delivery(id, 0);
+
+        // Fill to capacity: 20 ticks at 100% → 200 mB
+        let fluid_delivered = vec![20 * 1024];
+        buffers.flush_consumers(&[id], &fluid_delivered);
+        assert_eq!(buffers.consumer_level(id), 200);
+
+        // Consume one cycle's worth (simulates factory cycle start)
+        buffers.consume_from_consumer(id, VPC_10);
+        assert_eq!(buffers.consumer_level(id), 100);
+
+        // Flush with 20 more ticks of delivery (200 mB worth, but only 100 mB headroom)
+        let fluid_delivered = vec![40 * 1024];
+        buffers.flush_consumers(&[id], &fluid_delivered);
+        assert_eq!(buffers.consumer_level(id), 200); // capped, not 300
+    }
+
+    #[test]
+    fn consumer_level_flushed_matches_flush_without_mutation() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.set_consumer_last_observed_delivery(id, 0);
+
+        let fluid_delivered = vec![5 * 1024];
+
+        // Read-only query should predict the same result as flush
+        let predicted = buffers.consumer_level_flushed(id, &fluid_delivered);
+        assert_eq!(predicted, 50);
+
+        // State must not have changed
+        assert_eq!(buffers.consumer_level(id), 0);
+
+        // Now actually flush and verify they match
+        buffers.flush_consumers(&[id], &fluid_delivered);
+        assert_eq!(buffers.consumer_level(id), predicted);
+    }
+
+    #[test]
+    fn consumer_level_flushed_clamps_at_capacity() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(100, 500, TPC_10, WATER);
+        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.set_consumer_last_observed_delivery(id, 0);
+
+        // Would fill 5000 mB, capped at 100
+        let fluid_delivered = vec![100 * 1024];
+        assert_eq!(buffers.consumer_level_flushed(id, &fluid_delivered), 100);
     }
 
     #[test]

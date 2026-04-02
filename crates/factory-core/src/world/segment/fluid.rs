@@ -5,7 +5,7 @@
 
 use crate::fluid::{FactoryFluidBufferInfo, FluidBufferArrays};
 use crate::utils::WakeableArrays;
-use factory_types::{FactoryId, FluidNetworkId};
+use factory_types::{CompactFluidVolume, FactoryId, FluidConsumerId, FluidNetworkId};
 
 use super::Segment;
 
@@ -13,6 +13,17 @@ impl Segment {
     /// Returns a reference to the segment's fluid buffer arrays.
     pub fn fluid_buffers(&self) -> &FluidBufferArrays {
         &self.fluid_buffers
+    }
+
+    /// Returns the consumer buffer level after accounting for pending delivery.
+    ///
+    /// Unlike [`FluidBufferArrays::consumer_level`], which returns the raw SoA
+    /// level (stale for idle factories), this computes the level as if
+    /// [`FluidBufferArrays::flush_consumers`] had just run — without mutating
+    /// any state. Use this for observation/display.
+    pub fn flushed_consumer_level(&self, id: FluidConsumerId) -> CompactFluidVolume {
+        self.fluid_buffers
+            .consumer_level_flushed(id, &self.fluid_delivered)
     }
 
     /// Returns a mutable reference to the segment's fluid buffer arrays.
@@ -166,5 +177,33 @@ impl Segment {
                 self.factory_arrays.wake(owner, next_tick);
             }
         }
+    }
+
+    /// Marks factories with fluid buffers on changed networks in the
+    /// `sync_satisfaction_changed` bitmap, so client caches resync fill rates.
+    ///
+    /// Called by World during Phase 1b when any fluid network's satisfaction
+    /// changes (increase or decrease). Unlike [`targeted_fluid_wake`], this
+    /// affects all factories on the network, not just those with wake thresholds.
+    pub fn collect_fluid_satisfaction_changed(&mut self, networks_changed: &[FluidNetworkId]) {
+        // Mark factories with consumer buffers on changed networks
+        self.fluid_buffers.for_each_alive_consumer(|cid| {
+            if let Some(nid) = self.fluid_buffers.consumer_network_id(cid)
+                && networks_changed.contains(&nid)
+                && let Some(owner) = self.fluid_buffers.factory_for_consumer(cid)
+            {
+                self.sync_satisfaction_changed.set(owner.idx());
+            }
+        });
+
+        // Mark factories with producer buffers on changed networks
+        self.fluid_buffers.for_each_alive_producer(|pid| {
+            if let Some(nid) = self.fluid_buffers.producer_network_id(pid)
+                && networks_changed.contains(&nid)
+                && let Some(owner) = self.fluid_buffers.producer_owner(pid)
+            {
+                self.sync_satisfaction_changed.set(owner.idx());
+            }
+        });
     }
 }
