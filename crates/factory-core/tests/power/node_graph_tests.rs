@@ -255,11 +255,11 @@ fn network_merge_syncs_factory_configs() {
     // Create a segment with factories on different networks
     let mut factory_arrays = FactoryArrays::new();
 
-    // Factory 1 on network A
-    powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, network_a);
+    // Factory 1 on node A
+    powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, node_a);
 
-    // Factory 2 on network B
-    powered_source_factory(&mut factory_arrays, 2, 10, 1, 150, network_b);
+    // Factory 2 on node B
+    powered_source_factory(&mut factory_arrays, 2, 10, 1, 150, node_b);
 
     let segment = factories_only_segment(factory_arrays);
     let segment_id = world.add_segment(segment).unwrap();
@@ -319,27 +319,20 @@ fn network_split_syncs_factory_configs() {
     // Create factories attached to nodes A and C
     let mut factory_arrays = FactoryArrays::new();
 
-    // Factory 1 on network_before with 100 energy/tick
-    powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, network_before);
+    // Factory 1 on node_a with 100 energy/tick
+    powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, node_a);
 
-    // Factory 2 on network_before with 150 energy/tick
-    powered_source_factory(&mut factory_arrays, 2, 10, 1, 150, network_before);
+    // Factory 2 on node_c with 150 energy/tick
+    powered_source_factory(&mut factory_arrays, 2, 10, 1, 150, node_c);
 
     let segment = factories_only_segment(factory_arrays);
     let segment_id = world.add_segment(segment).unwrap();
 
     let factory_1 = FactoryId::new(0, 0);
     let factory_2 = FactoryId::new(1, 0);
-    let factory_ref_1 = FactoryRef::new(segment_id, factory_1);
-    let factory_ref_2 = FactoryRef::new(segment_id, factory_2);
 
-    // Attach factories to nodes
-    world
-        .attach_to_power_node(PoweredEntityId::Factory(factory_ref_1), node_a)
-        .unwrap();
-    world
-        .attach_to_power_node(PoweredEntityId::Factory(factory_ref_2), node_c)
-        .unwrap();
+    // Factories are automatically attached to their power nodes during add_segment
+    // (via power_node_id in the factory config).
 
     // Disconnect A-B, splitting the network
     let result = world.disconnect_power_nodes(node_a, node_b).unwrap();

@@ -356,19 +356,9 @@ impl World {
                         to_attach.push((i, node_id));
                     }
                 }
-                // Legacy path: factories with network_id directly set (no power_node_id).
-                // Still need to register theoretical capacity in the network.
-                else if let Some(network_id) = config.network_id
-                    && config.power_role.participates()
-                    && let Some(network_arc) = self.power_networks.get(network_id)
-                {
-                    let mut net = network_arc.write().expect("network lock poisoned");
-                    match config.power_role {
-                        PowerRole::Consumer { power } => net.register_consumer(power),
-                        PowerRole::Producer { power } => net.register_fuel_generator(power),
-                        PowerRole::None => {}
-                    }
-                }
+                // Factories without power_node_id don't participate in the power
+                // node graph. Their network_id (if any) is set directly for
+                // segment-level tests that bypass World.
             }
         }
 
@@ -1306,6 +1296,40 @@ impl World {
             mutation.commit(&self.slot_limit_registry)
         };
 
+        // Resolve power_node_id for newly added factories (like insert_segment_internal does).
+        // This sets network_id, registers theoretical capacity, and attaches to the node graph.
+        if let Ok(ref commit_result) = result {
+            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+            for &factory_id in commit_result.factory_id_map.values() {
+                let power_info = seg.factory_arrays().config(factory_id).and_then(|config| {
+                    let node_id = config.power_node_id?;
+                    if config.power_role.participates() {
+                        Some((node_id, config.power_role))
+                    } else {
+                        None
+                    }
+                });
+                if let Some((node_id, power_role)) = power_info
+                    && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+                {
+                    seg.set_factory_network(factory_id, Some(network_id));
+                    if let Some(network_arc) = self.power_networks.get(network_id) {
+                        let mut net = network_arc.write().expect("network lock poisoned");
+                        match power_role {
+                            PowerRole::Consumer { power } => net.register_consumer(power),
+                            PowerRole::Producer { power } => net.register_fuel_generator(power),
+                            PowerRole::None => {}
+                        }
+                    }
+                    let factory_ref = FactoryRef::new(segment, factory_id);
+                    let _ = self
+                        .power_node_graph
+                        .attach_entity(PoweredEntityId::Factory(factory_ref), node_id);
+                }
+            }
+            drop(seg);
+        }
+
         // Process side effects (segment lock is released)
         if let Ok(ref commit_result) = result {
             for &(network_id, power_output) in &commit_result.power_generators_offline {
@@ -1338,22 +1362,6 @@ impl World {
                         .write()
                         .expect("network lock poisoned")
                         .unregister_consumer(power);
-                }
-            }
-            for &(network_id, power) in &commit_result.power_generators_added {
-                if let Some(network_arc) = self.power_networks.get(network_id) {
-                    network_arc
-                        .write()
-                        .expect("network lock poisoned")
-                        .register_fuel_generator(power);
-                }
-            }
-            for &(network_id, power) in &commit_result.power_consumers_added {
-                if let Some(network_arc) = self.power_networks.get(network_id) {
-                    network_arc
-                        .write()
-                        .expect("network lock poisoned")
-                        .register_consumer(power);
                 }
             }
             // Process fluid consumer/producer removals

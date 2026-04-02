@@ -1576,7 +1576,6 @@ fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
             )
             .with_power_producer(500);
             generator_spec.power_node_id = Some(power_node_id);
-            generator_spec.network_id = Some(network_id);
             let generator = mutation.add_factory(generator_spec);
 
             // Factory 1: consumer (produces items, needs power)
@@ -1593,7 +1592,6 @@ fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
             )
             .with_power_consumer(100);
             consumer_spec.power_node_id = Some(power_node_id);
-            consumer_spec.network_id = Some(network_id);
             let consumer = mutation.add_factory(consumer_spec);
 
             // Storage 1: output collection
@@ -1738,9 +1736,8 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
-    let miner_network = client
-        .network_for_node(miner_node)
-        .expect("power node should have network");
+    // Verify node has a network (used by mutation to resolve factory network_id)
+    assert!(client.network_for_node(miner_node).is_some());
 
     let commit = client
         .mutate_segment(segment_id, |mutation| {
@@ -1782,7 +1779,6 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
             )
             .with_power_consumer(100);
             consumer_spec.power_node_id = Some(miner_node);
-            consumer_spec.network_id = Some(miner_network);
             let consumer = mutation.add_factory(consumer_spec);
 
             // Storage 1: output collection

@@ -703,14 +703,6 @@ pub struct CommitResult {
     /// Each tuple is (network_id, power_consumption).
     /// The caller (World) should call `unregister_consumer` for each.
     pub power_consumers_removed: Vec<(PowerNetworkId, Power)>,
-    /// Power generators added (theoretical capacity to register).
-    /// Each tuple is (network_id, power_output).
-    /// The caller (World) should call `register_fuel_generator` for each.
-    pub power_generators_added: Vec<(PowerNetworkId, Power)>,
-    /// Power consumers added (theoretical capacity to register).
-    /// Each tuple is (network_id, power_consumption).
-    /// The caller (World) should call `register_consumer` for each.
-    pub power_consumers_added: Vec<(PowerNetworkId, Power)>,
     /// Fluid consumers that went offline during removal.
     /// Each tuple is (network_id, per_tick_rate_scaled).
     /// The caller (World) should call `report_consumption_offline` for each.
@@ -815,10 +807,6 @@ pub struct FactorySpec {
     /// When the segment is added to the World, the factory is automatically
     /// attached to this power node.
     pub power_node_id: Option<PowerNodeId>,
-    /// Power network this factory belongs to.
-    /// Normally set by World during power node attachment, but can be set
-    /// explicitly for tests that bypass World.add_segment().
-    pub network_id: Option<PowerNetworkId>,
     /// Ticks per production cycle (must be >= 1, u16: max 65535). Ignored if no recipe.
     pub ticks_per_cycle: u16,
     /// Number of input connection slots.
@@ -855,7 +843,6 @@ impl FactorySpec {
             output_products: Some(output_products),
             power_role: PowerRole::None,
             power_node_id: None,
-            network_id: None,
             ticks_per_cycle,
             num_inputs,
             num_outputs,
@@ -883,7 +870,6 @@ impl FactorySpec {
             output_products: None,
             power_role,
             power_node_id: None,
-            network_id: None,
             ticks_per_cycle: 1,
             num_inputs,
             num_outputs,
@@ -927,8 +913,7 @@ impl FactorySpec {
     }
 
     /// Converts to FactoryConfig for internal use.
-    /// Note: `network_id` is normally set by World during power node attachment,
-    /// but can be set explicitly via `FactorySpec` for tests that bypass World.
+    /// `network_id` is always `None` — it is set by World during power node attachment.
     pub(crate) fn to_config(&self) -> FactoryConfig {
         use crate::production::factory::Recipe;
         let recipe = match (&self.input_requirements, &self.output_products) {
@@ -943,7 +928,7 @@ impl FactorySpec {
             recipe,
             power_role: self.power_role,
             power_node_id: self.power_node_id,
-            network_id: self.network_id,
+            network_id: None,
             fluid_inputs: self.fluid_inputs.clone(),
             fluid_outputs: self.fluid_outputs.clone(),
         }
@@ -2070,21 +2055,6 @@ impl<'a> SegmentMutation<'a> {
                 segment
                     .factory_arrays
                     .set_fluid_producer_ids(factory_id, &producer_ids);
-            }
-
-            // Track power registration for factories added with a pre-set network_id
-            if let Some(config) = segment.factory_arrays().config(factory_id)
-                && let Some(network_id) = config.network_id
-            {
-                match config.power_role {
-                    PowerRole::Producer { power } => {
-                        result.power_generators_added.push((network_id, power));
-                    }
-                    PowerRole::Consumer { power } => {
-                        result.power_consumers_added.push((network_id, power));
-                    }
-                    PowerRole::None => {}
-                }
             }
 
             result.factory_id_map.insert(pending_id, factory_id);
@@ -4473,7 +4443,6 @@ mod tests {
                 slot_limit_config_id: TEST_CONFIG_ID,
                 power_role: PowerRole::consumer(100),
                 power_node_id: Some(power_node),
-                network_id: None,
                 output_stack_size: None,
                 input_filters: None,
                 fluid_inputs: Vec::new(),

@@ -264,7 +264,6 @@ mod tests {
                 output_products: None,
                 power_role: PowerRole::None,
                 power_node_id: None,
-                network_id: None,
                 ticks_per_cycle: 60,
                 num_inputs: 0,
                 num_outputs: 1,

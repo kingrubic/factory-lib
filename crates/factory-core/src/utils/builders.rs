@@ -19,8 +19,8 @@ use crate::world::graph::{
 use crate::world::segment::Segment;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, FactoryId, FluidRequirement, FluidType,
-    ITEM_SIZE, ItemBatch, ItemType, Power, PowerNetworkId, PowerNodeId, PowerRole, SegmentId,
-    SlotLimitConfigId, StorageId,
+    ITEM_SIZE, ItemBatch, ItemType, Power, PowerNodeId, PowerRole, SegmentId, SlotLimitConfigId,
+    StorageId,
 };
 
 // =============================================================================
@@ -45,8 +45,6 @@ pub struct FactoryBuilder {
     pub power_node_id: Option<PowerNodeId>,
     /// How this factory interacts with the power network
     pub power_role: PowerRole,
-    /// Power network ID (normally set by World, but can be set explicitly for tests)
-    pub network_id: Option<PowerNetworkId>,
     /// Slot limit config for connection buffers
     pub slot_limit_config_id: Option<SlotLimitConfigId>,
     /// Fluid inputs consumed per cycle
@@ -68,7 +66,6 @@ impl FactoryBuilder {
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
-            network_id: None,
             slot_limit_config_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
@@ -90,7 +87,6 @@ impl FactoryBuilder {
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
-            network_id: None,
             slot_limit_config_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
@@ -108,7 +104,6 @@ impl FactoryBuilder {
             output_connection_count: None,
             power_node_id: None,
             power_role: PowerRole::None,
-            network_id: None,
             slot_limit_config_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
@@ -155,16 +150,6 @@ impl FactoryBuilder {
     /// Use when a factory needs to output to multiple destinations.
     pub fn with_output_connections(mut self, count: usize) -> Self {
         self.output_connection_count = Some(count);
-        self
-    }
-
-    /// Explicitly sets the network ID for this factory.
-    ///
-    /// This is primarily for tests that bypass `World.add_segment()` and run
-    /// segments directly. Normal usage should rely on `World.add_segment()` which
-    /// automatically sets `network_id` based on the factory's `power_node_id`.
-    pub fn with_network_id(mut self, network_id: PowerNetworkId) -> Self {
-        self.network_id = Some(network_id);
         self
     }
 
@@ -230,7 +215,7 @@ impl FactoryBuilder {
             recipe: Some(recipe),
             power_role: self.power_role,
             power_node_id: self.power_node_id,
-            network_id: self.network_id, // Normally set by World, can be set explicitly for tests
+            network_id: None, // Set by World during add_segment based on power_node_id
             fluid_inputs: self.fluid_inputs.clone(),
             fluid_outputs: self.fluid_outputs.clone(),
         }
@@ -287,7 +272,6 @@ impl FactoryBuilder {
             output_products: Some(output_products),
             power_role: self.power_role,
             power_node_id: self.power_node_id,
-            network_id: self.network_id,
             ticks_per_cycle: self.cycle_ticks,
             num_inputs: self.inputs.len(),
             num_outputs,
@@ -1120,8 +1104,7 @@ impl SegmentBuilder {
     /// let mut world = World::new();
     /// let power_node = world.add_power_node();
     ///
-    /// // Without build_with_world: must manually add .with_network_id(network_id)
-    /// // With build_with_world: network_id is resolved automatically
+    /// // build_with_world resolves network_id from power_node_id automatically
     /// let segment = SegmentBuilder::new()
     ///     .factory(FactoryBuilder::source(1, 1, 5)
     ///         .with_power_consumer(power_node, 100))
@@ -1255,14 +1238,17 @@ pub fn processor_factory(
     )
 }
 
-/// Creates a powered source factory.
+/// Creates a powered source factory attached to a power node.
+///
+/// The factory's `network_id` is left as `None` — it will be set automatically
+/// by `World::add_segment()` based on the power node's network.
 pub fn powered_source_factory(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
     quantity: u16,
     cycle_ticks: u16,
     power: Power,
-    network_id: PowerNetworkId,
+    node_id: PowerNodeId,
 ) -> FactoryId {
     arrays.add_from_config(
         FactoryConfig {
@@ -1274,143 +1260,8 @@ pub fn powered_source_factory(
                 }],
             )),
             power_role: PowerRole::consumer(power),
-            power_node_id: None,
-            network_id: Some(network_id),
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        cycle_ticks,
-        TEST_CONFIG_ID,
-    )
-}
-
-/// Creates a powered sink factory (consumes items, no outputs).
-pub fn powered_sink_factory(
-    arrays: &mut FactoryArrays,
-    input_type: ItemType,
-    quantity: u16,
-    cycle_ticks: u16,
-    power: Power,
-    network_id: PowerNetworkId,
-) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![ItemBatch {
-                    item_type: input_type,
-                    quantity,
-                }],
-                vec![],
-            )),
-            power_role: PowerRole::consumer(power),
-            power_node_id: None,
-            network_id: Some(network_id),
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        cycle_ticks,
-        TEST_CONFIG_ID,
-    )
-}
-
-/// Creates a source factory with two outputs (for splitting to two processors).
-///
-/// Useful for testing production chains where a single source feeds multiple processors.
-pub fn source_factory_dual_output(
-    arrays: &mut FactoryArrays,
-    output_type: ItemType,
-    quantity: u16,
-    cycle_ticks: u16,
-    power: Power,
-    network_id: PowerNetworkId,
-) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![],
-                vec![ItemBatch {
-                    item_type: output_type,
-                    quantity,
-                }],
-            )),
-            power_role: PowerRole::consumer(power),
-            power_node_id: None,
-            network_id: Some(network_id),
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        cycle_ticks,
-        TEST_CONFIG_ID,
-    )
-}
-
-/// Creates a dual-input processor factory (from factory_helpers).
-///
-/// Consumes one item each of two input types per cycle, produces one output item.
-pub fn processor_factory_dual_input(
-    arrays: &mut FactoryArrays,
-    input1_type: ItemType,
-    input2_type: ItemType,
-    output_type: ItemType,
-    cycle_ticks: u16,
-    power: Power,
-    network_id: PowerNetworkId,
-) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![
-                    ItemBatch {
-                        item_type: input1_type,
-                        quantity: 1,
-                    },
-                    ItemBatch {
-                        item_type: input2_type,
-                        quantity: 1,
-                    },
-                ],
-                vec![ItemBatch {
-                    item_type: output_type,
-                    quantity: 1,
-                }],
-            )),
-            power_role: PowerRole::consumer(power),
-            power_node_id: None,
-            network_id: Some(network_id),
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        cycle_ticks,
-        TEST_CONFIG_ID,
-    )
-}
-
-/// Creates a fuel generator factory that consumes fuel and produces power.
-///
-/// A fuel generator:
-/// - Consumes `quantity` items of `fuel_type` per cycle
-/// - Produces `power` J/tick for the network while mid-cycle
-/// - Has NO item outputs (just produces power)
-pub fn fuel_generator(
-    arrays: &mut FactoryArrays,
-    fuel_type: ItemType,
-    quantity: u16,
-    cycle_ticks: u16,
-    power: Power,
-    network_id: PowerNetworkId,
-) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![ItemBatch {
-                    item_type: fuel_type,
-                    quantity,
-                }],
-                vec![], // No item outputs - just power
-            )),
-            power_role: PowerRole::producer(power),
-            power_node_id: None,
-            network_id: Some(network_id),
+            power_node_id: Some(node_id),
+            network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
         },

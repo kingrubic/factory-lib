@@ -62,13 +62,12 @@ fn world_runs_segment_with_power() {
 
     // Create power via node-based API
     let power_node = world.add_power_node();
-    let power_network_id = world.network_for_node(power_node).unwrap();
     let _gen = world.add_passive_generator(200);
     world.attach_passive_generator(_gen, power_node).unwrap(); // 200 J per tick
 
     // Create a factory that requires power
     let mut factory_arrays = FactoryArrays::new();
-    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_network_id);
+    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_node);
 
     let segment = factories_only_segment(factory_arrays);
 
@@ -96,6 +95,7 @@ fn world_runs_segment_with_power() {
     }
 
     // Verify network satisfaction is 100% (production >= consumption)
+    let power_network_id = world.network_for_node(power_node).unwrap();
     assert_eq!(
         world.power_satisfaction(power_network_id),
         factory_core::power::POWER_SCALE
@@ -112,11 +112,10 @@ fn factory_stalls_without_power() {
 
     // Create power node with NO generators
     let power_node = world.add_power_node();
-    let power_network_id = world.network_for_node(power_node).unwrap();
 
     // Create a factory that requires power
     let mut factory_arrays = FactoryArrays::new();
-    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_network_id);
+    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_node);
 
     let segment = factories_only_segment(factory_arrays);
 
@@ -147,7 +146,6 @@ fn factory_wakes_when_power_becomes_available() {
 
     // Create power node with NO generators initially
     let power_node = world.add_power_node();
-    let power_network_id = world.network_for_node(power_node).unwrap();
 
     // Create a factory that requires power
     let mut factory_arrays = FactoryArrays::new();
@@ -172,8 +170,8 @@ fn factory_wakes_when_power_becomes_available() {
                 }],
             )),
             power_role: PowerRole::consumer(100),
-            power_node_id: None,
-            network_id: Some(power_network_id),
+            power_node_id: Some(power_node),
+            network_id: None,
             fluid_inputs: Vec::new(),
             fluid_outputs: Vec::new(),
         },
@@ -228,6 +226,7 @@ fn factory_wakes_when_power_becomes_available() {
     );
 
     // Verify network satisfaction is 0% (no production)
+    let power_network_id = world.network_for_node(power_node).unwrap();
     assert_eq!(
         world.power_satisfaction(power_network_id),
         0,
@@ -377,13 +376,12 @@ fn remove_segment_unregisters_power_consumers() {
 
     // Create power via node-based API
     let power_node = world.add_power_node();
-    let power_network_id = world.network_for_node(power_node).unwrap();
     let _gen = world.add_passive_generator(200);
     world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Create segment with powered factory
     let mut factory_arrays = FactoryArrays::new();
-    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_network_id);
+    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_node);
 
     let segment = factories_only_segment(factory_arrays);
     let segment = world.add_segment(segment).unwrap();

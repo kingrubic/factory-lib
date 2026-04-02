@@ -2382,13 +2382,12 @@ mod tests {
 
         // Create power node with a generator
         let power_node = client.add_power_node();
-        let network_id = client.world().network_for_node(power_node).unwrap();
         let pg = client.add_passive_generator(1000);
         client.attach_passive_generator(pg, power_node).unwrap();
 
-        // Create segment with a consumer factory on the network
+        // Create segment with a consumer factory on the power node
         let mut factory_arrays = FactoryArrays::new();
-        powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, network_id);
+        powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, power_node);
 
         let segment = factories_only_segment(factory_arrays);
         let segment_id = SegmentId::new(0, 0);
@@ -2396,11 +2395,6 @@ mod tests {
 
         let factory_id = FactoryId::new(0, 0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
-
-        // Attach factory to the power node
-        client
-            .attach_to_power_node(PoweredEntityId::Factory(factory_ref), power_node)
-            .unwrap();
 
         // Observe the factory and run one tick to populate network satisfactions
         client
@@ -2553,13 +2547,12 @@ mod tests {
 
         // Create power node with a generator
         let power_node = client.add_power_node();
-        let network_id = client.world().network_for_node(power_node).unwrap();
         let pg = client.add_passive_generator(1000);
         client.attach_passive_generator(pg, power_node).unwrap();
 
-        // Add segment with a consumer factory that has network_id pre-set (legacy path)
+        // Add segment with a consumer factory attached to the power node
         let mut factory_arrays = FactoryArrays::new();
-        powered_source_factory(&mut factory_arrays, 1, 2, 1, 200, network_id);
+        powered_source_factory(&mut factory_arrays, 1, 2, 1, 200, power_node);
         let segment = factories_only_segment(factory_arrays);
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
@@ -2568,7 +2561,7 @@ mod tests {
         let stats = client.power_node_stats(power_node).unwrap();
         assert_eq!(
             stats.consumption, 200,
-            "consumption should reflect consumer added via add_segment legacy path"
+            "consumption should reflect consumer added via add_segment"
         );
     }
 
@@ -2586,9 +2579,8 @@ mod tests {
 
         // Network B: consumer factory
         let node_b = client.add_power_node();
-        let network_b = client.world().network_for_node(node_b).unwrap();
         let mut factory_arrays = FactoryArrays::new();
-        powered_source_factory(&mut factory_arrays, 1, 2, 1, 300, network_b);
+        powered_source_factory(&mut factory_arrays, 1, 2, 1, 300, node_b);
         let segment = factories_only_segment(factory_arrays);
         client
             .insert_segment(SegmentId::new(0, 0), segment)
@@ -2626,7 +2618,6 @@ mod tests {
 
         // Network B: no generator (unpowered)
         let node_b = client.add_power_node();
-        let network_b = client.world().network_for_node(node_b).unwrap();
 
         // Create segment with a consumer factory on network B (no power)
         let mut factory_arrays = FactoryArrays::new();
@@ -2635,7 +2626,7 @@ mod tests {
                 recipe: Some(Recipe::new(vec![], vec![])),
                 power_role: factory_types::PowerRole::consumer(100),
                 power_node_id: Some(node_b),
-                network_id: Some(network_b),
+                network_id: None,
                 fluid_inputs: Vec::new(),
                 fluid_outputs: Vec::new(),
             },

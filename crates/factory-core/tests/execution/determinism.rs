@@ -368,24 +368,16 @@ fn factory_satisfaction_uses_network_id_from_builder() {
         .expect("power node should have network");
 
     let segment = SegmentBuilder::new()
-        .factory(
-            FactoryBuilder::source(PRODUCT, 1, 5u16)
-                .with_power_consumer(power_node_id, 50)
-                .with_network_id(network_id),
-        )
+        .factory(FactoryBuilder::source(PRODUCT, 1, 5u16).with_power_consumer(power_node_id, 50))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build();
+        .build_with_world(&world);
 
     let factory_id = factory_types::FactoryId::new(0, 0);
 
-    // Verify network_id is set correctly in config
+    // Verify network_id was resolved from power_node_id
     let config = segment.factory_arrays().config(factory_id).unwrap();
-    assert_eq!(
-        config.network_id,
-        Some(network_id),
-        "network_id should be set from builder"
-    );
+    assert_eq!(config.network_id, Some(network_id));
 
     // Check factory satisfaction with network_satisfactions set
     let mut seg = segment;
