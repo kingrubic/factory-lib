@@ -34,8 +34,9 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
         .expect("power node should have network");
 
     // Start with 50% power (generator provides 50, consumer needs 100)
+    let _gen = world.add_passive_generator(50);
     world
-        .add_passive_generator(power_node_id, 50)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
     // Build segment with a consumer factory that has a 100-tick cycle
@@ -64,8 +65,9 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     );
 
     // Add more power -> satisfaction jumps to 100%
+    let _gen = world.add_passive_generator(50);
     world
-        .add_passive_generator(power_node_id, 50)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
     // Run one tick to trigger the satisfaction increase detection
@@ -128,8 +130,9 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .expect("power node should have network");
 
     // Start with 25% power
+    let _gen = world.add_passive_generator(25);
     world
-        .add_passive_generator(power_node_id, 25)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
     // Factory with 40-tick cycle at full power
@@ -152,8 +155,9 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     assert_eq!(world.power_satisfaction(network_id), POWER_SCALE / 4);
 
     // Jump to 50%
+    let _gen = world.add_passive_generator(25);
     world
-        .add_passive_generator(power_node_id, 25)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
     world.run();
     checker.verify_world(&world);
@@ -166,8 +170,9 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     }
 
     // Jump to 100%
+    let _gen = world.add_passive_generator(50);
     world
-        .add_passive_generator(power_node_id, 50)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
     world.run();
     checker.verify_world(&world);

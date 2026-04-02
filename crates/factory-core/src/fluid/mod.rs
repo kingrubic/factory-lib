@@ -24,7 +24,7 @@ pub use node_graph::{
 };
 // FluidConnectionMutationResult and FluidDisconnectionMutationResult are defined
 // below and re-exported from this module directly.
-pub use sources::PassiveFluidSourceArrays;
+pub use sources::{PassiveFluidSourceArrays, PassiveFluidSourceError};
 pub use tanks::FluidTankArrays;
 
 use factory_types::{FactoryRef, FluidNetworkId, FluidType, FluidVolume};

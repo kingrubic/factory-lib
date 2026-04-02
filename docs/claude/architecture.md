@@ -52,7 +52,7 @@ Sleep conditions:
 - **Power networks** generate energy and distribute it to segments via satisfaction ratios.
 - **`StationPowerBuffers`** (in `power/buffers.rs`): Segment-local SoA storage for station energy buffers. Stations accumulate energy based on network satisfaction and consume it per-trip. Uses generational slot reuse for ABA protection.
 - **Factory power**: Factories use network satisfaction ratios directly (no per-factory buffers). Production speed scales with satisfaction.
-- **Passive generators**: Constant-rate power sources (e.g., baseline generators). Attached to power nodes via `add_passive_generator(node, output_per_tick)`.
+- **Passive generators**: Constant-rate power sources (e.g., baseline generators). Created via `add_passive_generator(output_per_tick)` then attached to a power node via `attach_passive_generator(id, node)`. Removal via `remove_passive_generator(id)` auto-detaches.
 - **Cyclic generators**: Variable-output power sources (solar panels, wind turbines, tides) that modulate output based on a `PowerCycle` — a repeating piecewise-linear curve. Created via `add_power_cycle()` and `add_cyclic_generator(node, cycle_id, peak_power)`. Stored in `CyclicGeneratorArrays`.
 - **Passive consumers**: Always-on power drains. Created via `add_passive_consumer(power)`, attached to nodes. Stored in `PassiveConsumerArrays`.
 - **Energy buffers**: Battery-like charge storage attached to power nodes. Created via `add_energy_buffer(capacity)`. Stored in `EnergyBufferArrays`.

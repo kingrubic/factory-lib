@@ -17,7 +17,8 @@ fn setup_world_with_drone_network() -> (World, factory_types::PowerNetworkId) {
     let mut world = World::new_sequential();
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 100_000).unwrap();
+    let _gen = world.add_passive_generator(100_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
     world.add_drone_network();
     world.add_slot_limit_config(SlotLimitConfig::unlimited());
     (world, network)

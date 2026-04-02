@@ -19,7 +19,8 @@ let mut world = World::new_sequential();
 // Power setup
 let power_node = world.add_power_node();
 let network = world.network_for_node(power_node).unwrap();
-world.add_passive_generator(network, 1000).unwrap();
+let pg = world.add_passive_generator(1000);
+world.attach_passive_generator(pg, power_node).unwrap();
 
 // Slot limit config (registered in World so segments can reference it)
 let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());

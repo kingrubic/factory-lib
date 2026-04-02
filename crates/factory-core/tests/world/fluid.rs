@@ -35,10 +35,13 @@ fn fluid_consumer_consumes_each_cycle_start() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
@@ -96,7 +99,9 @@ fn fluid_only_factory_reports_transitions() {
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
 
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -152,7 +157,8 @@ fn producer_overflow_returns_to_buffer() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Pool already at capacity.
     let fluid_net = world.add_fluid_network();
@@ -206,7 +212,8 @@ fn missing_network_does_not_lose_fluid() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 10_000).unwrap();
@@ -260,12 +267,15 @@ fn remove_online_fluid_factory_decrements_rates() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
 
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -340,7 +350,8 @@ fn compiled_mode_rejects_fluid_factories() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -394,11 +405,14 @@ fn mid_sim_factory_add_no_backfill() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
     world.add_fluid_to_pool(fluid_net, 10_000).unwrap();
 
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -472,10 +486,13 @@ fn processor_with_fluid_input_gates_on_both() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let water_net = world.add_fluid_network();
-    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
     world.add_tank_capacity(water_net, 100_000).unwrap();
     world.add_fluid_to_pool(water_net, 50_000).unwrap();
 
@@ -547,11 +564,14 @@ fn refinery_chain_fluid_and_item_pipeline() {
 
     // Power
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Water fluid network (passive source, abundant supply)
     let water_net = world.add_fluid_network();
-    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
     world.add_tank_capacity(water_net, 100_000).unwrap();
     world.add_fluid_to_pool(water_net, 50_000).unwrap();
 
@@ -653,10 +673,13 @@ fn fluid_consumer_threshold_fires_on_fill() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
@@ -703,7 +726,8 @@ fn fluid_producer_threshold_fires_after_drain() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Large tank so drain has room
     let fluid_net = world.add_fluid_network();
@@ -754,10 +778,13 @@ fn targeted_wake_produces_in_refinery_chain() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let water_net = world.add_fluid_network();
-    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
     world.add_tank_capacity(water_net, 100_000).unwrap();
     world.add_fluid_to_pool(water_net, 50_000).unwrap();
 
@@ -822,10 +849,13 @@ fn threshold_cleared_on_cycle_start() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
@@ -885,10 +915,13 @@ fn setup_fluid_consumer_world() -> (World, SegmentId, factory_types::FluidNetwor
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
@@ -918,7 +951,8 @@ fn setup_fluid_producer_world() -> (World, SegmentId, factory_types::FluidNetwor
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -952,10 +986,13 @@ fn fluid_detach_consumer_retains_buffer_level() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
@@ -1046,7 +1083,9 @@ fn fluid_attach_consumer_to_new_network_resumes_production() {
 
     // Create a new water network
     let new_fluid_net = world.add_fluid_network();
-    world.add_passive_fluid_source(new_fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(new_fluid_net, 500)
+        .unwrap();
     world.add_tank_capacity(new_fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(new_fluid_net, 50_000).unwrap();
 
@@ -1102,7 +1141,8 @@ fn fluid_attach_type_mismatch_returns_error() {
     world.add_tank_capacity(steam_net, 100_000).unwrap();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let steam_segment = SegmentBuilder::new()
         .factory(
@@ -1303,7 +1343,9 @@ fn fluid_attach_prevents_backfill_on_new_network() {
 
     // Create new network with accumulated history
     let new_net = world.add_fluid_network();
-    world.add_passive_fluid_source(new_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(new_net, 500)
+        .unwrap();
     world.add_tank_capacity(new_net, 100_000).unwrap();
     world.add_fluid_to_pool(new_net, 50_000).unwrap();
 
@@ -1343,10 +1385,13 @@ fn factory_fluid_buffer_info_returns_correct_state() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let water_net = world.add_fluid_network();
-    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
     world.add_tank_capacity(water_net, 100_000).unwrap();
     world.add_fluid_to_pool(water_net, 50_000).unwrap();
 
@@ -1433,7 +1478,8 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1464,15 +1510,20 @@ fn recipe_change_swaps_fluid_type() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let water_net = world.add_fluid_network();
-    world.add_passive_fluid_source(water_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
     world.add_tank_capacity(water_net, 100_000).unwrap();
     world.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     let steam_net = world.add_fluid_network();
-    world.add_passive_fluid_source(steam_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(steam_net, 500)
+        .unwrap();
     world.add_tank_capacity(steam_net, 100_000).unwrap();
     world.add_fluid_to_pool(steam_net, 50_000).unwrap();
 
@@ -1588,7 +1639,8 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -1662,7 +1714,8 @@ fn multi_segment_shared_fluid_network() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Shared fluid network — no passive source. All fluid comes from producer segment.
     let fluid_net = world.add_fluid_network();
@@ -1761,10 +1814,13 @@ fn long_simulation_no_fluid_drift() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
-    world.add_passive_fluid_source(fluid_net, 100).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 100)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 1_000_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 500_000).unwrap();
 
@@ -1870,10 +1926,13 @@ fn parallel_execution_with_fluid() {
     // Run both sequential and parallel, compare final state.
     let run_simulation = |world: &mut World| -> (u32, u32, u32, u32) {
         let power_node = world.add_power_node();
-        world.add_passive_generator(power_node, 10_000).unwrap();
+        let _gen = world.add_passive_generator(10_000);
+        world.attach_passive_generator(_gen, power_node).unwrap();
 
         let fluid_net = world.add_fluid_network();
-        world.add_passive_fluid_source(fluid_net, 500).unwrap();
+        world
+            .add_passive_production_to_network(fluid_net, 500)
+            .unwrap();
         world.add_tank_capacity(fluid_net, 100_000).unwrap();
         world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
@@ -1979,11 +2038,14 @@ fn factory_removal_with_active_fluid_threshold() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Small passive source so the factory is likely waiting for fluid (threshold set).
     let fluid_net = world.add_fluid_network();
-    world.add_passive_fluid_source(fluid_net, 5).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 5)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 100).unwrap();
 
@@ -2039,7 +2101,8 @@ fn zero_capacity_producer_buffer_blocks_output() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -2114,12 +2177,15 @@ fn fluid_brownout_reduces_factory_throughput() {
         let mut world = World::new_sequential();
 
         let power_node = world.add_power_node();
-        world.add_passive_generator(power_node, 10_000).unwrap();
+        let _gen = world.add_passive_generator(10_000);
+        world.attach_passive_generator(_gen, power_node).unwrap();
 
         let fluid_net = world.add_fluid_network();
         // Passive source at 10 mB/tick matches consumption → 100% satisfaction.
         // Zero pool capacity: all fluid delivered via satisfaction counter only.
-        world.add_passive_fluid_source(fluid_net, 10).unwrap();
+        world
+            .add_passive_production_to_network(fluid_net, 10)
+            .unwrap();
 
         let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -2152,12 +2218,15 @@ fn fluid_brownout_reduces_factory_throughput() {
         let mut world = World::new_sequential();
 
         let power_node = world.add_power_node();
-        world.add_passive_generator(power_node, 10_000).unwrap();
+        let _gen = world.add_passive_generator(10_000);
+        world.attach_passive_generator(_gen, power_node).unwrap();
 
         let fluid_net = world.add_fluid_network();
         // 5 mB/tick production vs 10 mB/tick consumption → 50% satisfaction.
         // Zero pool capacity forces PoolEmpty regime immediately.
-        world.add_passive_fluid_source(fluid_net, 5).unwrap();
+        world
+            .add_passive_production_to_network(fluid_net, 5)
+            .unwrap();
 
         let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -2214,7 +2283,8 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Small pool capacity — will fill quickly from the producer.
     let fluid_net = world.add_fluid_network();
@@ -2298,7 +2368,8 @@ fn dual_item_and_fluid_output_blocking_recovery() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -2366,7 +2437,8 @@ fn factory_with_two_fluid_outputs() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let heavy_net = world.add_fluid_network();
     world.add_tank_capacity(heavy_net, 100_000).unwrap();
@@ -2439,7 +2511,8 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Heavy oil network: no consumer, tiny pool → will fill up and block.
     let heavy_net = world.add_fluid_network();
@@ -2507,7 +2580,8 @@ fn adding_passive_source_recovers_from_brownout() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Start with zero production → brownout when factory starts consuming.
     let fluid_net = world.add_fluid_network();
@@ -2547,7 +2621,9 @@ fn adding_passive_source_recovers_from_brownout() {
     };
 
     // Now add abundant passive production → should restore satisfaction.
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
 
     // Run more ticks — factory should resume producing.
     for _ in 0..500 {
@@ -2593,14 +2669,15 @@ fn fluid_stress_many_factories_shared_network() {
     let mut world = World::new();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 1_000_000).unwrap();
+    let _gen = world.add_passive_generator(1_000_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 1_000_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 500_000).unwrap();
     // Add passive source to keep network healthy.
     world
-        .add_passive_fluid_source(fluid_net, 500 * NUM_FACTORIES as u32)
+        .add_passive_production_to_network(fluid_net, 500 * NUM_FACTORIES as u32)
         .unwrap();
 
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2694,7 +2771,8 @@ fn untyped_network_gets_type_on_first_attach() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -2730,11 +2808,14 @@ fn type_mismatch_after_first_attach() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
 
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -2823,7 +2904,8 @@ fn flush_resets_type_allows_retyping() {
 
     // Now attach a STEAM producer to the same network
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let steam_segment = SegmentBuilder::new()
         .factory(
@@ -2863,11 +2945,14 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     // Large passive source so satisfaction stays at 100%.
-    world.add_passive_fluid_source(fluid_net, 10_000).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 10_000)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 10_000_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 5_000_000).unwrap();
 
@@ -2962,12 +3047,15 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 1_000_000).unwrap();
+    let _gen = world.add_passive_generator(1_000_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     // Passive produces 500 mB/tick, consumer needs 100 mB/tick.
     // Surplus = 400 mB/tick — factory deposits should be limited.
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
@@ -3040,12 +3128,15 @@ fn passive_priority_factory_produces_when_deficit_exists() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 1_000_000).unwrap();
+    let _gen = world.add_passive_generator(1_000_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     // Passive produces 50 mB/tick, consumer needs 100 mB/tick.
     // No surplus — factory deposits should proceed normally.
-    world.add_passive_fluid_source(fluid_net, 50).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 50)
+        .unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
@@ -3113,8 +3204,9 @@ fn passive_stalled_query_api() {
     world.add_tank_capacity(fluid_net, 1000).unwrap();
     world.add_fluid_to_pool(fluid_net, 1000).unwrap();
 
-    let source_id = world
-        .add_passive_fluid_source_to_node(fluid_node, 100)
+    let source_id = world.add_passive_fluid_source(100);
+    world
+        .attach_passive_fluid_source(source_id, fluid_node)
         .unwrap();
 
     // No consumption, pool at capacity → stalled
@@ -3135,7 +3227,8 @@ fn passive_stalled_query_api() {
     // Passive = 100 mB/tick, so we need consumption > 100 mB/tick.
     // With vpc=500, tpc=1 → rate = 500 mB/tick (> 100 passive).
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 1_000_000).unwrap();
+    let _gen = world.add_passive_generator(1_000_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     let consumer_seg = SegmentBuilder::new()
@@ -3177,7 +3270,8 @@ fn mixed_input_factory_blocked_without_fluid() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Fluid network with tank but NO source and NO pool fluid
     let (fluid_node, _fluid_net) = world.add_fluid_node();

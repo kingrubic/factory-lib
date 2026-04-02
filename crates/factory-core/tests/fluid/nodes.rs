@@ -403,7 +403,8 @@ fn add_passive_source_increases_production() {
     let before = world.fluid_network_stats(network).unwrap().production;
     assert_eq!(before, 0);
 
-    let source_id = world.add_passive_fluid_source_to_node(node, 100).unwrap();
+    let source_id = world.add_passive_fluid_source(100);
+    world.attach_passive_fluid_source(source_id, node).unwrap();
 
     let after = world.fluid_network_stats(network).unwrap().production;
     assert_eq!(after, 100);
@@ -420,15 +421,15 @@ fn remove_passive_source_decreases_production() {
     let (node, network) = world.add_fluid_node();
     world.add_tank(node, 10000).unwrap();
 
-    let source_a = world.add_passive_fluid_source_to_node(node, 100).unwrap();
-    let source_b = world.add_passive_fluid_source_to_node(node, 50).unwrap();
+    let source_a = world.add_passive_fluid_source(100);
+    world.attach_passive_fluid_source(source_a, node).unwrap();
+    let source_b = world.add_passive_fluid_source(50);
+    world.attach_passive_fluid_source(source_b, node).unwrap();
 
     let before = world.fluid_network_stats(network).unwrap().production;
     assert_eq!(before, 150);
 
-    world
-        .remove_passive_fluid_source_from_node(source_a)
-        .unwrap();
+    world.remove_passive_fluid_source(source_a).unwrap();
 
     let after = world.fluid_network_stats(network).unwrap().production;
     assert_eq!(after, 50);
@@ -546,7 +547,8 @@ fn world_with_fluid_input_factory() -> (
 
     // Power (required for factory to run)
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Fluid node + network
     let (fluid_node, fluid_net) = world.add_fluid_node();
@@ -738,7 +740,8 @@ fn nway_split_updates_buffer_network_ids() {
 
     // Power
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Three fluid nodes: A - B - C (B is bridge)
     let (node_a, net_a) = world.add_fluid_node();
@@ -870,7 +873,8 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Node A: consumer side — factory consuming fluid, no source
     let (node_a, _net_a) = world.add_fluid_node();
@@ -878,7 +882,8 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
 
     // Node B: producer side — passive source, no consumer
     let (node_b, _net_b) = world.add_fluid_node();
-    world.add_passive_fluid_source_to_node(node_b, 500).unwrap();
+    let _src = world.add_passive_fluid_source(500);
+    world.attach_passive_fluid_source(_src, node_b).unwrap();
     world.add_tank(node_b, 10_000).unwrap();
     world
         .add_fluid_to_pool(world.network_for_fluid_node(node_b).unwrap(), 5_000)

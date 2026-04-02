@@ -125,8 +125,9 @@ fn segment_determinism_with_power_and_routers() {
     // Configure the power network with sufficient generation capacity.
     // The segment has multiple consumers each needing FACTORY_ENERGY_PER_TICK (50) power.
     // We add a passive generator providing GENERATOR_POWER_OUTPUT (1000) power.
+    let _gen = world.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     world
-        .add_passive_generator(power_node_id, GENERATOR_POWER_OUTPUT as u32)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
 
     // Build two identical segments
@@ -202,8 +203,9 @@ fn segment_determinism_simple_fuel_bootstrap() {
     // Configure the power network with sufficient generation capacity.
     // The consumer needs FACTORY_ENERGY_PER_TICK (50) power per tick.
     // We add a passive generator providing 1000 power (more than enough).
+    let _gen = world.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     world
-        .add_passive_generator(power_node_id, GENERATOR_POWER_OUTPUT as u32)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
     let build_segment = |segment_id: SegmentId| {
         SegmentBuilder::new()
@@ -277,8 +279,9 @@ fn segment_determinism_router_distribution() {
         .expect("power node should have network");
 
     // Configure the power network with sufficient generation capacity.
+    let _gen = world.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     world
-        .add_passive_generator(power_node_id, GENERATOR_POWER_OUTPUT as u32)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
     let build_segment = |segment_id: SegmentId| {
         SegmentBuilder::new()

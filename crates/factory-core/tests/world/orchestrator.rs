@@ -63,7 +63,8 @@ fn world_runs_segment_with_power() {
     // Create power via node-based API
     let power_node = world.add_power_node();
     let power_network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 200).unwrap(); // 200 J per tick
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, power_node).unwrap(); // 200 J per tick
 
     // Create a factory that requires power
     let mut factory_arrays = FactoryArrays::new();
@@ -234,7 +235,8 @@ fn factory_wakes_when_power_becomes_available() {
     );
 
     // Now add a generator to the power node
-    world.add_passive_generator(power_node, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // With atomic emit+start, a 1-tick cycle needs 2 ticks after power arrives:
     // Tick 2: Power available, factory wakes, starts cycle, remaining = 1
@@ -376,7 +378,8 @@ fn remove_segment_unregisters_power_consumers() {
     // Create power via node-based API
     let power_node = world.add_power_node();
     let power_network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Create segment with powered factory
     let mut factory_arrays = FactoryArrays::new();
@@ -424,8 +427,10 @@ fn world_power_network_query_methods() {
     // Create power via node-based API
     let power_node = world.add_power_node();
     let network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 100).unwrap();
-    world.add_passive_generator(power_node, 200).unwrap();
+    let _gen = world.add_passive_generator(100);
+    world.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Run one tick to update satisfaction
     world.run();
@@ -451,11 +456,13 @@ fn world_add_remove_passive_generator() {
     assert_eq!(world.production(network_id), Some(0));
 
     // Add a generator via World method
-    let gen1 = world.add_passive_generator(power_node, 500).unwrap();
+    let gen1 = world.add_passive_generator(500);
+    world.attach_passive_generator(gen1, power_node).unwrap();
     assert_eq!(world.production(network_id), Some(500));
 
     // Add another
-    let gen2 = world.add_passive_generator(power_node, 500).unwrap();
+    let gen2 = world.add_passive_generator(500);
+    world.attach_passive_generator(gen2, power_node).unwrap();
     assert_eq!(world.production(network_id), Some(1000));
 
     // Remove one
@@ -468,7 +475,8 @@ fn world_add_remove_passive_generator() {
 
     // Try on non-existent node
     let fake_node = PowerNodeId(9999);
-    assert!(world.add_passive_generator(fake_node, 100).is_err());
+    let _gen = world.add_passive_generator(100);
+    assert!(world.attach_passive_generator(_gen, fake_node).is_err());
 }
 
 #[test]
@@ -480,8 +488,10 @@ fn network_stats_returns_bundled_statistics() {
     // Create power via node-based API
     let power_node = world.add_power_node();
     let network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 100).unwrap();
-    world.add_passive_generator(power_node, 200).unwrap();
+    let _gen = world.add_passive_generator(100);
+    world.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, power_node).unwrap();
     let consumer = world.add_passive_consumer(50);
     world.attach_passive_consumer(consumer, power_node).unwrap();
 
@@ -528,7 +538,8 @@ fn power_node_stats_looks_up_network() {
     assert!(!stats.is_full_power());
 
     // Add a generator to the node's network
-    world.add_passive_generator(node_id, 500).unwrap();
+    let _gen = world.add_passive_generator(500);
+    world.attach_passive_generator(_gen, node_id).unwrap();
     // Run one tick to update satisfaction
     world.run();
 
@@ -576,7 +587,8 @@ fn drone_logistics_end_to_end() {
     // Create power via node-based API
     let power_node = world.add_power_node();
     let power_network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 1000).unwrap();
+    let _gen = world.add_passive_generator(1000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Create drone network
     let _drone_network_id = world.add_drone_network();
@@ -716,7 +728,8 @@ fn segment_local_capacity_broadcasting() {
     // Create power via node-based API
     let power_node = world.add_power_node();
     let power_network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 1000).unwrap();
+    let _gen = world.add_passive_generator(1000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Create drone network
     let _drone_network_id = world.add_drone_network();

@@ -16,7 +16,8 @@ let mut client = ClientSubsystem::new_offline();
 // Power setup
 let power_node = client.add_power_node();
 let network = client.network_for_node(power_node).unwrap();
-client.add_passive_generator(network, 1000).unwrap();
+let pg = client.add_passive_generator(1000);
+client.attach_passive_generator(pg, power_node).unwrap();
 
 let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 

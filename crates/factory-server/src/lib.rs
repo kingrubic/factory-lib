@@ -887,7 +887,8 @@ mod tests {
         let mut world = World::new();
         let power_node = world.add_power_node();
         let _network = world.network_for_node(power_node).unwrap();
-        world.add_passive_generator(power_node, 10000).unwrap();
+        let pg = world.add_passive_generator(10000);
+        world.attach_passive_generator(pg, power_node).unwrap();
         let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()

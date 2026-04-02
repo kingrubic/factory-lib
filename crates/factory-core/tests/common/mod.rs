@@ -81,8 +81,9 @@ pub fn setup_powered_world(power: Power) -> (World, PowerNodeId, PowerNetworkId)
     let network = world
         .network_for_node(power_node)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(power as CompactPower);
     world
-        .add_passive_generator(power_node, power as CompactPower)
+        .attach_passive_generator(_gen, power_node)
         .expect("node should exist");
     (world, power_node, network)
 }
@@ -96,8 +97,9 @@ pub fn setup_powered_world_sequential(power: Power) -> (World, PowerNodeId, Powe
     let network = world
         .network_for_node(power_node)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(power as CompactPower);
     world
-        .add_passive_generator(power_node, power as CompactPower)
+        .attach_passive_generator(_gen, power_node)
         .expect("node should exist");
     (world, power_node, network)
 }
@@ -110,8 +112,9 @@ pub fn add_power_network(world: &mut World, power: Power) -> (PowerNodeId, Power
     let network = world
         .network_for_node(power_node)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(power as CompactPower);
     world
-        .add_passive_generator(power_node, power as CompactPower)
+        .attach_passive_generator(_gen, power_node)
         .expect("node should exist");
     (power_node, network)
 }

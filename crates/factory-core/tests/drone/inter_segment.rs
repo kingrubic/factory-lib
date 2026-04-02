@@ -101,8 +101,9 @@ fn create_segment_power_network(world: &mut World) -> (PowerNodeId, PowerNetwork
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(500);
     world
-        .add_passive_generator(power_node_id, 500)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("power node should exist");
     (power_node_id, network_id)
 }
@@ -1219,8 +1220,9 @@ fn energy_depletion_mid_operation() {
     let power_net_0 = world
         .network_for_node(power_node_0)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(150);
     world
-        .add_passive_generator(power_node_0, 150)
+        .attach_passive_generator(_gen, power_node_0)
         .expect("power node should exist"); // Just enough for ~1-2 trips
 
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
@@ -1663,8 +1665,9 @@ fn power_satisfaction_impact_on_drone_operations() {
     let power_net_0 = world
         .network_for_node(power_node_0)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(250);
     world
-        .add_passive_generator(power_node_0, 250)
+        .attach_passive_generator(_gen, power_node_0)
         .expect("power node should exist"); // Lower generation
 
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
@@ -2046,8 +2049,9 @@ fn no_global_fallback_for_local_trips() {
     let power_net_0 = world
         .network_for_node(power_node_0)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(100);
     world
-        .add_passive_generator(power_node_0, 100)
+        .attach_passive_generator(_gen, power_node_0)
         .expect("power node should exist"); // very low power
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut world);
     let _drone_network = world.add_drone_network();

@@ -50,8 +50,9 @@ fn create_segment_power_network(world: &mut World) -> (PowerNodeId, PowerNetwork
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(500);
     world
-        .add_passive_generator(power_node_id, 500)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("power node should exist");
     (power_node_id, network_id)
 }

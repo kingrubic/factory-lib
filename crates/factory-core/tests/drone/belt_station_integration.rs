@@ -26,7 +26,8 @@ fn setup_world() -> (World, PowerNodeId, PowerNetworkId, SlotLimitConfigId) {
     let mut world = World::new_sequential();
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 50_000).unwrap();
+    let _gen = world.add_passive_generator(50_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
     world.add_drone_network();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
     (world, power_node, network, cfg)
@@ -36,7 +37,8 @@ fn setup_world() -> (World, PowerNodeId, PowerNetworkId, SlotLimitConfigId) {
 fn add_second_power(world: &mut World) -> (PowerNodeId, PowerNetworkId) {
     let node = world.add_power_node();
     let net = world.network_for_node(node).unwrap();
-    world.add_passive_generator(node, 50_000).unwrap();
+    let _gen = world.add_passive_generator(50_000);
+    world.attach_passive_generator(_gen, node).unwrap();
     (node, net)
 }
 
@@ -564,7 +566,8 @@ fn setup_world_with_drone_capacity(
     let mut world = World::new_sequential();
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 50_000).unwrap();
+    let _gen = world.add_passive_generator(50_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let config = TransportCostConfig {
         max_drone_capacity,

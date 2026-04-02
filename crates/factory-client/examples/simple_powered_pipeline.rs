@@ -65,8 +65,9 @@ fn main() {
         .expect("power node should have network");
 
     // Add a passive generator to the network (200 J/tick = 4 transformers)
+    let pg = client.add_passive_generator(GENERATOR_OUTPUT as u32);
     client
-        .add_passive_generator(power_node_id, GENERATOR_OUTPUT as u32)
+        .attach_passive_generator(pg, power_node_id)
         .expect("node should exist");
 
     // Build the segment with powered factories attached to the power node

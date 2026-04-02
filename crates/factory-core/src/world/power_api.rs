@@ -7,9 +7,9 @@
 use crate::power::cycle::PowerCycleId;
 use crate::power::{
     ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
-    NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PowerAttachResult,
-    PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
-    PowerNetwork, PowerNodeError,
+    NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PassiveGeneratorError,
+    PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
+    PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError,
 };
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
@@ -237,14 +237,14 @@ impl PassiveGeneratorArrays {
         Self::default()
     }
 
-    pub(crate) fn add(&mut self, output: CompactPower, node: PowerNodeId) -> PassiveGeneratorId {
+    pub(crate) fn add(&mut self, output: CompactPower) -> PassiveGeneratorId {
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
             let generation = self.generations[idx].wrapping_add(1);
             self.generations[idx] = generation;
             self.is_alive.set(idx);
             self.output[idx] = output;
-            self.node[idx] = node;
+            self.node[idx] = PowerNodeId::NONE;
             self.dead_count -= 1;
             PassiveGeneratorId::new(reuse_idx, generation)
         } else {
@@ -253,7 +253,7 @@ impl PassiveGeneratorArrays {
             self.is_alive.set(idx);
             self.generations.push(0);
             self.output.push(output);
-            self.node.push(node);
+            self.node.push(PowerNodeId::NONE);
             PassiveGeneratorId::new(idx as u32, 0)
         }
     }
@@ -1802,41 +1802,22 @@ impl World {
     // Passive Generators
     // =========================================================================
 
-    /// Adds a passive generator bound to a power node.
+    /// Creates a new passive generator with the given output rate.
     ///
-    /// Creates a SoA entry, binds to the node, and adds the output to the
-    /// node's network. Returns the generator ID for later removal.
-    pub fn add_passive_generator(
-        &mut self,
-        node: PowerNodeId,
-        output_per_tick: CompactPower,
-    ) -> Result<PassiveGeneratorId, PowerNodeError> {
-        let network_id = self
-            .power_node_graph
-            .network_for_node(node)
-            .ok_or(PowerNodeError::NodeNotFound(node))?;
-        if let Some(net) = self.power_networks.get(network_id) {
-            net.write()
-                .expect("network lock poisoned")
-                .add_passive_generator(output_per_tick as Power);
-        }
-        let id = self.passive_generator_arrays.add(output_per_tick, node);
-        self.node_passive_generators
-            .entry(node)
-            .or_default()
-            .push(id);
-        Ok(id)
+    /// Starts unattached. Attach to a power node via [`attach_passive_generator`].
+    pub fn add_passive_generator(&mut self, output_per_tick: CompactPower) -> PassiveGeneratorId {
+        self.passive_generator_arrays.add(output_per_tick)
     }
 
-    /// Removes a passive generator. Subtracts its output from the network.
+    /// Removes a passive generator. If attached, detaches from its network first.
     ///
     /// Returns the generator's output (J/tick) on success.
     pub fn remove_passive_generator(
         &mut self,
         id: PassiveGeneratorId,
-    ) -> Result<CompactPower, PowerNodeError> {
+    ) -> Result<CompactPower, PassiveGeneratorError> {
         if !self.passive_generator_arrays.is_valid(id) {
-            return Err(PowerNodeError::EntityNotFound);
+            return Err(PassiveGeneratorError::GeneratorNotFound(id));
         }
         let idx = id.idx();
         let output = self.passive_generator_arrays.output[idx];
@@ -1857,6 +1838,71 @@ impl World {
 
         self.passive_generator_arrays.remove(id);
         Ok(output)
+    }
+
+    /// Attaches a passive generator to a power node.
+    ///
+    /// The generator's output is immediately applied to the node's network.
+    pub fn attach_passive_generator(
+        &mut self,
+        id: PassiveGeneratorId,
+        node: PowerNodeId,
+    ) -> Result<(), PowerNodeError> {
+        if !self.passive_generator_arrays.is_valid(id) {
+            return Err(PowerNodeError::EntityNotFound);
+        }
+        let idx = id.idx();
+        if !self.passive_generator_arrays.node[idx].is_none() {
+            return Err(PowerNodeError::EntityAlreadyAttached);
+        }
+        let output = self.passive_generator_arrays.output[idx] as Power;
+
+        let network_id = self
+            .power_node_graph
+            .network_for_node(node)
+            .ok_or(PowerNodeError::NodeNotFound(node))?;
+        if let Some(net) = self.power_networks.get(network_id) {
+            net.write()
+                .expect("network lock poisoned")
+                .add_passive_generator(output);
+        }
+
+        self.passive_generator_arrays.node[idx] = node;
+        self.node_passive_generators
+            .entry(node)
+            .or_default()
+            .push(id);
+        Ok(())
+    }
+
+    /// Detaches a passive generator from its power node.
+    pub fn detach_passive_generator(
+        &mut self,
+        id: PassiveGeneratorId,
+    ) -> Result<(), PassiveGeneratorError> {
+        if !self.passive_generator_arrays.is_valid(id) {
+            return Err(PassiveGeneratorError::GeneratorNotFound(id));
+        }
+        let idx = id.idx();
+        let node_id = self.passive_generator_arrays.node[idx];
+        if node_id.is_none() {
+            return Err(PassiveGeneratorError::NotAttached);
+        }
+        let output = self.passive_generator_arrays.output[idx] as Power;
+
+        self.passive_generator_arrays.node[idx] = PowerNodeId::NONE;
+
+        if let Some(ids) = self.node_passive_generators.get_mut(node_id) {
+            ids.retain(|&g| g != id);
+        }
+        if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+            && let Some(net) = self.power_networks.get(network_id)
+        {
+            net.write()
+                .expect("network lock poisoned")
+                .remove_passive_generator(output);
+        }
+        Ok(())
     }
 
     // =========================================================================

@@ -58,11 +58,15 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     // Power networks
     let power_node_0 = world.add_power_node();
     let power_net_0 = world.network_for_node(power_node_0).unwrap();
-    let gen_0 = world.add_passive_generator(power_node_0, 500).unwrap();
+    let gen_0 = world.add_passive_generator(500);
+    world.attach_passive_generator(gen_0, power_node_0).unwrap();
 
     let power_node_1 = world.add_power_node();
     let power_net_1 = world.network_for_node(power_node_1).unwrap();
-    let _gen_1 = world.add_passive_generator(power_node_1, 500).unwrap();
+    let _gen_1 = world.add_passive_generator(500);
+    world
+        .attach_passive_generator(_gen_1, power_node_1)
+        .unwrap();
 
     // Drone network
     let _drone_net = world.add_drone_network();
@@ -190,7 +194,8 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     );
 
     // Phase 3: Restore power
-    world.add_passive_generator(power_node_0, 500).unwrap();
+    let _gen = world.add_passive_generator(500);
+    world.attach_passive_generator(_gen, power_node_0).unwrap();
 
     for _ in 0..60 {
         world.run();
@@ -221,7 +226,8 @@ fn battery_smooths_generator_removal_and_restoration() {
 
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(power_node, 200).unwrap();
+    let gen_id = world.add_passive_generator(200);
+    world.attach_passive_generator(gen_id, power_node).unwrap();
 
     // Attach a 5000J battery
     let buf = world.add_energy_buffer(5000);
@@ -292,7 +298,8 @@ fn battery_smooths_generator_removal_and_restoration() {
     assert_eq!(pool_after_drain, 0, "Battery pool should be empty");
 
     // Phase 4: Re-add generator — satisfaction should restore
-    world.add_passive_generator(power_node, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     for _ in 0..10 {
         world.run();
@@ -328,7 +335,8 @@ fn multiple_batteries_smooth_deficit_proportionally() {
 
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(power_node, 500).unwrap();
+    let gen_id = world.add_passive_generator(500);
+    world.attach_passive_generator(gen_id, power_node).unwrap();
 
     let buf_a = world.add_energy_buffer(1000);
     let buf_b = world.add_energy_buffer(3000);
@@ -355,7 +363,8 @@ fn multiple_batteries_smooth_deficit_proportionally() {
 
     // Reduce generator to 50W (50W deficit when consumer online)
     world.remove_passive_generator(gen_id).unwrap();
-    world.add_passive_generator(power_node, 50).unwrap();
+    let _gen = world.add_passive_generator(50);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     for _ in 0..30 {
         world.run();
@@ -395,7 +404,8 @@ fn battery_and_drone_station_share_power_network() {
 
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(power_node, 200).unwrap();
+    let gen_id = world.add_passive_generator(200);
+    world.attach_passive_generator(gen_id, power_node).unwrap();
 
     let buf = world.add_energy_buffer(2000);
     world.attach_energy_buffer(buf, power_node).unwrap();
@@ -452,7 +462,8 @@ fn battery_and_drone_station_share_power_network() {
 
     // Now reduce generator to create brownout
     world.remove_passive_generator(gen_id).unwrap();
-    world.add_passive_generator(power_node, 80).unwrap();
+    let _gen = world.add_passive_generator(80);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let items_before_brownout = with_segment(&world, segment_id, |seg| {
         seg.storages()[0].total_item_count()
@@ -851,7 +862,8 @@ fn powered_factory_with_router_splitter_and_power_change() {
 
     let power_node = world.add_power_node();
     let _network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(power_node, 200).unwrap();
+    let gen_id = world.add_passive_generator(200);
+    world.attach_passive_generator(gen_id, power_node).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -915,7 +927,8 @@ fn powered_factory_with_router_splitter_and_power_change() {
 
     // Phase 2: Reduce power to 50W (50% satisfaction)
     world.remove_passive_generator(gen_id).unwrap();
-    world.add_passive_generator(power_node, 50).unwrap();
+    let _gen = world.add_passive_generator(50);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     for _ in 0..100 {
         world.run();
@@ -959,11 +972,13 @@ fn router_distributes_to_mixed_power_factories() {
     // Three power nodes with different generation levels
     let node_full = world.add_power_node();
     let _net_full = world.network_for_node(node_full).unwrap();
-    world.add_passive_generator(node_full, 500).unwrap();
+    let _gen = world.add_passive_generator(500);
+    world.attach_passive_generator(_gen, node_full).unwrap();
 
     let node_half = world.add_power_node();
     let _net_half = world.network_for_node(node_half).unwrap();
-    world.add_passive_generator(node_half, 50).unwrap();
+    let _gen = world.add_passive_generator(50);
+    world.attach_passive_generator(_gen, node_half).unwrap();
 
     let node_none = world.add_power_node();
     // No generator — 0 power
@@ -1069,7 +1084,8 @@ fn router_reconnect_mid_flow_preserves_items() {
 
     let power_node = world.add_power_node();
     let _network = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 500).unwrap();
+    let _gen = world.add_passive_generator(500);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Source factory → Router → 2 storages (RR)
     let segment = SegmentBuilder::new()
@@ -1193,7 +1209,8 @@ fn battery_smooths_oscillating_power() {
 
         let power_node = world.add_power_node();
         let _network = world.network_for_node(power_node).unwrap();
-        let mut gen_id = world.add_passive_generator(power_node, 200).unwrap();
+        let mut gen_id = world.add_passive_generator(200);
+        world.attach_passive_generator(gen_id, power_node).unwrap();
 
         let buf = world.add_energy_buffer(2000);
         world.attach_energy_buffer(buf, power_node).unwrap();
@@ -1225,7 +1242,8 @@ fn battery_smooths_oscillating_power() {
                 world.run();
             }
             // Re-add generator
-            gen_id = world.add_passive_generator(power_node, 200).unwrap();
+            gen_id = world.add_passive_generator(200);
+            world.attach_passive_generator(gen_id, power_node).unwrap();
         }
 
         with_segment(&world, segment_id, |seg| {
@@ -1240,7 +1258,8 @@ fn battery_smooths_oscillating_power() {
 
         let power_node = world.add_power_node();
         let _network = world.network_for_node(power_node).unwrap();
-        let mut gen_id = world.add_passive_generator(power_node, 200).unwrap();
+        let mut gen_id = world.add_passive_generator(200);
+        world.attach_passive_generator(gen_id, power_node).unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(
@@ -1265,7 +1284,8 @@ fn battery_smooths_oscillating_power() {
             for _ in 0..20 {
                 world.run();
             }
-            gen_id = world.add_passive_generator(power_node, 200).unwrap();
+            gen_id = world.add_passive_generator(200);
+            world.attach_passive_generator(gen_id, power_node).unwrap();
         }
 
         with_segment(&world, segment_id, |seg| {
@@ -1293,7 +1313,8 @@ fn three_segment_drone_relay_chain() {
     // Power for all segments
     let power_node = world.add_power_node();
     let power_net = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 2000).unwrap();
+    let _gen = world.add_passive_generator(2000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Two drone networks: one for seg0→seg1, one for seg1→seg2
     let _drone_net_0 = world.add_drone_network();
@@ -1492,7 +1513,8 @@ fn router_splits_items_to_drone_supplier_station() {
 
     let power_node = world.add_power_node();
     let power_net = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 500).unwrap();
+    let _gen = world.add_passive_generator(500);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let _drone_net = world.add_drone_network();
 
@@ -1606,7 +1628,8 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
     // 300W generator — enough for two factories plus surplus to charge battery
     let power_node = world.add_power_node();
     let network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(power_node, 300).unwrap();
+    let gen_id = world.add_passive_generator(300);
+    world.attach_passive_generator(gen_id, power_node).unwrap();
 
     // 5000J battery
     let buf = world.add_energy_buffer(5000);
@@ -1658,7 +1681,8 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
 
     // Phase 2: Create demand spike — reduce generator to 150W (50W deficit)
     world.remove_passive_generator(gen_id).unwrap();
-    world.add_passive_generator(power_node, 150).unwrap();
+    let _gen = world.add_passive_generator(150);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Battery has 5000J, 50W deficit → 100 ticks of battery life
     // Run 50 ticks — battery should still sustain 100%

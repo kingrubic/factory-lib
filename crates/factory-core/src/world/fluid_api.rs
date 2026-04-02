@@ -7,7 +7,7 @@
 use crate::fluid::{
     FluidAttachResult, FluidConnectionMutationResult, FluidDetachResult,
     FluidDisconnectionMutationResult, FluidFlushResult, FluidNetwork, FluidNetworkError,
-    FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
+    FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult, PassiveFluidSourceError,
 };
 use crate::utils::soa_lifecycle::TombstonedArrays;
 #[cfg(test)]
@@ -949,23 +949,71 @@ impl World {
     // Fluid Passive Source Management
     // =========================================================================
 
-    /// Adds a passive fluid source to a fluid node.
+    /// Creates a new passive fluid source with the given production rate.
     ///
-    /// The source provides constant fluid production to the node's network.
-    /// Returns the source ID.
-    pub fn add_passive_fluid_source_to_node(
+    /// Starts unattached. Attach to a fluid node via [`attach_passive_fluid_source`].
+    pub fn add_passive_fluid_source(&mut self, rate: FluidRate) -> PassiveFluidSourceId {
+        self.fluid_sources.add(rate)
+    }
+
+    /// Removes a passive fluid source. If attached, detaches from its node first.
+    ///
+    /// Returns the source's rate on success.
+    pub fn remove_passive_fluid_source(
         &mut self,
+        source_id: PassiveFluidSourceId,
+    ) -> Result<FluidRate, PassiveFluidSourceError> {
+        if !self.fluid_sources.is_valid(source_id) {
+            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
+        }
+        let rate = self.fluid_sources.rate[source_id.idx()];
+        let node_id = self.fluid_sources.node[source_id.idx()];
+
+        if !node_id.is_none() {
+            // Detach entity from node graph
+            let _ = self
+                .fluid_node_graph
+                .detach_entity(FluidEntityId::PassiveSource(source_id));
+
+            // Remove production rate from the network
+            if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id)
+                && let Some(network_arc) = self.fluid_networks.get(network_id)
+            {
+                network_arc
+                    .write()
+                    .expect("lock poisoned")
+                    .remove_passive_source(rate);
+            }
+        }
+
+        // Remove source from storage
+        self.fluid_sources.remove(source_id);
+
+        Ok(rate)
+    }
+
+    /// Attaches a passive fluid source to a fluid node.
+    ///
+    /// The source's production rate is immediately applied to the node's network.
+    pub fn attach_passive_fluid_source(
+        &mut self,
+        source_id: PassiveFluidSourceId,
         node: FluidNodeId,
-        rate: FluidRate,
-    ) -> Result<PassiveFluidSourceId, FluidNodeError> {
+    ) -> Result<(), FluidNodeError> {
+        if !self.fluid_sources.is_valid(source_id) {
+            return Err(FluidNodeError::EntityNotFound);
+        }
+        let idx = source_id.idx();
+        if !self.fluid_sources.node[idx].is_none() {
+            return Err(FluidNodeError::EntityAlreadyAttached);
+        }
+        let rate = self.fluid_sources.rate[idx];
+
         // Verify node exists and get its network
         let network_id = self
             .fluid_node_graph
             .network_for_node(node)
             .ok_or(FluidNodeError::NodeNotFound(node))?;
-
-        // Add source to storage
-        let source_id = self.fluid_sources.add(rate, node);
 
         // Register entity in node graph
         self.fluid_node_graph
@@ -979,47 +1027,42 @@ impl World {
                 .add_passive_source(rate);
         }
 
-        Ok(source_id)
+        self.fluid_sources.node[idx] = node;
+        Ok(())
     }
 
-    /// Removes a passive fluid source from its fluid node.
-    ///
-    /// Returns the source's rate if it existed.
-    pub fn remove_passive_fluid_source_from_node(
+    /// Detaches a passive fluid source from its fluid node.
+    pub fn detach_passive_fluid_source(
         &mut self,
         source_id: PassiveFluidSourceId,
-    ) -> Result<FluidRate, FluidNodeError> {
-        // Get source info before removal
-        let rate = self
-            .fluid_sources
-            .rate(source_id)
-            .ok_or(FluidNodeError::EntityNotFound)?;
-        let node = self
-            .fluid_sources
-            .node(source_id)
-            .ok_or(FluidNodeError::EntityNotFound)?;
+    ) -> Result<(), PassiveFluidSourceError> {
+        if !self.fluid_sources.is_valid(source_id) {
+            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
+        }
+        let idx = source_id.idx();
+        let node_id = self.fluid_sources.node[idx];
+        if node_id.is_none() {
+            return Err(PassiveFluidSourceError::NotAttached);
+        }
+        let rate = self.fluid_sources.rate[idx];
 
-        // Get network to update
-        let network_id = self.fluid_node_graph.network_for_node(node);
+        self.fluid_sources.node[idx] = FluidNodeId::NONE;
 
         // Detach entity from node graph
-        self.fluid_node_graph
-            .detach_entity(FluidEntityId::PassiveSource(source_id))?;
-
-        // Remove source from storage
-        self.fluid_sources.remove(source_id);
+        let _ = self
+            .fluid_node_graph
+            .detach_entity(FluidEntityId::PassiveSource(source_id));
 
         // Remove production rate from the network
-        if let Some(nid) = network_id
-            && let Some(network_arc) = self.fluid_networks.get(nid)
+        if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id)
+            && let Some(network_arc) = self.fluid_networks.get(network_id)
         {
             network_arc
                 .write()
                 .expect("lock poisoned")
                 .remove_passive_source(rate);
         }
-
-        Ok(rate)
+        Ok(())
     }
 
     /// Returns the production rate of a passive fluid source.
@@ -1027,7 +1070,7 @@ impl World {
         self.fluid_sources.rate(source_id)
     }
 
-    /// Returns the node a passive fluid source is attached to.
+    /// Returns the node a passive fluid source is attached to, or `None` if unattached.
     pub fn passive_source_node(&self, source_id: PassiveFluidSourceId) -> Option<FluidNodeId> {
         self.fluid_sources.node(source_id)
     }
@@ -1375,8 +1418,11 @@ impl World {
     // Passive Sources & Tank Capacity
     // =========================================================================
 
-    /// Adds a passive fluid source to a network.
-    pub fn add_passive_fluid_source(
+    /// Adds passive production rate directly to a network (bypasses entity tracking).
+    ///
+    /// Prefer [`add_passive_fluid_source`] + [`attach_passive_fluid_source`] for
+    /// entity-tracked sources. This lower-level API is for internal use.
+    pub fn add_passive_production_to_network(
         &mut self,
         network_id: FluidNetworkId,
         rate: FluidRate,
@@ -1391,8 +1437,10 @@ impl World {
         Ok(())
     }
 
-    /// Removes a passive fluid source from a network.
-    pub fn remove_passive_fluid_source(
+    /// Removes passive production rate directly from a network (bypasses entity tracking).
+    ///
+    /// Prefer [`remove_passive_fluid_source`] for entity-tracked sources.
+    pub fn remove_passive_production_from_network(
         &mut self,
         network_id: FluidNetworkId,
         rate: FluidRate,

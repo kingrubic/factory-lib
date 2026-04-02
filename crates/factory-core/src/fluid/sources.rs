@@ -16,9 +16,9 @@ use std::collections::HashSet;
 #[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PassiveFluidSourceArrays {
     /// Source production rates in mB/tick.
-    rate: Vec<FluidRate>,
-    /// Which fluid node each source is attached to.
-    node: Vec<FluidNodeId>,
+    pub(crate) rate: Vec<FluidRate>,
+    /// Which fluid node each source is attached to. `FluidNodeId::NONE` = unattached.
+    pub(crate) node: Vec<FluidNodeId>,
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection.
@@ -37,15 +37,18 @@ impl PassiveFluidSourceArrays {
         Self::default()
     }
 
-    /// Adds a new passive fluid source and returns its ID.
-    pub fn add(&mut self, rate: FluidRate, node: FluidNodeId) -> PassiveFluidSourceId {
+    /// Adds a new passive fluid source (unattached) and returns its ID.
+    ///
+    /// The source starts unattached. Use the World-level `attach_passive_fluid_source`
+    /// to bind it to a fluid node.
+    pub fn add(&mut self, rate: FluidRate) -> PassiveFluidSourceId {
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
             let generation = self.generations[idx].wrapping_add(1);
             self.generations[idx] = generation;
             self.is_alive.set(idx);
             self.rate[idx] = rate;
-            self.node[idx] = node;
+            self.node[idx] = FluidNodeId::NONE;
             self.dead_count -= 1;
             self.alive_count += 1;
             PassiveFluidSourceId::new(reuse_idx, generation)
@@ -55,14 +58,14 @@ impl PassiveFluidSourceArrays {
             self.is_alive.set(idx);
             self.generations.push(0);
             self.rate.push(rate);
-            self.node.push(node);
+            self.node.push(FluidNodeId::NONE);
             self.alive_count += 1;
             PassiveFluidSourceId::new(idx as u32, 0)
         }
     }
 
     /// Returns whether an ID is valid (alive with matching generation).
-    fn is_valid(&self, id: PassiveFluidSourceId) -> bool {
+    pub(crate) fn is_valid(&self, id: PassiveFluidSourceId) -> bool {
         let idx = id.idx();
         if idx >= self.generations.len() {
             return false;
@@ -94,12 +97,13 @@ impl PassiveFluidSourceArrays {
         Some(self.rate[id.idx()])
     }
 
-    /// Returns the node a source is attached to.
+    /// Returns the node a source is attached to, or `None` if invalid or unattached.
     pub fn node(&self, id: PassiveFluidSourceId) -> Option<FluidNodeId> {
         if !self.is_valid(id) {
             return None;
         }
-        Some(self.node[id.idx()])
+        let node = self.node[id.idx()];
+        if node.is_none() { None } else { Some(node) }
     }
 
     /// Returns the number of alive sources.
@@ -126,6 +130,28 @@ impl PassiveFluidSourceArrays {
     }
 }
 
+/// Error types for passive fluid source operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassiveFluidSourceError {
+    /// The source ID does not exist.
+    SourceNotFound(PassiveFluidSourceId),
+    /// The source is not attached to any fluid node.
+    NotAttached,
+}
+
+impl std::fmt::Display for PassiveFluidSourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SourceNotFound(id) => write!(f, "passive fluid source {:?} not found", id),
+            Self::NotAttached => {
+                write!(f, "passive fluid source is not attached to any fluid node")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PassiveFluidSourceError {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -135,21 +161,23 @@ mod tests {
         let mut sources = PassiveFluidSourceArrays::new();
         let node = FluidNodeId(0);
 
-        let src1 = sources.add(100, node);
-        let src2 = sources.add(200, node);
+        let src1 = sources.add(100);
+        sources.node[src1.idx()] = node;
+        let src2 = sources.add(200);
+        sources.node[src2.idx()] = node;
 
         assert_eq!(sources.rate(src1), Some(100));
         assert_eq!(sources.rate(src2), Some(200));
         assert_eq!(sources.node(src1), Some(node));
+        // Unattached source returns None for node
         assert_eq!(sources.alive_count(), 2);
     }
 
     #[test]
     fn test_remove() {
         let mut sources = PassiveFluidSourceArrays::new();
-        let node = FluidNodeId(0);
 
-        let src = sources.add(100, node);
+        let src = sources.add(100);
         assert_eq!(sources.alive_count(), 1);
 
         let removed = sources.remove(src);
@@ -164,9 +192,12 @@ mod tests {
         let node_a = FluidNodeId(0);
         let node_b = FluidNodeId(1);
 
-        sources.add(100, node_a);
-        sources.add(200, node_a);
-        sources.add(300, node_b);
+        let s1 = sources.add(100);
+        sources.node[s1.idx()] = node_a;
+        let s2 = sources.add(200);
+        sources.node[s2.idx()] = node_a;
+        let s3 = sources.add(300);
+        sources.node[s3.idx()] = node_b;
 
         assert_eq!(sources.total_rate_on_node(node_a), 300);
         assert_eq!(sources.total_rate_on_node(node_b), 300);
@@ -177,11 +208,13 @@ mod tests {
         let mut sources = PassiveFluidSourceArrays::new();
         let node = FluidNodeId(0);
 
-        let src = sources.add(100, node);
+        let src = sources.add(100);
+        sources.node[src.idx()] = node;
         sources.remove(src);
 
         // Stale ID should not access new data
-        let src2 = sources.add(999, node);
+        let src2 = sources.add(999);
+        sources.node[src2.idx()] = node;
         assert_eq!(sources.rate(src), None);
         assert_eq!(sources.rate(src2), Some(999));
         assert_eq!(sources.node(src), None);
@@ -191,13 +224,12 @@ mod tests {
     #[test]
     fn test_slot_reuse() {
         let mut sources = PassiveFluidSourceArrays::new();
-        let node = FluidNodeId(0);
 
-        let src1 = sources.add(100, node);
+        let src1 = sources.add(100);
         assert_eq!(src1.idx(), 0);
 
         sources.remove(src1);
-        let src2 = sources.add(200, node);
+        let src2 = sources.add(200);
 
         // Should reuse slot 0
         assert_eq!(src2.idx(), 0);
@@ -214,9 +246,12 @@ mod tests {
         let node_b = FluidNodeId(1);
         let node_c = FluidNodeId(2);
 
-        sources.add(100, node_a);
-        sources.add(200, node_b);
-        sources.add(300, node_c);
+        let s1 = sources.add(100);
+        sources.node[s1.idx()] = node_a;
+        let s2 = sources.add(200);
+        sources.node[s2.idx()] = node_b;
+        let s3 = sources.add(300);
+        sources.node[s3.idx()] = node_c;
 
         let nodes: HashSet<FluidNodeId> = [node_a, node_b].into_iter().collect();
         assert_eq!(sources.total_rate_on_nodes(&nodes), 300);

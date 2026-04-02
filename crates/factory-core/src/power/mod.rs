@@ -26,7 +26,7 @@ pub use node_graph::{
 
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Energy, EnergyBufferId, FactoryRef,
-    PassiveConsumerId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
+    PassiveConsumerId, PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
 };
 
 /// Error types for energy buffer operations.
@@ -84,6 +84,28 @@ impl std::fmt::Display for PassiveConsumerError {
 }
 
 impl std::error::Error for PassiveConsumerError {}
+
+/// Error types for passive generator operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PassiveGeneratorError {
+    /// The generator ID does not exist.
+    GeneratorNotFound(PassiveGeneratorId),
+    /// The generator is not attached to any power node.
+    NotAttached,
+}
+
+impl std::fmt::Display for PassiveGeneratorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::GeneratorNotFound(id) => write!(f, "passive generator {:?} not found", id),
+            Self::NotAttached => {
+                write!(f, "passive generator is not attached to any power node")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PassiveGeneratorError {}
 
 /// Error types for active power buffer operations.
 #[derive(Debug, Clone, PartialEq, Eq)]

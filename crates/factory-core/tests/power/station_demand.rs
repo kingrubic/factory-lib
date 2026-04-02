@@ -28,7 +28,8 @@ fn station_charging_counts_as_demand() {
 
     let power_node = world.add_power_node();
     let network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 100).unwrap();
+    let _gen = world.add_passive_generator(100);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let _drone_network = world.add_drone_network();
 
@@ -107,7 +108,8 @@ fn station_demand_causes_brownout() {
 
     let power_node = world.add_power_node();
     let network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 100).unwrap();
+    let _gen = world.add_passive_generator(100);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let _drone_network = world.add_drone_network();
 
@@ -163,7 +165,8 @@ fn remove_segment_cleans_up_station_demand() {
 
     let power_node = world.add_power_node();
     let network_id = world.network_for_node(power_node).unwrap();
-    world.add_passive_generator(power_node, 100).unwrap();
+    let _gen = world.add_passive_generator(100);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let _drone_network = world.add_drone_network();
 

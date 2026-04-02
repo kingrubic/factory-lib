@@ -28,7 +28,8 @@ fn extend_belt_mid_simulation_preserves_flow() {
 
     let mut world = World::new_sequential();
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -99,7 +100,8 @@ fn extend_belt_mid_simulation_preserves_flow() {
 fn shrink_belt_mid_simulation_resumes_flow() {
     let mut world = World::new_sequential();
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Use a longer belt so shrinking doesn't remove the whole thing
@@ -164,12 +166,15 @@ fn remove_factory_cleans_up_power_and_fluid() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 10_000).unwrap();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
 
     let fluid_net = world.add_fluid_network();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
-    world.add_passive_fluid_source(fluid_net, 500).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
 
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 

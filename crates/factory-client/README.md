@@ -214,7 +214,7 @@ Fluid networks distribute fluids (water, oil, etc.) to factory inputs/outputs wi
 let fluid_net = client.add_fluid_network(WATER);
 
 // Add passive source (infinite production at a fixed rate)
-client.add_passive_fluid_source(fluid_net, 100)?;  // 100 mB/tick
+client.add_passive_production_to_network(fluid_net, 100)?;  // 100 mB/tick
 
 // Add tank storage capacity to the network pool
 client.add_tank_capacity(fluid_net, 10_000)?;  // 10,000 mB capacity
@@ -359,8 +359,10 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `add_power_network(id, network)` | Insert power network with a specific ID |
 | `add_power_node()` | Add power node, returns `PowerNodeId` |
 | `remove_power_node(id)` | Remove power node |
-| `add_passive_generator(node, output_per_tick)` | Add passive generator to network |
-| `remove_passive_generator(node, output_per_tick)` | Remove passive generator |
+| `add_passive_generator(output_per_tick)` | Create passive generator (returns `PassiveGeneratorId`) |
+| `attach_passive_generator(id, node)` | Attach generator to power node |
+| `detach_passive_generator(id)` | Detach generator from power node |
+| `remove_passive_generator(id)` | Remove passive generator (auto-detaches) |
 | `tick()` | Run one simulation tick |
 | `current_tick()` | Get current simulation tick |
 | `world()` | Access underlying World for read-only queries |
@@ -429,8 +431,11 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `fluid_satisfaction(FluidNetworkId)` | Fluid satisfaction ratio (0-1024) |
 | `fluid_pool_level(FluidNetworkId)` | Pool (level, capacity) in mB |
 | `fluid_network_stats(FluidNetworkId)` | Full fluid network stats |
-| `add_passive_fluid_source(network, rate)` | Add passive fluid source (mB/tick) |
-| `remove_passive_fluid_source(network, rate)` | Remove passive fluid source |
+| `add_passive_fluid_source(rate)` | Create passive fluid source (returns `PassiveFluidSourceId`) |
+| `attach_passive_fluid_source(source_id, node)` | Attach fluid source to node |
+| `detach_passive_fluid_source(source_id)` | Detach fluid source from node |
+| `remove_passive_fluid_source(source_id)` | Remove passive fluid source (auto-detaches) |
+| `add_passive_production_to_network(network, rate)` | Add passive fluid production directly to network (mB/tick) |
 | `add_tank_capacity(network, capacity)` | Add tank storage capacity (mB) |
 | `remove_tank_capacity(network, capacity)` | Remove tank storage capacity |
 | `add_fluid_to_pool(network, amount)` | Add fluid to network pool |

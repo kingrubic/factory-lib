@@ -21,7 +21,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | Game engine integration | `ClientSubsystem` | `new_offline()`, `tick()`, `belt_cache_mut()` |
 | All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
 | Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
-| Power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()` |
+| Power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()`, `attach_passive_generator()` |
 | Fluid networks | `ClientSubsystem` | `add_fluid_node()`, `connect_fluid_nodes()`, `add_tank()` |
 | Drone networks | `ClientSubsystem` | `add_drone_network()`, `set_station_coords()` |
 | Energy buffers | `ClientSubsystem` | `add_energy_buffer()`, `attach_energy_buffer()` |
@@ -149,7 +149,8 @@ let mut world = World::new_sequential();
 // Power setup
 let power_node = world.add_power_node();
 let network_id = world.network_for_node(power_node).unwrap();
-world.add_passive_generator(power_node, 1000)?;
+let pg = world.add_passive_generator(1000);
+world.attach_passive_generator(pg, power_node)?;
 
 // Add segment
 let segment_id = world.add_segment(segment)?;
@@ -248,7 +249,8 @@ fn production_chain() {
 
     // Power
     let power_node = world.add_power_node();
-    world.add_passive_generator(power_node, 1000).unwrap();
+    let pg = world.add_passive_generator(1000);
+    world.attach_passive_generator(pg, power_node).unwrap();
 
     // Slot limit config for storages
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -318,7 +320,9 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Remove segment | factory-client | `client.remove_segment(id)` |
 | Add power node | factory-client | `client.add_power_node()` |
 | Remove power node | factory-client | `client.remove_power_node(id)` |
-| Add generator | factory-client | `client.add_passive_generator(node, output_per_tick)` |
+| Add generator | factory-client | `client.add_passive_generator(output_per_tick)` |
+| Attach generator | factory-client | `client.attach_passive_generator(id, node)` |
+| Detach generator | factory-client | `client.detach_passive_generator(id)` |
 | Remove generator | factory-client | `client.remove_passive_generator(id)` |
 | Add power cycle | factory-core | `world.add_power_cycle(cycle)` |
 | Add cyclic generator | factory-core | `world.add_cyclic_generator(node, cycle_id, peak_power)` |
@@ -388,8 +392,10 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Query tank capacity | factory-client | `client.tank_capacity(tank_id)` |
 | Query tank node | factory-client | `client.tank_node(tank_id)` |
 | **Fluid Sources** | | |
-| Add passive source | factory-client | `client.add_passive_fluid_source_to_node(node, rate)` |
-| Remove passive source | factory-client | `client.remove_passive_fluid_source_from_node(source_id)` |
+| Add passive source | factory-client | `client.add_passive_fluid_source(rate)` |
+| Attach passive source | factory-client | `client.attach_passive_fluid_source(source_id, node)` |
+| Detach passive source | factory-client | `client.detach_passive_fluid_source(source_id)` |
+| Remove passive source | factory-client | `client.remove_passive_fluid_source(source_id)` |
 | Query source rate | factory-client | `client.passive_source_rate(source_id)` |
 | **Fluid Factory Ports** | | |
 | Connect fluid input to junction | factory-client | `client.connect_fluid_input(factory, idx, junction)` |

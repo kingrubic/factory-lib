@@ -527,8 +527,9 @@ fn main() {
     // Assume average 1.5x energy per factory (some are 2x for assemblers)
     let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
     let with_headroom = (required_power as f64 * 1.2) as u64;
+    let pg = world.add_passive_generator(with_headroom as u32);
     world
-        .add_passive_generator(power_node_id, with_headroom as u32)
+        .attach_passive_generator(pg, power_node_id)
         .expect("node should exist");
 
     // Register slot limit config

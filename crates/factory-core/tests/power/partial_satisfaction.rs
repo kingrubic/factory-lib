@@ -37,8 +37,9 @@ fn factory_produces_at_partial_satisfaction() {
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(50);
     world
-        .add_passive_generator(power_node_id, 50)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Only 50% of what consumer needs
 
     // Build segment with a consumer that needs 100 power
@@ -117,8 +118,9 @@ fn partial_power_bootstraps_to_full_power() {
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(50);
     world
-        .add_passive_generator(power_node_id, 50)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Only 50% of what coal producer needs
 
     // Build segment:
@@ -205,8 +207,9 @@ fn fuel_generator_adds_capacity() {
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(100);
     world
-        .add_passive_generator(power_node_id, 100)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Constant 100
 
     // Build segment:
@@ -291,8 +294,9 @@ fn fuel_generator_increases_capacity_headroom() {
     let network_id = world
         .network_for_node(power_node_id)
         .expect("power node should have network");
+    let _gen = world.add_passive_generator(200);
     world
-        .add_passive_generator(power_node_id, 200)
+        .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Covers 2 consumers exactly
 
     // Build segment with consumers and a fuel generator

@@ -32,7 +32,9 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     let node_b = world.add_power_node();
     world.connect_power_nodes(node_a, node_b).unwrap();
 
-    world.add_passive_generator(node_a, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Segment: factory 0 (consumer on node_a) → storage 0
     //          factory 1 (consumer on node_b) → storage 1
@@ -111,7 +113,9 @@ fn split_transfers_online_consumption_correctly() {
     let node_b = world.add_power_node();
     world.connect_power_nodes(node_a, node_b).unwrap();
 
-    world.add_passive_generator(node_a, 300).unwrap();
+    let _gen = world.add_passive_generator(300);
+
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Factory 0: consumer on node_a (100W), factory 1: consumer on node_b (150W)
     let segment = SegmentBuilder::new()
@@ -191,7 +195,9 @@ fn split_mid_cycle_factory_stalls_without_power() {
     let node_b = world.add_power_node();
     world.connect_power_nodes(node_a, node_b).unwrap();
 
-    world.add_passive_generator(node_a, 100).unwrap();
+    let _gen = world.add_passive_generator(100);
+
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Long-cycle consumer on node_b
     let segment = SegmentBuilder::new()
@@ -243,7 +249,8 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     world.connect_power_nodes(node_c, node_a).unwrap();
 
     let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(node_a, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Consumer on node_c
     let segment = SegmentBuilder::new()
@@ -299,12 +306,14 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
     // Create node_b FIRST so it gets the lower PowerNetworkId.
     // Its network will survive the merge, preserving its 100W generator.
     let node_b = world.add_power_node();
-    world.add_passive_generator(node_b, 100).unwrap();
+    let _gen = world.add_passive_generator(100);
+    world.attach_passive_generator(_gen, node_b).unwrap();
 
     // Node A: weak generator (50W), consumer needs 100W → 50% satisfaction
     let node_a = world.add_power_node();
     let net_a = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(node_a, 50).unwrap();
+    let _gen = world.add_passive_generator(50);
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Consumer with 100-tick cycle on node_a at 50% power
     let segment = SegmentBuilder::new()
@@ -377,7 +386,8 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 
     // Node A: 100W generator, 100W consumer → 100%
     let node_a = world.add_power_node();
-    world.add_passive_generator(node_a, 100).unwrap();
+    let _gen = world.add_passive_generator(100);
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Node B: no generator, 100W consumer → 0%
     let node_b = world.add_power_node();
@@ -448,11 +458,13 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
 
     // Network A: 200W gen, 100W consumer
     let node_a = world.add_power_node();
-    world.add_passive_generator(node_a, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Network B: 200W gen, 100W consumer
     let node_b = world.add_power_node();
-    world.add_passive_generator(node_b, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, node_b).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_a, 100))
@@ -522,7 +534,8 @@ fn remove_node_detaches_mid_cycle_factory() {
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node = world.add_power_node();
-    world.add_passive_generator(node, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, node).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(node, 100))
@@ -579,7 +592,8 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
 
     // Generator on the unified network (ends up on the original network,
     // which is node_a's since it has the lowest ID)
-    world.add_passive_generator(node_a, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Consumer on A and consumer on C
     let segment = SegmentBuilder::new()
@@ -663,7 +677,8 @@ fn remove_node_surviving_network_inherits_generator() {
     world.connect_power_nodes(node_a, node_b).unwrap();
 
     let network = world.network_for_node(node_a).unwrap();
-    world.add_passive_generator(node_b, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+    world.attach_passive_generator(_gen, node_b).unwrap();
 
     // Consumer on node_b
     let segment = SegmentBuilder::new()
@@ -719,7 +734,9 @@ fn split_affects_factories_across_segments() {
     let node_b = world.add_power_node();
     world.connect_power_nodes(node_a, node_b).unwrap();
 
-    world.add_passive_generator(node_a, 200).unwrap();
+    let _gen = world.add_passive_generator(200);
+
+    world.attach_passive_generator(_gen, node_a).unwrap();
 
     // Segment 1: consumer on node_a
     let segment1 = SegmentBuilder::new()
