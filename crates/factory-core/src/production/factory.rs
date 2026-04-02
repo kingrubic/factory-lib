@@ -3411,10 +3411,7 @@ pub(crate) mod tests {
     // Uses add_from_config for tests that only exercise non-I/O behavior
     // (e.g., wake scheduling tests, power accounting tests)
 
-    pub(crate) fn sample_factory_legacy(
-        arrays: &mut FactoryArrays,
-        ticks_per_cycle: u16,
-    ) -> FactoryId {
+    pub(crate) fn sample_factory(arrays: &mut FactoryArrays, ticks_per_cycle: u16) -> FactoryId {
         arrays.add_from_config(
             FactoryConfig {
                 recipe: Some(Recipe::new(
@@ -3448,7 +3445,7 @@ pub(crate) mod tests {
         // does NOT override an earlier scheduled wake. This prevents accidentally
         // missing wakes when multiple code paths schedule the same component.
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 3);
+        let fid = sample_factory(&mut arrays, 3);
 
         // Clear initial awake state from factory creation
         arrays.clear_scheduled_wake(fid);
@@ -3471,7 +3468,7 @@ pub(crate) mod tests {
     #[test]
     fn factory_arrays_reschedule_earlier() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 3);
+        let fid = sample_factory(&mut arrays, 3);
 
         // Clear initial awake state from factory creation
         arrays.clear_scheduled_wake(fid);
@@ -3494,7 +3491,7 @@ pub(crate) mod tests {
     #[test]
     fn factory_arrays_cancel_wake() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 3);
+        let fid = sample_factory(&mut arrays, 3);
 
         // Clear initial awake state from factory creation
         arrays.clear_scheduled_wake(fid);
@@ -3516,7 +3513,7 @@ pub(crate) mod tests {
     #[test]
     fn factory_arrays_wake_deduplication() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 3);
+        let fid = sample_factory(&mut arrays, 3);
 
         // Clear the initial awake state
         arrays.clear_scheduled_wake(fid);
@@ -3540,7 +3537,7 @@ pub(crate) mod tests {
     #[test]
     fn factory_arrays_wake_sets_tick() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 3);
+        let fid = sample_factory(&mut arrays, 3);
 
         // Clear the initial awake state
         arrays.clear_scheduled_wake(fid);
@@ -3621,7 +3618,7 @@ pub(crate) mod tests {
         // With "keep earlier wake" semantics, many wake() calls keep the earliest.
         // This tests that the first wake (tick 0) is preserved despite later calls.
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 3);
+        let fid = sample_factory(&mut arrays, 3);
 
         // Clear initial awake state from factory creation
         arrays.clear_scheduled_wake(fid);
@@ -3648,7 +3645,7 @@ pub(crate) mod tests {
     #[test]
     fn power_dropout_mid_cycle_stales_scheduled_wake() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 100); // 100-tick cycle
+        let fid = sample_factory(&mut arrays, 100); // 100-tick cycle
 
         // Clear initial awake state
         arrays.clear_scheduled_wake(fid);
@@ -3686,7 +3683,7 @@ pub(crate) mod tests {
     #[test]
     fn power_restore_after_dropout() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 100);
+        let fid = sample_factory(&mut arrays, 100);
 
         arrays.clear_scheduled_wake(fid);
 
@@ -3723,7 +3720,7 @@ pub(crate) mod tests {
     #[test]
     fn power_dropout_timing_active_ticks_only() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 100);
+        let fid = sample_factory(&mut arrays, 100);
 
         arrays.clear_scheduled_wake(fid);
 
@@ -3773,7 +3770,7 @@ pub(crate) mod tests {
     #[test]
     fn multiple_power_dropouts() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 100);
+        let fid = sample_factory(&mut arrays, 100);
 
         arrays.clear_scheduled_wake(fid);
         arrays.wake(fid, 100);
@@ -3825,7 +3822,7 @@ pub(crate) mod tests {
     #[test]
     fn classify_no_power() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 10);
+        let fid = sample_factory(&mut arrays, 10);
 
         // Set up mid-cycle state but zero power
         arrays.set_remaining_ticks_in_cycle(fid, 5);
@@ -3841,7 +3838,7 @@ pub(crate) mod tests {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 10);
+        let fid = sample_factory(&mut arrays, 10);
 
         // Set up mid-cycle state with partial power
         arrays.set_remaining_ticks_in_cycle(fid, 5);
@@ -3863,7 +3860,7 @@ pub(crate) mod tests {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 10);
+        let fid = sample_factory(&mut arrays, 10);
 
         // Set up mid-cycle state: remaining = 5, full power
         // No fast-forward needed, so goes to MidCycle for wake rescheduling
@@ -3964,7 +3961,7 @@ pub(crate) mod tests {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 10);
+        let fid = sample_factory(&mut arrays, 10);
 
         // Set up mid-cycle state but factory is asleep
         // classify_batch doesn't check is_awake - caller is responsible for pre-filtering
@@ -3990,8 +3987,8 @@ pub(crate) mod tests {
         use crate::power::POWER_SCALE;
 
         let mut arrays = FactoryArrays::new();
-        let fid0 = sample_factory_legacy(&mut arrays, 10);
-        let fid1 = sample_factory_legacy(&mut arrays, 10);
+        let fid0 = sample_factory(&mut arrays, 10);
+        let fid1 = sample_factory(&mut arrays, 10);
 
         // Set up mid-cycle state (power accounting has already updated remaining)
         arrays.set_remaining_ticks_in_cycle(fid0, 5);
@@ -4014,8 +4011,8 @@ pub(crate) mod tests {
     #[test]
     fn clear_awake_batch_clears_all() {
         let mut arrays = FactoryArrays::new();
-        let fid0 = sample_factory_legacy(&mut arrays, 10);
-        let fid1 = sample_factory_legacy(&mut arrays, 10);
+        let fid0 = sample_factory(&mut arrays, 10);
+        let fid1 = sample_factory(&mut arrays, 10);
 
         // Factories start with wake at tick 1
         assert_eq!(arrays.get_wake_at_tick(fid0), 1);
@@ -4033,8 +4030,8 @@ pub(crate) mod tests {
     #[test]
     fn slice_accessors_return_correct_data() {
         let mut arrays = FactoryArrays::new();
-        let _fid0 = sample_factory_legacy(&mut arrays, 10);
-        let fid1 = sample_factory_legacy(&mut arrays, 20);
+        let _fid0 = sample_factory(&mut arrays, 10);
+        let fid1 = sample_factory(&mut arrays, 20);
 
         assert_eq!(arrays.remaining_ticks_slice().len(), 2);
         assert_eq!(arrays.wake_at_tick_slice().len(), 2);
@@ -4065,7 +4062,7 @@ pub(crate) mod tests {
     #[test]
     fn state_returns_correct_values() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 100);
+        let fid = sample_factory(&mut arrays, 100);
 
         // Set remaining ticks to simulate mid-cycle
         arrays.set_remaining_ticks_in_cycle(fid, 25);
@@ -4079,7 +4076,7 @@ pub(crate) mod tests {
     #[test]
     fn progress_returns_correct_ratio() {
         let mut arrays = FactoryArrays::new();
-        let fid = sample_factory_legacy(&mut arrays, 100);
+        let fid = sample_factory(&mut arrays, 100);
 
         // At start (remaining = ticks_per_cycle), progress should be 0
         arrays.set_remaining_ticks_in_cycle(fid, 100);
@@ -4135,9 +4132,9 @@ pub(crate) mod tests {
     #[test]
     fn alive_factories_returns_all_alive() {
         let mut arrays = FactoryArrays::new();
-        let fid0 = sample_factory_legacy(&mut arrays, 10);
-        let fid1 = sample_factory_legacy(&mut arrays, 20);
-        let fid2 = sample_factory_legacy(&mut arrays, 30);
+        let fid0 = sample_factory(&mut arrays, 10);
+        let fid1 = sample_factory(&mut arrays, 20);
+        let fid2 = sample_factory(&mut arrays, 30);
 
         let alive: Vec<_> = arrays.alive_factories().collect();
         assert_eq!(alive.len(), 3);
@@ -4149,9 +4146,9 @@ pub(crate) mod tests {
     #[test]
     fn alive_factories_excludes_removed() {
         let mut arrays = FactoryArrays::new();
-        let fid0 = sample_factory_legacy(&mut arrays, 10);
-        let fid1 = sample_factory_legacy(&mut arrays, 20);
-        let fid2 = sample_factory_legacy(&mut arrays, 30);
+        let fid0 = sample_factory(&mut arrays, 10);
+        let fid1 = sample_factory(&mut arrays, 20);
+        let fid2 = sample_factory(&mut arrays, 30);
 
         // Remove the middle factory
         arrays.remove(fid1);

@@ -10,17 +10,13 @@
 
 use super::super::common::{run_checked, run_checked_multi};
 use factory_core::drone::{StationConfig, StationSlotConfig};
-use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig};
-use factory_core::production::FactoryArrays;
-use factory_core::production::factory::{FactoryConfig, Recipe};
 use factory_core::utils::WakeableArrays;
-use factory_core::utils::{factories_only_segment, powered_source_factory, source_factory};
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
 use factory_core::world::mutation::{FactorySpec, StationSpec};
-use factory_core::world::segment::Segment;
 use factory_types::{
-    Coordinates, DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, PowerRole,
-    SegmentId, SlotLimitConfigId, StationSlotId, TICK_NEVER,
+    Coordinates, DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, SegmentId,
+    SlotLimitConfigId, StationSlotId, TICK_NEVER,
 };
 
 // =========================================================================
@@ -31,10 +27,9 @@ use factory_types::{
 fn world_runs_segment_without_power() {
     let mut world = World::new();
 
-    let mut factory_arrays = FactoryArrays::new();
-    source_factory(&mut factory_arrays, 1, 2, 1);
-
-    let segment = factories_only_segment(factory_arrays);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 2, 1))
+        .build();
 
     let segment = world.add_segment(segment).unwrap();
     // With atomic emit+start, a 1-tick cycle needs 2 ticks:
@@ -66,10 +61,9 @@ fn world_runs_segment_with_power() {
     world.attach_passive_generator(_gen, power_node).unwrap(); // 200 J per tick
 
     // Create a factory that requires power
-    let mut factory_arrays = FactoryArrays::new();
-    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_node);
-
-    let segment = factories_only_segment(factory_arrays);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
+        .build_with_world(&world);
 
     let segment = world.add_segment(segment).unwrap();
 
@@ -114,10 +108,9 @@ fn factory_stalls_without_power() {
     let power_node = world.add_power_node();
 
     // Create a factory that requires power
-    let mut factory_arrays = FactoryArrays::new();
-    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_node);
-
-    let segment = factories_only_segment(factory_arrays);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
+        .build_with_world(&world);
 
     let segment = world.add_segment(segment).unwrap();
 
@@ -148,50 +141,11 @@ fn factory_wakes_when_power_becomes_available() {
     let power_node = world.add_power_node();
 
     // Create a factory that requires power
-    let mut factory_arrays = FactoryArrays::new();
-    let mut buffers = ConnectionBufferArrays::new();
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
+        .build_with_world(&world);
 
-    // Allocate buffer for factory output
-    let unlimited = SlotLimitConfig::unlimited();
-    let output_buffer_id = buffers.allocate_output_item(
-        SlotLimitConfigId(0),
-        &unlimited,
-        Some(1),
-        factory_core::logistics::buffer::BufferFilter::Typed(1),
-    );
-
-    factory_arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 2,
-                }],
-            )),
-            power_role: PowerRole::consumer(100),
-            power_node_id: Some(power_node),
-            network_id: None,
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        1,
-        SlotLimitConfigId(0),
-    );
-
-    // Set output buffer ID on factory
     let fid = FactoryId::new(0, 0);
-    factory_arrays.set_output_buffer_ids(fid, &[output_buffer_id]);
-
-    let segment = Segment::new(
-        vec![],
-        factory_arrays,
-        RouterArrays::new(),
-        vec![],
-        buffers,
-        vec![],
-    );
-
     let segment = world.add_segment(segment).unwrap();
 
     // Run for 1 tick - no power, factory should stall (satisfaction = 0)
@@ -266,14 +220,7 @@ fn factory_wakes_when_power_becomes_available() {
 fn mutate_segment_adds_factory() {
     let mut world = World::new();
 
-    let segment = Segment::new(
-        vec![],
-        FactoryArrays::new(),
-        RouterArrays::new(),
-        vec![],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
+    let segment = SegmentBuilder::new().build();
     let segment = world.add_segment(segment).unwrap();
 
     // Initially empty
@@ -337,10 +284,9 @@ fn mutate_segment_invalid_id_returns_none() {
 fn remove_segment_removes_from_world() {
     let mut world = World::new();
 
-    let mut factory_arrays = FactoryArrays::new();
-    source_factory(&mut factory_arrays, 1, 2, 1);
-
-    let segment = factories_only_segment(factory_arrays);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 2, 1))
+        .build();
     let segment = world.add_segment(segment).unwrap();
 
     // Verify factory exists
@@ -380,10 +326,9 @@ fn remove_segment_unregisters_power_consumers() {
     world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Create segment with powered factory
-    let mut factory_arrays = FactoryArrays::new();
-    powered_source_factory(&mut factory_arrays, 1, 2, 1, 100, power_node);
-
-    let segment = factories_only_segment(factory_arrays);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
+        .build_with_world(&world);
     let segment = world.add_segment(segment).unwrap();
 
     // With atomic emit+start, a 1-tick cycle needs 2 ticks:
@@ -557,7 +502,6 @@ fn power_node_stats_returns_none_for_missing_node() {
 
 #[test]
 fn factory_builder_with_power_consumer() {
-    use factory_core::utils::builders::FactoryBuilder;
     use factory_types::PowerRole;
 
     let node_id = PowerNodeId(42);
@@ -592,15 +536,7 @@ fn drone_logistics_end_to_end() {
     let _drone_network_id = world.add_drone_network();
 
     // Create segment with ID 0
-    let segment = Segment::with_id(
-        SegmentId::new(0, 0),
-        vec![],
-        FactoryArrays::new(),
-        RouterArrays::new(),
-        vec![],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
+    let segment = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
     let segment = world.add_segment(segment).unwrap();
 
     // Create supplier station at origin with items (using segment-local API)
@@ -733,26 +669,10 @@ fn segment_local_capacity_broadcasting() {
     let _drone_network_id = world.add_drone_network();
 
     // Create two segments (simulating parallel segments)
-    let segment_0 = Segment::with_id(
-        SegmentId::new(0, 0),
-        vec![],
-        FactoryArrays::new(),
-        RouterArrays::new(),
-        vec![],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
+    let segment_0 = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
     let segment_0_id = world.add_segment(segment_0).unwrap();
 
-    let segment_1 = Segment::with_id(
-        SegmentId::new(1, 0),
-        vec![],
-        FactoryArrays::new(),
-        RouterArrays::new(),
-        vec![],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
+    let segment_1 = SegmentBuilder::new().with_id(SegmentId::new(1, 0)).build();
     let segment_1_id = world.add_segment(segment_1).unwrap();
 
     // Add a supplier station to segment 0 using segment-local API

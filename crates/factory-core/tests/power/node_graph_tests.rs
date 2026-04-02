@@ -1,29 +1,9 @@
 //! Integration tests for power node graph API.
 
 use factory_core::logistics::SlotLimitConfigRegistry;
-use factory_core::production::FactoryArrays;
-use factory_core::production::factory::{FactoryConfig, Recipe};
-use factory_core::utils::{factories_only_segment, powered_source_factory};
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::World;
-use factory_types::{
-    FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId, SlotLimitConfigId,
-};
-
-/// Helper to create an unpowered factory with energy requirements.
-fn unpowered_factory_with_energy(arrays: &mut FactoryArrays, power: u64) -> FactoryId {
-    arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(vec![], vec![])),
-            power_role: PowerRole::consumer(power),
-            power_node_id: None,
-            network_id: None,
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        1, // cycle_ticks
-        SlotLimitConfigId(0),
-    )
-}
+use factory_types::{FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId};
 
 #[test]
 fn power_node_add_creates_singleton_network() {
@@ -253,15 +233,10 @@ fn network_merge_syncs_factory_configs() {
     assert_ne!(network_a, network_b);
 
     // Create a segment with factories on different networks
-    let mut factory_arrays = FactoryArrays::new();
-
-    // Factory 1 on node A
-    powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, node_a);
-
-    // Factory 2 on node B
-    powered_source_factory(&mut factory_arrays, 2, 10, 1, 150, node_b);
-
-    let segment = factories_only_segment(factory_arrays);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 10, 1).with_power_consumer(node_a, 100))
+        .factory(FactoryBuilder::source(2, 10, 1).with_power_consumer(node_b, 150))
+        .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
 
     // Verify initial state
@@ -317,15 +292,10 @@ fn network_split_syncs_factory_configs() {
     assert_eq!(world.network_for_node(node_c), Some(network_before));
 
     // Create factories attached to nodes A and C
-    let mut factory_arrays = FactoryArrays::new();
-
-    // Factory 1 on node_a with 100 energy/tick
-    powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, node_a);
-
-    // Factory 2 on node_c with 150 energy/tick
-    powered_source_factory(&mut factory_arrays, 2, 10, 1, 150, node_c);
-
-    let segment = factories_only_segment(factory_arrays);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 10, 1).with_power_consumer(node_a, 100))
+        .factory(FactoryBuilder::source(2, 10, 1).with_power_consumer(node_c, 150))
+        .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
 
     let factory_1 = FactoryId::new(0, 0);
@@ -363,11 +333,10 @@ fn attach_detach_syncs_factory_config() {
     let node = world.add_power_node();
     let network = world.network_for_node(node).unwrap();
 
-    // Create a factory with no power but with energy requirements
-    let mut factory_arrays = FactoryArrays::new();
-    unpowered_factory_with_energy(&mut factory_arrays, 100);
-
-    let segment = factories_only_segment(factory_arrays);
+    // Create a factory with no power node but with energy requirements
+    let mut fb = FactoryBuilder::source(1, 1, 1);
+    fb.power_role = PowerRole::consumer(100);
+    let segment = SegmentBuilder::new().factory(fb).build();
     let segment_id = world.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0, 0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -412,8 +381,6 @@ fn attach_detach_syncs_factory_config() {
 
 #[test]
 fn generator_auto_attaches_during_segment_insertion() {
-    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
     let power_node_id = world.add_power_node();
@@ -445,8 +412,6 @@ fn generator_auto_attaches_during_segment_insertion() {
 
 #[test]
 fn generator_follows_network_merge() {
-    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
 
@@ -496,8 +461,6 @@ fn generator_follows_network_merge() {
 
 #[test]
 fn generator_follows_network_split() {
-    use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut world = World::new();
 
@@ -582,21 +545,9 @@ fn reject_power_independent_factory_attachment() {
     let node = world.add_power_node();
 
     // Create segment with factory that has no power requirements and no power output
-    let mut factory_arrays = FactoryArrays::new();
-    factory_arrays.add_from_config(
-        FactoryConfig {
-            recipe: Some(Recipe::new(vec![], vec![])),
-            power_role: PowerRole::None, // No participation in power
-            power_node_id: None,
-            network_id: None,
-            fluid_inputs: Vec::new(),
-            fluid_outputs: Vec::new(),
-        },
-        1,
-        SlotLimitConfigId(0),
-    );
-
-    let segment = factories_only_segment(factory_arrays);
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 1)) // No power participation
+        .build();
     let segment_id = world.add_segment(segment).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));

@@ -25,27 +25,6 @@ pub use builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterBuilder, RouterPortKind, SegmentBuilder,
 };
 
-// Re-export standalone test helpers
-pub use builders::{
-    // Factory creation shortcuts
-    chain_segment,
-    create_power_network,
-    edge_factory_to_factory,
-    edge_factory_to_storage,
-    edge_storage_to_factory,
-    empty_segment,
-    factories_only_segment,
-    fast_belt,
-    long_belt,
-    powered_source_factory,
-    processor_factory,
-    sink_factory,
-    source_factory,
-    source_to_storage_segment,
-    standard_belt,
-    storage_to_sink_segment,
-};
-
 pub use dense_map::DenseMap;
 pub use flat_vec_map::FlatVecMap;
 pub use metrics::print_batch_metrics;

@@ -3,7 +3,7 @@ use crate::logistics::buffer::BufferFilter;
 use crate::logistics::config::SlotLimitConfig;
 use crate::power::POWER_SCALE;
 use crate::production::FactoryArrays;
-use crate::production::factory::tests::sample_factory_legacy;
+use crate::production::factory::tests::sample_factory;
 use crate::utils::WakeableArrays;
 use factory_types::{FactoryId, ItemType, SlotLimitConfigId};
 
@@ -17,7 +17,7 @@ fn sample_factory_with_buffers(
     buffers: &mut ConnectionBufferArrays,
     ticks_per_cycle: u16,
 ) -> FactoryId {
-    let fid = sample_factory_legacy(arrays, ticks_per_cycle);
+    let fid = sample_factory(arrays, ticks_per_cycle);
     let input_buf = buffers.allocate_input_item(
         TEST_CONFIG_ID,
         &SlotLimitConfig::new(10),
@@ -70,7 +70,7 @@ fn classification_groups_mid_cycle() {
 fn emit_outputs_batch_emits_outputs() {
     let mut arrays = FactoryArrays::new();
     let mut buffers = ConnectionBufferArrays::new();
-    let fid = sample_factory_legacy(&mut arrays, 10);
+    let fid = sample_factory(&mut arrays, 10);
 
     let output_buffer_id = buffers.allocate_output_item(
         TEST_CONFIG_ID,
@@ -101,7 +101,7 @@ fn emit_outputs_batch_emits_outputs() {
 fn consume_start_batch_consumes_inputs() {
     let mut arrays = FactoryArrays::new();
     let mut buffers = ConnectionBufferArrays::new();
-    let fid = sample_factory_legacy(&mut arrays, 5);
+    let fid = sample_factory(&mut arrays, 5);
 
     let input_buffer_id = buffers.allocate_input_item(
         TEST_CONFIG_ID,
@@ -145,7 +145,7 @@ fn consume_start_batch_consumes_inputs() {
 fn consume_start_batch_one_tick_cycle() {
     let mut arrays = FactoryArrays::new();
     let mut buffers = ConnectionBufferArrays::new();
-    let fid = sample_factory_legacy(&mut arrays, 1);
+    let fid = sample_factory(&mut arrays, 1);
 
     let input_buffer_id = buffers.allocate_input_item(
         TEST_CONFIG_ID,

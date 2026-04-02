@@ -2375,7 +2375,7 @@ mod tests {
 
     #[test]
     fn detach_from_power_syncs_cache_immediately() {
-        use factory_core::utils::{factories_only_segment, powered_source_factory};
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
         client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2386,10 +2386,9 @@ mod tests {
         client.attach_passive_generator(pg, power_node).unwrap();
 
         // Create segment with a consumer factory on the power node
-        let mut factory_arrays = FactoryArrays::new();
-        powered_source_factory(&mut factory_arrays, 1, 10, 1, 100, power_node);
-
-        let segment = factories_only_segment(factory_arrays);
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 10, 1).with_power_consumer(power_node, 100))
+            .build_with_world(client.world());
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
@@ -2420,8 +2419,7 @@ mod tests {
 
     #[test]
     fn attach_to_power_syncs_cache_immediately() {
-        use factory_core::production::factory::{FactoryConfig, Recipe};
-        use factory_core::utils::factories_only_segment;
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
         client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2432,21 +2430,9 @@ mod tests {
         client.attach_passive_generator(pg, power_node).unwrap();
 
         // Create segment with an unpowered consumer factory
-        let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_from_config(
-            FactoryConfig {
-                recipe: Some(Recipe::new(vec![], vec![])),
-                power_role: factory_types::PowerRole::consumer(100),
-                power_node_id: None,
-                network_id: None,
-                fluid_inputs: Vec::new(),
-                fluid_outputs: Vec::new(),
-            },
-            1,
-            SlotLimitConfigId(0),
-        );
-
-        let segment = factories_only_segment(factory_arrays);
+        let mut fb = FactoryBuilder::source(1, 1, 1);
+        fb.power_role = factory_types::PowerRole::consumer(100);
+        let segment = SegmentBuilder::new().factory(fb).build();
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
@@ -2478,8 +2464,7 @@ mod tests {
 
     #[test]
     fn network_stats_consumption_reflects_attached_consumers() {
-        use factory_core::production::factory::{FactoryConfig, Recipe};
-        use factory_core::utils::factories_only_segment;
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
         client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2494,21 +2479,9 @@ mod tests {
         assert_eq!(stats.consumption, 0, "no consumers attached yet");
 
         // Add a consumer factory (unpowered initially)
-        let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_from_config(
-            FactoryConfig {
-                recipe: Some(Recipe::new(vec![], vec![])),
-                power_role: factory_types::PowerRole::consumer(100),
-                power_node_id: None,
-                network_id: None,
-                fluid_inputs: Vec::new(),
-                fluid_outputs: Vec::new(),
-            },
-            1,
-            SlotLimitConfigId(0),
-        );
-
-        let segment = factories_only_segment(factory_arrays);
+        let mut fb = FactoryBuilder::source(1, 1, 1);
+        fb.power_role = factory_types::PowerRole::consumer(100);
+        let segment = SegmentBuilder::new().factory(fb).build();
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
@@ -2540,7 +2513,7 @@ mod tests {
 
     #[test]
     fn network_stats_consumption_via_add_segment() {
-        use factory_core::utils::{factories_only_segment, powered_source_factory};
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
         client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2551,9 +2524,9 @@ mod tests {
         client.attach_passive_generator(pg, power_node).unwrap();
 
         // Add segment with a consumer factory attached to the power node
-        let mut factory_arrays = FactoryArrays::new();
-        powered_source_factory(&mut factory_arrays, 1, 2, 1, 200, power_node);
-        let segment = factories_only_segment(factory_arrays);
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 200))
+            .build_with_world(client.world());
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
@@ -2567,7 +2540,7 @@ mod tests {
 
     #[test]
     fn network_stats_consumption_transfers_on_merge() {
-        use factory_core::utils::{factories_only_segment, powered_source_factory};
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
         client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2579,9 +2552,9 @@ mod tests {
 
         // Network B: consumer factory
         let node_b = client.add_power_node();
-        let mut factory_arrays = FactoryArrays::new();
-        powered_source_factory(&mut factory_arrays, 1, 2, 1, 300, node_b);
-        let segment = factories_only_segment(factory_arrays);
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(node_b, 300))
+            .build_with_world(client.world());
         client
             .insert_segment(SegmentId::new(0, 0), segment)
             .unwrap();
@@ -2605,8 +2578,7 @@ mod tests {
 
     #[test]
     fn connect_power_nodes_syncs_cache_immediately() {
-        use factory_core::production::factory::{FactoryConfig, Recipe};
-        use factory_core::utils::factories_only_segment;
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
         client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2620,21 +2592,9 @@ mod tests {
         let node_b = client.add_power_node();
 
         // Create segment with a consumer factory on network B (no power)
-        let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_from_config(
-            FactoryConfig {
-                recipe: Some(Recipe::new(vec![], vec![])),
-                power_role: factory_types::PowerRole::consumer(100),
-                power_node_id: Some(node_b),
-                network_id: None,
-                fluid_inputs: Vec::new(),
-                fluid_outputs: Vec::new(),
-            },
-            1,
-            SlotLimitConfigId(0),
-        );
-
-        let segment = factories_only_segment(factory_arrays);
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 1).with_power_consumer(node_b, 100))
+            .build_with_world(client.world());
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
@@ -2661,8 +2621,7 @@ mod tests {
 
     #[test]
     fn disconnect_power_nodes_syncs_cache_immediately() {
-        use factory_core::production::factory::{FactoryConfig, Recipe};
-        use factory_core::utils::factories_only_segment;
+        use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
         let mut client = ClientSubsystem::new_offline();
         client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2677,21 +2636,9 @@ mod tests {
         client.attach_passive_generator(pg, node_a).unwrap();
 
         // Factory as a consumer — no power_node_id yet (will attach to node B)
-        let mut factory_arrays = FactoryArrays::new();
-        factory_arrays.add_from_config(
-            FactoryConfig {
-                recipe: Some(Recipe::new(vec![], vec![])),
-                power_role: factory_types::PowerRole::consumer(100),
-                power_node_id: None,
-                network_id: None,
-                fluid_inputs: Vec::new(),
-                fluid_outputs: Vec::new(),
-            },
-            1,
-            SlotLimitConfigId(0),
-        );
-
-        let segment = factories_only_segment(factory_arrays);
+        let mut fb = FactoryBuilder::source(1, 1, 1);
+        fb.power_role = factory_types::PowerRole::consumer(100);
+        let segment = SegmentBuilder::new().factory(fb).build();
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
