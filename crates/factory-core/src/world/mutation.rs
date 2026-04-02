@@ -695,6 +695,22 @@ pub struct CommitResult {
     /// Each tuple is (network_id, power_consumption).
     /// The caller (World) should call `report_consumer_offline` for each.
     pub power_consumers_offline: Vec<(PowerNetworkId, Power)>,
+    /// Power generators removed (theoretical capacity to unregister).
+    /// Each tuple is (network_id, power_output).
+    /// The caller (World) should call `unregister_fuel_generator` for each.
+    pub power_generators_removed: Vec<(PowerNetworkId, Power)>,
+    /// Power consumers removed (theoretical capacity to unregister).
+    /// Each tuple is (network_id, power_consumption).
+    /// The caller (World) should call `unregister_consumer` for each.
+    pub power_consumers_removed: Vec<(PowerNetworkId, Power)>,
+    /// Power generators added (theoretical capacity to register).
+    /// Each tuple is (network_id, power_output).
+    /// The caller (World) should call `register_fuel_generator` for each.
+    pub power_generators_added: Vec<(PowerNetworkId, Power)>,
+    /// Power consumers added (theoretical capacity to register).
+    /// Each tuple is (network_id, power_consumption).
+    /// The caller (World) should call `register_consumer` for each.
+    pub power_consumers_added: Vec<(PowerNetworkId, Power)>,
     /// Fluid consumers that went offline during removal.
     /// Each tuple is (network_id, per_tick_rate_scaled).
     /// The caller (World) should call `report_consumption_offline` for each.
@@ -2056,6 +2072,21 @@ impl<'a> SegmentMutation<'a> {
                     .set_fluid_producer_ids(factory_id, &producer_ids);
             }
 
+            // Track power registration for factories added with a pre-set network_id
+            if let Some(config) = segment.factory_arrays().config(factory_id)
+                && let Some(network_id) = config.network_id
+            {
+                match config.power_role {
+                    PowerRole::Producer { power } => {
+                        result.power_generators_added.push((network_id, power));
+                    }
+                    PowerRole::Consumer { power } => {
+                        result.power_consumers_added.push((network_id, power));
+                    }
+                    PowerRole::None => {}
+                }
+            }
+
             result.factory_id_map.insert(pending_id, factory_id);
         }
 
@@ -2556,19 +2587,31 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    // Check for power producer/consumer going offline
+                    // Unregister theoretical power and report offline if mid-cycle
                     if let Some(config) = segment.factory_arrays().config(id)
                         && let Some(network_id) = config.network_id
-                        && segment.factory_arrays().is_online(id)
                     {
+                        // Always unregister theoretical capacity
                         match config.power_role {
                             PowerRole::Producer { power } => {
-                                result.power_generators_offline.push((network_id, power));
+                                result.power_generators_removed.push((network_id, power));
                             }
                             PowerRole::Consumer { power } => {
-                                result.power_consumers_offline.push((network_id, power));
+                                result.power_consumers_removed.push((network_id, power));
                             }
                             PowerRole::None => {}
+                        }
+                        // Report offline only if mid-cycle
+                        if segment.factory_arrays().is_online(id) {
+                            match config.power_role {
+                                PowerRole::Producer { power } => {
+                                    result.power_generators_offline.push((network_id, power));
+                                }
+                                PowerRole::Consumer { power } => {
+                                    result.power_consumers_offline.push((network_id, power));
+                                }
+                                PowerRole::None => {}
+                            }
                         }
                     }
 

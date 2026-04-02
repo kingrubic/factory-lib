@@ -539,8 +539,12 @@ impl World {
 
         let mut expected_online_consumption: HashMap<PowerNetworkId, Power> = HashMap::new();
         let mut expected_online_fuel: HashMap<PowerNetworkId, Power> = HashMap::new();
+        let mut expected_registered_consumption: HashMap<PowerNetworkId, Power> = HashMap::new();
+        let mut expected_theoretical_fuel: HashMap<PowerNetworkId, Power> = HashMap::new();
 
-        // Walk all segments' factories to recompute online_consumption and online_fuel_capacity.
+        // Walk all segments' factories to recompute power bookkeeping.
+        // Theoretical (registered) counts include ALL networked factories.
+        // Online counts only include mid-cycle factories.
         // Also includes station charging demand and active buffer charging demand.
         for segment_arc in self.segments.values() {
             let seg = segment_arc.lock().expect("segment lock poisoned");
@@ -552,6 +556,19 @@ impl World {
                 let Some(network_id) = config.network_id else {
                     continue;
                 };
+                // Theoretical capacity: all networked factories (regardless of online state)
+                match config.power_role {
+                    PowerRole::Consumer { power } => {
+                        *expected_registered_consumption
+                            .entry(network_id)
+                            .or_default() += power;
+                    }
+                    PowerRole::Producer { power } => {
+                        *expected_theoretical_fuel.entry(network_id).or_default() += power;
+                    }
+                    PowerRole::None => {}
+                }
+                // Online capacity: only mid-cycle factories
                 if !fa.is_online(fid) {
                     continue;
                 }
@@ -630,6 +647,14 @@ impl World {
                 .get(&network_id)
                 .copied()
                 .unwrap_or(0);
+            let exp_registered = expected_registered_consumption
+                .get(&network_id)
+                .copied()
+                .unwrap_or(0);
+            let exp_theoretical_fuel = expected_theoretical_fuel
+                .get(&network_id)
+                .copied()
+                .unwrap_or(0);
 
             debug_assert_eq!(
                 net.online_consumption(),
@@ -662,6 +687,22 @@ impl World {
                 network_id,
                 exp_passive_consumption,
                 net.passive_consumption()
+            );
+            debug_assert_eq!(
+                net.registered_consumption(),
+                exp_registered,
+                "network {:?}: registered_consumption mismatch (expected {} from factories, got {})",
+                network_id,
+                exp_registered,
+                net.registered_consumption()
+            );
+            debug_assert_eq!(
+                net.theoretical_fuel_supply(),
+                exp_theoretical_fuel,
+                "network {:?}: theoretical_fuel_supply mismatch (expected {} from factories, got {})",
+                network_id,
+                exp_theoretical_fuel,
+                net.theoretical_fuel_supply()
             );
         }
     }
@@ -876,12 +917,20 @@ impl World {
 
             let mut online_consumption_moving: Power = 0;
             let mut online_fuel_capacity_moving: Power = 0;
+            let mut registered_consumption_moving: Power = 0;
+            let mut theoretical_fuel_moving: Power = 0;
 
             let nodes_in_new = self.power_node_graph.nodes_in_network(new_network);
             for node_id in &nodes_in_new {
                 let entities = self.power_node_graph.entities_on_node(*node_id);
                 for entity in entities {
                     let PoweredEntityId::Factory(factory_ref) = entity;
+                    // Track theoretical consumption/production for ALL factories moving
+                    if let Some(power) = self.get_factory_consumption(factory_ref) {
+                        registered_consumption_moving += power;
+                    } else if let Some(power) = self.get_factory_production(factory_ref) {
+                        theoretical_fuel_moving += power;
+                    }
                     if self.is_factory_online(factory_ref) {
                         if let Some(energy) = self.get_factory_consumption(factory_ref)
                             && energy > 0
@@ -943,6 +992,14 @@ impl World {
                         .report_capacity_online(online_fuel_capacity_moving);
                 }
             }
+
+            // Transfer theoretical consumption/production from heir to new network
+            self.transfer_theoretical_power(
+                heir_network,
+                new_network,
+                registered_consumption_moving,
+                theoretical_fuel_moving,
+            );
 
             // Transfer passive consumption for passive consumers on moved nodes
             let mut passive_consumption_moving: Power = 0;
@@ -1151,6 +1208,8 @@ impl World {
         if result.did_split() {
             let mut online_consumption_moving: Power = 0;
             let mut online_fuel_capacity_moving: Power = 0;
+            let mut registered_consumption_moving: Power = 0;
+            let mut theoretical_fuel_moving: Power = 0;
 
             // Get all entities that are now on network_b (the new network)
             let nodes_in_new_network = self.power_node_graph.nodes_in_network(result.network_b);
@@ -1158,6 +1217,12 @@ impl World {
                 let entities = self.power_node_graph.entities_on_node(*node_id);
                 for entity in entities {
                     let PoweredEntityId::Factory(factory_ref) = entity;
+                    // Track theoretical consumption/production for ALL factories moving
+                    if let Some(power) = self.get_factory_consumption(factory_ref) {
+                        registered_consumption_moving += power;
+                    } else if let Some(power) = self.get_factory_production(factory_ref) {
+                        theoretical_fuel_moving += power;
+                    }
                     // Track online consumption/capacity for mid-cycle factories moving
                     if self.is_factory_online(factory_ref) {
                         if let Some(energy) = self.get_factory_consumption(factory_ref)
@@ -1190,19 +1255,19 @@ impl World {
                 }
             }
 
+            // Ensure network_b exists before any transfers
+            self.power_networks
+                .entry(result.network_b)
+                .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
+
             // Transfer online consumption from old network (network_a) to new network (network_b)
             if online_consumption_moving > 0 {
-                // Remove from old network
                 if let Some(old_net) = self.power_networks.get(result.network_a) {
                     old_net
                         .read()
                         .expect("power network lock poisoned")
                         .report_consumer_offline(online_consumption_moving);
                 }
-                // Add to new network (create it if needed)
-                self.power_networks
-                    .entry(result.network_b)
-                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .read()
@@ -1213,17 +1278,12 @@ impl World {
 
             // Transfer online fuel capacity from old network (network_a) to new network (network_b)
             if online_fuel_capacity_moving > 0 {
-                // Remove from old network
                 if let Some(old_net) = self.power_networks.get(result.network_a) {
                     old_net
                         .read()
                         .expect("power network lock poisoned")
                         .report_capacity_offline(online_fuel_capacity_moving);
                 }
-                // Add to new network (create it if needed)
-                self.power_networks
-                    .entry(result.network_b)
-                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .read()
@@ -1231,6 +1291,14 @@ impl World {
                         .report_capacity_online(online_fuel_capacity_moving);
                 }
             }
+
+            // Transfer theoretical consumption/production
+            self.transfer_theoretical_power(
+                result.network_a,
+                result.network_b,
+                registered_consumption_moving,
+                theoretical_fuel_moving,
+            );
 
             // Transfer passive consumption for passive consumers on moved nodes
             let mut passive_consumption_moving: Power = 0;
@@ -1250,9 +1318,6 @@ impl World {
                         .expect("power network lock poisoned")
                         .remove_passive_consumption(passive_consumption_moving);
                 }
-                self.power_networks
-                    .entry(result.network_b)
-                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .write()
@@ -1279,9 +1344,6 @@ impl World {
                         .expect("power network lock poisoned")
                         .remove_passive_generator(passive_supply_moving);
                 }
-                self.power_networks
-                    .entry(result.network_b)
-                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .write()
@@ -1317,9 +1379,6 @@ impl World {
                         .expect("power network lock poisoned")
                         .remove_cyclic_generator(cycle_id, peak);
                 }
-                self.power_networks
-                    .entry(result.network_b)
-                    .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
                 if let Some(new_net) = self.power_networks.get(result.network_b) {
                     new_net
                         .write()
@@ -1414,10 +1473,56 @@ impl World {
             return Err(PowerNodeError::PowerNotRequired);
         }
 
+        // Snapshot the old network BEFORE attachment (needed for cleanup after success).
+        let old_network = self.segments.get(&factory_ref.segment).and_then(|s| {
+            let seg = s.lock().expect("segment lock poisoned");
+            seg.factory_arrays()
+                .config(factory_ref.local)
+                .and_then(|c| c.network_id)
+        });
+
         self.power_node_graph.attach_entity(entity, node)?;
 
         // Sync factory config to the node's network
         let network = self.power_node_graph.network_for_node(node).unwrap();
+
+        // Unregister theoretical capacity and report offline from the old network
+        // (after attach_entity succeeds, so we don't corrupt state on failure).
+        if let Some(old_network) = old_network
+            && let Some(network_arc) = self.power_networks.get(old_network)
+        {
+            // Unregister theoretical capacity
+            {
+                let mut net = network_arc.write().expect("network lock poisoned");
+                if let Some(power) = self.get_factory_consumption(factory_ref) {
+                    net.unregister_consumer(power);
+                } else if let Some(power) = self.get_factory_production(factory_ref) {
+                    net.unregister_fuel_generator(power);
+                }
+            }
+            // Report offline if factory was mid-cycle on the old network
+            if self.is_factory_online(factory_ref) {
+                let net = network_arc.read().expect("network lock poisoned");
+                if let Some(power) = self.get_factory_production(factory_ref) {
+                    net.report_capacity_offline(power);
+                } else if let Some(energy) = self.get_factory_consumption(factory_ref)
+                    && energy > 0
+                {
+                    net.report_consumer_offline(energy);
+                }
+            }
+        }
+
+        // Register theoretical consumption/production capacity in the new network.
+        // This tracks the total demand/supply for stats reporting (network_stats).
+        if let Some(network_arc) = self.power_networks.get(network) {
+            let mut net = network_arc.write().expect("network lock poisoned");
+            if let Some(power) = self.get_factory_consumption(factory_ref) {
+                net.register_consumer(power);
+            } else if let Some(power) = self.get_factory_production(factory_ref) {
+                net.register_fuel_generator(power);
+            }
+        }
 
         // If the factory is already mid-cycle, report its capacity/consumption
         // to the new network. Without this, report_capacity_offline or
@@ -1452,6 +1557,19 @@ impl World {
 
         // Sync factory config to unpowered and report offline if mid-cycle
         let PoweredEntityId::Factory(factory_ref) = entity;
+
+        // Unregister theoretical consumption/production capacity from the old network.
+        if let Some(network_id) = previous_network
+            && let Some(network_arc) = self.power_networks.get(network_id)
+        {
+            let mut net = network_arc.write().expect("network lock poisoned");
+            if let Some(power) = self.get_factory_consumption(factory_ref) {
+                net.unregister_consumer(power);
+            } else if let Some(power) = self.get_factory_production(factory_ref) {
+                net.unregister_fuel_generator(power);
+            }
+        }
+
         // Report offline if factory was mid-cycle (producer OR consumer)
         if let Some(network_id) = previous_network
             && self.is_factory_online(factory_ref)
@@ -1502,6 +1620,48 @@ impl World {
     // =========================================================================
     // Internal Sync Helpers
     // =========================================================================
+
+    /// Transfers theoretical power registration between two networks.
+    ///
+    /// Unregisters the given consumption/fuel_supply from `from_network` and
+    /// registers them on `to_network`. Both networks must already exist in
+    /// `self.power_networks`. Skips the transfer direction if the amount is zero.
+    fn transfer_theoretical_power(
+        &self,
+        from_network: PowerNetworkId,
+        to_network: PowerNetworkId,
+        consumption: Power,
+        fuel_supply: Power,
+    ) {
+        if consumption > 0 {
+            if let Some(from_net) = self.power_networks.get(from_network) {
+                from_net
+                    .write()
+                    .expect("network lock poisoned")
+                    .unregister_consumer(consumption);
+            }
+            if let Some(to_net) = self.power_networks.get(to_network) {
+                to_net
+                    .write()
+                    .expect("network lock poisoned")
+                    .register_consumer(consumption);
+            }
+        }
+        if fuel_supply > 0 {
+            if let Some(from_net) = self.power_networks.get(from_network) {
+                from_net
+                    .write()
+                    .expect("network lock poisoned")
+                    .unregister_fuel_generator(fuel_supply);
+            }
+            if let Some(to_net) = self.power_networks.get(to_network) {
+                to_net
+                    .write()
+                    .expect("network lock poisoned")
+                    .register_fuel_generator(fuel_supply);
+            }
+        }
+    }
 
     /// Sync factory network assignments after a network merge.
     /// Updates all factories on old_network to point to new_network.
@@ -1626,6 +1786,23 @@ impl World {
                 .expect("network lock poisoned")
                 .merge_cyclic_supplies(&old_cyclic);
         }
+
+        // Transfer theoretical consumption/production from old network to new network.
+        // Read both values under a single write lock to avoid lock churn.
+        let (old_registered_consumption, old_theoretical_fuel) = self
+            .power_networks
+            .get(old_network)
+            .map(|n| {
+                let net = n.write().expect("network lock poisoned");
+                (net.registered_consumption(), net.theoretical_fuel_supply())
+            })
+            .unwrap_or((0, 0));
+        self.transfer_theoretical_power(
+            old_network,
+            new_network,
+            old_registered_consumption,
+            old_theoretical_fuel,
+        );
 
         // Remap factory configs
         for segment in self.segments.values() {

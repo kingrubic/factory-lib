@@ -339,8 +339,6 @@ impl World {
 
         // Collect power node attachments BEFORE inserting.
         // We use index-only factory IDs (generation 0) since these factories are freshly created.
-        // Note: We no longer statically register consumers - they register dynamically when
-        // they start a production cycle (via report_consumer_online).
         let mut to_attach = Vec::new();
         for i in 0..segment.factory_arrays().len() {
             // Use generation 0 since factories are created with generation 0
@@ -358,15 +356,26 @@ impl World {
                         to_attach.push((i, node_id));
                     }
                 }
-                // Legacy path: factories with network_id directly set don't need attachment,
-                // they'll report online/offline dynamically during execution
+                // Legacy path: factories with network_id directly set (no power_node_id).
+                // Still need to register theoretical capacity in the network.
+                else if let Some(network_id) = config.network_id
+                    && config.power_role.participates()
+                    && let Some(network_arc) = self.power_networks.get(network_id)
+                {
+                    let mut net = network_arc.write().expect("network lock poisoned");
+                    match config.power_role {
+                        PowerRole::Consumer { power } => net.register_consumer(power),
+                        PowerRole::Producer { power } => net.register_fuel_generator(power),
+                        PowerRole::None => {}
+                    }
+                }
             }
         }
 
         // For factories using power_node_id (that participate in power network):
         // 1. Verify power nodes exist
         // 2. Set network_id directly on segment (before inserting, while we have mutable access)
-        // Note: Consumer registration happens dynamically when factories start cycles
+        // 3. Register theoretical consumption/production in the network for stats reporting
         for (idx, node_id) in &to_attach {
             // Verify power node exists
             let Some(network_id) = self.power_node_graph.network_for_node(*node_id) else {
@@ -379,6 +388,18 @@ impl World {
             // Set network_id for power network participation (consumption or production)
             let factory_id = FactoryId::new(*idx as u32, 0);
             segment.set_factory_network(factory_id, Some(network_id));
+
+            // Register theoretical consumption/production capacity in the network
+            if let Some(config) = segment.factory_arrays().config(factory_id)
+                && let Some(network_arc) = self.power_networks.get(network_id)
+            {
+                let mut net = network_arc.write().expect("network lock poisoned");
+                match config.power_role {
+                    PowerRole::Consumer { power } => net.register_consumer(power),
+                    PowerRole::Producer { power } => net.register_fuel_generator(power),
+                    PowerRole::None => {}
+                }
+            }
         }
 
         // Sync fluid consumer buffers so they don't backfill historical
@@ -1291,13 +1312,48 @@ impl World {
                 if let Some(network_arc) = self.power_networks.get(network_id) {
                     network_arc
                         .read()
-                        .unwrap()
+                        .expect("network lock poisoned")
                         .report_capacity_offline(power_output);
                 }
             }
             for &(network_id, power) in &commit_result.power_consumers_offline {
                 if let Some(network_arc) = self.power_networks.get(network_id) {
-                    network_arc.read().unwrap().report_consumer_offline(power);
+                    network_arc
+                        .read()
+                        .expect("network lock poisoned")
+                        .report_consumer_offline(power);
+                }
+            }
+            for &(network_id, power) in &commit_result.power_generators_removed {
+                if let Some(network_arc) = self.power_networks.get(network_id) {
+                    network_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .unregister_fuel_generator(power);
+                }
+            }
+            for &(network_id, power) in &commit_result.power_consumers_removed {
+                if let Some(network_arc) = self.power_networks.get(network_id) {
+                    network_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .unregister_consumer(power);
+                }
+            }
+            for &(network_id, power) in &commit_result.power_generators_added {
+                if let Some(network_arc) = self.power_networks.get(network_id) {
+                    network_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .register_fuel_generator(power);
+                }
+            }
+            for &(network_id, power) in &commit_result.power_consumers_added {
+                if let Some(network_arc) = self.power_networks.get(network_id) {
+                    network_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .register_consumer(power);
                 }
             }
             // Process fluid consumer/producer removals
@@ -1358,7 +1414,7 @@ impl World {
             return false;
         }
 
-        // Report power offline for mid-cycle factories (both consumers and producers)
+        // Unregister power for all factories in this segment
         {
             let segment_arc = self.segments.get(&segment).unwrap();
             let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1366,22 +1422,24 @@ impl World {
                 let factory_id = FactoryId::new(i as u32, 0);
                 if let Some(config) = segment.factory_arrays().config(factory_id)
                     && let Some(network_id) = config.network_id
-                    && segment.factory_arrays().is_online(factory_id)
                     && let Some(network_arc) = self.power_networks.get(network_id)
                 {
-                    // Report offline for mid-cycle factories
+                    // Unregister theoretical consumption/production and report
+                    // offline for mid-cycle factories under a single write lock.
+                    let is_online = segment.factory_arrays().is_online(factory_id);
+                    let mut net = network_arc.write().expect("network lock poisoned");
                     match config.power_role {
                         PowerRole::Producer { power } => {
-                            network_arc
-                                .read()
-                                .expect("network lock poisoned")
-                                .report_capacity_offline(power);
+                            net.unregister_fuel_generator(power);
+                            if is_online {
+                                net.report_capacity_offline(power);
+                            }
                         }
                         PowerRole::Consumer { power } => {
-                            network_arc
-                                .read()
-                                .expect("network lock poisoned")
-                                .report_consumer_offline(power);
+                            net.unregister_consumer(power);
+                            if is_online {
+                                net.report_consumer_offline(power);
+                            }
                         }
                         PowerRole::None => {}
                     }

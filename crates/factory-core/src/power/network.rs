@@ -331,7 +331,7 @@ impl PowerNetwork {
     ///
     /// Note: Satisfaction calculation uses `online_consumption`, not `total_consumption`.
     pub fn register_consumer(&mut self, consumption_per_tick: Power) {
-        self.total_consumption = self.total_consumption.wrapping_add(consumption_per_tick);
+        self.total_consumption += consumption_per_tick;
         // Don't mark dirty - theoretical capacity doesn't affect satisfaction
     }
 
@@ -417,6 +417,14 @@ impl PowerNetwork {
     /// active consumption.
     pub fn total_consumption(&self) -> Power {
         self.total_consumption + self.passive_consumption
+    }
+
+    /// Returns only the registered factory consumption (excluding passive consumers).
+    ///
+    /// Use this when transferring consumption between networks during merge/split,
+    /// since passive consumption is transferred separately.
+    pub fn registered_consumption(&self) -> Power {
+        self.total_consumption
     }
 
     // === Online Capacity Reporting (for power-generating factories) ===

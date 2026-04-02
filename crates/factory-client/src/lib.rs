@@ -2483,6 +2483,135 @@ mod tests {
     }
 
     #[test]
+    fn network_stats_consumption_reflects_attached_consumers() {
+        use factory_core::production::factory::{FactoryConfig, Recipe};
+        use factory_core::utils::factories_only_segment;
+
+        let mut client = ClientSubsystem::new_offline();
+        client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // Create power node with a generator
+        let power_node = client.add_power_node();
+        let pg = client.add_passive_generator(1000);
+        client.attach_passive_generator(pg, power_node).unwrap();
+
+        // Verify initial stats: no consumption
+        let stats = client.power_node_stats(power_node).unwrap();
+        assert_eq!(stats.consumption, 0, "no consumers attached yet");
+
+        // Add a consumer factory (unpowered initially)
+        let mut factory_arrays = FactoryArrays::new();
+        factory_arrays.add_from_config(
+            FactoryConfig {
+                recipe: Some(Recipe::new(vec![], vec![])),
+                power_role: factory_types::PowerRole::consumer(100),
+                power_node_id: None,
+                network_id: None,
+                fluid_inputs: Vec::new(),
+                fluid_outputs: Vec::new(),
+            },
+            1,
+            SlotLimitConfigId(0),
+        );
+
+        let segment = factories_only_segment(factory_arrays);
+        let segment_id = SegmentId::new(0, 0);
+        client.insert_segment(segment_id, segment).unwrap();
+
+        let factory_id = FactoryId::new(0, 0);
+        let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+        // Attach consumer to power — stats should now show consumption
+        client
+            .attach_to_power_node(PoweredEntityId::Factory(factory_ref), power_node)
+            .unwrap();
+
+        let stats = client.power_node_stats(power_node).unwrap();
+        assert_eq!(
+            stats.consumption, 100,
+            "consumption should reflect the attached consumer's power demand"
+        );
+
+        // Detach consumer — stats should return to 0
+        client
+            .detach_from_power(PoweredEntityId::Factory(factory_ref))
+            .unwrap();
+
+        let stats = client.power_node_stats(power_node).unwrap();
+        assert_eq!(
+            stats.consumption, 0,
+            "consumption should be 0 after detaching the consumer"
+        );
+    }
+
+    #[test]
+    fn network_stats_consumption_via_add_segment() {
+        use factory_core::utils::{factories_only_segment, powered_source_factory};
+
+        let mut client = ClientSubsystem::new_offline();
+        client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // Create power node with a generator
+        let power_node = client.add_power_node();
+        let network_id = client.world().network_for_node(power_node).unwrap();
+        let pg = client.add_passive_generator(1000);
+        client.attach_passive_generator(pg, power_node).unwrap();
+
+        // Add segment with a consumer factory that has network_id pre-set (legacy path)
+        let mut factory_arrays = FactoryArrays::new();
+        powered_source_factory(&mut factory_arrays, 1, 2, 1, 200, network_id);
+        let segment = factories_only_segment(factory_arrays);
+        let segment_id = SegmentId::new(0, 0);
+        client.insert_segment(segment_id, segment).unwrap();
+
+        // Stats should show consumption from the factory added via add_segment
+        let stats = client.power_node_stats(power_node).unwrap();
+        assert_eq!(
+            stats.consumption, 200,
+            "consumption should reflect consumer added via add_segment legacy path"
+        );
+    }
+
+    #[test]
+    fn network_stats_consumption_transfers_on_merge() {
+        use factory_core::utils::{factories_only_segment, powered_source_factory};
+
+        let mut client = ClientSubsystem::new_offline();
+        client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // Network A: generator + no consumers
+        let node_a = client.add_power_node();
+        let pg = client.add_passive_generator(1000);
+        client.attach_passive_generator(pg, node_a).unwrap();
+
+        // Network B: consumer factory
+        let node_b = client.add_power_node();
+        let network_b = client.world().network_for_node(node_b).unwrap();
+        let mut factory_arrays = FactoryArrays::new();
+        powered_source_factory(&mut factory_arrays, 1, 2, 1, 300, network_b);
+        let segment = factories_only_segment(factory_arrays);
+        client
+            .insert_segment(SegmentId::new(0, 0), segment)
+            .unwrap();
+
+        // Before merge: network A has 0 consumption, network B has 300
+        let stats_a = client.power_node_stats(node_a).unwrap();
+        assert_eq!(stats_a.consumption, 0);
+        let stats_b = client.power_node_stats(node_b).unwrap();
+        assert_eq!(stats_b.consumption, 300);
+
+        // Connect networks — merge B into A
+        client.connect_power_nodes(node_a, node_b).unwrap();
+
+        // After merge: merged network should have 300 consumption
+        let stats = client.power_node_stats(node_a).unwrap();
+        assert_eq!(
+            stats.consumption, 300,
+            "consumption should transfer during network merge"
+        );
+    }
+
+    #[test]
     fn connect_power_nodes_syncs_cache_immediately() {
         use factory_core::production::factory::{FactoryConfig, Recipe};
         use factory_core::utils::factories_only_segment;
