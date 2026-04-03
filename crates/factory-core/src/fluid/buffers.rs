@@ -937,6 +937,78 @@ impl FluidBufferArrays {
             }
         }
     }
+
+    /// Counts alive consumers per network into the given array.
+    ///
+    /// `counts` is indexed by `FluidNetworkId.0`. The caller must ensure it is
+    /// large enough and zeroed before the first call. Multiple segments can
+    /// accumulate into the same array.
+    pub(crate) fn count_consumers_by_network(&self, counts: &mut [u32]) {
+        for i in 0..self.consumer_levels.len() {
+            if !self.consumer_is_alive.get(i) {
+                continue;
+            }
+            let nid = self.consumer_network_ids[i];
+            if nid.is_none() {
+                continue;
+            }
+            if let Some(slot) = counts.get_mut(nid.0 as usize) {
+                *slot += 1;
+            }
+        }
+    }
+
+    /// Distributes per-network surplus to consumer buffers, firing wake
+    /// thresholds inline.
+    ///
+    /// For each alive consumer on a network with surplus, adds up to
+    /// `surplus_per_consumer[network_id]` mB, capped at remaining capacity.
+    /// Accumulates total distributed per network into `totals`.
+    ///
+    /// When a consumer's level crosses its wake threshold, calls `wake_fn`
+    /// with the owning factory's ID (same pattern as [`apply_proportional_drain`]).
+    pub(crate) fn distribute_surplus(
+        &mut self,
+        surplus_per_consumer: &[u64],
+        totals: &mut [u64],
+        mut wake_fn: impl FnMut(FactoryId),
+    ) {
+        for i in 0..self.consumer_levels.len() {
+            if !self.consumer_is_alive.get(i) {
+                continue;
+            }
+            let nid = self.consumer_network_ids[i];
+            if nid.is_none() {
+                continue;
+            }
+            let nid_idx = nid.0 as usize;
+            let surplus = surplus_per_consumer.get(nid_idx).copied().unwrap_or(0);
+            if surplus == 0 {
+                continue;
+            }
+            let Some(total_slot) = totals.get_mut(nid_idx) else {
+                continue;
+            };
+            let level = self.consumer_levels[i];
+            let capacity = self.consumer_capacities[i];
+            let remaining = (capacity - level) as u64;
+            let to_fill = surplus.min(remaining);
+            if to_fill > 0 {
+                let new_level = level + to_fill as CompactFluidVolume;
+                self.consumer_levels[i] = new_level;
+                *total_slot += to_fill;
+
+                // Fire wake threshold if crossed (factory clears threshold after waking)
+                let threshold = self.consumer_wake_thresholds[i];
+                if threshold != THRESHOLD_NONE
+                    && new_level >= threshold
+                    && let Some(owner) = self.consumer_owners[i]
+                {
+                    wake_fn(owner);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(feature = "sanity-check")]
@@ -1920,5 +1992,108 @@ mod tests {
             buffers.predict_drain_ticks(&[p0, p1], &drain_rates),
             Some(3),
         );
+    }
+
+    // =========================================================================
+    // Surplus Distribution Tests
+    // =========================================================================
+
+    #[test]
+    fn distribute_surplus_fills_to_capacity() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(400, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.consumer_levels[id.idx()] = 300;
+
+        let surplus = vec![200]; // 200 mB per consumer
+        let mut totals = vec![0u64];
+        buffers.distribute_surplus(&surplus, &mut totals, |_| {});
+
+        assert_eq!(buffers.consumer_level(id), 400); // capped at capacity
+        assert_eq!(totals[0], 100); // only 100 was actually distributed
+    }
+
+    #[test]
+    fn distribute_surplus_equal_share() {
+        let mut buffers = FluidBufferArrays::new();
+        let c0 = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(c0, FluidNetworkId(0), &[0]);
+        let c1 = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(c1, FluidNetworkId(0), &[0]);
+
+        let surplus = vec![50]; // 50 mB per consumer
+        let mut totals = vec![0u64];
+        buffers.distribute_surplus(&surplus, &mut totals, |_| {});
+
+        assert_eq!(buffers.consumer_level(c0), 50);
+        assert_eq!(buffers.consumer_level(c1), 50);
+        assert_eq!(totals[0], 100);
+    }
+
+    #[test]
+    fn distribute_surplus_no_surplus_no_op() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.consumer_levels[id.idx()] = 500;
+
+        let surplus = vec![0];
+        let mut totals = vec![0u64];
+        buffers.distribute_surplus(&surplus, &mut totals, |_| {});
+
+        assert_eq!(buffers.consumer_level(id), 500);
+        assert_eq!(totals[0], 0);
+    }
+
+    #[test]
+    fn distribute_surplus_already_full() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.consumer_levels[id.idx()] = 1000;
+
+        let surplus = vec![100];
+        let mut totals = vec![0u64];
+        buffers.distribute_surplus(&surplus, &mut totals, |_| {});
+
+        assert_eq!(buffers.consumer_level(id), 1000);
+        assert_eq!(totals[0], 0);
+    }
+
+    #[test]
+    fn distribute_surplus_fires_wake_threshold() {
+        let mut buffers = FluidBufferArrays::new();
+        let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.consumer_levels[id.idx()] = 50;
+        let factory_id = FactoryId::new(0, 0);
+        buffers.register_consumer_owner(id, factory_id);
+        buffers.set_consumer_wake_threshold(id, 100);
+
+        let surplus = vec![100]; // fills to 150, crossing threshold of 100
+        let mut totals = vec![0u64];
+        let mut woken = Vec::new();
+        buffers.distribute_surplus(&surplus, &mut totals, |fid| woken.push(fid));
+
+        assert_eq!(buffers.consumer_level(id), 150);
+        assert_eq!(totals[0], 100);
+        assert_eq!(woken.len(), 1);
+        assert_eq!(woken[0], factory_id);
+    }
+
+    #[test]
+    fn count_consumers_by_network_basic() {
+        let mut buffers = FluidBufferArrays::new();
+        let c0 = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(c0, FluidNetworkId(0), &[0]);
+        let c1 = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
+        buffers.attach_consumer(c1, FluidNetworkId(0), &[0]);
+        let c2 = buffers.add_consumer(1000, VPC_10, TPC_10, STEAM);
+        buffers.attach_consumer(c2, FluidNetworkId(1), &[0, 0]);
+
+        let mut counts = vec![0u32; 2];
+        buffers.count_consumers_by_network(&mut counts);
+        assert_eq!(counts[0], 2);
+        assert_eq!(counts[1], 1);
     }
 }

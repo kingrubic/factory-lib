@@ -206,4 +206,26 @@ impl Segment {
             }
         });
     }
+
+    /// Counts alive consumers per network into the caller's array.
+    pub(crate) fn count_consumers_by_network(&self, counts: &mut [u32]) {
+        self.fluid_buffers.count_consumers_by_network(counts);
+    }
+
+    /// Distributes per-network surplus to consumer buffers.
+    ///
+    /// Fires consumer wake thresholds inline and marks factories that
+    /// received surplus in the sync_satisfaction_changed bitmap for
+    /// client cache resync.
+    pub(crate) fn distribute_surplus(&mut self, surplus_per_consumer: &[u64], totals: &mut [u64]) {
+        let next_tick = self.current_tick + 1;
+        let fluid_buffers = &mut self.fluid_buffers;
+        let factory_arrays = &mut self.factory_arrays;
+        let sync_bitmap = &mut self.sync_satisfaction_changed;
+
+        fluid_buffers.distribute_surplus(surplus_per_consumer, totals, |fid| {
+            factory_arrays.wake(fid, next_tick);
+            sync_bitmap.set(fid.idx());
+        });
+    }
 }

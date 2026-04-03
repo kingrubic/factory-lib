@@ -21,7 +21,7 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, Coordinates, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, ItemType,
+    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, FluidVolume, ItemType,
     PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
     ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
     Ticks, TransportCostConfigId, TransportMode,
@@ -198,6 +198,11 @@ pub struct World {
     pub(super) fluid_drain_accepted: Vec<u64>,
     pub(super) fluid_drain_remaining_total: Vec<u64>,
 
+    // Reusable scratch buffers for surplus distribution phase
+    pub(super) fluid_surplus_per_consumer: Vec<u64>,
+    pub(super) fluid_surplus_consumer_counts: Vec<u32>,
+    pub(super) fluid_surplus_distributed: Vec<u64>,
+
     // Reusable scratch buffers for per-tick fluid data collection
     pub(super) fluid_scratch_satisfactions: Vec<u64>,
     pub(super) fluid_scratch_delivered: Vec<u64>,
@@ -261,6 +266,9 @@ impl World {
             fluid_drain_totals: Vec::new(),
             fluid_drain_accepted: Vec::new(),
             fluid_drain_remaining_total: Vec::new(),
+            fluid_surplus_per_consumer: Vec::new(),
+            fluid_surplus_consumer_counts: Vec::new(),
+            fluid_surplus_distributed: Vec::new(),
             fluid_scratch_satisfactions: Vec::new(),
             fluid_scratch_delivered: Vec::new(),
             fluid_scratch_pool_drain_rates: Vec::new(),
@@ -1381,6 +1389,15 @@ impl World {
                         .report_production_offline(rate);
                 }
             }
+            // Remove producer implicit pool capacity
+            for &(network_id, capacity) in &commit_result.fluid_producer_capacity_removed {
+                if let Some(network_arc) = self.fluid_networks.get(network_id) {
+                    network_arc
+                        .write()
+                        .expect("network lock poisoned")
+                        .remove_tank_capacity(capacity);
+                }
+            }
             // Detach fluid entities from node graph and remove implicit nodes
             for &(factory_id, num_inputs, num_outputs) in
                 &commit_result.fluid_port_factories_removed
@@ -1461,6 +1478,63 @@ impl World {
                         .read()
                         .unwrap()
                         .report_consumer_offline(charge_rate);
+                }
+            }
+
+            // Unregister fluid for all factories in this segment
+            for i in 0..segment.factory_arrays().len() {
+                let factory_id = FactoryId::new(i as u32, 0);
+                let Some(config) = segment.factory_arrays().config(factory_id) else {
+                    continue;
+                };
+                let is_online = segment.factory_arrays().is_online(factory_id);
+
+                // Report consumer rates offline
+                for (input_index, _) in config.fluid_inputs.iter().enumerate() {
+                    let cid = segment.factory_arrays().fluid_consumer_ids(factory_id)[input_index];
+                    if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid)
+                        && is_online
+                        && let Some(rate) = segment
+                            .factory_arrays()
+                            .fluid_consumer_rate(factory_id, input_index)
+                        && rate > 0
+                        && let Some(network_arc) = self.fluid_networks.get(network_id)
+                    {
+                        network_arc
+                            .read()
+                            .expect("network lock poisoned")
+                            .report_consumption_offline(rate);
+                    }
+                }
+
+                // Report producer rates offline and remove implicit pool capacity
+                for (output_index, _) in config.fluid_outputs.iter().enumerate() {
+                    let pid = segment.factory_arrays().fluid_producer_ids(factory_id)[output_index];
+                    if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid) {
+                        // Remove implicit pool capacity (VPC)
+                        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+                        if vpc > 0
+                            && let Some(network_arc) = self.fluid_networks.get(network_id)
+                        {
+                            network_arc
+                                .write()
+                                .expect("network lock poisoned")
+                                .remove_tank_capacity(vpc as FluidVolume);
+                        }
+                        // Report production offline if mid-cycle
+                        if is_online
+                            && let Some(rate) = segment
+                                .factory_arrays()
+                                .fluid_producer_rate(factory_id, output_index)
+                            && rate > 0
+                            && let Some(network_arc) = self.fluid_networks.get(network_id)
+                        {
+                            network_arc
+                                .read()
+                                .expect("network lock poisoned")
+                                .report_production_offline(rate);
+                        }
+                    }
                 }
             }
         }
@@ -1833,6 +1907,9 @@ impl World {
         // 2c. Fluid flow phase (sequential, deterministic)
         self.fluid_flow_phase();
 
+        // 2d. Distribute production surplus to consumer buffers (sequential)
+        self.distribute_pool_surplus();
+
         // 3. Generate outgoing messages
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
@@ -2162,6 +2239,9 @@ impl World {
             fluid_drain_totals: Vec::new(),
             fluid_drain_accepted: Vec::new(),
             fluid_drain_remaining_total: Vec::new(),
+            fluid_surplus_per_consumer: Vec::new(),
+            fluid_surplus_consumer_counts: Vec::new(),
+            fluid_surplus_distributed: Vec::new(),
             fluid_scratch_satisfactions: Vec::new(),
             fluid_scratch_delivered: Vec::new(),
             fluid_scratch_pool_drain_rates: Vec::new(),

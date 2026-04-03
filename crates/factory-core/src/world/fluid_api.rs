@@ -455,9 +455,13 @@ impl World {
         let source_rate_a = self.fluid_sources.total_rate_on_nodes(&nodes_a);
         let source_rate_b = self.fluid_sources.total_rate_on_nodes(&nodes_b);
 
-        // Calculate total capacity on each side (tanks + passive source implicit capacity)
-        let tank_capacity_a = self.fluid_tanks.total_capacity_on_nodes(&nodes_a) + source_rate_a;
-        let tank_capacity_b = self.fluid_tanks.total_capacity_on_nodes(&nodes_b) + source_rate_b;
+        // Calculate total capacity on each side (tanks + passive source + producer vpc implicit capacity)
+        let producer_vpc_a = self.total_producer_vpc_on_nodes(&nodes_a);
+        let producer_vpc_b = self.total_producer_vpc_on_nodes(&nodes_b);
+        let tank_capacity_a =
+            self.fluid_tanks.total_capacity_on_nodes(&nodes_a) + source_rate_a + producer_vpc_a;
+        let tank_capacity_b =
+            self.fluid_tanks.total_capacity_on_nodes(&nodes_b) + source_rate_b + producer_vpc_b;
         let total_tank_capacity = tank_capacity_a as u64 + tank_capacity_b as u64;
 
         // Get original network state
@@ -568,7 +572,10 @@ impl World {
                 .into_iter()
                 .collect();
             let rate = self.fluid_sources.total_rate_on_nodes(&nodes);
-            let cap = self.fluid_tanks.total_capacity_on_nodes(&nodes) as u64 + rate as u64;
+            let producer_vpc = self.total_producer_vpc_on_nodes(&nodes);
+            let cap = self.fluid_tanks.total_capacity_on_nodes(&nodes) as u64
+                + rate as u64
+                + producer_vpc as u64;
             tank_caps.push(cap);
             source_rates.push(rate);
             total_tank_cap += cap;
@@ -703,6 +710,29 @@ impl World {
                 // No per-entity buffer to update
             }
         }
+    }
+
+    /// Sums producer buffer VPCs for factory output entities on the given nodes.
+    ///
+    /// Used during split/merge to account for producer implicit pool capacity.
+    fn total_producer_vpc_on_nodes(&self, nodes: &HashSet<FluidNodeId>) -> FluidVolume {
+        let mut total: FluidVolume = 0;
+        for &node in nodes {
+            for entity in self.fluid_node_graph.entities_on_node(node) {
+                if let FluidEntityId::FactoryOutput(factory_ref, idx) = entity {
+                    let Some(segment_arc) = self.segments.get(&factory_ref.segment) else {
+                        continue;
+                    };
+                    let segment = segment_arc.lock().expect("segment lock poisoned");
+                    let Ok(pid) = resolve_fluid_producer(&segment, factory_ref.local, idx as usize)
+                    else {
+                        continue;
+                    };
+                    total += segment.fluid_buffers().producer_volume_per_cycle(pid) as FluidVolume;
+                }
+            }
+        }
+        total
     }
 
     /// Transfers online production/consumption rates for a single entity
@@ -1665,6 +1695,17 @@ impl World {
             return Err(FluidNetworkError::AlreadyAttached(existing));
         }
 
+        // Add implicit pool capacity for the producer buffer's vpc.
+        // Factory production enters the pool via bursty deposits (fluid_flow_phase),
+        // so the pool needs capacity to absorb one deposit cycle's worth.
+        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+        if vpc > 0 {
+            network_arc
+                .write()
+                .expect("network lock poisoned")
+                .add_tank_capacity(vpc as FluidVolume);
+        }
+
         // Report online if factory is mid-cycle
         if segment.factory_arrays().is_online(factory.local)
             && let Some(rate) = segment
@@ -1687,6 +1728,7 @@ impl World {
     ///
     /// The buffer retains its current fluid level. Wake thresholds are cleared.
     /// If the factory is mid-cycle, reports production offline to the old network.
+    /// Removes the producer's implicit pool capacity contribution.
     pub fn detach_fluid_output(
         &mut self,
         factory: FactoryRef,
@@ -1696,24 +1738,36 @@ impl World {
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
 
+        // Read vpc before detaching (needed for implicit capacity removal)
+        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+
         // Detach the buffer
         let (old_network, level) = segment
             .fluid_buffers_mut()
             .detach_producer(pid)
             .ok_or(FluidNetworkError::AlreadyDetached)?;
 
-        // Report offline if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local)
-            && let Some(rate) = segment
-                .factory_arrays()
-                .fluid_producer_rate(factory.local, output_index)
-            && rate > 0
-            && let Some(network_arc) = self.fluid_networks.get(old_network)
-        {
-            network_arc
-                .read()
-                .expect("network lock poisoned")
-                .report_production_offline(rate);
+        if let Some(network_arc) = self.fluid_networks.get(old_network) {
+            // Remove implicit pool capacity
+            if vpc > 0 {
+                network_arc
+                    .write()
+                    .expect("network lock poisoned")
+                    .remove_tank_capacity(vpc as FluidVolume);
+            }
+
+            // Report offline if factory is mid-cycle
+            if segment.factory_arrays().is_online(factory.local)
+                && let Some(rate) = segment
+                    .factory_arrays()
+                    .fluid_producer_rate(factory.local, output_index)
+                && rate > 0
+            {
+                network_arc
+                    .read()
+                    .expect("network lock poisoned")
+                    .report_production_offline(rate);
+            }
         }
 
         Ok(FluidDetachResult {
@@ -1908,6 +1962,114 @@ impl World {
                     &mut self.fluid_drain_accepted,
                     &mut self.fluid_drain_remaining_total,
                 );
+            }
+        }
+    }
+
+    /// Distributes per-tick production surplus to consumer buffers.
+    ///
+    /// For each network where production > consumption, computes the
+    /// per-consumer share of the surplus and distributes it to consumer
+    /// buffers (capped at remaining capacity). Backed by actual pool
+    /// withdrawals — conserves fluid.
+    ///
+    /// Runs after `fluid_flow_phase()` so producer deposits are in the pool.
+    /// Skipped entirely when no network has surplus (zero cost in balanced
+    /// steady state).
+    pub(super) fn distribute_pool_surplus(&mut self) {
+        if self.fluid_networks.is_empty() {
+            return;
+        }
+
+        let max_nid = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
+        let buf_len = max_nid + 1;
+
+        // Resize and zero scratch buffers
+        self.fluid_surplus_per_consumer.resize(buf_len, 0);
+        self.fluid_surplus_per_consumer.fill(0);
+        self.fluid_surplus_consumer_counts.resize(buf_len, 0);
+        self.fluid_surplus_consumer_counts.fill(0);
+        self.fluid_surplus_distributed.resize(buf_len, 0);
+        self.fluid_surplus_distributed.fill(0);
+
+        // Step 1: Identify networks with surplus (cheap — iterates network map only)
+        let mut any_surplus = false;
+        for (nid, network_arc) in &self.fluid_networks {
+            let network = network_arc.read().expect("network lock poisoned");
+            let total_prod = network.total_production() as u64;
+            let total_cons = network.online_consumption() as u64;
+            if total_prod <= total_cons {
+                continue;
+            }
+
+            let surplus_mb = total_prod - total_cons;
+            let pool_available = network.pool_level() as u64;
+            if surplus_mb == 0 || pool_available == 0 {
+                continue;
+            }
+
+            // Store surplus temporarily (consumer count not known yet)
+            self.fluid_surplus_per_consumer[nid.0 as usize] = surplus_mb.min(pool_available);
+            any_surplus = true;
+        }
+
+        if !any_surplus {
+            return;
+        }
+
+        // Step 2: Count consumers per network (only when surplus exists)
+        for segment_arc in self.segments.values() {
+            let segment = segment_arc.lock().expect("segment lock poisoned");
+            segment.count_consumers_by_network(&mut self.fluid_surplus_consumer_counts);
+        }
+
+        // Step 3: Compute per-consumer share
+        any_surplus = false;
+        for nid in 0..buf_len {
+            let total_surplus = self.fluid_surplus_per_consumer[nid];
+            if total_surplus == 0 {
+                continue;
+            }
+            let n = self.fluid_surplus_consumer_counts[nid];
+            if n == 0 {
+                self.fluid_surplus_per_consumer[nid] = 0;
+                continue;
+            }
+            let per_consumer = total_surplus / n as u64;
+            if per_consumer == 0 {
+                self.fluid_surplus_per_consumer[nid] = 0;
+                continue;
+            }
+            self.fluid_surplus_per_consumer[nid] = per_consumer;
+            any_surplus = true;
+        }
+
+        if !any_surplus {
+            return;
+        }
+
+        // Step 4: Distribute to consumers across all segments (fires wakes inline)
+        for segment_arc in self.segments.values() {
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
+            segment.distribute_surplus(
+                &self.fluid_surplus_per_consumer,
+                &mut self.fluid_surplus_distributed,
+            );
+        }
+
+        // Step 5: Withdraw distributed amounts from pools (conservation)
+        for (nid, network_arc) in &self.fluid_networks {
+            let distributed = self.fluid_surplus_distributed[nid.0 as usize];
+            if distributed > 0 {
+                debug_assert!(
+                    distributed <= FluidVolume::MAX as u64,
+                    "surplus distributed ({distributed}) exceeds FluidVolume::MAX"
+                );
+                let amount = distributed.min(FluidVolume::MAX as u64) as FluidVolume;
+                network_arc
+                    .read()
+                    .expect("network lock poisoned")
+                    .withdraw(amount);
             }
         }
     }

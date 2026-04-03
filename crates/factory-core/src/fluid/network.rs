@@ -620,11 +620,15 @@ impl FluidNetwork {
 
     /// Advances pool level by the net production/consumption rate.
     ///
+    /// Only passive production contributes to the rate-based pool update.
+    /// Factory (online) production enters the pool via `fluid_flow_phase`
+    /// deposits — including it here would double-count those mB.
+    ///
     /// Rates are in scaled units (mB/tick × FLUID_SCALE). The fractional
     /// `pool_remainder` accumulates sub-mB amounts so no fluid is lost to
     /// integer truncation over time.
     fn update_pool(&mut self) {
-        let total_prod = self.passive_production + self.online_production.load(Ordering::Acquire);
+        let total_prod = self.passive_production;
         let total_cons = self.online_consumption.load(Ordering::Acquire);
         let current_level = self.pool_level.load(Ordering::Acquire) as u64;
 
@@ -1341,15 +1345,17 @@ mod tests {
 
     #[test]
     fn remainder_preserved_when_pool_not_clamped() {
-        // Use a fractional rate: 1 mB / 3 ticks = 341 scaled (1024/3 = 341.33)
-        // Net = 341 scaled/tick → 0.333 mB/tick. After 3 ticks = ~1 mB.
-        let mut network = FluidNetwork::new();
-        network.add_tank_capacity(10000);
-        network.add_passive_source(0); // passive is auto-scaled, so use online
-        network.report_production_online(341); // 341 scaled units ≈ 0.333 mB/tick
-
+        // Passive production at 10 mB/tick, consumption at a raw rate that
+        // leaves a fractional remainder.
+        // passive = 10 * 1024 = 10240 scaled. consumption = 9 * 1024 + 683 = 9899 scaled.
+        // Net = 10240 - 9899 = 341 scaled/tick → 0.333 mB/tick.
         // After 3 ticks: 3 * 341 = 1023 scaled. whole_mb = 0, remainder = 1023.
         // After 4 ticks: 1023 + 341 = 1364. whole_mb = 1, remainder = 340.
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(10000);
+        network.add_passive_source(10); // 10 mB/tick → 10240 scaled
+        network.report_consumption_online(9899); // 9899 scaled units ≈ 9.667 mB/tick
+
         for tick in 1..=3 {
             network.update(tick);
         }
@@ -1357,6 +1363,30 @@ mod tests {
 
         network.update(4);
         assert_eq!(network.pool_level(), 1); // Crosses the 1 mB threshold
+    }
+
+    #[test]
+    fn pool_level_unaffected_by_online_production() {
+        // Online (factory) production doesn't affect pool rate — it enters
+        // via fluid_flow_phase deposits. Only passive production fills the pool.
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(10000);
+        network.add_fluid(1000);
+        // Equal online rates → no pool change from rates
+        network.report_production_online(100 * FLUID_SCALE);
+        network.report_consumption_online(100 * FLUID_SCALE);
+
+        // With the fix, pool drains at consumption rate (100/tick) since
+        // only passive (0) is in update_pool.
+        network.update(1);
+        assert_eq!(network.pool_level(), 900); // drained 100
+
+        // Deposit simulates fluid_flow_phase
+        network.deposit(100);
+        assert_eq!(network.pool_level(), 1000); // back to initial
+
+        // Satisfaction should still be full (total_prod >= total_cons)
+        assert_eq!(network.satisfaction(), FLUID_SCALE);
     }
 
     #[test]

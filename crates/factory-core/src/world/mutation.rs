@@ -76,9 +76,9 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, Coordinates, DroneNetworkId, FactoryId,
-    FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, ItemBatch, NodeId, Power,
-    PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId, SegmentLocalStationId,
-    SlotLimitConfigId, StationSlotId, StorageId, TransportMode,
+    FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, FluidVolume, ItemBatch,
+    NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
+    SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashMap;
@@ -711,6 +711,10 @@ pub struct CommitResult {
     /// Each tuple is (network_id, per_tick_rate_scaled).
     /// The caller (World) should call `report_production_offline` for each.
     pub fluid_producers_offline: Vec<(FluidNetworkId, u64)>,
+    /// Implicit pool capacity to remove for detached producer buffers.
+    /// Each tuple is (network_id, vpc_as_capacity).
+    /// The caller (World) should call `remove_tank_capacity` for each.
+    pub fluid_producer_capacity_removed: Vec<(FluidNetworkId, FluidVolume)>,
     /// Factories removed that had fluid ports.
     /// Each entry is (factory_id, num_fluid_inputs, num_fluid_outputs).
     /// The caller (World) should detach these entities from the fluid node
@@ -2614,6 +2618,23 @@ impl<'a> SegmentMutation<'a> {
                                     tpc as u64,
                                 );
                                 result.fluid_producers_offline.push((network_id, rate));
+                            }
+                        }
+                    }
+
+                    // Record producer implicit capacity removal (for all attached producers, not just online)
+                    {
+                        let producer_ids = segment.factory_arrays().fluid_producer_ids(id);
+                        for &pid in producer_ids {
+                            if let Some(network_id) =
+                                segment.fluid_buffers().producer_network_id(pid)
+                            {
+                                let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+                                if vpc > 0 {
+                                    result
+                                        .fluid_producer_capacity_removed
+                                        .push((network_id, vpc as FluidVolume));
+                                }
                             }
                         }
                     }
