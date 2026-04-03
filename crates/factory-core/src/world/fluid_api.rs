@@ -96,7 +96,7 @@ fn entity_factory_ref(entity: &FluidEntityId) -> Option<FactoryRef> {
     match entity {
         FluidEntityId::FactoryInput(factory_ref, _)
         | FluidEntityId::FactoryOutput(factory_ref, _) => Some(*factory_ref),
-        FluidEntityId::Tank(_) | FluidEntityId::PassiveSource(_) => None,
+        FluidEntityId::Tank(..) | FluidEntityId::PassiveSource(..) => None,
     }
 }
 
@@ -351,7 +351,10 @@ impl World {
             if let (Some(sa), Some(sb)) = (seg_a, seg_b)
                 && sa != sb
             {
-                return Err(FluidNodeError::SegmentNotFound);
+                return Err(FluidNodeError::SegmentMismatch {
+                    segment_a: sa,
+                    segment_b: sb,
+                });
             }
 
             // Check fluid type compatibility — lock the segment once
@@ -860,7 +863,7 @@ impl World {
                     .fluid_buffers_mut()
                     .set_producer_network_id(pid, Some(new_network));
             }
-            FluidEntityId::Tank(_) | FluidEntityId::PassiveSource(_) => {
+            FluidEntityId::Tank(..) | FluidEntityId::PassiveSource(..) => {
                 // No per-entity buffer to update
             }
         }
@@ -925,9 +928,7 @@ impl World {
                 else {
                     return;
                 };
-                if rate > 0
-                    && factory_ref.segment == seg_id
-                {
+                if rate > 0 && factory_ref.segment == seg_id {
                     if let Some(old_net) = segment.fluid_network_mut(old_network) {
                         old_net.report_production_offline(rate);
                     }
@@ -936,7 +937,7 @@ impl World {
                     }
                 }
             }
-            FluidEntityId::Tank(_) | FluidEntityId::PassiveSource(_) => {
+            FluidEntityId::Tank(..) | FluidEntityId::PassiveSource(..) => {
                 // No online rates for non-factory entities
             }
         }
@@ -1072,7 +1073,7 @@ impl World {
 
         // Register entity in node graph
         self.fluid_node_graph
-            .attach_entity(FluidEntityId::Tank(tank_id), node)?;
+            .attach_entity(FluidEntityId::Tank(seg_id, tank_id), node)?;
 
         // Add capacity to the network
         if let Some(network) = segment.fluid_network_mut(network_id) {
@@ -1085,24 +1086,21 @@ impl World {
     /// Removes a tank from its fluid node.
     ///
     /// Returns the tank's capacity if it existed.
-    pub fn remove_tank(&mut self, tank_id: FluidTankId) -> Result<FluidVolume, FluidNodeError> {
-        // We need to find which segment has the tank. The tank is attached to a node,
-        // the node belongs to a network, and the network is on a segment.
-        // First get the node from the entity in the node graph.
-        let entity = FluidEntityId::Tank(tank_id);
+    pub fn remove_tank(
+        &mut self,
+        segment_id: SegmentId,
+        tank_id: FluidTankId,
+    ) -> Result<FluidVolume, FluidNodeError> {
+        let entity = FluidEntityId::Tank(segment_id, tank_id);
         let node = self
             .fluid_node_graph
             .node_for_entity(entity)
             .ok_or(FluidNodeError::EntityNotFound)?;
         let network_id = self.fluid_node_graph.network_for_node(node);
 
-        let &seg_id = network_id
-            .as_ref()
-            .and_then(|nid| self.fluid_network_segments.get(nid))
-            .ok_or(FluidNodeError::SegmentNotFound)?;
         let segment_arc = self
             .segments
-            .get(&seg_id)
+            .get(&segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
@@ -1113,8 +1111,7 @@ impl World {
             .ok_or(FluidNodeError::EntityNotFound)?;
 
         // Detach entity from node graph
-        self.fluid_node_graph
-            .detach_entity(FluidEntityId::Tank(tank_id))?;
+        self.fluid_node_graph.detach_entity(entity)?;
 
         // Remove tank from storage
         segment.fluid_tanks_mut().remove(tank_id);
@@ -1130,24 +1127,19 @@ impl World {
     }
 
     /// Returns the capacity of a tank.
-    pub fn tank_capacity(&self, tank_id: FluidTankId) -> Option<FluidVolume> {
-        // Find the tank's segment via its node's network
-        let entity = FluidEntityId::Tank(tank_id);
-        let node = self.fluid_node_graph.node_for_entity(entity)?;
-        let network_id = self.fluid_node_graph.network_for_node(node)?;
-        let &seg_id = self.fluid_network_segments.get(&network_id)?;
-        let segment_arc = self.segments.get(&seg_id)?;
+    pub fn tank_capacity(
+        &self,
+        segment_id: SegmentId,
+        tank_id: FluidTankId,
+    ) -> Option<FluidVolume> {
+        let segment_arc = self.segments.get(&segment_id)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment.fluid_tanks().capacity(tank_id)
     }
 
     /// Returns the node a tank is attached to.
-    pub fn tank_node(&self, tank_id: FluidTankId) -> Option<FluidNodeId> {
-        let entity = FluidEntityId::Tank(tank_id);
-        let node = self.fluid_node_graph.node_for_entity(entity)?;
-        let network_id = self.fluid_node_graph.network_for_node(node)?;
-        let &seg_id = self.fluid_network_segments.get(&network_id)?;
-        let segment_arc = self.segments.get(&seg_id)?;
+    pub fn tank_node(&self, segment_id: SegmentId, tank_id: FluidTankId) -> Option<FluidNodeId> {
+        let segment_arc = self.segments.get(&segment_id)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment.fluid_tanks().node(tank_id)
     }
@@ -1208,7 +1200,7 @@ impl World {
             // Detach entity from node graph
             let _ = self
                 .fluid_node_graph
-                .detach_entity(FluidEntityId::PassiveSource(source_id));
+                .detach_entity(FluidEntityId::PassiveSource(segment_id, source_id));
 
             // Remove production rate and implicit capacity from the network
             if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id)
@@ -1257,7 +1249,7 @@ impl World {
 
         // Register entity in node graph
         self.fluid_node_graph
-            .attach_entity(FluidEntityId::PassiveSource(source_id), node)?;
+            .attach_entity(FluidEntityId::PassiveSource(segment_id, source_id), node)?;
 
         // Add production rate and implicit capacity to the network
         if let Some(network) = segment.fluid_network_mut(network_id) {
@@ -1295,7 +1287,7 @@ impl World {
         // Detach entity from node graph
         let _ = self
             .fluid_node_graph
-            .detach_entity(FluidEntityId::PassiveSource(source_id));
+            .detach_entity(FluidEntityId::PassiveSource(segment_id, source_id));
 
         // Remove production rate and implicit capacity from the network
         if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id)

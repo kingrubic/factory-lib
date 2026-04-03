@@ -387,8 +387,8 @@ fn add_tank_increases_network_capacity() {
     assert_eq!(after, 1000);
 
     // Verify tank info
-    assert_eq!(world.tank_capacity(tank_id), Some(1000));
-    assert_eq!(world.tank_node(tank_id), Some(node));
+    assert_eq!(world.tank_capacity(seg_id, tank_id), Some(1000));
+    assert_eq!(world.tank_node(seg_id, tank_id), Some(node));
 }
 
 #[test]
@@ -406,16 +406,16 @@ fn remove_tank_decreases_network_capacity() {
     let before = world.fluid_network_stats(network).unwrap().pool_capacity;
     assert_eq!(before, 1500);
 
-    world.remove_tank(tank_a).unwrap();
+    world.remove_tank(seg_id, tank_a).unwrap();
 
     let after = world.fluid_network_stats(network).unwrap().pool_capacity;
     assert_eq!(after, 500);
 
     // Tank A should be gone
-    assert_eq!(world.tank_capacity(tank_a), None);
+    assert_eq!(world.tank_capacity(seg_id, tank_a), None);
 
     // Tank B should still exist
-    assert_eq!(world.tank_capacity(tank_b), Some(500));
+    assert_eq!(world.tank_capacity(seg_id, tank_b), Some(500));
 }
 
 #[test]
@@ -428,10 +428,10 @@ fn remove_tank_not_found() {
     let (node, _) = world.add_fluid_node(seg_id).unwrap();
     let tank_id = world.add_tank(node, 1000).unwrap();
 
-    world.remove_tank(tank_id).unwrap();
+    world.remove_tank(seg_id, tank_id).unwrap();
 
     // Removing again should fail
-    let result = world.remove_tank(tank_id);
+    let result = world.remove_tank(seg_id, tank_id);
     assert!(matches!(result, Err(FluidNodeError::EntityNotFound)));
 }
 
@@ -591,7 +591,7 @@ fn fluid_node_remove_after_detaching_entities_succeeds() {
 
     // Add and then remove a tank
     let tank_id = world.add_tank(node, 1000).unwrap();
-    world.remove_tank(tank_id).unwrap();
+    world.remove_tank(seg_id, tank_id).unwrap();
 
     // Now removal should succeed
     let result = world.remove_fluid_node(node);
@@ -852,8 +852,8 @@ fn nway_split_updates_buffer_network_ids() {
     // First detach B's tank
     let entities_b = world.entities_on_fluid_node(node_b);
     for entity in &entities_b {
-        if let FluidEntityId::Tank(tank_id) = entity {
-            world.remove_tank(*tank_id).unwrap();
+        if let FluidEntityId::Tank(_, tank_id) = entity {
+            world.remove_tank(segment_id, *tank_id).unwrap();
         }
     }
     let result = world.remove_fluid_node(node_b).unwrap();

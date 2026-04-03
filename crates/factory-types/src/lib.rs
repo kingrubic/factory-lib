@@ -722,9 +722,9 @@ pub enum FluidEntityId {
     /// Factory fluid output port (producer buffer).
     FactoryOutput(FactoryRef, u8),
     /// Tank providing pool capacity.
-    Tank(FluidTankId),
+    Tank(SegmentId, FluidTankId),
     /// Passive fluid source (pump).
-    PassiveSource(PassiveFluidSourceId),
+    PassiveSource(SegmentId, PassiveFluidSourceId),
 }
 
 // =============================================================================

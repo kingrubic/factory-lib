@@ -795,18 +795,26 @@ impl ClientSubsystem {
     }
 
     /// Removes a tank from its fluid node.
-    pub fn remove_tank(&mut self, tank_id: FluidTankId) -> Result<FluidVolume, FluidNodeError> {
-        self.world.remove_tank(tank_id)
+    pub fn remove_tank(
+        &mut self,
+        segment_id: SegmentId,
+        tank_id: FluidTankId,
+    ) -> Result<FluidVolume, FluidNodeError> {
+        self.world.remove_tank(segment_id, tank_id)
     }
 
     /// Returns the capacity of a tank.
-    pub fn tank_capacity(&self, tank_id: FluidTankId) -> Option<FluidVolume> {
-        self.world.tank_capacity(tank_id)
+    pub fn tank_capacity(
+        &self,
+        segment_id: SegmentId,
+        tank_id: FluidTankId,
+    ) -> Option<FluidVolume> {
+        self.world.tank_capacity(segment_id, tank_id)
     }
 
     /// Returns the node a tank is attached to.
-    pub fn tank_node(&self, tank_id: FluidTankId) -> Option<FluidNodeId> {
-        self.world.tank_node(tank_id)
+    pub fn tank_node(&self, segment_id: SegmentId, tank_id: FluidTankId) -> Option<FluidNodeId> {
+        self.world.tank_node(segment_id, tank_id)
     }
 
     // === Fluid Passive Source Management ===

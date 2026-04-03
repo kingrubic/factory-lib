@@ -203,12 +203,7 @@ impl Segment {
             return;
         }
 
-        let max_nid = self
-            .fluid_networks
-            .keys()
-            .map(|id| id.0)
-            .max()
-            .unwrap_or(0) as usize;
+        let max_nid = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
         let buf_len = max_nid + 1;
 
         // === Phase 1: Producer buffer drain → pool deposit ===
@@ -331,11 +326,10 @@ impl Segment {
             let idx = nid.0 as usize;
             let dist = self.fluid_surplus_distributed[idx];
             if dist > 0 {
-                let amount = dist.min(factory_types::FluidVolume::MAX as u64)
-                    as factory_types::FluidVolume;
+                let amount =
+                    dist.min(factory_types::FluidVolume::MAX as u64) as factory_types::FluidVolume;
                 network.withdraw(amount);
             }
         }
     }
-
 }
