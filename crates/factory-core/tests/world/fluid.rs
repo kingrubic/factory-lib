@@ -72,9 +72,11 @@ fn fluid_consumer_consumes_each_cycle_start() {
         world.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
-    let seg = seg.lock().unwrap();
-    let items = seg.storages()[0].total_item_count();
+    let items = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
     assert!(
         items >= 3,
         "Factory should have completed at least 3 cycles, got {items} items"

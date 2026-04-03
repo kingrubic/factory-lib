@@ -61,6 +61,7 @@ impl Segment {
     ) {
         let _span = tracing::trace_span!("run_batched").entered();
         let current_tick = self.current_tick;
+        // DEBUG removed
 
         // Cache network power delivered once per tick (reused across all factory batches).
         // World path: set_network_power_delivered() pre-fills indexed by PowerNetworkId.
@@ -73,13 +74,32 @@ impl Segment {
         self.network_power_delivered_set_by_world = false;
 
         // Update fluid networks (advance pool, recalculate satisfaction if dirty).
-        // Networks are segment-local; this replaces the old World-level fluid phase.
         let current_tick_for_fluid = self.current_tick;
         for network in self.fluid_networks.values_mut() {
             network.update(current_tick_for_fluid);
         }
 
-        // Rebuild fluid caches from owned networks (always needed — no "set by World" path)
+        // Wake factories blocked on fluid when conditions improve.
+        {
+            let mut networks_to_wake = Vec::new();
+            let mut networks_changed = Vec::new();
+            for (&nid, network) in &self.fluid_networks {
+                if network.satisfaction_increased() || network.drain_rate_became_positive() {
+                    networks_to_wake.push(nid);
+                }
+                if network.satisfaction_changed() {
+                    networks_changed.push(nid);
+                }
+            }
+            for nid in networks_to_wake {
+                self.targeted_fluid_wake(nid);
+            }
+            if !networks_changed.is_empty() {
+                self.collect_fluid_satisfaction_changed(&networks_changed);
+            }
+        }
+
+        // Rebuild fluid caches from owned networks
         self.fluid_satisfactions = self.build_fluid_satisfaction_array();
         self.fluid_delivered = self.build_fluid_delivered_array();
         self.fluid_pool_drain_rates = self.build_fluid_drain_rate_array();

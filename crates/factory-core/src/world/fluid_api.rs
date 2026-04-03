@@ -22,7 +22,6 @@ use factory_types::{
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
-use tracing::trace_span;
 
 use super::World;
 use super::orchestrator::InsertError;
@@ -349,10 +348,10 @@ impl World {
             // Verify both are on the same segment
             let seg_a = self.fluid_network_segments.get(&network_a).copied();
             let seg_b = self.fluid_network_segments.get(&network_b).copied();
-            if let (Some(sa), Some(sb)) = (seg_a, seg_b) {
-                if sa != sb {
-                    return Err(FluidNodeError::SegmentNotFound);
-                }
+            if let (Some(sa), Some(sb)) = (seg_a, seg_b)
+                && sa != sb
+            {
+                return Err(FluidNodeError::SegmentNotFound);
             }
 
             // Check fluid type compatibility — lock the segment once
@@ -370,13 +369,13 @@ impl World {
                     .fluid_network(network_b)
                     .and_then(|n| n.fluid_type());
 
-                if let (Some(ta), Some(tb)) = (type_a, type_b) {
-                    if ta != tb {
-                        return Err(FluidNodeError::FluidTypeMismatch {
-                            type_a: ta,
-                            type_b: tb,
-                        });
-                    }
+                if let (Some(ta), Some(tb)) = (type_a, type_b)
+                    && ta != tb
+                {
+                    return Err(FluidNodeError::FluidTypeMismatch {
+                        type_a: ta,
+                        type_b: tb,
+                    });
                 }
             }
         }
@@ -428,12 +427,12 @@ impl World {
                 .fluid_network_segments
                 .get(&result.resulting_network)
                 .copied();
-            if let Some(seg_id) = seg_id {
-                if let Some(segment_arc) = self.segments.get(&seg_id) {
-                    let mut segment = segment_arc.lock().expect("segment lock poisoned");
-                    if let Some(network) = segment.fluid_network_mut(result.resulting_network) {
-                        network.flush_satisfaction();
-                    }
+            if let Some(seg_id) = seg_id
+                && let Some(segment_arc) = self.segments.get(&seg_id)
+            {
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                if let Some(network) = segment.fluid_network_mut(result.resulting_network) {
+                    network.flush_satisfaction();
                 }
             }
 
@@ -453,15 +452,14 @@ impl World {
                     })
                 })
             };
-            if merged_has_fluid {
-                if let Some(&seg_id) = self.fluid_network_segments.get(&result.resulting_network) {
-                    if let Some(segment_arc) = self.segments.get(&seg_id) {
-                        segment_arc
-                            .lock()
-                            .expect("segment lock poisoned")
-                            .targeted_fluid_wake(result.resulting_network);
-                    }
-                }
+            if merged_has_fluid
+                && let Some(&seg_id) = self.fluid_network_segments.get(&result.resulting_network)
+                && let Some(segment_arc) = self.segments.get(&seg_id)
+            {
+                segment_arc
+                    .lock()
+                    .expect("segment lock poisoned")
+                    .targeted_fluid_wake(result.resulting_network);
             }
         }
 
@@ -561,15 +559,14 @@ impl World {
                             })
                         })
                     });
-                if has_fluid {
-                    if let Some(&seg_id) = self.fluid_network_segments.get(&network_id) {
-                        if let Some(segment_arc) = self.segments.get(&seg_id) {
-                            segment_arc
-                                .lock()
-                                .expect("segment lock poisoned")
-                                .targeted_fluid_wake(network_id);
-                        }
-                    }
+                if has_fluid
+                    && let Some(&seg_id) = self.fluid_network_segments.get(&network_id)
+                    && let Some(segment_arc) = self.segments.get(&seg_id)
+                {
+                    segment_arc
+                        .lock()
+                        .expect("segment lock poisoned")
+                        .targeted_fluid_wake(network_id);
                 }
             }
         }
@@ -928,14 +925,14 @@ impl World {
                 else {
                     return;
                 };
-                if rate > 0 {
-                    if factory_ref.segment == seg_id {
-                        if let Some(old_net) = segment.fluid_network_mut(old_network) {
-                            old_net.report_production_offline(rate);
-                        }
-                        if let Some(new_net) = segment.fluid_network_mut(new_network) {
-                            new_net.report_production_online(rate);
-                        }
+                if rate > 0
+                    && factory_ref.segment == seg_id
+                {
+                    if let Some(old_net) = segment.fluid_network_mut(old_network) {
+                        old_net.report_production_offline(rate);
+                    }
+                    if let Some(new_net) = segment.fluid_network_mut(new_network) {
+                        new_net.report_production_online(rate);
                     }
                 }
             }
@@ -1022,10 +1019,10 @@ impl World {
         // transfer_fluid_online_rates_merge() before this method is called.
 
         // Set fluid type if keep is typeless but absorb has a type
-        if keep_net.fluid_type().is_none() {
-            if let Some(absorb_type) = absorb_net.fluid_type() {
-                keep_net.set_fluid_type(absorb_type);
-            }
+        if keep_net.fluid_type().is_none()
+            && let Some(absorb_type) = absorb_net.fluid_type()
+        {
+            keep_net.set_fluid_type(absorb_type);
         }
 
         // Conservation assertion
@@ -1123,10 +1120,10 @@ impl World {
         segment.fluid_tanks_mut().remove(tank_id);
 
         // Remove capacity from the network
-        if let Some(nid) = network_id {
-            if let Some(network) = segment.fluid_network_mut(nid) {
-                network.remove_tank_capacity(capacity);
-            }
+        if let Some(nid) = network_id
+            && let Some(network) = segment.fluid_network_mut(nid)
+        {
+            network.remove_tank_capacity(capacity);
         }
 
         Ok(capacity)
@@ -1214,11 +1211,11 @@ impl World {
                 .detach_entity(FluidEntityId::PassiveSource(source_id));
 
             // Remove production rate and implicit capacity from the network
-            if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id) {
-                if let Some(network) = segment.fluid_network_mut(network_id) {
-                    network.remove_passive_source(rate);
-                    network.remove_tank_capacity(rate);
-                }
+            if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id)
+                && let Some(network) = segment.fluid_network_mut(network_id)
+            {
+                network.remove_passive_source(rate);
+                network.remove_tank_capacity(rate);
             }
         }
 
@@ -1301,11 +1298,11 @@ impl World {
             .detach_entity(FluidEntityId::PassiveSource(source_id));
 
         // Remove production rate and implicit capacity from the network
-        if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id) {
-            if let Some(network) = segment.fluid_network_mut(network_id) {
-                network.remove_passive_source(rate);
-                network.remove_tank_capacity(rate);
-            }
+        if let Some(network_id) = self.fluid_node_graph.network_for_node(node_id)
+            && let Some(network) = segment.fluid_network_mut(network_id)
+        {
+            network.remove_passive_source(rate);
+            network.remove_tank_capacity(rate);
         }
         Ok(())
     }
@@ -1697,13 +1694,13 @@ impl World {
             .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
 
         // Check if already typed with a different type
-        if let Some(existing) = network.fluid_type() {
-            if existing != fluid_type {
-                return Err(FluidNetworkError::FluidTypeMismatch {
-                    buffer_type: fluid_type,
-                    network_type: existing,
-                });
-            }
+        if let Some(existing) = network.fluid_type()
+            && existing != fluid_type
+        {
+            return Err(FluidNetworkError::FluidTypeMismatch {
+                buffer_type: fluid_type,
+                network_type: existing,
+            });
         }
 
         network.set_fluid_type(fluid_type);
@@ -1896,17 +1893,14 @@ impl World {
         }
 
         // Report online if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local) {
-            if let Some(rate) = segment
+        if segment.factory_arrays().is_online(factory.local)
+            && let Some(rate) = segment
                 .factory_arrays()
                 .fluid_consumer_rate(factory.local, input_index)
-            {
-                if rate > 0 {
-                    if let Some(network) = segment.fluid_network_mut(network_id) {
-                        network.report_consumption_online(rate);
-                    }
-                }
-            }
+            && rate > 0
+            && let Some(network) = segment.fluid_network_mut(network_id)
+        {
+            network.report_consumption_online(rate);
         }
 
         Ok(FluidAttachResult {
@@ -1934,17 +1928,14 @@ impl World {
             .ok_or(FluidNetworkError::AlreadyDetached)?;
 
         // Report offline if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local) {
-            if let Some(rate) = segment
+        if segment.factory_arrays().is_online(factory.local)
+            && let Some(rate) = segment
                 .factory_arrays()
                 .fluid_consumer_rate(factory.local, input_index)
-            {
-                if rate > 0 {
-                    if let Some(network) = segment.fluid_network_mut(old_network) {
-                        network.report_consumption_offline(rate);
-                    }
-                }
-            }
+            && rate > 0
+            && let Some(network) = segment.fluid_network_mut(old_network)
+        {
+            network.report_consumption_offline(rate);
         }
 
         Ok(FluidDetachResult {
@@ -1999,24 +1990,21 @@ impl World {
 
         // Add implicit tank capacity from producer's vpc (producer buffer acts as pool extension)
         let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
-        if vpc > 0 {
-            if let Some(network) = segment.fluid_network_mut(network_id) {
-                network.add_tank_capacity(vpc as FluidVolume);
-            }
+        if vpc > 0
+            && let Some(network) = segment.fluid_network_mut(network_id)
+        {
+            network.add_tank_capacity(vpc as FluidVolume);
         }
 
         // Report online if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local) {
-            if let Some(rate) = segment
+        if segment.factory_arrays().is_online(factory.local)
+            && let Some(rate) = segment
                 .factory_arrays()
                 .fluid_producer_rate(factory.local, output_index)
-            {
-                if rate > 0 {
-                    if let Some(network) = segment.fluid_network_mut(network_id) {
-                        network.report_production_online(rate);
-                    }
-                }
-            }
+            && rate > 0
+            && let Some(network) = segment.fluid_network_mut(network_id)
+        {
+            network.report_production_online(rate);
         }
 
         Ok(FluidAttachResult {
@@ -2044,17 +2032,14 @@ impl World {
             .ok_or(FluidNetworkError::AlreadyDetached)?;
 
         // Report offline if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local) {
-            if let Some(rate) = segment
+        if segment.factory_arrays().is_online(factory.local)
+            && let Some(rate) = segment
                 .factory_arrays()
                 .fluid_producer_rate(factory.local, output_index)
-            {
-                if rate > 0 {
-                    if let Some(network) = segment.fluid_network_mut(old_network) {
-                        network.report_production_offline(rate);
-                    }
-                }
-            }
+            && rate > 0
+            && let Some(network) = segment.fluid_network_mut(old_network)
+        {
+            network.report_production_offline(rate);
         }
 
         Ok(FluidDetachResult {
