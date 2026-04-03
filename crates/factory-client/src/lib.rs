@@ -707,8 +707,11 @@ impl ClientSubsystem {
     ///
     /// The node is created in its own singleton network.
     /// Returns both the node ID and the network ID.
-    pub fn add_fluid_node(&mut self) -> (FluidNodeId, FluidNetworkId) {
-        self.world.add_fluid_node()
+    pub fn add_fluid_node(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Result<(FluidNodeId, FluidNetworkId), FluidNodeError> {
+        self.world.add_fluid_node(segment_id)
     }
 
     /// Removes a fluid node and all its connections.
@@ -811,16 +814,21 @@ impl ClientSubsystem {
     /// Creates a new passive fluid source with the given production rate.
     ///
     /// Starts unattached. Attach to a fluid node via [`attach_passive_fluid_source`].
-    pub fn add_passive_fluid_source(&mut self, rate: FluidRate) -> PassiveFluidSourceId {
-        self.world.add_passive_fluid_source(rate)
+    pub fn add_passive_fluid_source(
+        &mut self,
+        segment_id: SegmentId,
+        rate: FluidRate,
+    ) -> Result<PassiveFluidSourceId, FluidNodeError> {
+        self.world.add_passive_fluid_source(segment_id, rate)
     }
 
     /// Removes a passive fluid source. If attached, detaches from its node first.
     pub fn remove_passive_fluid_source(
         &mut self,
+        segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<FluidRate, PassiveFluidSourceError> {
-        self.world.remove_passive_fluid_source(source_id)
+        self.world.remove_passive_fluid_source(segment_id, source_id)
     }
 
     /// Attaches a passive fluid source to a fluid node.
@@ -828,28 +836,40 @@ impl ClientSubsystem {
     /// The source's production rate is immediately applied to the node's network.
     pub fn attach_passive_fluid_source(
         &mut self,
+        segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
         node: FluidNodeId,
     ) -> Result<(), FluidNodeError> {
-        self.world.attach_passive_fluid_source(source_id, node)
+        self.world
+            .attach_passive_fluid_source(segment_id, source_id, node)
     }
 
     /// Detaches a passive fluid source from its fluid node.
     pub fn detach_passive_fluid_source(
         &mut self,
+        segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<(), PassiveFluidSourceError> {
-        self.world.detach_passive_fluid_source(source_id)
+        self.world
+            .detach_passive_fluid_source(segment_id, source_id)
     }
 
     /// Returns the production rate of a passive fluid source.
-    pub fn passive_source_rate(&self, source_id: PassiveFluidSourceId) -> Option<FluidRate> {
-        self.world.passive_source_rate(source_id)
+    pub fn passive_source_rate(
+        &self,
+        segment_id: SegmentId,
+        source_id: PassiveFluidSourceId,
+    ) -> Option<FluidRate> {
+        self.world.passive_source_rate(segment_id, source_id)
     }
 
     /// Returns the node a passive fluid source is attached to, or `None` if unattached.
-    pub fn passive_source_node(&self, source_id: PassiveFluidSourceId) -> Option<FluidNodeId> {
-        self.world.passive_source_node(source_id)
+    pub fn passive_source_node(
+        &self,
+        segment_id: SegmentId,
+        source_id: PassiveFluidSourceId,
+    ) -> Option<FluidNodeId> {
+        self.world.passive_source_node(segment_id, source_id)
     }
 
     // === Fluid Factory Port Connection ===
@@ -1470,7 +1490,6 @@ impl ClientSubsystem {
 
         // Collect satisfactions once for the entire batch
         let power_satisfactions = self.world.collect_network_satisfactions();
-        let fluid_satisfactions = self.world.collect_fluid_network_satisfactions();
 
         // Group factory IDs by segment to minimize segment locks
         let mut by_segment: HashMap<SegmentId, Vec<FactoryId>> = HashMap::new();
@@ -1485,7 +1504,6 @@ impl ClientSubsystem {
             if let Some(segment_arc) = self.world.segment(segment_id) {
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 segment.set_network_satisfactions(&power_satisfactions);
-                segment.set_fluid_satisfactions(&fluid_satisfactions);
                 for &factory_id in &factory_ids {
                     self.services.sync_factory(
                         factory_id,
@@ -3110,18 +3128,8 @@ mod tests {
 
         let mut client = ClientSubsystem::new_offline();
         let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let segment_id = SegmentId::new(0, 0);
 
-        // Consumer's node created FIRST → lower FluidNetworkId → survives merge
-        let (consumer_node, _consumer_net) = client.add_fluid_node();
-        client.add_tank(consumer_node, 100_000).unwrap();
-
-        // Producer's node created second → higher FluidNetworkId → absorbed
-        let (producer_node, _producer_net) = client.add_fluid_node();
-        let src = client.add_passive_fluid_source(500);
-        client
-            .attach_passive_fluid_source(src, producer_node)
-            .unwrap();
-        client.add_tank(producer_node, 100_000).unwrap();
         let power_node = client.add_power_node();
         let pg = client.add_passive_generator(10_000);
         client.attach_passive_generator(pg, power_node).unwrap();
@@ -3139,8 +3147,19 @@ mod tests {
             .connect_factory_to_storage(0, 0)
             .build_with_world(client.world());
 
-        let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
+
+        // Consumer's node created FIRST → lower FluidNetworkId → survives merge
+        let (consumer_node, _consumer_net) = client.add_fluid_node(segment_id).unwrap();
+        client.add_tank(consumer_node, 100_000).unwrap();
+
+        // Producer's node created second → higher FluidNetworkId → absorbed
+        let (producer_node, _producer_net) = client.add_fluid_node(segment_id).unwrap();
+        let src = client.add_passive_fluid_source(segment_id, 500).unwrap();
+        client
+            .attach_passive_fluid_source(segment_id, src, producer_node)
+            .unwrap();
+        client.add_tank(producer_node, 100_000).unwrap();
 
         let factory_id = FactoryId::new(0, 0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -3188,14 +3207,11 @@ mod tests {
 
         let mut client = ClientSubsystem::new_offline();
         let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let segment_id = SegmentId::new(0, 0);
 
         let power_node = client.add_power_node();
         let pg = client.add_passive_generator(10_000);
         client.attach_passive_generator(pg, power_node).unwrap();
-
-        // Fluid network with tank but NO source and NO pool
-        let (fluid_node, _fluid_net) = client.add_fluid_node();
-        client.add_tank(fluid_node, 10_000).unwrap();
 
         // Segment: item storage → processor (needs items + fluid) → output storage
         let tpc = 5u16;
@@ -3212,8 +3228,11 @@ mod tests {
             .connect_factory_to_storage(0, 1)
             .build_with_world(client.world());
 
-        let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
+
+        // Fluid network with tank but NO source and NO pool
+        let (fluid_node, _fluid_net) = client.add_fluid_node(segment_id).unwrap();
+        client.add_tank(fluid_node, 10_000).unwrap();
 
         let factory_id = FactoryId::new(0, 0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
