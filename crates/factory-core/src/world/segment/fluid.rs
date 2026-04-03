@@ -22,9 +22,8 @@ impl Segment {
     /// [`FluidBufferArrays::flush_consumers`] had just run — without mutating
     /// any state. Use this for observation/display.
     pub fn flushed_consumer_level(&self, id: FluidConsumerId) -> CompactFluidVolume {
-        // Build a fluid_delivered array from our owned networks
-        let delivered = self.build_fluid_delivered_array();
-        self.fluid_buffers.consumer_level_flushed(id, &delivered)
+        self.fluid_buffers
+            .consumer_level_flushed(id, &self.fluid_delivered)
     }
 
     /// Returns a mutable reference to the segment's fluid buffer arrays.

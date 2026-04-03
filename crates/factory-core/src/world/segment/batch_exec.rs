@@ -61,7 +61,6 @@ impl Segment {
     ) {
         let _span = tracing::trace_span!("run_batched").entered();
         let current_tick = self.current_tick;
-        // DEBUG removed
 
         // Cache network power delivered once per tick (reused across all factory batches).
         // World path: set_network_power_delivered() pre-fills indexed by PowerNetworkId.

@@ -107,9 +107,7 @@ pub struct Segment {
     /// Segment-local fluid buffers for factory fluid I/O.
     pub(super) fluid_buffers: FluidBufferArrays,
     /// Fluid networks owned by this segment.
-    /// Fluid networks owned by this segment.
     pub(super) fluid_networks: HashMap<FluidNetworkId, FluidNetwork>,
-    /// Fluid tank SoA arrays for tanks on this segment's networks.
     /// Fluid tank SoA arrays for tanks on this segment's networks.
     pub(super) fluid_tanks: FluidTankArrays,
     /// Fluid passive source SoA arrays for sources on this segment's networks.
