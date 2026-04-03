@@ -6,9 +6,7 @@
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::ThreadPool;
-use crate::fluid::{
-    FactoryFluidBufferInfo, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
-};
+use crate::fluid::{FactoryFluidBufferInfo, FluidNodeGraph};
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
@@ -21,7 +19,7 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, Coordinates, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, FluidVolume, ItemType,
+    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, ItemType,
     PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
     ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
     Ticks, TransportCostConfigId, TransportMode,
@@ -142,10 +140,8 @@ pub struct World {
     pub(super) node_cyclic_generators: DenseMap<PowerNodeId, Vec<CyclicGeneratorId>>,
 
     // Fluid networks
-    pub(super) fluid_networks: DenseMap<FluidNetworkId, Arc<RwLock<FluidNetwork>>>,
+    pub(super) fluid_network_segments: HashMap<FluidNetworkId, SegmentId>,
     pub(super) fluid_node_graph: FluidNodeGraph,
-    pub(super) fluid_tanks: FluidTankArrays,
-    pub(super) fluid_sources: PassiveFluidSourceArrays,
 
     // Drone logistics
     pub(super) drone_networks: DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
@@ -193,21 +189,6 @@ pub struct World {
     /// 256 bits covers the full `ResearchTypeId` (u8) range.
     research_blocked_bitmap: PackedBitmap,
 
-    // Reusable scratch buffers for fluid flow phase (avoid per-tick allocation)
-    pub(super) fluid_drain_totals: Vec<u64>,
-    pub(super) fluid_drain_accepted: Vec<u64>,
-    pub(super) fluid_drain_remaining_total: Vec<u64>,
-
-    // Reusable scratch buffers for surplus distribution phase
-    pub(super) fluid_surplus_per_consumer: Vec<u64>,
-    pub(super) fluid_surplus_consumer_counts: Vec<u32>,
-    pub(super) fluid_surplus_distributed: Vec<u64>,
-
-    // Reusable scratch buffers for per-tick fluid data collection
-    pub(super) fluid_scratch_satisfactions: Vec<u64>,
-    pub(super) fluid_scratch_delivered: Vec<u64>,
-    pub(super) fluid_scratch_pool_drain_rates: Vec<u64>,
-
     // ID generation for auto-assignment (server use)
     next_segment: usize,
     pub(super) next_power_network_id: u32,
@@ -250,10 +231,8 @@ impl World {
             node_passive_generators: DenseMap::new(),
             cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays::new(),
             node_cyclic_generators: DenseMap::new(),
-            fluid_networks: DenseMap::new(),
+            fluid_network_segments: HashMap::new(),
             fluid_node_graph: FluidNodeGraph::new(),
-            fluid_tanks: FluidTankArrays::new(),
-            fluid_sources: PassiveFluidSourceArrays::new(),
             drone_networks: DenseMap::new(),
             network_config_ids: DenseMap::new(),
             current_tick: 0,
@@ -263,15 +242,6 @@ impl World {
             research_accumulator: DenseMap::new(),
             research_caps: DenseMap::new(),
             research_blocked_bitmap: PackedBitmap::new(256),
-            fluid_drain_totals: Vec::new(),
-            fluid_drain_accepted: Vec::new(),
-            fluid_drain_remaining_total: Vec::new(),
-            fluid_surplus_per_consumer: Vec::new(),
-            fluid_surplus_consumer_counts: Vec::new(),
-            fluid_surplus_distributed: Vec::new(),
-            fluid_scratch_satisfactions: Vec::new(),
-            fluid_scratch_delivered: Vec::new(),
-            fluid_scratch_pool_drain_rates: Vec::new(),
             next_segment: 0,
             next_power_network_id: 0,
             next_fluid_network_id: 0,
@@ -400,54 +370,9 @@ impl World {
             }
         }
 
-        // Sync fluid consumer buffers so they don't backfill historical
-        // fluid_delivered accumulated before this segment was added.
-        // Also set network fluid types from buffer types (lazy typing).
-        self.collect_fluid_delivered();
-        segment.set_fluid_delivered(&self.fluid_scratch_delivered);
-        {
-            let mut alive_consumers = Vec::new();
-            segment
-                .fluid_buffers()
-                .for_each_alive_consumer(|cid| alive_consumers.push(cid));
-            for cid in alive_consumers {
-                if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid) {
-                    let delivered = self
-                        .fluid_scratch_delivered
-                        .get(network_id.0 as usize)
-                        .copied()
-                        .unwrap_or(0);
-                    segment
-                        .fluid_buffers_mut()
-                        .set_consumer_last_observed_delivery(cid, delivered);
-
-                    // Set network type from buffer (first attach wins, subsequent must match)
-                    if let Some(network_arc) = self.fluid_networks.get(network_id) {
-                        let buffer_type = segment.fluid_buffers().consumer_fluid_type(cid);
-                        network_arc
-                            .write()
-                            .expect("network lock poisoned")
-                            .set_fluid_type(buffer_type);
-                    }
-                }
-            }
-        }
-        {
-            let mut alive_producers = Vec::new();
-            segment
-                .fluid_buffers()
-                .for_each_alive_producer(|pid| alive_producers.push(pid));
-            for pid in alive_producers {
-                if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid)
-                    && let Some(network_arc) = self.fluid_networks.get(network_id)
-                {
-                    let buffer_type = segment.fluid_buffers().producer_fluid_type(pid);
-                    network_arc
-                        .write()
-                        .expect("network lock poisoned")
-                        .set_fluid_type(buffer_type);
-                }
-            }
+        // Register fluid network reverse index entries for this segment
+        for nid in segment.fluid_network_ids() {
+            self.fluid_network_segments.insert(nid, id);
         }
 
         // Insert segment
@@ -1372,30 +1297,19 @@ impl World {
                         .unregister_consumer(power);
                 }
             }
-            // Process fluid consumer/producer removals
-            for &(network_id, rate) in &commit_result.fluid_consumers_offline {
-                if let Some(network_arc) = self.fluid_networks.get(network_id) {
-                    network_arc
-                        .read()
-                        .expect("network lock poisoned")
-                        .report_consumption_offline(rate);
+            // Process fluid consumer/producer removals — networks are on the segment
+            {
+                let segment_arc = self.segments.get(&segment).expect("segment exists");
+                let mut seg = segment_arc.lock().expect("segment lock poisoned");
+                for &(network_id, rate) in &commit_result.fluid_consumers_offline {
+                    if let Some(network) = seg.fluid_network_mut(network_id) {
+                        network.report_consumption_offline(rate);
+                    }
                 }
-            }
-            for &(network_id, rate) in &commit_result.fluid_producers_offline {
-                if let Some(network_arc) = self.fluid_networks.get(network_id) {
-                    network_arc
-                        .read()
-                        .expect("network lock poisoned")
-                        .report_production_offline(rate);
-                }
-            }
-            // Remove producer implicit pool capacity
-            for &(network_id, capacity) in &commit_result.fluid_producer_capacity_removed {
-                if let Some(network_arc) = self.fluid_networks.get(network_id) {
-                    network_arc
-                        .write()
-                        .expect("network lock poisoned")
-                        .remove_tank_capacity(capacity);
+                for &(network_id, rate) in &commit_result.fluid_producers_offline {
+                    if let Some(network) = seg.fluid_network_mut(network_id) {
+                        network.report_production_offline(rate);
+                    }
                 }
             }
             // Detach fluid entities from node graph and remove implicit nodes
@@ -1481,61 +1395,9 @@ impl World {
                 }
             }
 
-            // Unregister fluid for all factories in this segment
-            for i in 0..segment.factory_arrays().len() {
-                let factory_id = FactoryId::new(i as u32, 0);
-                let Some(config) = segment.factory_arrays().config(factory_id) else {
-                    continue;
-                };
-                let is_online = segment.factory_arrays().is_online(factory_id);
-
-                // Report consumer rates offline
-                for (input_index, _) in config.fluid_inputs.iter().enumerate() {
-                    let cid = segment.factory_arrays().fluid_consumer_ids(factory_id)[input_index];
-                    if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid)
-                        && is_online
-                        && let Some(rate) = segment
-                            .factory_arrays()
-                            .fluid_consumer_rate(factory_id, input_index)
-                        && rate > 0
-                        && let Some(network_arc) = self.fluid_networks.get(network_id)
-                    {
-                        network_arc
-                            .read()
-                            .expect("network lock poisoned")
-                            .report_consumption_offline(rate);
-                    }
-                }
-
-                // Report producer rates offline and remove implicit pool capacity
-                for (output_index, _) in config.fluid_outputs.iter().enumerate() {
-                    let pid = segment.factory_arrays().fluid_producer_ids(factory_id)[output_index];
-                    if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid) {
-                        // Remove implicit pool capacity (VPC)
-                        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
-                        if vpc > 0
-                            && let Some(network_arc) = self.fluid_networks.get(network_id)
-                        {
-                            network_arc
-                                .write()
-                                .expect("network lock poisoned")
-                                .remove_tank_capacity(vpc as FluidVolume);
-                        }
-                        // Report production offline if mid-cycle
-                        if is_online
-                            && let Some(rate) = segment
-                                .factory_arrays()
-                                .fluid_producer_rate(factory_id, output_index)
-                            && rate > 0
-                            && let Some(network_arc) = self.fluid_networks.get(network_id)
-                        {
-                            network_arc
-                                .read()
-                                .expect("network lock poisoned")
-                                .report_production_offline(rate);
-                        }
-                    }
-                }
+            // Clean up fluid network reverse index
+            for nid in segment.fluid_network_ids() {
+                self.fluid_network_segments.remove(&nid);
             }
         }
 
@@ -1568,7 +1430,7 @@ impl World {
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
-        // Must happen before the power/fluid phases, which set satisfaction_changed bits.
+        // Must happen before the power phase, which sets satisfaction_changed bits.
         for arc in self.segments.values() {
             arc.lock()
                 .expect("segment lock poisoned")
@@ -1632,54 +1494,6 @@ impl World {
         self.sanity_check_power();
 
         // =====================================================================
-        // PHASE 1b: Fluid Network Update & Satisfaction Calculation
-        // =====================================================================
-        {
-            let _span = info_span!("fluid_phase").entered();
-            self.update_fluid_networks();
-
-            // Broadcast wake events for fluid networks where conditions improved.
-            // - satisfaction_increased: wakes consumer-blocked factories (more fluid available)
-            // - drain_rate_became_positive: wakes producer-blocked factories (consumers now draining)
-            let fluid_networks_to_wake: Vec<_> = self
-                .fluid_networks
-                .iter()
-                .filter(|(_, n)| {
-                    let n = n.read().expect("network lock poisoned");
-                    n.satisfaction_increased() || n.drain_rate_became_positive()
-                })
-                .map(|(id, _)| id)
-                .collect();
-
-            for network_id in fluid_networks_to_wake {
-                self.targeted_fluid_wake(network_id);
-            }
-
-            // Mark factories on networks with any satisfaction change (increase
-            // or decrease) in the sync bitmap, so client caches resync fill rates
-            // even for idle factories without wake thresholds.
-            let fluid_networks_changed: Vec<_> = self
-                .fluid_networks
-                .iter()
-                .filter(|(_, n)| {
-                    n.read()
-                        .expect("network lock poisoned")
-                        .satisfaction_changed()
-                })
-                .map(|(id, _)| id)
-                .collect();
-
-            if !fluid_networks_changed.is_empty() {
-                for segment_arc in self.segments.values() {
-                    segment_arc
-                        .lock()
-                        .expect("segment lock poisoned")
-                        .collect_fluid_satisfaction_changed(&fluid_networks_changed);
-                }
-            }
-        }
-
-        // =====================================================================
         // PHASE 2: Segment + Drone Network Execution
         //
         // Parallel mode (current): Drone networks run first, then segments.
@@ -1703,10 +1517,10 @@ impl World {
         // - sync_satisfaction_changed
         //   (populated by wake_and_collect_power_changes during Phase 1)
         //
-        // Note: Both power and fluid satisfaction changes are tracked in the
-        // sync_satisfaction_changed bitmap. Power changes are set by
-        // wake_and_collect_power_changes (Phase 1); fluid changes are set by
-        // collect_fluid_satisfaction_changed (Phase 1b).
+        // Note: Power satisfaction changes are tracked in the
+        // sync_satisfaction_changed bitmap, set by
+        // wake_and_collect_power_changes (Phase 1). Fluid satisfaction
+        // changes are handled within segment execution.
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
@@ -1792,11 +1606,6 @@ impl World {
     fn run_segments_phase_parallel(&mut self, satisfactions: &[u64], power_delivered: &[u64]) {
         let _span = tracing::info_span!("segments_phase_parallel").entered();
 
-        // Collect fluid data once (into reusable scratch buffers)
-        self.collect_fluid_satisfactions();
-        self.collect_fluid_delivered();
-        self.collect_fluid_pool_drain_rates();
-
         // Compute research blocked bitmap once per tick
         {
             let _span = info_span!("compute_research_blocked").entered();
@@ -1836,9 +1645,6 @@ impl World {
                 &all_segments,
                 satisfactions,
                 power_delivered,
-                &self.fluid_scratch_satisfactions,
-                &self.fluid_scratch_delivered,
-                &self.fluid_scratch_pool_drain_rates,
             );
         } else {
             // Lock all networks indexed by PowerNetworkId for correct O(1) lookup.
@@ -1858,21 +1664,6 @@ impl World {
                 }
             }
 
-            // Lock all fluid networks indexed by FluidNetworkId
-            let dummy_fluid = FluidNetwork::new();
-            let fluid_guards: Vec<_> = self
-                .fluid_networks
-                .iter()
-                .map(|(id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
-                .collect();
-            let fluid_max_idx = self.fluid_scratch_satisfactions.len();
-            let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
-            for (id, guard) in &fluid_guards {
-                if *id < fluid_max_idx {
-                    fluid_refs[*id] = &**guard;
-                }
-            }
-
             let slot_limit_registry = &self.slot_limit_registry;
             for seg_id in &all_segments {
                 if let Some(segment_arc) = self.segments.get(seg_id) {
@@ -1882,10 +1673,6 @@ impl World {
                         satisfactions,
                         power_delivered,
                         &network_refs,
-                        &self.fluid_scratch_satisfactions,
-                        &self.fluid_scratch_delivered,
-                        &self.fluid_scratch_pool_drain_rates,
-                        &fluid_refs,
                         &self.stack_size_config,
                         slot_limit_registry,
                     );
@@ -1904,12 +1691,6 @@ impl World {
             }
         }
 
-        // 2c. Fluid flow phase (sequential, deterministic)
-        self.fluid_flow_phase();
-
-        // 2d. Distribute production surplus to consumer buffers (sequential)
-        self.distribute_pool_surplus();
-
         // 3. Generate outgoing messages
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1926,33 +1707,20 @@ impl World {
     /// same network concurrently for atomic operations.
     ///
     /// Per-tick sync bitmaps are populated on each segment during execution.
-    #[allow(clippy::too_many_arguments)]
     fn run_wave_with_pool(
         &self,
         wave: &[SegmentId],
         satisfactions: &[u64],
         power_delivered: &[u64],
-        fluid_satisfactions: &[u64],
-        fluid_delivered: &[u64],
-        fluid_pool_drain_rates: &[u64],
     ) {
         // Use Arc<[u64]> for O(1) cloning instead of O(n) Vec clones per job
         let satisfactions: Arc<[u64]> = satisfactions.into();
         let power_delivered: Arc<[u64]> = power_delivered.into();
-        let fluid_satisfactions: Arc<[u64]> = fluid_satisfactions.into();
-        let fluid_delivered: Arc<[u64]> = fluid_delivered.into();
-        let fluid_pool_drain_rates: Arc<[u64]> = fluid_pool_drain_rates.into();
         let max_idx = satisfactions.len();
-        let fluid_max_idx = fluid_satisfactions.len();
         // Collect network (id, Arc) pairs for index-correct parallel access.
         // Factories use network_id.0 as an index, so HashMap iteration order is wrong.
         let networks: Vec<_> = self
             .power_networks
-            .iter()
-            .map(|(id, arc)| (id.0 as usize, arc.clone()))
-            .collect();
-        let fluid_nets: Vec<_> = self
-            .fluid_networks
             .iter()
             .map(|(id, arc)| (id.0 as usize, arc.clone()))
             .collect();
@@ -1966,11 +1734,7 @@ impl World {
             .map(|(_, segment_arc)| {
                 let satisfactions = Arc::clone(&satisfactions);
                 let power_delivered = Arc::clone(&power_delivered);
-                let fluid_satisfactions = Arc::clone(&fluid_satisfactions);
-                let fluid_delivered = Arc::clone(&fluid_delivered);
-                let fluid_pool_drain_rates = Arc::clone(&fluid_pool_drain_rates);
                 let networks = networks.clone();
-                let fluid_nets = fluid_nets.clone();
                 let stack_size_config = Arc::clone(&stack_size_config);
                 let slot_limit_registry = Arc::clone(&slot_limit_registry);
                 move || {
@@ -1987,29 +1751,12 @@ impl World {
                         }
                     }
 
-                    // Lock all fluid networks indexed by FluidNetworkId
-                    let dummy_fluid = FluidNetwork::new();
-                    let fluid_guards: Vec<_> = fluid_nets
-                        .iter()
-                        .map(|(id, arc)| (*id, arc.read().expect("network lock poisoned")))
-                        .collect();
-                    let mut fluid_refs: Vec<&FluidNetwork> = vec![&dummy_fluid; fluid_max_idx];
-                    for (id, guard) in &fluid_guards {
-                        if *id < fluid_max_idx {
-                            fluid_refs[*id] = &**guard;
-                        }
-                    }
-
                     let mut segment = segment_arc.lock().expect("segment lock poisoned");
                     Self::prepare_and_run_segment(
                         &mut segment,
                         &satisfactions,
                         &power_delivered,
                         &network_refs,
-                        &fluid_satisfactions,
-                        &fluid_delivered,
-                        &fluid_pool_drain_rates,
-                        &fluid_refs,
                         &stack_size_config,
                         &slot_limit_registry,
                     );
@@ -2029,20 +1776,11 @@ impl World {
     ///
     /// The `networks` slice contains shared references to power networks for
     /// atomic fuel capacity updates during factory execution.
-    ///
-    /// The `fluid_networks` slice contains shared references to fluid networks for
-    /// post-run online/offline reporting. Producer drain is handled separately
-    /// in the deterministic `fluid_flow_phase`.
-    #[allow(clippy::too_many_arguments)]
     pub fn prepare_and_run_segment(
         segment: &mut Segment,
         satisfactions: &[u64],
         power_delivered: &[u64],
         networks: &[&PowerNetwork],
-        fluid_satisfactions: &[u64],
-        fluid_delivered: &[u64],
-        fluid_pool_drain_rates: &[u64],
-        fluid_networks: &[&FluidNetwork],
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
@@ -2058,36 +1796,9 @@ impl World {
             segment.wake_station(station_id);
         }
 
-        // Fluid setup
-        segment.set_fluid_satisfactions(fluid_satisfactions);
-        segment.set_fluid_delivered(fluid_delivered);
-        segment.set_fluid_pool_drain_rates(fluid_pool_drain_rates);
-
-        // Run segment (consumer buffers are flushed lazily when factories wake)
-        // Producer drain is handled in fluid_flow_phase after all segments run.
+        // Run segment — fluid networks are segment-local and updated within run().
         // Per-tick sync bitmaps are populated during run().
         segment.run(networks, stack_size_config, slot_limit_registry);
-
-        // Process deferred fluid reports (online/offline)
-        for report in segment.fluid_reports() {
-            if let Some(network) = fluid_networks.get(report.network_id.0 as usize) {
-                use super::segment::FluidReportKind;
-                match report.kind {
-                    FluidReportKind::ConsumptionOnline => {
-                        network.report_consumption_online(report.rate);
-                    }
-                    FluidReportKind::ConsumptionOffline => {
-                        network.report_consumption_offline(report.rate);
-                    }
-                    FluidReportKind::ProductionOnline => {
-                        network.report_production_online(report.rate);
-                    }
-                    FluidReportKind::ProductionOffline => {
-                        network.report_production_offline(report.rate);
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -2120,15 +1831,6 @@ impl World {
             })
             .collect();
 
-        let fluid_networks: Vec<_> = self
-            .fluid_networks
-            .iter()
-            .map(|(id, arc)| {
-                let net = arc.read().unwrap().clone();
-                (id, net)
-            })
-            .collect();
-
         let drone_networks: Vec<_> = self
             .drone_networks
             .iter()
@@ -2152,10 +1854,7 @@ impl World {
             node_passive_generators: self.node_passive_generators.clone(),
             cyclic_generator_arrays: self.cyclic_generator_arrays.clone(),
             node_cyclic_generators: self.node_cyclic_generators.clone(),
-            fluid_networks,
             fluid_node_graph: self.fluid_node_graph.clone(),
-            fluid_tanks: self.fluid_tanks.clone(),
-            fluid_sources: self.fluid_sources.clone(),
             drone_networks,
             current_tick: self.current_tick,
             stack_size_config: self.stack_size_config.clone(),
@@ -2196,9 +1895,13 @@ impl World {
             power_networks.insert(id, Arc::new(RwLock::new(network)));
         }
 
-        let mut fluid_networks = DenseMap::new();
-        for (id, network) in snapshot.fluid_networks {
-            fluid_networks.insert(id, Arc::new(RwLock::new(network)));
+        // Build fluid network reverse index from segments
+        let mut fluid_network_segments = HashMap::new();
+        for (&seg_id, segment_arc) in &segments {
+            let segment = segment_arc.lock().expect("segment lock poisoned");
+            for nid in segment.fluid_network_ids() {
+                fluid_network_segments.insert(nid, seg_id);
+            }
         }
 
         let mut drone_networks = DenseMap::new();
@@ -2223,10 +1926,8 @@ impl World {
             node_passive_generators: snapshot.node_passive_generators,
             cyclic_generator_arrays: snapshot.cyclic_generator_arrays,
             node_cyclic_generators: snapshot.node_cyclic_generators,
-            fluid_networks,
+            fluid_network_segments,
             fluid_node_graph: snapshot.fluid_node_graph,
-            fluid_tanks: snapshot.fluid_tanks,
-            fluid_sources: snapshot.fluid_sources,
             drone_networks,
             network_config_ids,
             current_tick: snapshot.current_tick,
@@ -2236,15 +1937,6 @@ impl World {
             research_accumulator: snapshot.research_accumulator,
             research_caps: snapshot.research_caps,
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
-            fluid_drain_totals: Vec::new(),
-            fluid_drain_accepted: Vec::new(),
-            fluid_drain_remaining_total: Vec::new(),
-            fluid_surplus_per_consumer: Vec::new(),
-            fluid_surplus_consumer_counts: Vec::new(),
-            fluid_surplus_distributed: Vec::new(),
-            fluid_scratch_satisfactions: Vec::new(),
-            fluid_scratch_delivered: Vec::new(),
-            fluid_scratch_pool_drain_rates: Vec::new(),
             next_segment: snapshot.next_segment,
             next_power_network_id: snapshot.next_power_network_id,
             next_fluid_network_id: snapshot.next_fluid_network_id,

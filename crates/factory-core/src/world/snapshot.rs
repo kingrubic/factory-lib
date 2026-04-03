@@ -18,15 +18,14 @@
 
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
-use crate::fluid::{FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays};
+use crate::fluid::FluidNodeGraph;
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
-    ActivePowerBufferId, CyclicGeneratorId, DroneNetworkId, EnergyBufferId, FluidNetworkId,
-    PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId,
-    Ticks,
+    ActivePowerBufferId, CyclicGeneratorId, DroneNetworkId, EnergyBufferId, PassiveConsumerId,
+    PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::fmt;
@@ -74,17 +73,8 @@ pub struct WorldSnapshot {
     pub(crate) cyclic_generator_arrays: CyclicGeneratorArrays,
     pub(crate) node_cyclic_generators: DenseMap<PowerNodeId, Vec<CyclicGeneratorId>>,
 
-    /// All fluid networks with their IDs.
-    pub fluid_networks: Vec<(FluidNetworkId, FluidNetwork)>,
-
     /// Fluid node graph (topology + entity attachments).
     pub(crate) fluid_node_graph: FluidNodeGraph,
-
-    /// Fluid tank SoA arrays.
-    pub(crate) fluid_tanks: FluidTankArrays,
-
-    /// Fluid passive source SoA arrays.
-    pub(crate) fluid_sources: PassiveFluidSourceArrays,
 
     /// All drone networks with their IDs.
     pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
@@ -125,7 +115,7 @@ impl fmt::Debug for WorldSnapshot {
         f.debug_struct("WorldSnapshot")
             .field("segments", &self.segments.len())
             .field("power_networks", &self.power_networks.len())
-            .field("fluid_networks", &self.fluid_networks.len())
+            .field("fluid_node_graph_nodes", &"...")
             .field("drone_networks", &self.drone_networks.len())
             .field("current_tick", &self.current_tick)
             .finish()

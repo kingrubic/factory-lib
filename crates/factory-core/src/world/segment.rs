@@ -1,7 +1,7 @@
 use crate::drone::config::{StationConfig, TransportCostConfigRegistry};
 use crate::drone::{SegmentDroneState, StationInfo, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
-use crate::fluid::FluidBufferArrays;
+use crate::fluid::{FluidBufferArrays, FluidNetwork, FluidTankArrays, PassiveFluidSourceArrays};
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::{BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays};
 use crate::logistics::{
@@ -106,6 +106,15 @@ pub struct Segment {
     pub(super) power_buffers: StationPowerBuffers,
     /// Segment-local fluid buffers for factory fluid I/O.
     pub(super) fluid_buffers: FluidBufferArrays,
+    /// Fluid networks owned by this segment.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) fluid_networks: HashMap<FluidNetworkId, FluidNetwork>,
+    /// Fluid tank SoA arrays for tanks on this segment's networks.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) fluid_tanks: FluidTankArrays,
+    /// Fluid passive source SoA arrays for sources on this segment's networks.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) fluid_sources: PassiveFluidSourceArrays,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,
     /// Unified connection buffer arrays for all belt endpoints.
@@ -199,23 +208,21 @@ pub struct Segment {
     /// When false, `run_batched` rebuilds from the networks slice each tick.
     network_power_delivered_set_by_world: bool,
 
-    // === Fluid Satisfaction ===
-    /// Cached fluid network satisfaction ratios (0-1024), indexed by FluidNetworkId.
-    /// Updated by World before each run() call.
+    // === Fluid Execution Caches (derived — rebuilt each tick from owned networks) ===
+    /// Cached fluid satisfaction ratios, indexed by FluidNetworkId.
+    /// Rebuilt at the start of each `run_batched()` from `self.fluid_networks`.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_satisfactions: Vec<u64>,
     /// Cumulative fluid delivered per network at current tick.
-    /// Indexed by FluidNetworkId. Updated by World before each run() call.
+    /// Rebuilt at the start of each `run_batched()` from `self.fluid_networks`.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_delivered: Vec<u64>,
-    /// True when `set_fluid_delivered` was called (World path).
-    fluid_delivered_set_by_world: bool,
     /// Net pool drain rate per network in FLUID_SCALE units.
-    /// Positive when consumption > production (pool draining, producer buffers
-    /// can clear). Zero when production >= consumption (pool stable/filling).
-    /// Used by producer drain prediction to schedule timed wakes.
+    /// Rebuilt at the start of each `run_batched()` from `self.fluid_networks`.
+    #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_pool_drain_rates: Vec<u64>,
     /// Deferred fluid network reports from batch execution.
-    /// Accumulated during `execute_factory_batch` Phase 4, processed by World
-    /// in `prepare_and_run_segment` after `run()` returns.
+    /// Accumulated during `execute_factory_batch` Phase 4, processed after `run()`.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_reports: Vec<FluidReport>,
     /// Segment-local research point accumulator for the current tick.
@@ -314,8 +321,6 @@ impl PartialEq for Segment {
 
             // Fluid state
             && self.fluid_buffers == other.fluid_buffers
-            && self.fluid_satisfactions == other.fluid_satisfactions
-            && self.fluid_delivered == other.fluid_delivered
 
             // Drone logistics state
             && self.drone_state == other.drone_state
@@ -381,6 +386,9 @@ impl Segment {
             router_arrays,
             power_buffers,
             fluid_buffers: FluidBufferArrays::new(),
+            fluid_networks: HashMap::new(),
+            fluid_tanks: FluidTankArrays::new(),
+            fluid_sources: PassiveFluidSourceArrays::new(),
             factory_arrays,
             connection_buffers,
             belt_sleep_arrays,
@@ -413,11 +421,11 @@ impl Segment {
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
             network_power_delivered_set_by_world: false,
-            // Fluid satisfaction (populated by World before run)
+            // Fluid execution caches (rebuilt each tick from owned networks)
             fluid_satisfactions: Vec::new(),
             fluid_delivered: Vec::new(),
-            fluid_delivered_set_by_world: false,
             fluid_pool_drain_rates: Vec::new(),
+            // Fluid reports (deferred during batch execution)
             fluid_reports: Vec::new(),
             research_counters: DenseMap::new(),
             research_blocked: PackedBitmap::new(256),
@@ -671,6 +679,55 @@ impl Segment {
     /// Returns a mutable reference to the segment-local drone state.
     pub(super) fn drone_state_mut(&mut self) -> &mut SegmentDroneState {
         &mut self.drone_state
+    }
+
+    // =========================================================================
+    // Fluid Networks
+    // =========================================================================
+
+    /// Returns a reference to a fluid network owned by this segment.
+    pub fn fluid_network(&self, id: FluidNetworkId) -> Option<&FluidNetwork> {
+        self.fluid_networks.get(&id)
+    }
+
+    /// Returns a mutable reference to a fluid network owned by this segment.
+    pub fn fluid_network_mut(&mut self, id: FluidNetworkId) -> Option<&mut FluidNetwork> {
+        self.fluid_networks.get_mut(&id)
+    }
+
+    /// Inserts a fluid network into this segment.
+    pub(crate) fn insert_fluid_network(&mut self, id: FluidNetworkId, network: FluidNetwork) {
+        self.fluid_networks.insert(id, network);
+    }
+
+    /// Removes a fluid network from this segment.
+    pub(crate) fn remove_fluid_network(&mut self, id: FluidNetworkId) -> Option<FluidNetwork> {
+        self.fluid_networks.remove(&id)
+    }
+
+    /// Returns a reference to the segment's fluid tank arrays.
+    pub fn fluid_tanks(&self) -> &FluidTankArrays {
+        &self.fluid_tanks
+    }
+
+    /// Returns a mutable reference to the segment's fluid tank arrays.
+    pub fn fluid_tanks_mut(&mut self) -> &mut FluidTankArrays {
+        &mut self.fluid_tanks
+    }
+
+    /// Returns a reference to the segment's passive fluid source arrays.
+    pub fn fluid_sources(&self) -> &PassiveFluidSourceArrays {
+        &self.fluid_sources
+    }
+
+    /// Returns a mutable reference to the segment's passive fluid source arrays.
+    pub fn fluid_sources_mut(&mut self) -> &mut PassiveFluidSourceArrays {
+        &mut self.fluid_sources
+    }
+
+    /// Returns an iterator over all fluid network IDs owned by this segment.
+    pub fn fluid_network_ids(&self) -> impl Iterator<Item = FluidNetworkId> + '_ {
+        self.fluid_networks.keys().copied()
     }
 
     // =========================================================================

@@ -72,6 +72,11 @@ impl Segment {
         }
         self.network_power_delivered_set_by_world = false;
 
+        // Rebuild fluid caches from owned networks (always needed — no "set by World" path)
+        self.fluid_satisfactions = self.build_fluid_satisfaction_array();
+        self.fluid_delivered = self.build_fluid_delivered_array();
+        self.fluid_pool_drain_rates = self.build_fluid_drain_rate_array();
+
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;
 
