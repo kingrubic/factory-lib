@@ -212,17 +212,22 @@ impl Segment {
         let buf_len = max_nid + 1;
 
         // === Phase 1: Producer buffer drain → pool deposit ===
-        let mut drain_totals = vec![0u64; buf_len];
-        let mut drain_accepted = vec![0u64; buf_len];
-        let mut drain_remaining = vec![0u64; buf_len];
+        // Reuse scratch buffers (resize + zero instead of allocating)
+        self.fluid_drain_totals.resize(buf_len, 0);
+        self.fluid_drain_totals.fill(0);
+        self.fluid_drain_accepted.resize(buf_len, 0);
+        self.fluid_drain_accepted.fill(0);
+        self.fluid_drain_remaining.resize(buf_len, 0);
+        self.fluid_drain_remaining.fill(0);
 
         // Step 1: Sum producer levels per network
-        self.fluid_buffers.sum_producer_levels_by_network(&mut drain_totals);
+        self.fluid_buffers
+            .sum_producer_levels_by_network(&mut self.fluid_drain_totals);
 
         // Step 2: Deposit to pools, compute accepted amounts
         for (&nid, network) in &mut self.fluid_networks {
             let idx = nid.0 as usize;
-            let total = drain_totals[idx];
+            let total = self.fluid_drain_totals[idx];
             if total == 0 {
                 continue;
             }
@@ -231,8 +236,8 @@ impl Segment {
             let factory_space = pool_space.saturating_sub(passive_surplus);
             let capped_total = total.min(factory_space);
             let overflow = network.deposit(capped_total as factory_types::FluidVolume) as u64;
-            drain_accepted[idx] = capped_total - overflow;
-            drain_remaining[idx] = total;
+            self.fluid_drain_accepted[idx] = capped_total - overflow;
+            self.fluid_drain_remaining[idx] = total;
         }
 
         // Step 3: Proportional drain from producer buffers
@@ -240,22 +245,22 @@ impl Segment {
             let next_tick = self.current_tick + 1;
             let fluid_buffers = &mut self.fluid_buffers;
             let factory_arrays = &mut self.factory_arrays;
-            fluid_buffers.apply_proportional_drain(
-                &mut drain_accepted,
-                &mut drain_remaining,
-                |fid| {
-                    factory_arrays.wake(fid, next_tick);
-                },
-            );
+            let drain_accepted = &mut self.fluid_drain_accepted;
+            let drain_remaining = &mut self.fluid_drain_remaining;
+            fluid_buffers.apply_proportional_drain(drain_accepted, drain_remaining, |fid| {
+                factory_arrays.wake(fid, next_tick);
+            });
         }
 
         // === Phase 2: Surplus distribution ===
-        // For each network where production > consumption, distribute pool surplus
-        // to consumer buffers.
+        self.fluid_surplus_per_consumer.resize(buf_len, 0);
+        self.fluid_surplus_per_consumer.fill(0);
+        self.fluid_surplus_counts.resize(buf_len, 0);
+        self.fluid_surplus_counts.fill(0);
+        self.fluid_surplus_distributed.resize(buf_len, 0);
+        self.fluid_surplus_distributed.fill(0);
+
         let mut any_surplus = false;
-        let mut surplus_per_consumer = vec![0u64; buf_len];
-        let mut consumer_counts = vec![0u32; buf_len];
-        let mut distributed = vec![0u64; buf_len];
 
         // Step 1: Identify networks with surplus
         for (&nid, network) in &self.fluid_networks {
@@ -270,7 +275,7 @@ impl Segment {
             if surplus_mb == 0 || pool_available == 0 {
                 continue;
             }
-            surplus_per_consumer[idx] = surplus_mb.min(pool_available);
+            self.fluid_surplus_per_consumer[idx] = surplus_mb.min(pool_available);
             any_surplus = true;
         }
 
@@ -279,26 +284,27 @@ impl Segment {
         }
 
         // Step 2: Count consumers per network
-        self.fluid_buffers.count_consumers_by_network(&mut consumer_counts);
+        self.fluid_buffers
+            .count_consumers_by_network(&mut self.fluid_surplus_counts);
 
         // Step 3: Compute per-consumer share
         any_surplus = false;
         for idx in 0..buf_len {
-            let total_surplus = surplus_per_consumer[idx];
+            let total_surplus = self.fluid_surplus_per_consumer[idx];
             if total_surplus == 0 {
                 continue;
             }
-            let n = consumer_counts[idx];
+            let n = self.fluid_surplus_counts[idx];
             if n == 0 {
-                surplus_per_consumer[idx] = 0;
+                self.fluid_surplus_per_consumer[idx] = 0;
                 continue;
             }
             let per_consumer = total_surplus / n as u64;
             if per_consumer == 0 {
-                surplus_per_consumer[idx] = 0;
+                self.fluid_surplus_per_consumer[idx] = 0;
                 continue;
             }
-            surplus_per_consumer[idx] = per_consumer;
+            self.fluid_surplus_per_consumer[idx] = per_consumer;
             any_surplus = true;
         }
 
@@ -312,7 +318,9 @@ impl Segment {
             let fluid_buffers = &mut self.fluid_buffers;
             let factory_arrays = &mut self.factory_arrays;
             let sync_bitmap = &mut self.sync_satisfaction_changed;
-            fluid_buffers.distribute_surplus(&surplus_per_consumer, &mut distributed, |fid| {
+            let surplus = &self.fluid_surplus_per_consumer;
+            let distributed = &mut self.fluid_surplus_distributed;
+            fluid_buffers.distribute_surplus(surplus, distributed, |fid| {
                 factory_arrays.wake(fid, next_tick);
                 sync_bitmap.set(fid.idx());
             });
@@ -321,7 +329,7 @@ impl Segment {
         // Step 5: Withdraw distributed amounts from pools
         for (&nid, network) in &mut self.fluid_networks {
             let idx = nid.0 as usize;
-            let dist = distributed[idx];
+            let dist = self.fluid_surplus_distributed[idx];
             if dist > 0 {
                 let amount = dist.min(factory_types::FluidVolume::MAX as u64)
                     as factory_types::FluidVolume;

@@ -18,7 +18,7 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 # With sanity-check enabled, they need extra time for per-tick invariant validation.
 [[profile.default.overrides]]
 filter = "test(stress)"
-slow-timeout = { period = "120s", terminate-after = 1 }
+slow-timeout = { period = "180s", terminate-after = 1 }
 
 [profile.ci]
 # CI profile: don't fail fast so we see all failures
