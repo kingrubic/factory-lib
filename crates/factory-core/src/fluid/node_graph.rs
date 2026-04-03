@@ -11,7 +11,9 @@
 //! typed by fluid type. Connecting two nodes whose networks have different fluid
 //! types is an error.
 
-use factory_types::{FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidType};
+use factory_types::{
+    FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidType, SegmentId,
+};
 
 /// Error types for fluid node operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -26,6 +28,11 @@ pub enum FluidNodeError {
     FluidTypeMismatch {
         type_a: FluidType,
         type_b: FluidType,
+    },
+    /// Cannot connect nodes: their networks belong to different segments.
+    SegmentMismatch {
+        segment_a: SegmentId,
+        segment_b: SegmentId,
     },
     /// Cannot remove node: it still has attached entities.
     HasAttachedEntities,
@@ -59,6 +66,15 @@ impl std::fmt::Display for FluidNodeError {
                     f,
                     "cannot connect nodes: fluid type mismatch ({} vs {})",
                     type_a, type_b
+                )
+            }
+            Self::SegmentMismatch {
+                segment_a,
+                segment_b,
+            } => {
+                write!(
+                    f,
+                    "cannot connect nodes: segment mismatch ({segment_a:?} vs {segment_b:?})"
                 )
             }
             Self::HasAttachedEntities => {

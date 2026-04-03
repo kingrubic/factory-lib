@@ -40,6 +40,13 @@ fn map_network_error(e: FluidNetworkError) -> FluidNodeError {
         FluidNetworkError::PortIndexOutOfRange => FluidNodeError::PortIndexOutOfRange,
         FluidNetworkError::NetworkNotFound(id) => FluidNodeError::NetworkNotFound(id),
         FluidNetworkError::AlreadyAttached(id) => FluidNodeError::AlreadyAttached(id),
+        FluidNetworkError::SegmentMismatch {
+            factory_segment,
+            network_segment,
+        } => FluidNodeError::SegmentMismatch {
+            segment_a: factory_segment,
+            segment_b: network_segment,
+        },
         FluidNetworkError::AlreadyDetached => FluidNodeError::AlreadyDetached,
         FluidNetworkError::NetworkInUse => FluidNodeError::EntityNotFound,
     }

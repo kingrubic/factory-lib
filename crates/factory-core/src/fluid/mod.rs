@@ -27,7 +27,7 @@ pub use node_graph::{
 pub use sources::{PassiveFluidSourceArrays, PassiveFluidSourceError};
 pub use tanks::FluidTankArrays;
 
-use factory_types::{FactoryRef, FluidNetworkId, FluidType, FluidVolume};
+use factory_types::{FactoryRef, FluidNetworkId, FluidType, FluidVolume, SegmentId};
 
 /// Error types for fluid network operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +41,11 @@ pub enum FluidNetworkError {
     FluidTypeMismatch {
         buffer_type: FluidType,
         network_type: FluidType,
+    },
+    /// Factory's segment doesn't match the network's owning segment.
+    SegmentMismatch {
+        factory_segment: SegmentId,
+        network_segment: SegmentId,
     },
     /// Buffer is already attached to a network. Detach first.
     AlreadyAttached(FluidNetworkId),
@@ -64,6 +69,15 @@ impl std::fmt::Display for FluidNetworkError {
                 write!(
                     f,
                     "fluid type mismatch: buffer type {buffer_type}, network type {network_type}"
+                )
+            }
+            Self::SegmentMismatch {
+                factory_segment,
+                network_segment,
+            } => {
+                write!(
+                    f,
+                    "segment mismatch: factory on {factory_segment:?}, network on {network_segment:?}"
                 )
             }
             Self::AlreadyAttached(id) => {
