@@ -20,6 +20,7 @@ slow-timeout = { period = "10s", terminate-after = 1 }
 filter = "test(stress)"
 slow-timeout = { period = "180s", terminate-after = 1 }
 
+# ci is typically slower than local dev, so 3x multiplier for their timeouts
 [profile.ci]
 # CI profile: don't fail fast so we see all failures
 fail-fast = false
@@ -29,4 +30,4 @@ slow-timeout = { period = "30s", terminate-after = 1 }
 
 [[profile.ci.overrides]]
 filter = "test(stress)"
-slow-timeout = { period = "180s", terminate-after = 1 }
+slow-timeout = { period = "540s", terminate-after = 1 }
