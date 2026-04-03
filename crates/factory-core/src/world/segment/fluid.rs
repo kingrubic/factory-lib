@@ -191,6 +191,145 @@ impl Segment {
         rates
     }
 
+    /// Runs the fluid flow phase after factory execution.
+    ///
+    /// 1. Drains producer buffers into network pools (proportional drain)
+    /// 2. Distributes pool surplus to consumer buffers
+    ///
+    /// This replaces the old World-level `fluid_flow_phase()` and
+    /// `distribute_pool_surplus()` methods.
+    pub(super) fn run_fluid_post_execution(&mut self) {
+        if self.fluid_networks.is_empty() {
+            return;
+        }
+
+        let max_nid = self
+            .fluid_networks
+            .keys()
+            .map(|id| id.0)
+            .max()
+            .unwrap_or(0) as usize;
+        let buf_len = max_nid + 1;
+
+        // === Phase 1: Producer buffer drain → pool deposit ===
+        let mut drain_totals = vec![0u64; buf_len];
+        let mut drain_accepted = vec![0u64; buf_len];
+        let mut drain_remaining = vec![0u64; buf_len];
+
+        // Step 1: Sum producer levels per network
+        self.fluid_buffers.sum_producer_levels_by_network(&mut drain_totals);
+
+        // Step 2: Deposit to pools, compute accepted amounts
+        for (&nid, network) in &mut self.fluid_networks {
+            let idx = nid.0 as usize;
+            let total = drain_totals[idx];
+            if total == 0 {
+                continue;
+            }
+            let passive_surplus = network.passive_surplus_per_tick();
+            let pool_space = network.pool_capacity().saturating_sub(network.pool_level()) as u64;
+            let factory_space = pool_space.saturating_sub(passive_surplus);
+            let capped_total = total.min(factory_space);
+            let overflow = network.deposit(capped_total as factory_types::FluidVolume) as u64;
+            drain_accepted[idx] = capped_total - overflow;
+            drain_remaining[idx] = total;
+        }
+
+        // Step 3: Proportional drain from producer buffers
+        {
+            let next_tick = self.current_tick + 1;
+            let fluid_buffers = &mut self.fluid_buffers;
+            let factory_arrays = &mut self.factory_arrays;
+            fluid_buffers.apply_proportional_drain(
+                &mut drain_accepted,
+                &mut drain_remaining,
+                |fid| {
+                    factory_arrays.wake(fid, next_tick);
+                },
+            );
+        }
+
+        // === Phase 2: Surplus distribution ===
+        // For each network where production > consumption, distribute pool surplus
+        // to consumer buffers.
+        let mut any_surplus = false;
+        let mut surplus_per_consumer = vec![0u64; buf_len];
+        let mut consumer_counts = vec![0u32; buf_len];
+        let mut distributed = vec![0u64; buf_len];
+
+        // Step 1: Identify networks with surplus
+        for (&nid, network) in &self.fluid_networks {
+            let idx = nid.0 as usize;
+            let total_prod = network.total_production() as u64;
+            let total_cons = network.online_consumption() as u64;
+            if total_prod <= total_cons {
+                continue;
+            }
+            let surplus_mb = total_prod - total_cons;
+            let pool_available = network.pool_level() as u64;
+            if surplus_mb == 0 || pool_available == 0 {
+                continue;
+            }
+            surplus_per_consumer[idx] = surplus_mb.min(pool_available);
+            any_surplus = true;
+        }
+
+        if !any_surplus {
+            return;
+        }
+
+        // Step 2: Count consumers per network
+        self.fluid_buffers.count_consumers_by_network(&mut consumer_counts);
+
+        // Step 3: Compute per-consumer share
+        any_surplus = false;
+        for idx in 0..buf_len {
+            let total_surplus = surplus_per_consumer[idx];
+            if total_surplus == 0 {
+                continue;
+            }
+            let n = consumer_counts[idx];
+            if n == 0 {
+                surplus_per_consumer[idx] = 0;
+                continue;
+            }
+            let per_consumer = total_surplus / n as u64;
+            if per_consumer == 0 {
+                surplus_per_consumer[idx] = 0;
+                continue;
+            }
+            surplus_per_consumer[idx] = per_consumer;
+            any_surplus = true;
+        }
+
+        if !any_surplus {
+            return;
+        }
+
+        // Step 4: Distribute to consumer buffers
+        {
+            let next_tick = self.current_tick + 1;
+            let fluid_buffers = &mut self.fluid_buffers;
+            let factory_arrays = &mut self.factory_arrays;
+            let sync_bitmap = &mut self.sync_satisfaction_changed;
+            fluid_buffers.distribute_surplus(&surplus_per_consumer, &mut distributed, |fid| {
+                factory_arrays.wake(fid, next_tick);
+                sync_bitmap.set(fid.idx());
+            });
+        }
+
+        // Step 5: Withdraw distributed amounts from pools
+        for (&nid, network) in &mut self.fluid_networks {
+            let idx = nid.0 as usize;
+            let dist = distributed[idx];
+            if dist > 0 {
+                let amount = dist.min(factory_types::FluidVolume::MAX as u64)
+                    as factory_types::FluidVolume;
+                network.withdraw(amount);
+            }
+        }
+    }
+
     /// Counts alive consumers per network into the caller's array.
     pub(crate) fn count_consumers_by_network(&self, counts: &mut [u32]) {
         self.fluid_buffers.count_consumers_by_network(counts);

@@ -107,13 +107,12 @@ pub struct Segment {
     /// Segment-local fluid buffers for factory fluid I/O.
     pub(super) fluid_buffers: FluidBufferArrays,
     /// Fluid networks owned by this segment.
-    #[rkyv(with = rkyv::with::Skip)]
+    /// Fluid networks owned by this segment.
     pub(super) fluid_networks: HashMap<FluidNetworkId, FluidNetwork>,
     /// Fluid tank SoA arrays for tanks on this segment's networks.
-    #[rkyv(with = rkyv::with::Skip)]
+    /// Fluid tank SoA arrays for tanks on this segment's networks.
     pub(super) fluid_tanks: FluidTankArrays,
     /// Fluid passive source SoA arrays for sources on this segment's networks.
-    #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_sources: PassiveFluidSourceArrays,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,

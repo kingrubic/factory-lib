@@ -136,6 +136,9 @@ impl Segment {
             }
         }
 
+        // Run fluid flow phase: drain producer buffers → pool, distribute surplus
+        self.run_fluid_post_execution();
+
         // Put schedule and bitmaps back (preserves heap allocations for next tick)
         self.batch_schedule = schedule;
         self.sync_executed_factories = due_factory_set;

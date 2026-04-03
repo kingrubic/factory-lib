@@ -810,30 +810,13 @@ fn split_transfers_online_rates() {
 fn nway_split_updates_buffer_network_ids() {
     let mut world = World::new_sequential();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let seg_id = world
-        .add_segment(SegmentBuilder::new().build_with_world(&world))
-        .unwrap();
 
     // Power
     let power_node = world.add_power_node();
     let _gen = world.add_passive_generator(10_000);
     world.attach_passive_generator(_gen, power_node).unwrap();
 
-    // Three fluid nodes: A - B - C (B is bridge)
-    let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
-    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
-    let (node_c, _) = world.add_fluid_node(seg_id).unwrap();
-
-    world.add_tank(node_a, 100_000).unwrap();
-    world.add_tank(node_b, 100_000).unwrap();
-    world.add_tank(node_c, 100_000).unwrap();
-
-    world.connect_fluid_nodes(node_a, node_b).unwrap();
-    world.connect_fluid_nodes(node_b, node_c).unwrap();
-
-    let merged_net = world.network_for_fluid_node(node_a).unwrap();
-
-    // Create factory attached to node_a
+    // Create factory segment first (fluid nodes must be on same segment)
     let segment = SegmentBuilder::new()
         .factory(
             FactoryBuilder::source(ITEM_A, 1, 10)
@@ -845,6 +828,21 @@ fn nway_split_updates_buffer_network_ids() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
+
+    // Three fluid nodes: A - B - C (B is bridge) — all on factory segment
+    let (node_a, net_a) = world.add_fluid_node(segment_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(segment_id).unwrap();
+    let (node_c, _) = world.add_fluid_node(segment_id).unwrap();
+
+    world.add_tank(node_a, 100_000).unwrap();
+    world.add_tank(node_b, 100_000).unwrap();
+    world.add_tank(node_c, 100_000).unwrap();
+
+    world.connect_fluid_nodes(node_a, node_b).unwrap();
+    world.connect_fluid_nodes(node_b, node_c).unwrap();
+
+    let merged_net = world.network_for_fluid_node(node_a).unwrap();
+
     let factory_ref =
         factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0, 0));
 
