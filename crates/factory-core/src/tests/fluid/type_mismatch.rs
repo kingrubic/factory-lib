@@ -4,14 +4,18 @@
 //! networks with different fluid types before testing connection logic.
 
 use crate::fluid::FluidNodeError;
+use crate::utils::builders::SegmentBuilder;
 use crate::world::World;
 
 #[test]
 fn fluid_type_mismatch_prevents_connection() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, net_a) = world.add_fluid_node();
-    let (node_b, net_b) = world.add_fluid_node();
+    let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
 
     // Set different fluid types on the networks (e.g., water vs oil)
     world.set_fluid_type(net_a, 1).unwrap();
@@ -28,9 +32,12 @@ fn fluid_type_mismatch_prevents_connection() {
 #[test]
 fn fluid_merge_typed_with_typeless_succeeds() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, net_a) = world.add_fluid_node();
-    let (node_b, _net_b) = world.add_fluid_node();
+    let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _net_b) = world.add_fluid_node(seg_id).unwrap();
 
     // Set type on network A only
     world.set_fluid_type(net_a, 1).unwrap();
@@ -48,9 +55,12 @@ fn fluid_merge_typed_with_typeless_succeeds() {
 #[test]
 fn fluid_merge_same_type_succeeds() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, net_a) = world.add_fluid_node();
-    let (node_b, net_b) = world.add_fluid_node();
+    let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
 
     // Set same fluid type on both networks
     world.set_fluid_type(net_a, 1).unwrap();
@@ -64,9 +74,12 @@ fn fluid_merge_same_type_succeeds() {
 #[test]
 fn fluid_typeless_with_typed_succeeds_and_inherits_type() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _net_a) = world.add_fluid_node();
-    let (node_b, net_b) = world.add_fluid_node();
+    let (node_a, _net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
 
     // Set type on network B only (reverse of the other test)
     world.set_fluid_type(net_b, 1).unwrap();

@@ -169,13 +169,6 @@ fn remove_factory_cleans_up_power_and_fluid() {
     let _gen = world.add_passive_generator(10_000);
     world.attach_passive_generator(_gen, power_node).unwrap();
 
-    let fluid_net = world.add_fluid_network();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
-    world
-        .add_passive_production_to_network(fluid_net, 500)
-        .unwrap();
-
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_per_factory: u64 = 200;
@@ -200,6 +193,14 @@ fn remove_factory_cleans_up_power_and_fluid() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
+
+    let fluid_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
+
     let f0 = FactoryRef::new(segment_id, FactoryId::new(0, 0));
     let f1 = FactoryRef::new(segment_id, FactoryId::new(1, 0));
     world

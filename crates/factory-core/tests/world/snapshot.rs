@@ -410,13 +410,6 @@ fn fluid_network_roundtrip() {
     let _gen = world.add_passive_generator(10_000);
     world.attach_passive_generator(_gen, power_node).unwrap();
 
-    let fluid_net = world.add_fluid_network();
-    world
-        .add_passive_production_to_network(fluid_net, 500)
-        .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
-
     let cfg = slot_cfg(&mut world, u16::MAX);
 
     // Factory with fluid input: vpc=100, tpc=10 → fills in 10 ticks.
@@ -431,6 +424,14 @@ fn fluid_network_roundtrip() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
+
+    let fluid_net = world.add_fluid_network(seg_id).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 500)
+        .unwrap();
+    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
     let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0, 0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
@@ -488,14 +489,6 @@ fn fluid_brownout_roundtrip() {
     let _gen = world.add_passive_generator(10_000);
     world.attach_passive_generator(_gen, power_node).unwrap();
 
-    // Small passive source (10 mB/tick) with large consumption.
-    let fluid_net = world.add_fluid_network();
-    world
-        .add_passive_production_to_network(fluid_net, 10)
-        .unwrap();
-    world.add_tank_capacity(fluid_net, 10_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 5_000).unwrap();
-
     let cfg = slot_cfg(&mut world, u16::MAX);
 
     // Factory consumes vpc=200 per cycle of 10 ticks = 20 mB/tick drain > 10 mB/tick source.
@@ -510,6 +503,15 @@ fn fluid_brownout_roundtrip() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
+
+    // Small passive source (10 mB/tick) with large consumption.
+    let fluid_net = world.add_fluid_network(seg_id).unwrap();
+    world
+        .add_passive_production_to_network(fluid_net, 10)
+        .unwrap();
+    world.add_tank_capacity(fluid_net, 10_000).unwrap();
+    world.add_fluid_to_pool(fluid_net, 5_000).unwrap();
+
     let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0, 0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)

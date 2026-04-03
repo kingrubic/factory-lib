@@ -3,7 +3,7 @@
 //! Contains methods for getting/setting fluid network satisfaction ratios,
 //! fluid delivery tracking, factory fluid queries, and targeted fluid wakes.
 
-use crate::fluid::{FactoryFluidBufferInfo, FluidBufferArrays, FluidNetwork, FLUID_SCALE};
+use crate::fluid::{FLUID_SCALE, FactoryFluidBufferInfo, FluidBufferArrays, FluidNetwork};
 use crate::utils::WakeableArrays;
 use factory_types::{CompactFluidVolume, FactoryId, FluidConsumerId, FluidNetworkId};
 
@@ -157,12 +157,7 @@ impl Segment {
         if self.fluid_networks.is_empty() {
             return Vec::new();
         }
-        let max_id = self
-            .fluid_networks
-            .keys()
-            .map(|id| id.0)
-            .max()
-            .unwrap_or(0) as usize;
+        let max_id = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
         let mut delivered = vec![0u64; max_id + 1];
         for (&nid, network) in &self.fluid_networks {
             delivered[nid.0 as usize] = network.fluid_delivered(self.current_tick);
@@ -175,12 +170,7 @@ impl Segment {
         if self.fluid_networks.is_empty() {
             return Vec::new();
         }
-        let max_id = self
-            .fluid_networks
-            .keys()
-            .map(|id| id.0)
-            .max()
-            .unwrap_or(0) as usize;
+        let max_id = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
         let mut sats = vec![0u64; max_id + 1];
         for (&nid, network) in &self.fluid_networks {
             sats[nid.0 as usize] = network.satisfaction();
@@ -193,12 +183,7 @@ impl Segment {
         if self.fluid_networks.is_empty() {
             return Vec::new();
         }
-        let max_id = self
-            .fluid_networks
-            .keys()
-            .map(|id| id.0)
-            .max()
-            .unwrap_or(0) as usize;
+        let max_id = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
         let mut rates = vec![0u64; max_id + 1];
         for (&nid, network) in &self.fluid_networks {
             rates[nid.0 as usize] = network.pool_net_drain_rate();
@@ -216,11 +201,7 @@ impl Segment {
     /// Fires consumer wake thresholds inline and marks factories that
     /// received surplus in the sync_satisfaction_changed bitmap for
     /// client cache resync.
-    pub(crate) fn distribute_surplus(
-        &mut self,
-        surplus_per_consumer: &[u64],
-        totals: &mut [u64],
-    ) {
+    pub(crate) fn distribute_surplus(&mut self, surplus_per_consumer: &[u64], totals: &mut [u64]) {
         let next_tick = self.current_tick + 1;
         let fluid_buffers = &mut self.fluid_buffers;
         let factory_arrays = &mut self.factory_arrays;

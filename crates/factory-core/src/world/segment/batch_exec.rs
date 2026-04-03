@@ -72,6 +72,13 @@ impl Segment {
         }
         self.network_power_delivered_set_by_world = false;
 
+        // Update fluid networks (advance pool, recalculate satisfaction if dirty).
+        // Networks are segment-local; this replaces the old World-level fluid phase.
+        let current_tick_for_fluid = self.current_tick;
+        for network in self.fluid_networks.values_mut() {
+            network.update(current_tick_for_fluid);
+        }
+
         // Rebuild fluid caches from owned networks (always needed — no "set by World" path)
         self.fluid_satisfactions = self.build_fluid_satisfaction_array();
         self.fluid_delivered = self.build_fluid_delivered_array();
@@ -104,6 +111,28 @@ impl Segment {
             let _layer_span = tracing::trace_span!("execute_layer", layer_idx).entered();
             for step in &layer.steps {
                 self.execute_batch_step(step, layer, &ctx);
+            }
+        }
+
+        // Apply fluid reports to segment-local networks.
+        // Reports are generated during factory execution (online/offline transitions)
+        // and must be applied to update network production/consumption rates.
+        for report in &self.fluid_reports {
+            if let Some(network) = self.fluid_networks.get_mut(&report.network_id) {
+                match report.kind {
+                    super::FluidReportKind::ConsumptionOnline => {
+                        network.report_consumption_online(report.rate);
+                    }
+                    super::FluidReportKind::ConsumptionOffline => {
+                        network.report_consumption_offline(report.rate);
+                    }
+                    super::FluidReportKind::ProductionOnline => {
+                        network.report_production_online(report.rate);
+                    }
+                    super::FluidReportKind::ProductionOffline => {
+                        network.report_production_offline(report.rate);
+                    }
+                }
             }
         }
 

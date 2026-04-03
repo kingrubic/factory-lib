@@ -11,9 +11,7 @@
 //! typed by fluid type. Connecting two nodes whose networks have different fluid
 //! types is an error.
 
-use factory_types::{
-    FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidType, SegmentId,
-};
+use factory_types::{FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidType, SegmentId};
 
 /// Error types for fluid node operations.
 #[derive(Debug, Clone, PartialEq, Eq)]

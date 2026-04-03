@@ -732,8 +732,7 @@ impl World {
                 .into_iter()
                 .collect();
             let rate = segment.fluid_sources().total_rate_on_nodes(&nodes);
-            let cap =
-                segment.fluid_tanks().total_capacity_on_nodes(&nodes) as u64 + rate as u64;
+            let cap = segment.fluid_tanks().total_capacity_on_nodes(&nodes) as u64 + rate as u64;
             tank_caps.push(cap);
             source_rates.push(rate);
             total_tank_cap += cap;
@@ -1889,11 +1888,10 @@ impl World {
 
         // Attach the buffer
         let delivered = segment.build_fluid_delivered_array();
-        if let Some(existing) = segment.fluid_buffers_mut().attach_consumer(
-            cid,
-            network_id,
-            &delivered,
-        ) {
+        if let Some(existing) = segment
+            .fluid_buffers_mut()
+            .attach_consumer(cid, network_id, &delivered)
+        {
             return Err(FluidNetworkError::AlreadyAttached(existing));
         }
 
@@ -1997,6 +1995,14 @@ impl World {
         // Attach the buffer
         if let Some(existing) = segment.fluid_buffers_mut().attach_producer(pid, network_id) {
             return Err(FluidNetworkError::AlreadyAttached(existing));
+        }
+
+        // Add implicit tank capacity from producer's vpc (producer buffer acts as pool extension)
+        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+        if vpc > 0 {
+            if let Some(network) = segment.fluid_network_mut(network_id) {
+                network.add_tank_capacity(vpc as FluidVolume);
+            }
         }
 
         // Report online if factory is mid-cycle

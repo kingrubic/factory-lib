@@ -316,8 +316,8 @@ impl FluidNetwork {
         self.update_regime();
         self.current_drain_rate = self.pool_net_drain_rate();
 
-        self.passive_stalled =
-            self.pool_level >= self.pool_capacity && self.passive_production > self.online_consumption;
+        self.passive_stalled = self.pool_level >= self.pool_capacity
+            && self.passive_production > self.online_consumption;
     }
 
     /// Forces satisfaction recalculation if the network is dirty, without
@@ -1027,7 +1027,7 @@ mod tests {
 
     #[test]
     fn report_production_online_offline() {
-        let network = FluidNetwork::new();
+        let mut network = FluidNetwork::new();
 
         network.report_production_online(50 * FLUID_SCALE);
         assert_eq!(network.online_production(), 50);
@@ -1041,7 +1041,7 @@ mod tests {
 
     #[test]
     fn report_consumption_online_offline() {
-        let network = FluidNetwork::new();
+        let mut network = FluidNetwork::new();
 
         network.report_consumption_online(100 * FLUID_SCALE);
         assert_eq!(network.online_consumption(), 100);
@@ -1076,7 +1076,7 @@ mod tests {
 
     #[test]
     fn deposit_zero_capacity_all_overflow() {
-        let network = FluidNetwork::new();
+        let mut network = FluidNetwork::new();
         // No tank capacity
 
         let overflow = network.deposit(100);
@@ -1108,7 +1108,7 @@ mod tests {
 
     #[test]
     fn withdraw_from_empty_returns_zero() {
-        let network = FluidNetwork::new();
+        let mut network = FluidNetwork::new();
 
         let withdrawn = network.withdraw(100);
         assert_eq!(withdrawn, 0);
@@ -1357,7 +1357,7 @@ mod tests {
 
     #[test]
     fn passive_surplus_zero_when_no_passive() {
-        let network = FluidNetwork::new();
+        let mut network = FluidNetwork::new();
         network.report_consumption_online(100 * FLUID_SCALE);
         assert_eq!(network.passive_surplus_per_tick(), 0);
     }

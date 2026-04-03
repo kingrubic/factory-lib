@@ -13,9 +13,12 @@ use factory_types::{FactoryId, FactoryRef, FluidEntityId};
 #[test]
 fn fluid_node_add_creates_singleton_network() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, net_a) = world.add_fluid_node();
-    let (node_b, net_b) = world.add_fluid_node();
+    let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
 
     // Each node should be in its own network
     assert_ne!(net_a, net_b);
@@ -28,8 +31,11 @@ fn fluid_node_add_creates_singleton_network() {
 #[test]
 fn fluid_node_remove_clears_network() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, _network) = world.add_fluid_node();
+    let (node, _network) = world.add_fluid_node(seg_id).unwrap();
 
     let result = world.remove_fluid_node(node);
     assert!(result.is_ok());
@@ -41,8 +47,11 @@ fn fluid_node_remove_clears_network() {
 #[test]
 fn fluid_node_remove_not_found() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, _) = world.add_fluid_node();
+    let (node, _) = world.add_fluid_node(seg_id).unwrap();
     world.remove_fluid_node(node).unwrap();
 
     // Removing again should fail
@@ -57,9 +66,12 @@ fn fluid_node_remove_not_found() {
 #[test]
 fn fluid_nodes_connect_merges_networks() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, net_a_before) = world.add_fluid_node();
-    let (node_b, net_b_before) = world.add_fluid_node();
+    let (node_a, net_a_before) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, net_b_before) = world.add_fluid_node(seg_id).unwrap();
     assert_ne!(net_a_before, net_b_before);
 
     let result = world.connect_fluid_nodes(node_a, node_b).unwrap();
@@ -81,9 +93,12 @@ fn fluid_nodes_connect_merges_networks() {
 #[test]
 fn fluid_nodes_connect_already_connected_returns_error() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
+    let (node_a, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
 
     // Connect once
     world.connect_fluid_nodes(node_a, node_b).unwrap();
@@ -101,9 +116,12 @@ fn fluid_nodes_connect_already_connected_returns_error() {
 #[test]
 fn fluid_merge_both_typeless_succeeds() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _net_a) = world.add_fluid_node();
-    let (node_b, _net_b) = world.add_fluid_node();
+    let (node_a, _net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _net_b) = world.add_fluid_node(seg_id).unwrap();
 
     // Both networks are typeless - should merge successfully
     let result = world.connect_fluid_nodes(node_a, node_b);
@@ -117,9 +135,12 @@ fn fluid_merge_both_typeless_succeeds() {
 #[test]
 fn fluid_nodes_disconnect_splits_network() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
+    let (node_a, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
 
     world.connect_fluid_nodes(node_a, node_b).unwrap();
 
@@ -140,10 +161,13 @@ fn fluid_nodes_disconnect_splits_network() {
 #[test]
 fn fluid_nodes_disconnect_without_split() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
-    let (node_c, _) = world.add_fluid_node();
+    let (node_a, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_c, _) = world.add_fluid_node(seg_id).unwrap();
 
     // Create triangle: A-B, B-C, C-A
     world.connect_fluid_nodes(node_a, node_b).unwrap();
@@ -170,9 +194,12 @@ fn fluid_nodes_disconnect_without_split() {
 #[test]
 fn fluid_merge_conserves_pool_level() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, net_a) = world.add_fluid_node();
-    let (node_b, net_b) = world.add_fluid_node();
+    let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
 
     // Add tank capacity and fluid to both networks
     world.add_tank(node_a, 1000).unwrap();
@@ -198,9 +225,12 @@ fn fluid_merge_conserves_pool_level() {
 #[test]
 fn fluid_merge_conserves_capacity() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, net_a) = world.add_fluid_node();
-    let (node_b, net_b) = world.add_fluid_node();
+    let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
 
     // Add tank capacity to both networks
     world.add_tank(node_a, 1000).unwrap();
@@ -229,9 +259,12 @@ fn fluid_merge_conserves_capacity() {
 #[test]
 fn fluid_split_conserves_pool_level() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
+    let (node_a, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
 
     // Connect and add tanks with equal capacity
     world.connect_fluid_nodes(node_a, node_b).unwrap();
@@ -260,9 +293,12 @@ fn fluid_split_conserves_pool_level() {
 #[test]
 fn fluid_split_distributes_proportionally() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
+    let (node_a, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
 
     // Connect
     world.connect_fluid_nodes(node_a, node_b).unwrap();
@@ -296,9 +332,12 @@ fn fluid_split_distributes_proportionally() {
 #[test]
 fn fluid_split_zero_capacity_side_gets_zero_pool() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
+    let (node_a, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
 
     // Connect
     world.connect_fluid_nodes(node_a, node_b).unwrap();
@@ -333,8 +372,11 @@ fn fluid_split_zero_capacity_side_gets_zero_pool() {
 #[test]
 fn add_tank_increases_network_capacity() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, network) = world.add_fluid_node();
+    let (node, network) = world.add_fluid_node(seg_id).unwrap();
 
     let before = world.fluid_network_stats(network).unwrap().pool_capacity;
     assert_eq!(before, 0);
@@ -352,8 +394,11 @@ fn add_tank_increases_network_capacity() {
 #[test]
 fn remove_tank_decreases_network_capacity() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, network) = world.add_fluid_node();
+    let (node, network) = world.add_fluid_node(seg_id).unwrap();
 
     let tank_a = world.add_tank(node, 1000).unwrap();
     let tank_b = world.add_tank(node, 500).unwrap();
@@ -376,8 +421,11 @@ fn remove_tank_decreases_network_capacity() {
 #[test]
 fn remove_tank_not_found() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, _) = world.add_fluid_node();
+    let (node, _) = world.add_fluid_node(seg_id).unwrap();
     let tank_id = world.add_tank(node, 1000).unwrap();
 
     world.remove_tank(tank_id).unwrap();
@@ -394,8 +442,11 @@ fn remove_tank_not_found() {
 #[test]
 fn add_passive_source_increases_production() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, network) = world.add_fluid_node();
+    let (node, network) = world.add_fluid_node(seg_id).unwrap();
 
     // Add tank capacity so network can hold fluid
     world.add_tank(node, 10000).unwrap();
@@ -403,42 +454,51 @@ fn add_passive_source_increases_production() {
     let before = world.fluid_network_stats(network).unwrap().production;
     assert_eq!(before, 0);
 
-    let source_id = world.add_passive_fluid_source(100);
-    world.attach_passive_fluid_source(source_id, node).unwrap();
+    let source_id = world.add_passive_fluid_source(seg_id, 100).unwrap();
+    world
+        .attach_passive_fluid_source(seg_id, source_id, node)
+        .unwrap();
 
     let after = world.fluid_network_stats(network).unwrap().production;
     assert_eq!(after, 100);
 
     // Verify source info
-    assert_eq!(world.passive_source_rate(source_id), Some(100));
-    assert_eq!(world.passive_source_node(source_id), Some(node));
+    assert_eq!(world.passive_source_rate(seg_id, source_id), Some(100));
+    assert_eq!(world.passive_source_node(seg_id, source_id), Some(node));
 }
 
 #[test]
 fn remove_passive_source_decreases_production() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, network) = world.add_fluid_node();
+    let (node, network) = world.add_fluid_node(seg_id).unwrap();
     world.add_tank(node, 10000).unwrap();
 
-    let source_a = world.add_passive_fluid_source(100);
-    world.attach_passive_fluid_source(source_a, node).unwrap();
-    let source_b = world.add_passive_fluid_source(50);
-    world.attach_passive_fluid_source(source_b, node).unwrap();
+    let source_a = world.add_passive_fluid_source(seg_id, 100).unwrap();
+    world
+        .attach_passive_fluid_source(seg_id, source_a, node)
+        .unwrap();
+    let source_b = world.add_passive_fluid_source(seg_id, 50).unwrap();
+    world
+        .attach_passive_fluid_source(seg_id, source_b, node)
+        .unwrap();
 
     let before = world.fluid_network_stats(network).unwrap().production;
     assert_eq!(before, 150);
 
-    world.remove_passive_fluid_source(source_a).unwrap();
+    world.remove_passive_fluid_source(seg_id, source_a).unwrap();
 
     let after = world.fluid_network_stats(network).unwrap().production;
     assert_eq!(after, 50);
 
     // Source A should be gone
-    assert_eq!(world.passive_source_rate(source_a), None);
+    assert_eq!(world.passive_source_rate(seg_id, source_a), None);
 
     // Source B should still exist
-    assert_eq!(world.passive_source_rate(source_b), Some(50));
+    assert_eq!(world.passive_source_rate(seg_id, source_b), Some(50));
 }
 
 // =========================================================================
@@ -448,10 +508,13 @@ fn remove_passive_source_decreases_production() {
 #[test]
 fn fluid_nodes_in_network_query() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node_a, _) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
-    let (node_c, _) = world.add_fluid_node();
+    let (node_a, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_c, _) = world.add_fluid_node(seg_id).unwrap();
 
     // Connect A and B, leave C separate
     world.connect_fluid_nodes(node_a, node_b).unwrap();
@@ -476,11 +539,14 @@ fn fluid_nodes_in_network_query() {
 #[test]
 fn fluid_node_remove_with_connections_splits() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
     // Create chain: A - B - C
-    let (node_a, _) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
-    let (node_c, _) = world.add_fluid_node();
+    let (node_a, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_c, _) = world.add_fluid_node(seg_id).unwrap();
 
     world.connect_fluid_nodes(node_a, node_b).unwrap();
     world.connect_fluid_nodes(node_b, node_c).unwrap();
@@ -500,8 +566,11 @@ fn fluid_node_remove_with_connections_splits() {
 #[test]
 fn fluid_node_remove_with_entities_fails() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, _network) = world.add_fluid_node();
+    let (node, _network) = world.add_fluid_node(seg_id).unwrap();
 
     // Add a tank to the node
     world.add_tank(node, 1000).unwrap();
@@ -514,8 +583,11 @@ fn fluid_node_remove_with_entities_fails() {
 #[test]
 fn fluid_node_remove_after_detaching_entities_succeeds() {
     let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
-    let (node, _network) = world.add_fluid_node();
+    let (node, _network) = world.add_fluid_node(seg_id).unwrap();
 
     // Add and then remove a tank
     let tank_id = world.add_tank(node, 1000).unwrap();
@@ -550,10 +622,7 @@ fn world_with_fluid_input_factory() -> (
     let _gen = world.add_passive_generator(10_000);
     world.attach_passive_generator(_gen, power_node).unwrap();
 
-    // Fluid node + network
-    let (fluid_node, fluid_net) = world.add_fluid_node();
-    world.add_tank(fluid_node, 100_000).unwrap();
-
+    // Create factory segment first
     let tpc = 10u16;
     let segment = SegmentBuilder::new()
         .factory(
@@ -566,6 +635,10 @@ fn world_with_fluid_input_factory() -> (
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
+
+    // Fluid node + network on same segment as factory
+    let (fluid_node, fluid_net) = world.add_fluid_node(segment_id).unwrap();
+    world.add_tank(fluid_node, 100_000).unwrap();
 
     let factory_ref =
         factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0, 0));
@@ -583,7 +656,7 @@ fn merge_updates_buffer_network_ids() {
     let (mut world, node_a, net_a, factory_ref, segment_id) = world_with_fluid_input_factory();
 
     // Create a second node with its own network
-    let (node_b, _net_b) = world.add_fluid_node();
+    let (node_b, _net_b) = world.add_fluid_node(segment_id).unwrap();
     world.add_tank(node_b, 100_000).unwrap();
 
     // Verify the factory's buffer is on net_a before merge
@@ -614,7 +687,7 @@ fn split_updates_buffer_network_ids() {
     let (mut world, node_a, _net_a, factory_ref, segment_id) = world_with_fluid_input_factory();
 
     // Create a second node and connect
-    let (node_b, _net_b) = world.add_fluid_node();
+    let (node_b, _net_b) = world.add_fluid_node(segment_id).unwrap();
     world.add_tank(node_b, 100_000).unwrap();
     world.connect_fluid_nodes(node_a, node_b).unwrap();
 
@@ -648,7 +721,7 @@ fn split_updates_buffer_network_ids() {
 
 #[test]
 fn merge_transfers_online_rates() {
-    let (mut world, node_a, _net_a, _factory_ref, _segment_id) = world_with_fluid_input_factory();
+    let (mut world, node_a, _net_a, _factory_ref, segment_id) = world_with_fluid_input_factory();
 
     // Add fluid so factory can consume and go online
     let net = world.network_for_fluid_node(node_a).unwrap();
@@ -661,7 +734,7 @@ fn merge_transfers_online_rates() {
     }
 
     // Create second node
-    let (node_b, net_b) = world.add_fluid_node();
+    let (node_b, net_b) = world.add_fluid_node(segment_id).unwrap();
     world.add_tank(node_b, 100_000).unwrap();
 
     // Before merge, net_b should have 0 consumption
@@ -685,7 +758,7 @@ fn merge_transfers_online_rates() {
 
 #[test]
 fn split_transfers_online_rates() {
-    let (mut world, node_a, _net_a, _factory_ref, _segment_id) = world_with_fluid_input_factory();
+    let (mut world, node_a, _net_a, _factory_ref, segment_id) = world_with_fluid_input_factory();
 
     // Add fluid so factory can consume and stay online
     let net = world.network_for_fluid_node(node_a).unwrap();
@@ -697,7 +770,7 @@ fn split_transfers_online_rates() {
     }
 
     // Create second node and connect
-    let (node_b, _) = world.add_fluid_node();
+    let (node_b, _) = world.add_fluid_node(segment_id).unwrap();
     world.add_tank(node_b, 100_000).unwrap();
     world.connect_fluid_nodes(node_a, node_b).unwrap();
 
@@ -737,6 +810,9 @@ fn split_transfers_online_rates() {
 fn nway_split_updates_buffer_network_ids() {
     let mut world = World::new_sequential();
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
 
     // Power
     let power_node = world.add_power_node();
@@ -744,9 +820,9 @@ fn nway_split_updates_buffer_network_ids() {
     world.attach_passive_generator(_gen, power_node).unwrap();
 
     // Three fluid nodes: A - B - C (B is bridge)
-    let (node_a, net_a) = world.add_fluid_node();
-    let (node_b, _) = world.add_fluid_node();
-    let (node_c, _) = world.add_fluid_node();
+    let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+    let (node_b, _) = world.add_fluid_node(seg_id).unwrap();
+    let (node_c, _) = world.add_fluid_node(seg_id).unwrap();
 
     world.add_tank(node_a, 100_000).unwrap();
     world.add_tank(node_b, 100_000).unwrap();
@@ -810,9 +886,9 @@ fn nway_split_updates_buffer_network_ids() {
 
 #[test]
 fn merge_affected_factories_correct() {
-    let (mut world, node_a, _net_a, _factory_ref, _segment_id) = world_with_fluid_input_factory();
+    let (mut world, node_a, _net_a, _factory_ref, segment_id) = world_with_fluid_input_factory();
 
-    let (node_b, _) = world.add_fluid_node();
+    let (node_b, _) = world.add_fluid_node(segment_id).unwrap();
 
     let result = world.connect_fluid_nodes(node_a, node_b).unwrap();
 
@@ -876,21 +952,9 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
     let _gen = world.add_passive_generator(10_000);
     world.attach_passive_generator(_gen, power_node).unwrap();
 
-    // Node A: consumer side — factory consuming fluid, no source
-    let (node_a, _net_a) = world.add_fluid_node();
-    world.add_tank(node_a, 10_000).unwrap();
-
-    // Node B: producer side — passive source, no consumer
-    let (node_b, _net_b) = world.add_fluid_node();
-    let _src = world.add_passive_fluid_source(500);
-    world.attach_passive_fluid_source(_src, node_b).unwrap();
-    world.add_tank(node_b, 10_000).unwrap();
-    world
-        .add_fluid_to_pool(world.network_for_fluid_node(node_b).unwrap(), 5_000)
-        .unwrap();
-
     let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
 
+    // Create factory segment first (fluid nodes must be on same segment)
     let tpc = 10;
     let vpc: u16 = 100;
     let segment = SegmentBuilder::new()
@@ -904,6 +968,22 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
+
+    // Node A: consumer side — factory consuming fluid, no source
+    let (node_a, _net_a) = world.add_fluid_node(segment_id).unwrap();
+    world.add_tank(node_a, 10_000).unwrap();
+
+    // Node B: producer side — passive source, no consumer
+    let (node_b, _net_b) = world.add_fluid_node(segment_id).unwrap();
+    let _src = world.add_passive_fluid_source(segment_id, 500).unwrap();
+    world
+        .attach_passive_fluid_source(segment_id, _src, node_b)
+        .unwrap();
+    world.add_tank(node_b, 10_000).unwrap();
+    world
+        .add_fluid_to_pool(world.network_for_fluid_node(node_b).unwrap(), 5_000)
+        .unwrap();
+
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
     world.connect_fluid_input(factory_ref, 0, node_a).unwrap();
 

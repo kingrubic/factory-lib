@@ -1641,11 +1641,7 @@ impl World {
         let all_segments: Vec<SegmentId> = self.segment_ids_cache.iter().copied().collect();
 
         if self.is_parallel() && all_segments.len() > 1 {
-            self.run_wave_with_pool(
-                &all_segments,
-                satisfactions,
-                power_delivered,
-            );
+            self.run_wave_with_pool(&all_segments, satisfactions, power_delivered);
         } else {
             // Lock all networks indexed by PowerNetworkId for correct O(1) lookup.
             // Factories use network_id.0 as an index into the networks slice,

@@ -828,7 +828,8 @@ impl ClientSubsystem {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<FluidRate, PassiveFluidSourceError> {
-        self.world.remove_passive_fluid_source(segment_id, source_id)
+        self.world
+            .remove_passive_fluid_source(segment_id, source_id)
     }
 
     /// Attaches a passive fluid source to a fluid node.
