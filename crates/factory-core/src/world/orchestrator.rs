@@ -1311,6 +1311,12 @@ impl World {
                         network.report_production_offline(rate);
                     }
                 }
+                // Remove implicit pool capacity from removed producer buffers
+                for &(network_id, capacity) in &commit_result.fluid_producer_capacity_removed {
+                    if let Some(network) = seg.fluid_network_mut(network_id) {
+                        network.remove_tank_capacity(capacity);
+                    }
+                }
             }
             // Detach fluid entities from node graph and remove implicit nodes
             for &(factory_id, num_inputs, num_outputs) in

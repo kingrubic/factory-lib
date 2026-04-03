@@ -79,29 +79,51 @@ impl Segment {
         }
 
         // Wake factories blocked on fluid when conditions improve.
+        // Uses scratch buffers to avoid per-tick Vec allocations.
         {
-            let mut networks_to_wake = Vec::new();
-            let mut networks_changed = Vec::new();
+            self.fluid_networks_scratch.clear();
+            self.fluid_networks_scratch2.clear();
             for (&nid, network) in &self.fluid_networks {
                 if network.satisfaction_increased() || network.drain_rate_became_positive() {
-                    networks_to_wake.push(nid);
+                    self.fluid_networks_scratch.push(nid);
                 }
                 if network.satisfaction_changed() {
-                    networks_changed.push(nid);
+                    self.fluid_networks_scratch2.push(nid);
                 }
             }
-            for nid in networks_to_wake {
+            // Drain scratch into a local slice to avoid holding &self during mutation.
+            let wake_count = self.fluid_networks_scratch.len();
+            for i in 0..wake_count {
+                let nid = self.fluid_networks_scratch[i];
                 self.targeted_fluid_wake(nid);
             }
-            if !networks_changed.is_empty() {
-                self.collect_fluid_satisfaction_changed(&networks_changed);
+            if !self.fluid_networks_scratch2.is_empty() {
+                // collect_fluid_satisfaction_changed takes &[FluidNetworkId]
+                // but also needs &mut self — use index-based access.
+                let changed_count = self.fluid_networks_scratch2.len();
+                for i in 0..changed_count {
+                    let nid = self.fluid_networks_scratch2[i];
+                    // Inline the per-network logic from collect_fluid_satisfaction_changed
+                    self.fluid_buffers.for_each_alive_consumer(|cid| {
+                        if self.fluid_buffers.consumer_network_id(cid) == Some(nid)
+                            && let Some(owner) = self.fluid_buffers.factory_for_consumer(cid)
+                        {
+                            self.sync_satisfaction_changed.set(owner.idx());
+                        }
+                    });
+                    self.fluid_buffers.for_each_alive_producer(|pid| {
+                        if self.fluid_buffers.producer_network_id(pid) == Some(nid)
+                            && let Some(owner) = self.fluid_buffers.producer_owner(pid)
+                        {
+                            self.sync_satisfaction_changed.set(owner.idx());
+                        }
+                    });
+                }
             }
         }
 
-        // Rebuild fluid caches from owned networks
-        self.fluid_satisfactions = self.build_fluid_satisfaction_array();
-        self.fluid_delivered = self.build_fluid_delivered_array();
-        self.fluid_pool_drain_rates = self.build_fluid_drain_rate_array();
+        // Rebuild fluid caches from owned networks (in-place, no allocation)
+        self.rebuild_fluid_caches();
 
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;

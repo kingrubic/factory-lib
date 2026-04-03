@@ -98,31 +98,29 @@ impl Segment {
     pub fn targeted_fluid_wake(&mut self, network_id: FluidNetworkId) {
         let next_tick = self.current_tick + 1;
 
+        // Destructure for disjoint field borrows (fluid_buffers + factory_arrays).
+        let fluid_buffers = &self.fluid_buffers;
+        let factory_arrays = &mut self.factory_arrays;
+
         // Wake consumer-blocked factories whose threshold is on this network.
-        let mut alive_consumers = Vec::new();
-        self.fluid_buffers
-            .for_each_alive_consumer(|cid| alive_consumers.push(cid));
-        for cid in alive_consumers {
-            if self.fluid_buffers.consumer_network_id(cid) == Some(network_id)
-                && self.fluid_buffers.consumer_has_wake_threshold(cid)
-                && let Some(owner) = self.fluid_buffers.factory_for_consumer(cid)
+        fluid_buffers.for_each_alive_consumer(|cid| {
+            if fluid_buffers.consumer_network_id(cid) == Some(network_id)
+                && fluid_buffers.consumer_has_wake_threshold(cid)
+                && let Some(owner) = fluid_buffers.factory_for_consumer(cid)
             {
-                self.factory_arrays.wake(owner, next_tick);
+                factory_arrays.wake(owner, next_tick);
             }
-        }
+        });
 
         // Wake producer-blocked factories whose threshold is on this network
-        let mut alive_producers = Vec::new();
-        self.fluid_buffers
-            .for_each_alive_producer(|pid| alive_producers.push(pid));
-        for pid in alive_producers {
-            if self.fluid_buffers.producer_network_id(pid) == Some(network_id)
-                && self.fluid_buffers.producer_has_wake_threshold(pid)
-                && let Some(owner) = self.fluid_buffers.producer_owner(pid)
+        fluid_buffers.for_each_alive_producer(|pid| {
+            if fluid_buffers.producer_network_id(pid) == Some(network_id)
+                && fluid_buffers.producer_has_wake_threshold(pid)
+                && let Some(owner) = fluid_buffers.producer_owner(pid)
             {
-                self.factory_arrays.wake(owner, next_tick);
+                factory_arrays.wake(owner, next_tick);
             }
-        }
+        });
     }
 
     /// Marks factories with fluid buffers on changed networks in the
@@ -151,7 +149,8 @@ impl Segment {
 
     /// Builds a fluid_delivered array from owned networks, indexed by FluidNetworkId.
     ///
-    /// Used internally for lazy consumer buffer evaluation.
+    /// Allocates a new Vec. Used by attach paths (not per-tick hot path).
+    /// For per-tick rebuilds, use `rebuild_fluid_caches`.
     pub(crate) fn build_fluid_delivered_array(&self) -> Vec<u64> {
         if self.fluid_networks.is_empty() {
             return Vec::new();
@@ -164,30 +163,34 @@ impl Segment {
         delivered
     }
 
-    /// Builds a fluid satisfaction array from owned networks, indexed by FluidNetworkId.
-    pub(super) fn build_fluid_satisfaction_array(&self) -> Vec<u64> {
+    /// Rebuilds all three fluid cache arrays in-place (satisfaction, delivered, drain rates).
+    ///
+    /// Reuses existing allocations via resize+fill instead of allocating new Vecs.
+    pub(super) fn rebuild_fluid_caches(&mut self) {
         if self.fluid_networks.is_empty() {
-            return Vec::new();
+            self.fluid_satisfactions.clear();
+            self.fluid_delivered.clear();
+            self.fluid_pool_drain_rates.clear();
+            return;
         }
-        let max_id = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
-        let mut sats = vec![0u64; max_id + 1];
-        for (&nid, network) in &self.fluid_networks {
-            sats[nid.0 as usize] = network.satisfaction();
-        }
-        sats
-    }
 
-    /// Builds a pool drain rate array from owned networks, indexed by FluidNetworkId.
-    pub(super) fn build_fluid_drain_rate_array(&self) -> Vec<u64> {
-        if self.fluid_networks.is_empty() {
-            return Vec::new();
-        }
         let max_id = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
-        let mut rates = vec![0u64; max_id + 1];
+        let buf_len = max_id + 1;
+
+        self.fluid_satisfactions.resize(buf_len, 0);
+        self.fluid_satisfactions.fill(0);
+        self.fluid_delivered.resize(buf_len, 0);
+        self.fluid_delivered.fill(0);
+        self.fluid_pool_drain_rates.resize(buf_len, 0);
+        self.fluid_pool_drain_rates.fill(0);
+
+        let tick = self.current_tick;
         for (&nid, network) in &self.fluid_networks {
-            rates[nid.0 as usize] = network.pool_net_drain_rate();
+            let idx = nid.0 as usize;
+            self.fluid_satisfactions[idx] = network.satisfaction();
+            self.fluid_delivered[idx] = network.fluid_delivered(tick);
+            self.fluid_pool_drain_rates[idx] = network.pool_net_drain_rate();
         }
-        rates
     }
 
     /// Runs the fluid flow phase after factory execution.

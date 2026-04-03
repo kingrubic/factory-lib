@@ -235,6 +235,12 @@ pub struct Segment {
     /// Accumulated during `execute_factory_batch` Phase 4, processed after `run()`.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_reports: Vec<FluidReport>,
+    /// Reusable scratch for fluid wake/satisfaction-changed network IDs.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) fluid_networks_scratch: Vec<FluidNetworkId>,
+    /// Reusable scratch for a second set of fluid network IDs (e.g., networks_changed).
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) fluid_networks_scratch2: Vec<FluidNetworkId>,
     /// Segment-local research point accumulator for the current tick.
     /// Incremented during factory cycle completions, cleared at tick start.
     /// Read by World after segment execution to merge into global accumulator.
@@ -444,6 +450,8 @@ impl Segment {
             fluid_surplus_distributed: Vec::new(),
             // Fluid reports (deferred during batch execution)
             fluid_reports: Vec::new(),
+            fluid_networks_scratch: Vec::new(),
+            fluid_networks_scratch2: Vec::new(),
             research_counters: DenseMap::new(),
             research_blocked: PackedBitmap::new(256),
             // Unified graph representation

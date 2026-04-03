@@ -424,45 +424,22 @@ impl World {
             // Merge the FluidNetwork objects (pool, capacity, passive sources)
             self.merge_fluid_networks(result.resulting_network, absorbed_network);
 
-            // Force satisfaction recalculation on the surviving network so that
-            // client cache reads see the post-merge value, not stale satisfaction.
-            let seg_id = self
-                .fluid_network_segments
-                .get(&result.resulting_network)
-                .copied();
-            if let Some(seg_id) = seg_id
+            // Force satisfaction recalculation and wake fluid-blocked factories
+            // in a single lock scope.
+            if let Some(&seg_id) = self.fluid_network_segments.get(&result.resulting_network)
                 && let Some(segment_arc) = self.segments.get(&seg_id)
             {
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 if let Some(network) = segment.fluid_network_mut(result.resulting_network) {
                     network.flush_satisfaction();
                 }
-            }
-
-            // Wake fluid-blocked consumers on the merged network so the
-            // simulation reacts promptly to the new production/pool.
-            let merged_has_fluid = {
-                let seg_id = self
-                    .fluid_network_segments
-                    .get(&result.resulting_network)
-                    .copied();
-                seg_id.is_some_and(|sid| {
-                    self.segments.get(&sid).is_some_and(|arc| {
-                        let segment = arc.lock().expect("segment lock poisoned");
-                        segment
-                            .fluid_network(result.resulting_network)
-                            .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0)
-                    })
-                })
-            };
-            if merged_has_fluid
-                && let Some(&seg_id) = self.fluid_network_segments.get(&result.resulting_network)
-                && let Some(segment_arc) = self.segments.get(&seg_id)
-            {
-                segment_arc
-                    .lock()
-                    .expect("segment lock poisoned")
-                    .targeted_fluid_wake(result.resulting_network);
+                // Wake fluid-blocked consumers if the merged network has fluid.
+                let has_fluid = segment
+                    .fluid_network(result.resulting_network)
+                    .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
+                if has_fluid {
+                    segment.targeted_fluid_wake(result.resulting_network);
+                }
             }
         }
 
@@ -580,6 +557,32 @@ impl World {
         })
     }
 
+    /// Returns the total implicit pool capacity contributed by producer buffers
+    /// attached to the given fluid nodes.
+    ///
+    /// Producer buffers contribute their `volume_per_cycle` as implicit capacity
+    /// (added during `attach_fluid_output_to_network`). This must be included
+    /// when computing capacity for network splits.
+    fn total_producer_vpc_on_nodes(
+        &self,
+        segment: &Segment,
+        nodes: &HashSet<FluidNodeId>,
+    ) -> FluidVolume {
+        let mut total: FluidVolume = 0;
+        for &node in nodes {
+            for entity in self.fluid_node_graph.entities_on_node(node) {
+                if let FluidEntityId::FactoryOutput(factory_ref, idx) = entity {
+                    let Ok(pid) = resolve_fluid_producer(segment, factory_ref.local, idx as usize)
+                    else {
+                        continue;
+                    };
+                    total += segment.fluid_buffers().producer_volume_per_cycle(pid) as FluidVolume;
+                }
+            }
+        }
+        total
+    }
+
     /// Splits a fluid network after a 2-way disconnection.
     ///
     /// `network_a` keeps its identity (the same FluidNetwork object).
@@ -611,15 +614,19 @@ impl World {
 
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
-        // Calculate passive source rates on each side
+        // Calculate passive source rates and producer VPC on each side
         let source_rate_a = segment.fluid_sources().total_rate_on_nodes(&nodes_a);
         let source_rate_b = segment.fluid_sources().total_rate_on_nodes(&nodes_b);
+        let producer_vpc_a = self.total_producer_vpc_on_nodes(&segment, &nodes_a);
+        let producer_vpc_b = self.total_producer_vpc_on_nodes(&segment, &nodes_b);
 
-        // Calculate total capacity on each side (tanks + passive source implicit capacity)
-        let tank_capacity_a =
-            segment.fluid_tanks().total_capacity_on_nodes(&nodes_a) + source_rate_a;
-        let tank_capacity_b =
-            segment.fluid_tanks().total_capacity_on_nodes(&nodes_b) + source_rate_b;
+        // Calculate total capacity on each side (tanks + passive source + producer VPC)
+        let tank_capacity_a = segment.fluid_tanks().total_capacity_on_nodes(&nodes_a)
+            + source_rate_a
+            + producer_vpc_a;
+        let tank_capacity_b = segment.fluid_tanks().total_capacity_on_nodes(&nodes_b)
+            + source_rate_b
+            + producer_vpc_b;
         let total_tank_capacity = tank_capacity_a as u64 + tank_capacity_b as u64;
 
         // Get original network state
@@ -732,7 +739,10 @@ impl World {
                 .into_iter()
                 .collect();
             let rate = segment.fluid_sources().total_rate_on_nodes(&nodes);
-            let cap = segment.fluid_tanks().total_capacity_on_nodes(&nodes) as u64 + rate as u64;
+            let producer_vpc = self.total_producer_vpc_on_nodes(&segment, &nodes);
+            let cap = segment.fluid_tanks().total_capacity_on_nodes(&nodes) as u64
+                + rate as u64
+                + producer_vpc as u64;
             tank_caps.push(cap);
             source_rates.push(rate);
             total_tank_cap += cap;
@@ -1246,6 +1256,16 @@ impl World {
             .fluid_node_graph
             .network_for_node(node)
             .ok_or(FluidNodeError::NodeNotFound(node))?;
+
+        // Verify network is on the same segment as the source
+        if let Some(&net_seg) = self.fluid_network_segments.get(&network_id)
+            && net_seg != segment_id
+        {
+            return Err(FluidNodeError::SegmentMismatch {
+                segment_a: segment_id,
+                segment_b: net_seg,
+            });
+        }
 
         // Register entity in node graph
         self.fluid_node_graph
@@ -1848,9 +1868,17 @@ impl World {
         input_index: usize,
         network_id: FluidNetworkId,
     ) -> Result<FluidAttachResult, FluidNetworkError> {
-        // Verify network exists
-        if !self.fluid_network_segments.contains_key(&network_id) {
-            return Err(FluidNetworkError::NetworkNotFound(network_id));
+        // Verify network exists and is on the factory's segment
+        let network_segment = self
+            .fluid_network_segments
+            .get(&network_id)
+            .copied()
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
+        if network_segment != factory.segment {
+            return Err(FluidNetworkError::SegmentMismatch {
+                factory_segment: factory.segment,
+                network_segment,
+            });
         }
 
         let segment_arc = self.fluid_segment(factory.segment)?;
@@ -1948,9 +1976,17 @@ impl World {
         output_index: usize,
         network_id: FluidNetworkId,
     ) -> Result<FluidAttachResult, FluidNetworkError> {
-        // Verify network exists
-        if !self.fluid_network_segments.contains_key(&network_id) {
-            return Err(FluidNetworkError::NetworkNotFound(network_id));
+        // Verify network exists and is on the factory's segment
+        let network_segment = self
+            .fluid_network_segments
+            .get(&network_id)
+            .copied()
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
+        if network_segment != factory.segment {
+            return Err(FluidNetworkError::SegmentMismatch {
+                factory_segment: factory.segment,
+                network_segment,
+            });
         }
 
         let segment_arc = self.fluid_segment(factory.segment)?;
@@ -2017,11 +2053,21 @@ impl World {
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
 
+        // Read vpc before detaching (needed for implicit capacity removal)
+        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+
         // Detach the buffer
         let (old_network, level) = segment
             .fluid_buffers_mut()
             .detach_producer(pid)
             .ok_or(FluidNetworkError::AlreadyDetached)?;
+
+        // Remove implicit pool capacity from producer's vpc
+        if vpc > 0
+            && let Some(network) = segment.fluid_network_mut(old_network)
+        {
+            network.remove_tank_capacity(vpc as FluidVolume);
+        }
 
         // Report offline if factory is mid-cycle
         if segment.factory_arrays().is_online(factory.local)
