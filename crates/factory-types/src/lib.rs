@@ -652,7 +652,7 @@ pub enum PoweredEntityId {
 }
 
 // =============================================================================
-// Fluid IDs (Globally Unique - no segment qualifier needed)
+// Fluid IDs (Segment-Local - use FluidNodeRef/FluidNetworkRef for cross-segment references)
 // =============================================================================
 
 /// Volume of fluid measured in millibuckets (mB). 1000 mB = 1 bucket.

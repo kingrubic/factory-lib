@@ -122,7 +122,7 @@ pub type CompactFluidVolume = u16; // Narrow FluidVolume for per-factory SoA buf
 pub type FluidRate = u32;          // Fluid flow rate in mB/tick
 ```
 
-All ID types (`PowerNetworkId`, `FluidNetworkId`, `StationId`, etc.) use `u32` internally and provide `NONE`/`is_none()`/`to_option()` sentinel methods for Option-free SoA storage.
+All ID types (`PowerNetworkId`, `FluidNetworkId`, `StationId`, etc.) use `u32` internally and provide `NONE`/`is_none()`/`to_option()` sentinel methods for Option-free SoA storage. Note: `FluidNetworkId` and `FluidNodeId` are segment-local (allocated per-segment); use `FluidNetworkRef`/`FluidNodeRef` (which pair the ID with a `SegmentId`) for cross-segment references. Power IDs are globally unique.
 
 ## Design Philosophy
 

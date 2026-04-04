@@ -66,7 +66,7 @@ Sleep conditions:
 
 ## Fluid System
 
-The fluid system uses segment-local networks with a global node topology layer and pool-based distribution:
+The fluid system uses segment-local networks and node topology with pool-based distribution:
 
 - **`FluidNetwork`** (in `fluid/network.rs`): Core simulation unit owned by a `Segment`. Maintains a shared pool of fluid that fills/drains based on production vs consumption. Uses fixed-point arithmetic (`FLUID_SCALE = 1024`) for cross-platform determinism. Uses plain (non-atomic) fields since segment-local ownership provides safe mutable access. Each network tracks its `segment_id: Option<SegmentId>`.
 - **Three satisfaction regimes**:
