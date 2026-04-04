@@ -861,7 +861,7 @@ impl FluidBufferArrays {
     /// large enough for all network IDs in this segment and zeroed before the
     /// first call. Multiple segments can accumulate into the same array.
     pub(crate) fn sum_producer_levels_by_network(&self, totals: &mut [u64]) {
-        for i in 0..self.producer_levels.len() {
+        for i in self.producer_is_alive.iter_set_bits() {
             let level = self.producer_levels[i];
             if level == 0 {
                 continue;
@@ -897,7 +897,7 @@ impl FluidBufferArrays {
         remaining_total: &mut [u64],
         mut wake_fn: impl FnMut(FactoryId),
     ) {
-        for i in 0..self.producer_levels.len() {
+        for i in self.producer_is_alive.iter_set_bits() {
             let level = self.producer_levels[i];
             if level == 0 {
                 continue;
@@ -944,10 +944,7 @@ impl FluidBufferArrays {
     /// large enough and zeroed before the first call. Multiple segments can
     /// accumulate into the same array.
     pub(crate) fn count_consumers_by_network(&self, counts: &mut [u32]) {
-        for i in 0..self.consumer_levels.len() {
-            if !self.consumer_is_alive.get(i) {
-                continue;
-            }
+        for i in self.consumer_is_alive.iter_set_bits() {
             let nid = self.consumer_network_ids[i];
             if nid.is_none() {
                 continue;
@@ -973,10 +970,7 @@ impl FluidBufferArrays {
         totals: &mut [u64],
         mut wake_fn: impl FnMut(FactoryId),
     ) {
-        for i in 0..self.consumer_levels.len() {
-            if !self.consumer_is_alive.get(i) {
-                continue;
-            }
+        for i in self.consumer_is_alive.iter_set_bits() {
             let nid = self.consumer_network_ids[i];
             if nid.is_none() {
                 continue;

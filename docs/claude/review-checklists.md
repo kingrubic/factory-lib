@@ -95,7 +95,7 @@ Watch for: satisfaction outside [0, 1024], stale `last_observed_power`, station 
 ### Fluid System
 - **Fully segment-local**: Fluid networks, node graph, tanks, and sources are all segment-local. No World-level fluid state exists. All fluid APIs take `segment_id`. Node/network IDs are segment-scoped; cross-segment refs use `FluidNodeRef`/`FluidNetworkRef`
 - **Network topology**: `FluidNodeGraph` is segment-local. Topology changes (merge/split) only affect the owning segment
-- **Volume conservation**: Total fluid volume across a network must be conserved during flow steps (producer drain + surplus distribution in `run_fluid_post_execution`)
+- **Volume conservation**: Total fluid volume across a network must be conserved during flow steps (producer drain + surplus distribution in `run_fluid_post_execution`). Conservation is approximate during pool draining: 100% satisfaction is granted for the full tick even if pool depletes mid-tick. This is intentional — exact intra-tick rationing would cause backpressure cascades in closed-loop factory systems. Steady-state (pool full or empty) is exact
 - **Tank buffers**: Tanks have capacity limits; overflow must be handled (reject or back-pressure). Tanks are segment-local (`FluidTankArrays` on Segment)
 - **Producer VPC tracking**: Producer volume-per-cycle (VPC) contributes implicit pool capacity. Detaching a producer must remove its VPC from the network
 - **Factory-to-factory connections**: `connect_factory_fluid_ports` creates implicit nodes with rollback on failure. Disconnecting one side removes that side's implicit node; the other survives

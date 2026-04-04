@@ -112,6 +112,7 @@ fn sync_fluid_entity_network(
     segment: &mut Segment,
     entity: &FluidEntityId,
     new_network: FluidNetworkId,
+    delivered: &[u64],
 ) {
     match *entity {
         FluidEntityId::FactoryInput(factory_id, idx) => {
@@ -121,10 +122,9 @@ fn sync_fluid_entity_network(
             segment
                 .fluid_buffers_mut()
                 .set_consumer_network_id(cid, Some(new_network));
-            let delivered = segment.build_fluid_delivered_array();
             segment
                 .fluid_buffers_mut()
-                .sync_consumer_delivery(cid, &delivered);
+                .sync_consumer_delivery(cid, delivered);
         }
         FluidEntityId::FactoryOutput(factory_id, idx) => {
             let Ok(pid) = resolve_fluid_producer(segment, factory_id, idx as usize) else {
@@ -673,6 +673,7 @@ impl World {
             }
 
             // For each new network: sync buffer network IDs and transfer online rates
+            let delivered = segment.build_fluid_delivered_array();
             for &network_id in &result.resulting_networks {
                 let entities = segment.fluid_node_graph.entities_in_network(network_id);
                 for entity in &entities {
@@ -682,7 +683,7 @@ impl World {
                         result.old_network,
                         network_id,
                     );
-                    sync_fluid_entity_network(&mut segment, entity, network_id);
+                    sync_fluid_entity_network(&mut segment, entity, network_id, &delivered);
                     if let Some(factory_id) = entity_factory_id(entity) {
                         result
                             .affected_factories
@@ -790,8 +791,14 @@ impl World {
             };
 
             // Update buffer network IDs for entities that moved
+            let delivered = segment.build_fluid_delivered_array();
             for entity in absorbed_entities {
-                sync_fluid_entity_network(&mut segment, entity, result.resulting_network);
+                sync_fluid_entity_network(
+                    &mut segment,
+                    entity,
+                    result.resulting_network,
+                    &delivered,
+                );
             }
 
             // Collect ALL factories on the merged network (both sides).
@@ -868,6 +875,7 @@ impl World {
                 .entities_in_network(result.network_b);
 
             // Transfer online rates and update buffer network IDs for network_b entities
+            let delivered = segment.build_fluid_delivered_array();
             for entity in &entities_b {
                 transfer_fluid_entity_online_rate(
                     &mut segment,
@@ -875,7 +883,7 @@ impl World {
                     result.network_a,
                     result.network_b,
                 );
-                sync_fluid_entity_network(&mut segment, entity, result.network_b);
+                sync_fluid_entity_network(&mut segment, entity, result.network_b, &delivered);
             }
 
             // Collect ALL factories on both halves — satisfaction changes on
