@@ -1,7 +1,9 @@
 use crate::drone::config::{StationConfig, TransportCostConfigRegistry};
 use crate::drone::{SegmentDroneState, StationInfo, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
-use crate::fluid::{FluidBufferArrays, FluidNetwork, FluidTankArrays, PassiveFluidSourceArrays};
+use crate::fluid::{
+    FluidBufferArrays, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
+};
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::{BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays};
 use crate::logistics::{
@@ -112,6 +114,10 @@ pub struct Segment {
     pub(super) fluid_tanks: FluidTankArrays,
     /// Fluid passive source SoA arrays for sources on this segment's networks.
     pub(super) fluid_sources: PassiveFluidSourceArrays,
+    /// Fluid node graph (topology + entity attachments) for this segment.
+    pub(super) fluid_node_graph: FluidNodeGraph,
+    /// Counter for generating unique fluid network IDs within this segment.
+    pub(super) next_fluid_network_id: u32,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,
     /// Unified connection buffer arrays for all belt endpoints.
@@ -405,6 +411,8 @@ impl Segment {
             fluid_networks: HashMap::new(),
             fluid_tanks: FluidTankArrays::new(),
             fluid_sources: PassiveFluidSourceArrays::new(),
+            fluid_node_graph: FluidNodeGraph::new(),
+            next_fluid_network_id: 0,
             factory_arrays,
             connection_buffers,
             belt_sleep_arrays,
@@ -753,6 +761,47 @@ impl Segment {
     /// Returns an iterator over all fluid network IDs owned by this segment.
     pub fn fluid_network_ids(&self) -> impl Iterator<Item = FluidNetworkId> + '_ {
         self.fluid_networks.keys().copied()
+    }
+
+    /// Returns a reference to the segment's fluid node graph.
+    pub fn fluid_node_graph(&self) -> &FluidNodeGraph {
+        &self.fluid_node_graph
+    }
+
+    /// Returns a mutable reference to the segment's fluid node graph.
+    pub fn fluid_node_graph_mut(&mut self) -> &mut FluidNodeGraph {
+        &mut self.fluid_node_graph
+    }
+
+    /// Adds a fluid node to the segment's graph, using the segment's counter.
+    ///
+    /// Splits the borrow between `fluid_node_graph` and `next_fluid_network_id`.
+    pub(super) fn fluid_graph_add_node(&mut self) -> (factory_types::FluidNodeId, FluidNetworkId) {
+        self.fluid_node_graph
+            .add_node(&mut self.next_fluid_network_id)
+    }
+
+    /// Removes a fluid node from the segment's graph, using the segment's counter.
+    ///
+    /// Splits the borrow between `fluid_node_graph` and `next_fluid_network_id`.
+    pub(super) fn fluid_graph_remove_node(
+        &mut self,
+        node_id: factory_types::FluidNodeId,
+    ) -> Result<crate::fluid::FluidNodeRemovalResult, crate::fluid::FluidNodeError> {
+        self.fluid_node_graph
+            .remove_node(node_id, &mut self.next_fluid_network_id)
+    }
+
+    /// Disconnects two fluid nodes in the segment's graph, using the segment's counter.
+    ///
+    /// Splits the borrow between `fluid_node_graph` and `next_fluid_network_id`.
+    pub(super) fn fluid_graph_disconnect_nodes(
+        &mut self,
+        a: factory_types::FluidNodeId,
+        b: factory_types::FluidNodeId,
+    ) -> Result<crate::fluid::FluidDisconnectionResult, crate::fluid::FluidNodeError> {
+        self.fluid_node_graph
+            .disconnect_nodes(a, b, &mut self.next_fluid_network_id)
     }
 
     // =========================================================================

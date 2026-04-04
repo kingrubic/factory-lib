@@ -6,7 +6,7 @@
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::ThreadPool;
-use crate::fluid::{FactoryFluidBufferInfo, FluidNodeGraph};
+use crate::fluid::FactoryFluidBufferInfo;
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
@@ -19,7 +19,7 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, Coordinates, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, ItemType,
+    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
     PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
     ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
     Ticks, TransportCostConfigId, TransportMode,
@@ -139,10 +139,6 @@ pub struct World {
     pub(super) cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays,
     pub(super) node_cyclic_generators: DenseMap<PowerNodeId, Vec<CyclicGeneratorId>>,
 
-    // Fluid networks
-    pub(super) fluid_network_segments: HashMap<FluidNetworkId, SegmentId>,
-    pub(super) fluid_node_graph: FluidNodeGraph,
-
     // Drone logistics
     pub(super) drone_networks: DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
     /// Cached mapping of drone network ID → transport cost config ID.
@@ -192,7 +188,6 @@ pub struct World {
     // ID generation for auto-assignment (server use)
     next_segment: usize,
     pub(super) next_power_network_id: u32,
-    pub(super) next_fluid_network_id: u32,
     next_drone_network_id: u32,
 
     /// Registered power cycles (solar, wind, etc.) indexed by `PowerCycleId.0`.
@@ -231,8 +226,6 @@ impl World {
             node_passive_generators: DenseMap::new(),
             cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays::new(),
             node_cyclic_generators: DenseMap::new(),
-            fluid_network_segments: HashMap::new(),
-            fluid_node_graph: FluidNodeGraph::new(),
             drone_networks: DenseMap::new(),
             network_config_ids: DenseMap::new(),
             current_tick: 0,
@@ -244,7 +237,6 @@ impl World {
             research_blocked_bitmap: PackedBitmap::new(256),
             next_segment: 0,
             next_power_network_id: 0,
-            next_fluid_network_id: 0,
             next_drone_network_id: 0,
             power_cycles: Vec::new(),
             pool: ThreadPool::new(effective_count),
@@ -368,11 +360,6 @@ impl World {
                     PowerRole::None => {}
                 }
             }
-        }
-
-        // Register fluid network reverse index entries for this segment
-        for nid in segment.fluid_network_ids() {
-            self.fluid_network_segments.insert(nid, id);
         }
 
         // Insert segment
@@ -1318,28 +1305,39 @@ impl World {
                     }
                 }
             }
-            // Detach fluid entities from node graph and remove implicit nodes
-            for &(factory_id, num_inputs, num_outputs) in
-                &commit_result.fluid_port_factories_removed
-            {
-                let factory_ref = FactoryRef::new(segment, factory_id);
-                for i in 0..num_inputs {
-                    let entity = FluidEntityId::FactoryInput(factory_ref, i);
-                    if let Some(node) = self.fluid_node_graph.node_for_entity(entity) {
-                        let _ = self.fluid_node_graph.detach_entity(entity);
-                        if self.fluid_node_graph.entities_on_node(node).is_empty() {
-                            let _ = self.remove_fluid_node(node);
+            // Detach fluid entities from segment-local node graph and remove implicit nodes.
+            // Collect nodes to remove first, then remove them (to avoid re-entrancy).
+            if !commit_result.fluid_port_factories_removed.is_empty() {
+                let mut nodes_to_remove = Vec::new();
+                {
+                    let segment_arc = self.segments.get(&segment).expect("segment exists");
+                    let mut seg = segment_arc.lock().expect("segment lock poisoned");
+                    for &(factory_id, num_inputs, num_outputs) in
+                        &commit_result.fluid_port_factories_removed
+                    {
+                        for i in 0..num_inputs {
+                            let entity = FluidEntityId::FactoryInput(factory_id, i);
+                            if let Some(node) = seg.fluid_node_graph.node_for_entity(entity) {
+                                let _ = seg.fluid_node_graph.detach_entity(entity);
+                                if seg.fluid_node_graph.entities_on_node(node).is_empty() {
+                                    nodes_to_remove.push(node);
+                                }
+                            }
+                        }
+                        for i in 0..num_outputs {
+                            let entity = FluidEntityId::FactoryOutput(factory_id, i);
+                            if let Some(node) = seg.fluid_node_graph.node_for_entity(entity) {
+                                let _ = seg.fluid_node_graph.detach_entity(entity);
+                                if seg.fluid_node_graph.entities_on_node(node).is_empty() {
+                                    nodes_to_remove.push(node);
+                                }
+                            }
                         }
                     }
                 }
-                for i in 0..num_outputs {
-                    let entity = FluidEntityId::FactoryOutput(factory_ref, i);
-                    if let Some(node) = self.fluid_node_graph.node_for_entity(entity) {
-                        let _ = self.fluid_node_graph.detach_entity(entity);
-                        if self.fluid_node_graph.entities_on_node(node).is_empty() {
-                            let _ = self.remove_fluid_node(node);
-                        }
-                    }
+                // Remove empty implicit nodes (this calls remove_fluid_node which locks the segment)
+                for node in nodes_to_remove {
+                    let _ = self.remove_fluid_node(FluidNodeRef::new(segment, node));
                 }
             }
         }
@@ -1399,11 +1397,6 @@ impl World {
                         .unwrap()
                         .report_consumer_offline(charge_rate);
                 }
-            }
-
-            // Clean up fluid network reverse index
-            for nid in segment.fluid_network_ids() {
-                self.fluid_network_segments.remove(&nid);
             }
         }
 
@@ -1856,7 +1849,6 @@ impl World {
             node_passive_generators: self.node_passive_generators.clone(),
             cyclic_generator_arrays: self.cyclic_generator_arrays.clone(),
             node_cyclic_generators: self.node_cyclic_generators.clone(),
-            fluid_node_graph: self.fluid_node_graph.clone(),
             drone_networks,
             current_tick: self.current_tick,
             stack_size_config: self.stack_size_config.clone(),
@@ -1868,7 +1860,6 @@ impl World {
             power_cycles: self.power_cycles.clone(),
             next_segment: self.next_segment,
             next_power_network_id: self.next_power_network_id,
-            next_fluid_network_id: self.next_fluid_network_id,
             next_drone_network_id: self.next_drone_network_id,
         }
     }
@@ -1897,15 +1888,6 @@ impl World {
             power_networks.insert(id, Arc::new(RwLock::new(network)));
         }
 
-        // Build fluid network reverse index from segments
-        let mut fluid_network_segments = HashMap::new();
-        for (&seg_id, segment_arc) in &segments {
-            let segment = segment_arc.lock().expect("segment lock poisoned");
-            for nid in segment.fluid_network_ids() {
-                fluid_network_segments.insert(nid, seg_id);
-            }
-        }
-
         let mut drone_networks = DenseMap::new();
         let mut network_config_ids = DenseMap::new();
         for (id, network) in snapshot.drone_networks {
@@ -1928,8 +1910,6 @@ impl World {
             node_passive_generators: snapshot.node_passive_generators,
             cyclic_generator_arrays: snapshot.cyclic_generator_arrays,
             node_cyclic_generators: snapshot.node_cyclic_generators,
-            fluid_network_segments,
-            fluid_node_graph: snapshot.fluid_node_graph,
             drone_networks,
             network_config_ids,
             current_tick: snapshot.current_tick,
@@ -1941,7 +1921,6 @@ impl World {
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             next_segment: snapshot.next_segment,
             next_power_network_id: snapshot.next_power_network_id,
-            next_fluid_network_id: snapshot.next_fluid_network_id,
             next_drone_network_id: snapshot.next_drone_network_id,
             power_cycles: snapshot.power_cycles,
             pool: ThreadPool::new(1),

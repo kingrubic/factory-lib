@@ -247,7 +247,7 @@ impl FluidNodeGraph {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{FactoryId, FactoryRef, FluidTankId, SegmentId};
+    use factory_types::{FactoryId, FluidTankId};
 
     #[test]
     fn test_add_node_creates_singleton_network() {
@@ -326,7 +326,7 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = 0u32;
         let (node, _) = graph.add_node(&mut nid);
-        let tank = FluidEntityId::Tank(SegmentId::new(0, 0), FluidTankId::new(0, 0));
+        let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
         graph.attach_entity(tank, node).unwrap();
 
@@ -344,9 +344,8 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = 0u32;
         let (node, _) = graph.add_node(&mut nid);
-        let seg = SegmentId::new(0, 0);
-        let factory = FactoryRef::new(seg, FactoryId::new(0, 0));
-        let entity = FluidEntityId::FactoryInput(factory, 0);
+        let factory_id = FactoryId::new(0, 0);
+        let entity = FluidEntityId::FactoryInput(factory_id, 0);
 
         graph.attach_entity(entity, node).unwrap();
 
@@ -359,7 +358,7 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = 0u32;
         let (node, _) = graph.add_node(&mut nid);
-        let tank = FluidEntityId::Tank(SegmentId::new(0, 0), FluidTankId::new(0, 0));
+        let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
         graph.attach_entity(tank, node).unwrap();
         graph.detach_entity(tank).unwrap();
@@ -374,7 +373,7 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = 0u32;
         let (node, _) = graph.add_node(&mut nid);
-        let tank = FluidEntityId::Tank(SegmentId::new(0, 0), FluidTankId::new(0, 0));
+        let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
         graph.attach_entity(tank, node).unwrap();
 
@@ -395,8 +394,8 @@ mod tests {
         let (node_a, _) = graph.add_node(&mut nid);
         let (node_b, _) = graph.add_node(&mut nid);
 
-        let tank_a = FluidEntityId::Tank(SegmentId::new(0, 0), FluidTankId::new(0, 0));
-        let tank_b = FluidEntityId::Tank(SegmentId::new(0, 0), FluidTankId::new(1, 0));
+        let tank_a = FluidEntityId::Tank(FluidTankId::new(0, 0));
+        let tank_b = FluidEntityId::Tank(FluidTankId::new(1, 0));
 
         graph.attach_entity(tank_a, node_a).unwrap();
         graph.attach_entity(tank_b, node_b).unwrap();

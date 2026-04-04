@@ -137,11 +137,11 @@ use factory_protocol::mutation::{
 };
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
-    FactoryFluidPort, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidRate,
-    FluidTankId, FluidVolume, ItemType, PassiveConsumerId, PassiveFluidSourceId,
-    PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
-    TransportMode,
+    FactoryFluidPort, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, FluidNetworkRef,
+    FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidVolume, ItemType, PassiveConsumerId,
+    PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId,
+    RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
+    TransportCostConfigId, TransportMode,
 };
 use tracing::info;
 
@@ -673,9 +673,9 @@ impl ClientSubsystem {
     /// Returns an error if the network has online production or consumption.
     pub fn flush_fluid_network(
         &mut self,
-        id: FluidNetworkId,
+        network: FluidNetworkRef,
     ) -> Result<FluidFlushResult, FluidNetworkError> {
-        self.world.flush_fluid_network(id)
+        self.world.flush_fluid_network(network)
     }
 
     /// Returns the number of fluid networks.
@@ -684,21 +684,18 @@ impl ClientSubsystem {
     }
 
     /// Returns the fluid satisfaction ratio for a network (0-1024, where 1024 = 100%).
-    pub fn fluid_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
-        self.world.fluid_satisfaction(network_id)
+    pub fn fluid_satisfaction(&self, network: FluidNetworkRef) -> u64 {
+        self.world.fluid_satisfaction(network)
     }
 
     /// Returns the pool level and capacity for a fluid network.
-    pub fn fluid_pool_level(
-        &self,
-        network_id: FluidNetworkId,
-    ) -> Option<(FluidVolume, FluidVolume)> {
-        self.world.fluid_pool_level(network_id)
+    pub fn fluid_pool_level(&self, network: FluidNetworkRef) -> Option<(FluidVolume, FluidVolume)> {
+        self.world.fluid_pool_level(network)
     }
 
     /// Returns full stats for a fluid network.
-    pub fn fluid_network_stats(&self, network_id: FluidNetworkId) -> Option<FluidNetworkStats> {
-        self.world.fluid_network_stats(network_id)
+    pub fn fluid_network_stats(&self, network: FluidNetworkRef) -> Option<FluidNetworkStats> {
+        self.world.fluid_network_stats(network)
     }
 
     // === Fluid Node Management ===
@@ -710,7 +707,7 @@ impl ClientSubsystem {
     pub fn add_fluid_node(
         &mut self,
         segment_id: SegmentId,
-    ) -> Result<(FluidNodeId, FluidNetworkId), FluidNodeError> {
+    ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
         self.world.add_fluid_node(segment_id)
     }
 
@@ -720,9 +717,9 @@ impl ClientSubsystem {
     /// Syncs caches for factories affected by any resulting network splits.
     pub fn remove_fluid_node(
         &mut self,
-        node_id: FluidNodeId,
+        node: FluidNodeRef,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
-        let result = self.world.remove_fluid_node(node_id)?;
+        let result = self.world.remove_fluid_node(node)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
@@ -733,8 +730,8 @@ impl ClientSubsystem {
     /// affected by network merge.
     pub fn connect_fluid_nodes(
         &mut self,
-        a: FluidNodeId,
-        b: FluidNodeId,
+        a: FluidNodeRef,
+        b: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
         let result = self.world.connect_fluid_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
@@ -748,31 +745,31 @@ impl ClientSubsystem {
     /// by network split.
     pub fn disconnect_fluid_nodes(
         &mut self,
-        a: FluidNodeId,
-        b: FluidNodeId,
+        a: FluidNodeRef,
+        b: FluidNodeRef,
     ) -> Result<FluidDisconnectionMutationResult, FluidNodeError> {
         let result = self.world.disconnect_fluid_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
 
-    /// Returns the network ID for a fluid node.
-    pub fn network_for_fluid_node(&self, node_id: FluidNodeId) -> Option<FluidNetworkId> {
-        self.world.network_for_fluid_node(node_id)
+    /// Returns the network ref for a fluid node.
+    pub fn network_for_fluid_node(&self, node: FluidNodeRef) -> Option<FluidNetworkRef> {
+        self.world.network_for_fluid_node(node)
     }
 
     /// Returns all nodes in a fluid network.
-    pub fn fluid_nodes_in_network(&self, network_id: FluidNetworkId) -> Vec<FluidNodeId> {
-        self.world.fluid_nodes_in_network(network_id)
+    pub fn fluid_nodes_in_network(&self, network: FluidNetworkRef) -> Vec<FluidNodeId> {
+        self.world.fluid_nodes_in_network(network)
     }
 
     /// Returns all entities attached to a fluid node.
-    pub fn entities_on_fluid_node(&self, node: FluidNodeId) -> Vec<FluidEntityId> {
+    pub fn entities_on_fluid_node(&self, node: FluidNodeRef) -> Vec<FluidEntityId> {
         self.world.entities_on_fluid_node(node)
     }
 
     /// Returns all entities in a fluid network (across all nodes).
-    pub fn entities_in_fluid_network(&self, network: FluidNetworkId) -> Vec<FluidEntityId> {
+    pub fn entities_in_fluid_network(&self, network: FluidNetworkRef) -> Vec<FluidEntityId> {
         self.world.entities_in_fluid_network(network)
     }
 
@@ -788,7 +785,7 @@ impl ClientSubsystem {
     /// The tank provides pool capacity to the node's network.
     pub fn add_tank(
         &mut self,
-        node: FluidNodeId,
+        node: FluidNodeRef,
         capacity: FluidVolume,
     ) -> Result<FluidTankId, FluidNodeError> {
         self.world.add_tank(node, capacity)
@@ -891,7 +888,7 @@ impl ClientSubsystem {
         &mut self,
         factory: FactoryRef,
         input_index: usize,
-        junction: FluidNodeId,
+        junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
         let result = self
             .world
@@ -922,7 +919,7 @@ impl ClientSubsystem {
         &mut self,
         factory: FactoryRef,
         output_index: usize,
-        junction: FluidNodeId,
+        junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
         let result = self
             .world
@@ -3172,7 +3169,7 @@ mod tests {
         let (producer_node, _producer_net) = client.add_fluid_node(segment_id).unwrap();
         let src = client.add_passive_fluid_source(segment_id, 500).unwrap();
         client
-            .attach_passive_fluid_source(segment_id, src, producer_node)
+            .attach_passive_fluid_source(segment_id, src, producer_node.local)
             .unwrap();
         client.add_tank(producer_node, 100_000).unwrap();
 

@@ -22,7 +22,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
 | Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
 | Power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()`, `attach_passive_generator()` |
-| Fluid networks | `ClientSubsystem` | `add_fluid_node(segment_id)`, `connect_fluid_nodes()`, `add_tank()` |
+| Fluid networks | `ClientSubsystem` | `add_fluid_node(segment_id)`, `connect_fluid_nodes(a, b)`, `add_tank(node, capacity)` |
 | Drone networks | `ClientSubsystem` | `add_drone_network()`, `set_station_coords()` |
 | Energy buffers | `ClientSubsystem` | `add_energy_buffer()`, `attach_energy_buffer()` |
 | Research accumulation | `ClientSubsystem` | `drain_research()`, `research_points()` |
@@ -373,21 +373,21 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Check if capped | factory-client | `client.is_research_capped(ResearchTypeId)` |
 | **Fluid Networks** | | |
 | List fluid networks | factory-client | `client.fluid_network_ids()` |
-| Fluid satisfaction | factory-client | `client.fluid_satisfaction(network_id)` |
-| Fluid pool level | factory-client | `client.fluid_pool_level(network_id)` |
-| Fluid network stats | factory-client | `client.fluid_network_stats(network_id)` |
-| Flush fluid network | factory-client | `client.flush_fluid_network(network_id)` |
+| Fluid satisfaction | factory-client | `client.fluid_satisfaction(network: FluidNetworkRef)` |
+| Fluid pool level | factory-client | `client.fluid_pool_level(network: FluidNetworkRef)` |
+| Fluid network stats | factory-client | `client.fluid_network_stats(network: FluidNetworkRef)` |
+| Flush fluid network | factory-client | `client.flush_fluid_network(network: FluidNetworkRef)` |
 | **Fluid Nodes** | | |
-| Add fluid node | factory-client | `client.add_fluid_node(segment_id)` |
-| Remove fluid node | factory-client | `client.remove_fluid_node(node_id)` |
-| Connect fluid nodes | factory-client | `client.connect_fluid_nodes(a, b)` |
-| Disconnect fluid nodes | factory-client | `client.disconnect_fluid_nodes(a, b)` |
-| Find network for node | factory-client | `client.network_for_fluid_node(node_id)` |
-| List nodes in network | factory-client | `client.fluid_nodes_in_network(network_id)` |
-| List entities on node | factory-client | `client.entities_on_fluid_node(node_id)` |
-| List entities in network | factory-client | `client.entities_in_fluid_network(network_id)` |
+| Add fluid node | factory-client | `client.add_fluid_node(segment_id)` → `(FluidNodeRef, FluidNetworkRef)` |
+| Remove fluid node | factory-client | `client.remove_fluid_node(node: FluidNodeRef)` |
+| Connect fluid nodes | factory-client | `client.connect_fluid_nodes(a: FluidNodeRef, b: FluidNodeRef)` |
+| Disconnect fluid nodes | factory-client | `client.disconnect_fluid_nodes(a: FluidNodeRef, b: FluidNodeRef)` |
+| Find network for node | factory-client | `client.network_for_fluid_node(node: FluidNodeRef)` → `Option<FluidNetworkRef>` |
+| List nodes in network | factory-client | `client.fluid_nodes_in_network(network: FluidNetworkRef)` |
+| List entities on node | factory-client | `client.entities_on_fluid_node(node: FluidNodeRef)` |
+| List entities in network | factory-client | `client.entities_in_fluid_network(network: FluidNetworkRef)` |
 | **Fluid Tanks** | | |
-| Add tank | factory-client | `client.add_tank(node_id, capacity)` |
+| Add tank | factory-client | `client.add_tank(node: FluidNodeRef, capacity)` |
 | Remove tank | factory-client | `client.remove_tank(segment_id, tank_id)` |
 | Query tank capacity | factory-client | `client.tank_capacity(segment_id, tank_id)` |
 | Query tank node | factory-client | `client.tank_node(segment_id, tank_id)` |

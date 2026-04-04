@@ -933,7 +933,7 @@ fn threshold_cleared_on_cycle_start() {
 
 /// Helper: creates a world with power, a fluid consumer factory, and returns
 /// (world, segment_id, fluid_network_id). The factory is at FactoryId(0,0).
-fn setup_fluid_consumer_world() -> (World, SegmentId, factory_types::FluidNetworkId) {
+fn setup_fluid_consumer_world() -> (World, SegmentId, factory_types::FluidNetworkRef) {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
@@ -970,7 +970,7 @@ fn setup_fluid_consumer_world() -> (World, SegmentId, factory_types::FluidNetwor
 
 /// Helper: creates a world with power, a fluid producer factory, and returns
 /// (world, segment_id, fluid_network_id).
-fn setup_fluid_producer_world() -> (World, SegmentId, factory_types::FluidNetworkId) {
+fn setup_fluid_producer_world() -> (World, SegmentId, factory_types::FluidNetworkRef) {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
@@ -1057,7 +1057,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
 
     // Detach
     let result = world.detach_fluid_input(factory_ref, 0).unwrap();
-    assert_eq!(result.previous_network, fluid_net);
+    assert_eq!(result.previous_network, fluid_net.local);
     assert_eq!(result.retained_level, level_before);
 
     // Verify level is preserved after detach
@@ -1118,7 +1118,7 @@ fn fluid_attach_consumer_to_new_network_resumes_production() {
     let result = world
         .attach_fluid_input_to_network(factory_ref, 0, new_fluid_net)
         .unwrap();
-    assert_eq!(result.network, new_fluid_net);
+    assert_eq!(result.network, new_fluid_net.local);
 
     // Run and verify factory produces with new network
     let items_before = {
@@ -1306,7 +1306,7 @@ fn fluid_detach_producer_retains_level() {
 
     // Detach
     let result = world.detach_fluid_output(factory_ref, 0).unwrap();
-    assert_eq!(result.previous_network, fluid_net);
+    assert_eq!(result.previous_network, fluid_net.local);
     assert_eq!(result.retained_level, level_before);
 
     // Verify producer buffer retains level and is disconnected
@@ -1353,7 +1353,8 @@ fn fluid_network_not_found_returns_error() {
     world.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Try to attach to a non-existent network
-    let fake_network = factory_types::FluidNetworkId(999);
+    let fake_network =
+        factory_types::FluidNetworkRef::new(segment_id, factory_types::FluidNetworkId(999));
     let result = world.attach_fluid_input_to_network(factory_ref, 0, fake_network);
     assert!(
         matches!(result, Err(FluidNetworkError::NetworkNotFound(_))),
@@ -1484,13 +1485,13 @@ fn factory_fluid_buffer_info_returns_correct_state() {
     assert_eq!(info.consumers[0].fluid_type, WATER);
     assert_eq!(info.consumers[0].capacity, 500);
     assert_eq!(info.consumers[0].volume_per_cycle, water_vpc);
-    assert_eq!(info.consumers[0].network_id, Some(water_net));
+    assert_eq!(info.consumers[0].network_id, Some(water_net.local));
 
     // Producer: steam
     assert_eq!(info.producers[0].fluid_type, STEAM);
     assert_eq!(info.producers[0].capacity, 500);
     assert_eq!(info.producers[0].volume_per_cycle, steam_vpc);
-    assert_eq!(info.producers[0].network_id, Some(steam_net));
+    assert_eq!(info.producers[0].network_id, Some(steam_net.local));
 
     // Consumer level should be > 0 after 20 ticks with full satisfaction
     assert!(
@@ -1668,7 +1669,7 @@ fn recipe_change_swaps_fluid_type() {
         info.consumers[0].fluid_type, STEAM,
         "Consumer buffer should now be steam type"
     );
-    assert_eq!(info.consumers[0].network_id, Some(steam_net));
+    assert_eq!(info.consumers[0].network_id, Some(steam_net.local));
 }
 
 // =========================================================================
@@ -3304,7 +3305,7 @@ fn passive_stalled_query_api() {
 
     let source_id = world.add_passive_fluid_source(segment_id, 100).unwrap();
     world
-        .attach_passive_fluid_source(segment_id, source_id, fluid_node)
+        .attach_passive_fluid_source(segment_id, source_id, fluid_node.local)
         .unwrap();
 
     // No consumption attached yet, pool at capacity → stalled
@@ -3658,7 +3659,7 @@ fn active_water_extractor_with_power_bootstrap_removal() {
 /// Flushing a network with online production/consumption returns an error.
 #[test]
 fn flush_errors_when_in_use() {
-    let (mut world, _, fluid_net) = setup_fluid_consumer_world();
+    let (mut world, _segment_id, fluid_net) = setup_fluid_consumer_world();
 
     // Run until factory is online
     for _ in 0..30 {

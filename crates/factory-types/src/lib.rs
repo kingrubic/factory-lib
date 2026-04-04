@@ -675,6 +675,8 @@ pub type FluidType = u16;
 
 define_simple_id!(FluidNetworkId, u32);
 define_simple_id!(FluidNodeId, u32);
+define_ref_type!(FluidNodeRef, FluidNodeId);
+define_ref_type!(FluidNetworkRef, FluidNetworkId);
 define_generational_id!(FluidTankId, ord);
 define_generational_id!(PassiveFluidSourceId, ord);
 
@@ -718,13 +720,13 @@ pub struct FluidRequirement {
 #[rkyv(derive(Hash, PartialEq, Eq))]
 pub enum FluidEntityId {
     /// Factory fluid input port (consumer buffer).
-    FactoryInput(FactoryRef, u8),
+    FactoryInput(FactoryId, u8),
     /// Factory fluid output port (producer buffer).
-    FactoryOutput(FactoryRef, u8),
+    FactoryOutput(FactoryId, u8),
     /// Tank providing pool capacity.
-    Tank(SegmentId, FluidTankId),
+    Tank(FluidTankId),
     /// Passive fluid source (pump).
-    PassiveSource(SegmentId, PassiveFluidSourceId),
+    PassiveSource(PassiveFluidSourceId),
 }
 
 /// Identifies a factory's fluid port for direct factory-to-factory connections.

@@ -18,7 +18,6 @@
 
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
-use crate::fluid::FluidNodeGraph;
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
@@ -73,9 +72,6 @@ pub struct WorldSnapshot {
     pub(crate) cyclic_generator_arrays: CyclicGeneratorArrays,
     pub(crate) node_cyclic_generators: DenseMap<PowerNodeId, Vec<CyclicGeneratorId>>,
 
-    /// Fluid node graph (topology + entity attachments).
-    pub(crate) fluid_node_graph: FluidNodeGraph,
-
     /// All drone networks with their IDs.
     pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
 
@@ -106,7 +102,6 @@ pub struct WorldSnapshot {
     /// ID generation counters.
     pub next_segment: usize,
     pub next_power_network_id: u32,
-    pub next_fluid_network_id: u32,
     pub next_drone_network_id: u32,
 }
 
@@ -115,7 +110,6 @@ impl fmt::Debug for WorldSnapshot {
         f.debug_struct("WorldSnapshot")
             .field("segments", &self.segments.len())
             .field("power_networks", &self.power_networks.len())
-            .field("fluid_node_graph_nodes", &"...")
             .field("drone_networks", &self.drone_networks.len())
             .field("current_tick", &self.current_tick)
             .finish()
