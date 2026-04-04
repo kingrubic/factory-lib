@@ -46,7 +46,8 @@ jobs:
               'crates/' \
               'Cargo.toml' \
               'Cargo.lock' \
-              '.config/nextest.toml')
+              '.config/nextest.toml' \
+              '.github/workflows/')
 
             if [ -z "$CHANGES" ]; then
               echo "No relevant changes since last successful run"
