@@ -2650,17 +2650,15 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    // Tombstone fluid buffers
+                    // Tombstone fluid buffers (disjoint field access avoids .to_vec() copies)
                     {
-                        let consumer_ids: Vec<_> =
-                            segment.factory_arrays().fluid_consumer_ids(id).to_vec();
-                        let producer_ids: Vec<_> =
-                            segment.factory_arrays().fluid_producer_ids(id).to_vec();
-                        let fluid_buffers = segment.fluid_buffers_mut();
-                        for cid in consumer_ids {
+                        let consumer_ids = segment.factory_arrays.fluid_consumer_ids(id);
+                        let producer_ids = segment.factory_arrays.fluid_producer_ids(id);
+                        let fluid_buffers = &mut segment.fluid_buffers;
+                        for &cid in consumer_ids {
                             fluid_buffers.tombstone_consumer(cid);
                         }
-                        for pid in producer_ids {
+                        for &pid in producer_ids {
                             fluid_buffers.tombstone_producer(pid);
                         }
                     }

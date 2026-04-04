@@ -91,12 +91,12 @@ impl Segment {
                     self.fluid_networks_scratch2.push(nid);
                 }
             }
-            // Drain scratch into a local slice to avoid holding &self during mutation.
-            let wake_count = self.fluid_networks_scratch.len();
-            for i in 0..wake_count {
-                let nid = self.fluid_networks_scratch[i];
+            // Take scratch to iterate without holding &self during mutation.
+            let scratch = std::mem::take(&mut self.fluid_networks_scratch);
+            for &nid in &scratch {
                 self.targeted_fluid_wake(nid);
             }
+            self.fluid_networks_scratch = scratch;
             if !self.fluid_networks_scratch2.is_empty() {
                 // collect_fluid_satisfaction_changed takes &[FluidNetworkId]
                 // but also needs &mut self — use index-based access.
