@@ -6,6 +6,9 @@ on:
     - cron: '0 2 * * *'
   workflow_dispatch:
 
+permissions:
+  statuses: write
+
 env:
   CARGO_TERM_COLOR: always
 
