@@ -27,5 +27,8 @@ Cargo.lock
 # JSON files in root directory
 /*.json
 
+# Project-local temp directory (review diffs, scratch files)
+.tmp/
+
 # claude local project preferences
 .claude/
