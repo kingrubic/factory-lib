@@ -17,8 +17,8 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 #[cfg(test)]
 use factory_types::FluidType;
 use factory_types::{
-    FactoryRef, FluidConsumerId, FluidEntityId, FluidNetworkId, FluidNodeId, FluidProducerId,
-    FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId, SegmentId,
+    FactoryFluidPort, FactoryRef, FluidConsumerId, FluidEntityId, FluidNetworkId, FluidNodeId,
+    FluidProducerId, FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId, SegmentId,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -1471,6 +1471,71 @@ impl World {
     }
 
     // =========================================================================
+    // Fluid Factory-to-Factory Port Connection (Public API)
+    // =========================================================================
+
+    /// Connect two factory fluid ports directly (factory-to-factory).
+    ///
+    /// Creates an implicit node for each port and connects them, merging their
+    /// networks. Either port may be an input or output. The caller never manages
+    /// the implicit nodes — they are cleaned up automatically on disconnect via
+    /// the existing [`disconnect_fluid_input`] / [`disconnect_fluid_output`] methods.
+    ///
+    /// Returns the resulting network and affected factories (for cache sync).
+    pub fn connect_factory_fluid_ports(
+        &mut self,
+        port_a: FactoryFluidPort,
+        port_b: FactoryFluidPort,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        // Early reject cross-segment connections (fluid networks cannot span segments)
+        if port_a.segment() != port_b.segment() {
+            return Err(FluidNodeError::SegmentMismatch {
+                segment_a: port_a.segment(),
+                segment_b: port_b.segment(),
+            });
+        }
+
+        // Step 1: Create implicit node for port A
+        let (node_a, _net_a) = self.add_fluid_node(port_a.segment())?;
+
+        // Step 2: Attach port A to node A
+        if let Err(e) = self.attach_port_to_node(port_a, node_a) {
+            let _ = self.remove_fluid_node(node_a);
+            return Err(e);
+        }
+
+        // Step 3: Create implicit node for port B
+        let (node_b, _net_b) = match self.add_fluid_node(port_b.segment()) {
+            Ok(result) => result,
+            Err(e) => {
+                let _ = self.detach_port_from_node(port_a);
+                let _ = self.remove_fluid_node(node_a);
+                return Err(e);
+            }
+        };
+
+        // Step 4: Attach port B to node B
+        if let Err(e) = self.attach_port_to_node(port_b, node_b) {
+            let _ = self.remove_fluid_node(node_b);
+            let _ = self.detach_port_from_node(port_a);
+            let _ = self.remove_fluid_node(node_a);
+            return Err(e);
+        }
+
+        // Step 5: Connect implicit nodes (merges networks)
+        match self.connect_fluid_nodes(node_a, node_b) {
+            Ok(result) => Ok(result),
+            Err(e) => {
+                let _ = self.detach_port_from_node(port_b);
+                let _ = self.remove_fluid_node(node_b);
+                let _ = self.detach_port_from_node(port_a);
+                let _ = self.remove_fluid_node(node_a);
+                Err(e)
+            }
+        }
+    }
+
+    // =========================================================================
     // Fluid Factory Port Attachment to Nodes (Internal)
     // =========================================================================
 
@@ -1564,6 +1629,37 @@ impl World {
         // Then detach from network
         self.detach_fluid_output(factory, output_index)
             .map_err(|_| FluidNodeError::EntityNotFound)
+    }
+
+    /// Attach a factory fluid port to a node (dispatches to input or output).
+    fn attach_port_to_node(
+        &mut self,
+        port: FactoryFluidPort,
+        node: FluidNodeId,
+    ) -> Result<FluidAttachResult, FluidNodeError> {
+        match port {
+            FactoryFluidPort::Input(factory, index) => {
+                self.attach_fluid_input_to_node(factory, index as usize, node)
+            }
+            FactoryFluidPort::Output(factory, index) => {
+                self.attach_fluid_output_to_node(factory, index as usize, node)
+            }
+        }
+    }
+
+    /// Detach a factory fluid port from its node (dispatches to input or output).
+    fn detach_port_from_node(
+        &mut self,
+        port: FactoryFluidPort,
+    ) -> Result<FluidDetachResult, FluidNodeError> {
+        match port {
+            FactoryFluidPort::Input(factory, index) => {
+                self.detach_fluid_input_from_node(factory, index as usize)
+            }
+            FactoryFluidPort::Output(factory, index) => {
+                self.detach_fluid_output_from_node(factory, index as usize)
+            }
+        }
     }
 
     /// Returns the node a factory fluid input is attached to.

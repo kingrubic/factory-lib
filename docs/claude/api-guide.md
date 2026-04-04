@@ -400,6 +400,7 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | **Fluid Factory Ports** | | |
 | Connect fluid input to junction | factory-client | `client.connect_fluid_input(factory, idx, junction)` |
 | Connect fluid output to junction | factory-client | `client.connect_fluid_output(factory, idx, junction)` |
+| Connect factory port to factory port | factory-client | `client.connect_factory_fluid_ports(port_a, port_b)` |
 | Disconnect fluid input | factory-client | `client.disconnect_fluid_input(factory, idx)` |
 | Disconnect fluid output | factory-client | `client.disconnect_fluid_output(factory, idx)` |
 | Query fluid buffers | factory-client | `client.factory_fluid_buffer_info(FactoryRef)` |

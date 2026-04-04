@@ -727,6 +727,40 @@ pub enum FluidEntityId {
     PassiveSource(SegmentId, PassiveFluidSourceId),
 }
 
+/// Identifies a factory's fluid port for direct factory-to-factory connections.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq))]
+pub enum FactoryFluidPort {
+    /// A fluid input (consumer) port.
+    Input(FactoryRef, u8),
+    /// A fluid output (producer) port.
+    Output(FactoryRef, u8),
+}
+
+impl FactoryFluidPort {
+    pub fn factory_ref(&self) -> FactoryRef {
+        match self {
+            Self::Input(f, _) | Self::Output(f, _) => *f,
+        }
+    }
+
+    pub fn segment(&self) -> SegmentId {
+        self.factory_ref().segment
+    }
+}
+
 // =============================================================================
 // Drone Logistics IDs (Mixed - see individual types)
 // =============================================================================

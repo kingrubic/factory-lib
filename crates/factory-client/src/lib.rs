@@ -138,10 +138,11 @@ use factory_protocol::mutation::{
 };
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
-    FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidRate, FluidTankId,
-    FluidVolume, ItemType, PassiveConsumerId, PassiveFluidSourceId, PassiveGeneratorId,
-    PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId,
-    StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
+    FactoryFluidPort, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidRate,
+    FluidTankId, FluidVolume, ItemType, PassiveConsumerId, PassiveFluidSourceId,
+    PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId, RouterRef, SegmentId,
+    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
+    TransportMode,
 };
 use tracing::info;
 
@@ -941,6 +942,20 @@ impl ClientSubsystem {
         output_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         let result = self.world.disconnect_fluid_output(factory, output_index)?;
+        self.sync_factory_caches_batch(&result.affected_factories);
+        Ok(result)
+    }
+
+    /// Connect two factory fluid ports directly (factory-to-factory).
+    ///
+    /// Creates implicit nodes for both ports and connects them.
+    /// Syncs caches for factories affected by network merge.
+    pub fn connect_factory_fluid_ports(
+        &mut self,
+        port_a: FactoryFluidPort,
+        port_b: FactoryFluidPort,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        let result = self.world.connect_factory_fluid_ports(port_a, port_b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
