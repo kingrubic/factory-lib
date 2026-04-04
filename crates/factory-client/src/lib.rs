@@ -99,10 +99,9 @@ pub use factory_types;
 // Re-export commonly used types for convenience
 pub use factory_core::drone::{DroneError, StationInfo, StationSlotInfo};
 pub use factory_core::fluid::{
-    FactoryFluidBufferInfo, FluidBufferSlotInfo, FluidConnectionMutationResult,
-    FluidConnectionResult, FluidDisconnectionMutationResult, FluidDisconnectionResult,
-    FluidFlushResult, FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
-    PassiveFluidSourceError,
+    FluidConnectionMutationResult, FluidConnectionResult, FluidDisconnectionMutationResult,
+    FluidDisconnectionResult, FluidFlushResult, FluidNetworkError, FluidNetworkStats,
+    FluidNodeError, FluidNodeRemovalResult, PassiveFluidSourceError,
 };
 pub use factory_core::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -1095,14 +1094,6 @@ impl ClientSubsystem {
             });
         }
         self.world.factory_buffer_info(factory)
-    }
-
-    /// Returns per-buffer information for a factory's fluid inputs and outputs.
-    ///
-    /// Each slot includes the fluid type, current level, capacity, volume per cycle,
-    /// and attached network ID. Returns `None` if the segment or factory doesn't exist.
-    pub fn factory_fluid_buffer_info(&self, factory: FactoryRef) -> Option<FactoryFluidBufferInfo> {
-        self.world.factory_fluid_buffer_info(factory)
     }
 
     /// Returns the number of input and output buffer ports for a factory.

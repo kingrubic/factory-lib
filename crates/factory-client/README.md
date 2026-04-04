@@ -443,7 +443,7 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 | `detach_fluid_input(factory, idx)` | Detach factory fluid input |
 | `attach_fluid_output_to_network(factory, idx, net)` | Attach factory fluid output to network |
 | `detach_fluid_output(factory, idx)` | Detach factory fluid output |
-| `factory_fluid_buffer_info(FactoryRef)` | Get fluid buffer layout for a factory |
+| `fluid_buffer_cache(segment)` | Get cached fluid buffer state (use `FluidBufferCacheEntry` methods) |
 | **Drone Networks** | |
 | `add_drone_network()` | Add drone network |
 | `add_drone_network_with_config(config_id)` | Add drone network with transport cost config |

@@ -22,7 +22,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
 | Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
 | Power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()`, `attach_passive_generator()` |
-| Fluid networks | `ClientSubsystem` | `add_fluid_node()`, `connect_fluid_nodes()`, `add_tank()` |
+| Fluid networks | `ClientSubsystem` | `add_fluid_node(segment_id)`, `connect_fluid_nodes()`, `add_tank()` |
 | Drone networks | `ClientSubsystem` | `add_drone_network()`, `set_station_coords()` |
 | Energy buffers | `ClientSubsystem` | `add_energy_buffer()`, `attach_energy_buffer()` |
 | Research accumulation | `ClientSubsystem` | `drain_research()`, `research_points()` |
@@ -354,7 +354,7 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Push stacks to storage | factory-client | `client.storage_push_stacks(StorageRef, &[Stack])` |
 | Pull from storage | factory-client | `client.storage_pull(StorageRef, max_stacks, stack_size)` |
 | Query factory buffers | factory-client | `client.factory_buffer_info(FactoryRef)` |
-| Query fluid buffers | factory-client | `client.factory_fluid_buffer_info(FactoryRef)` |
+| Query fluid buffers (cached) | factory-client | `FluidBufferCacheEntry` via `client.fluid_buffer_cache(segment)` |
 | Push to factory buffer | factory-client | `client.factory_buffer_push(FactoryRef, ConnectionBufferId, Stack)` |
 | Pull from factory buffer | factory-client | `client.factory_buffer_pull(FactoryRef, ConnectionBufferId, count)` |
 | Set storage mode | factory-client | `client.set_storage_mode(StorageRef, mode)` |
@@ -378,7 +378,7 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Fluid network stats | factory-client | `client.fluid_network_stats(network_id)` |
 | Flush fluid network | factory-client | `client.flush_fluid_network(network_id)` |
 | **Fluid Nodes** | | |
-| Add fluid node | factory-client | `client.add_fluid_node()` |
+| Add fluid node | factory-client | `client.add_fluid_node(segment_id)` |
 | Remove fluid node | factory-client | `client.remove_fluid_node(node_id)` |
 | Connect fluid nodes | factory-client | `client.connect_fluid_nodes(a, b)` |
 | Disconnect fluid nodes | factory-client | `client.disconnect_fluid_nodes(a, b)` |
@@ -388,22 +388,22 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | List entities in network | factory-client | `client.entities_in_fluid_network(network_id)` |
 | **Fluid Tanks** | | |
 | Add tank | factory-client | `client.add_tank(node_id, capacity)` |
-| Remove tank | factory-client | `client.remove_tank(tank_id)` |
-| Query tank capacity | factory-client | `client.tank_capacity(tank_id)` |
-| Query tank node | factory-client | `client.tank_node(tank_id)` |
+| Remove tank | factory-client | `client.remove_tank(segment_id, tank_id)` |
+| Query tank capacity | factory-client | `client.tank_capacity(segment_id, tank_id)` |
+| Query tank node | factory-client | `client.tank_node(segment_id, tank_id)` |
 | **Fluid Sources** | | |
-| Add passive source | factory-client | `client.add_passive_fluid_source(rate)` |
-| Attach passive source | factory-client | `client.attach_passive_fluid_source(source_id, node)` |
-| Detach passive source | factory-client | `client.detach_passive_fluid_source(source_id)` |
-| Remove passive source | factory-client | `client.remove_passive_fluid_source(source_id)` |
-| Query source rate | factory-client | `client.passive_source_rate(source_id)` |
+| Add passive source | factory-client | `client.add_passive_fluid_source(segment_id, rate)` |
+| Attach passive source | factory-client | `client.attach_passive_fluid_source(segment_id, source_id, node)` |
+| Detach passive source | factory-client | `client.detach_passive_fluid_source(segment_id, source_id)` |
+| Remove passive source | factory-client | `client.remove_passive_fluid_source(segment_id, source_id)` |
+| Query source rate | factory-client | `client.passive_source_rate(segment_id, source_id)` |
 | **Fluid Factory Ports** | | |
 | Connect fluid input to junction | factory-client | `client.connect_fluid_input(factory, idx, junction)` |
 | Connect fluid output to junction | factory-client | `client.connect_fluid_output(factory, idx, junction)` |
 | Connect factory port to factory port | factory-client | `client.connect_factory_fluid_ports(port_a, port_b)` |
 | Disconnect fluid input | factory-client | `client.disconnect_fluid_input(factory, idx)` |
 | Disconnect fluid output | factory-client | `client.disconnect_fluid_output(factory, idx)` |
-| Query fluid buffers | factory-client | `client.factory_fluid_buffer_info(FactoryRef)` |
+| Query fluid buffers (cached) | factory-client | `FluidBufferCacheEntry` via `client.fluid_buffer_cache(segment)` |
 | **Drone Networks** | | |
 | Add drone network | factory-client | `client.add_drone_network()` |
 | Add drone network (with config) | factory-client | `client.add_drone_network_with_config(config_id)` |

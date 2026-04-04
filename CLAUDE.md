@@ -128,7 +128,7 @@ All ID types (`PowerNetworkId`, `FluidNetworkId`, `StationId`, etc.) use `u32` i
 
 - **Memory bandwidth over compute**: Factory simulations are bottlenecked by memory bandwidth and cache pressure, not ALU throughput. Thousands of entities are ticked per frame, so the hot loop is "load state, do trivial math, store state" repeated across large arrays. Optimise for fewer cache misses and smaller working sets — not fewer instructions. This principle motivates SoA layout, sleep/wake skipping, and keeping hot fields narrow.
 - **SoA over AoS**: Hot execution data uses Structure-of-Arrays for cache efficiency (e.g., `FactoryArrays`, `RouterArrays`, `StationPowerBuffers`)
-- **Lazy evaluation**: Components sleep when idle and wake on events or scheduled ticks
+- **Lazy evaluation**: Components sleep when idle and wake on events or scheduled ticks. Lazy-evaluated fields (e.g., consumer fluid levels) are stale in raw SoA storage between wakes. Never expose these directly in the `factory-client` public API — clients must read them through a caching + interpolation layer (e.g., `FluidBufferCacheEntry`) that syncs on wake and interpolates between ticks.
 - **Segment-local data**: All mutable state lives in segments for future parallelism
 - **Compile-time checking**: Prefer compile-time over runtime checks (avoid `RefCell`)
 - **Safe borrowing**: Use `split_at_mut` for multiple mutable references, or use disjoint field borrows, never `unsafe`

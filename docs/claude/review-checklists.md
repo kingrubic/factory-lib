@@ -93,12 +93,14 @@ Watch for: using pending IDs before commit resolves them, missing cascade cleanu
 Watch for: satisfaction outside [0, 1024], stale `last_observed_power`, station buffers crossing segment boundaries.
 
 ### Fluid System
-- **Passive flow**: Fluid moves from higher-pressure nodes to lower-pressure nodes each tick
-- **Network topology**: Fluid networks track connected nodes; topology changes require network rebuild
-- **Volume conservation**: Total fluid volume across a network must be conserved during flow steps
-- **Tank buffers**: Tanks have capacity limits; overflow must be handled (reject or back-pressure)
+- **Segment-local networks**: Fluid networks are owned by segments (not World). Cross-segment fluid connections are rejected with `SegmentMismatch`. World routes API calls via `fluid_network_segments` reverse index
+- **Network topology**: `FluidNodeGraph` is global (World-level); `FluidNetwork` instances are segment-local. Topology changes (merge/split) update the reverse index
+- **Volume conservation**: Total fluid volume across a network must be conserved during flow steps (producer drain + surplus distribution in `run_fluid_post_execution`)
+- **Tank buffers**: Tanks have capacity limits; overflow must be handled (reject or back-pressure). Tanks are segment-local (`FluidTankArrays` on Segment)
+- **Producer VPC tracking**: Producer volume-per-cycle (VPC) contributes implicit pool capacity. Detaching a producer must remove its VPC from the network
+- **Factory-to-factory connections**: `connect_factory_fluid_ports` creates implicit nodes with rollback on failure. Disconnecting one side removes that side's implicit node; the other survives
 
-Watch for: volume loss/gain during flow, stale network topology after mutations, capacity overflow.
+Watch for: volume loss/gain during flow, stale `fluid_network_segments` reverse index after mutations, capacity overflow, leaked implicit nodes on rollback failure, cross-segment connection attempts.
 
 ### Drone System
 - **Station pairing**: Drones fly between paired stations; pairing must be symmetric

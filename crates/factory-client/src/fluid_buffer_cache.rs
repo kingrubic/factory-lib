@@ -13,7 +13,7 @@
 
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::segment::Segment;
-use factory_types::{FactoryId, FluidType, Ticks};
+use factory_types::{CompactFluidVolume, FactoryId, FluidNetworkId, FluidType, Ticks};
 
 use crate::RenderTick;
 
@@ -22,13 +22,19 @@ use crate::RenderTick;
 struct ConsumerSlot {
     /// Fluid level in mB at sync time.
     level: f32,
-    /// Buffer capacity in mB.
+    /// Buffer capacity in mB (f32 for interpolation clamping).
     capacity: f32,
     /// Fill rate in mB/tick, pre-scaled by network satisfaction.
     /// Computed as `(satisfaction / 1024) × (vpc / tpc)`.
     fill_rate: f32,
     /// Fluid type for display.
     fluid_type: FluidType,
+    /// Integer buffer capacity for UI display.
+    capacity_raw: CompactFluidVolume,
+    /// Volume consumed per factory cycle (mB).
+    volume_per_cycle: CompactFluidVolume,
+    /// Fluid network this buffer is connected to, or `None` if detached.
+    network_id: Option<FluidNetworkId>,
 }
 
 /// Cached producer buffer slot (static snapshot).
@@ -40,6 +46,12 @@ struct ProducerSlot {
     capacity: f32,
     /// Fluid type for display.
     fluid_type: FluidType,
+    /// Integer buffer capacity for UI display.
+    capacity_raw: CompactFluidVolume,
+    /// Volume produced per factory cycle (mB).
+    volume_per_cycle: CompactFluidVolume,
+    /// Fluid network this buffer is connected to, or `None` if detached.
+    network_id: Option<FluidNetworkId>,
 }
 
 /// Cached fluid buffer state for a single factory.
@@ -99,6 +111,9 @@ impl FluidBufferCacheEntry {
                 capacity,
                 fill_rate,
                 fluid_type,
+                capacity_raw: fb.consumer_capacity(cid),
+                volume_per_cycle: fb.consumer_volume_per_cycle(cid),
+                network_id,
             });
         }
 
@@ -115,6 +130,9 @@ impl FluidBufferCacheEntry {
                 level,
                 capacity,
                 fluid_type,
+                capacity_raw: fb.producer_capacity(pid),
+                volume_per_cycle: fb.producer_volume_per_cycle(pid),
+                network_id: fb.producer_network_id(pid),
             });
         }
     }
@@ -185,6 +203,36 @@ impl FluidBufferCacheEntry {
     pub fn producer_level(&self, slot: usize) -> Option<f32> {
         self.producers.get(slot).map(|s| s.level)
     }
+
+    /// Returns the integer capacity (mB) for a consumer slot.
+    pub fn consumer_capacity(&self, slot: usize) -> Option<CompactFluidVolume> {
+        self.consumers.get(slot).map(|s| s.capacity_raw)
+    }
+
+    /// Returns the volume consumed per factory cycle (mB) for a consumer slot.
+    pub fn consumer_volume_per_cycle(&self, slot: usize) -> Option<CompactFluidVolume> {
+        self.consumers.get(slot).map(|s| s.volume_per_cycle)
+    }
+
+    /// Returns the fluid network ID for a consumer slot.
+    pub fn consumer_network_id(&self, slot: usize) -> Option<Option<FluidNetworkId>> {
+        self.consumers.get(slot).map(|s| s.network_id)
+    }
+
+    /// Returns the integer capacity (mB) for a producer slot.
+    pub fn producer_capacity(&self, slot: usize) -> Option<CompactFluidVolume> {
+        self.producers.get(slot).map(|s| s.capacity_raw)
+    }
+
+    /// Returns the volume produced per factory cycle (mB) for a producer slot.
+    pub fn producer_volume_per_cycle(&self, slot: usize) -> Option<CompactFluidVolume> {
+        self.producers.get(slot).map(|s| s.volume_per_cycle)
+    }
+
+    /// Returns the fluid network ID for a producer slot.
+    pub fn producer_network_id(&self, slot: usize) -> Option<Option<FluidNetworkId>> {
+        self.producers.get(slot).map(|s| s.network_id)
+    }
 }
 
 #[cfg(test)]
@@ -209,6 +257,9 @@ mod tests {
                     capacity,
                     fill_rate,
                     fluid_type,
+                    capacity_raw: capacity as CompactFluidVolume,
+                    volume_per_cycle: 0,
+                    network_id: None,
                 })
                 .collect(),
             producers: producers
@@ -217,6 +268,9 @@ mod tests {
                     level,
                     capacity,
                     fluid_type,
+                    capacity_raw: capacity as CompactFluidVolume,
+                    volume_per_cycle: 0,
+                    network_id: None,
                 })
                 .collect(),
         }
@@ -362,6 +416,45 @@ mod tests {
         assert_eq!(entry.sync_tick(), 0);
         assert_eq!(entry.consumer_count(), 0);
         assert_eq!(entry.producer_count(), 0);
+    }
+
+    #[test]
+    fn consumer_metadata_getters() {
+        let mut entry = FluidBufferCacheEntry::default();
+        entry.consumers.push(ConsumerSlot {
+            level: 50.0,
+            capacity: 500.0,
+            fill_rate: 1.0,
+            fluid_type: 1,
+            capacity_raw: 500,
+            volume_per_cycle: 100,
+            network_id: Some(FluidNetworkId(7)),
+        });
+
+        assert_eq!(entry.consumer_capacity(0), Some(500));
+        assert_eq!(entry.consumer_volume_per_cycle(0), Some(100));
+        assert_eq!(entry.consumer_network_id(0), Some(Some(FluidNetworkId(7))));
+        // Out of range
+        assert_eq!(entry.consumer_capacity(1), None);
+    }
+
+    #[test]
+    fn producer_metadata_getters() {
+        let mut entry = FluidBufferCacheEntry::default();
+        entry.producers.push(ProducerSlot {
+            level: 30.0,
+            capacity: 200.0,
+            fluid_type: 2,
+            capacity_raw: 200,
+            volume_per_cycle: 50,
+            network_id: None,
+        });
+
+        assert_eq!(entry.producer_capacity(0), Some(200));
+        assert_eq!(entry.producer_volume_per_cycle(0), Some(50));
+        assert_eq!(entry.producer_network_id(0), Some(None));
+        // Out of range
+        assert_eq!(entry.producer_capacity(1), None);
     }
 
     #[test]
