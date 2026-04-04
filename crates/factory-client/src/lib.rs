@@ -137,8 +137,8 @@ use factory_protocol::mutation::{
 };
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
-    FactoryFluidPort, FactoryId, FactoryRef, FluidEntityId, FluidNetworkId, FluidNetworkRef,
-    FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidVolume, ItemType, PassiveConsumerId,
+    FactoryFluidPort, FactoryId, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId,
+    FluidNodeRef, FluidRate, FluidTankId, FluidVolume, ItemType, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId,
     RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
     TransportCostConfigId, TransportMode,
@@ -773,8 +773,8 @@ impl ClientSubsystem {
         self.world.entities_in_fluid_network(network)
     }
 
-    /// Returns all fluid network IDs currently in use.
-    pub fn fluid_network_ids(&self) -> Vec<FluidNetworkId> {
+    /// Returns all fluid network refs currently in use.
+    pub fn fluid_network_ids(&self) -> Vec<FluidNetworkRef> {
         self.world.fluid_network_ids()
     }
 

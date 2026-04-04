@@ -372,7 +372,7 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Query all research caps | factory-client | `client.research_caps()` |
 | Check if capped | factory-client | `client.is_research_capped(ResearchTypeId)` |
 | **Fluid Networks** | | |
-| List fluid networks | factory-client | `client.fluid_network_ids()` |
+| List fluid networks | factory-client | `client.fluid_network_ids()` → `Vec<FluidNetworkRef>` |
 | Fluid satisfaction | factory-client | `client.fluid_satisfaction(network: FluidNetworkRef)` |
 | Fluid pool level | factory-client | `client.fluid_pool_level(network: FluidNetworkRef)` |
 | Fluid network stats | factory-client | `client.fluid_network_stats(network: FluidNetworkRef)` |

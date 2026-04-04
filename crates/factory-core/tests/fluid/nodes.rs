@@ -941,7 +941,7 @@ fn entities_visibility_apis() {
     // fluid_network_ids should include net_a
     let ids = world.fluid_network_ids();
     assert!(
-        ids.contains(&net_a.local),
+        ids.contains(&net_a),
         "fluid_network_ids should contain net_a"
     );
 }

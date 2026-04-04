@@ -128,8 +128,8 @@ impl FluidNodeGraph {
     /// Add a new fluid node. Returns the node ID.
     /// The node is created in its own singleton network.
     ///
-    /// `next_network_id` is the World-level counter shared across all network
-    /// allocation paths, preventing ID collisions.
+    /// `next_network_id` is the segment-local counter for allocating unique
+    /// network IDs within this segment.
     pub fn add_node(&mut self, next_network_id: &mut u32) -> (FluidNodeId, FluidNetworkId) {
         let node_id = FluidNodeId(self.next_node_id as u32);
         self.next_node_id += 1;
@@ -166,7 +166,7 @@ impl FluidNodeGraph {
     /// must create new `FluidNetwork` objects for every resulting ID and remove
     /// the old one.
     ///
-    /// `next_network_id` is the World-level counter for allocating new network IDs.
+    /// `next_network_id` is the segment-local counter for allocating new network IDs.
     pub fn remove_node(
         &mut self,
         node_id: FluidNodeId,

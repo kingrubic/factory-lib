@@ -852,12 +852,6 @@ impl World {
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
-        // Determine the old network before the graph operation
-        let _old_network = segment
-            .fluid_node_graph
-            .network_for_node(a)
-            .ok_or(FluidNodeError::NodeNotFound(a))?;
-
         let result = segment.fluid_graph_disconnect_nodes(a, b)?;
 
         let mut affected_factories_set = HashSet::new();
@@ -962,14 +956,18 @@ impl World {
         segment.fluid_node_graph.entities_in_network(network.local)
     }
 
-    /// Returns all fluid network IDs currently in use across all segments.
-    pub fn fluid_network_ids(&self) -> Vec<FluidNetworkId> {
-        let mut ids = Vec::new();
-        for arc in self.segments.values() {
+    /// Returns all fluid network refs currently in use across all segments.
+    pub fn fluid_network_ids(&self) -> Vec<FluidNetworkRef> {
+        let mut refs = Vec::new();
+        for (&seg_id, arc) in &self.segments {
             let segment = arc.lock().expect("segment lock poisoned");
-            ids.extend(segment.fluid_network_ids());
+            refs.extend(
+                segment
+                    .fluid_network_ids()
+                    .map(|id| FluidNetworkRef::new(seg_id, id)),
+            );
         }
-        ids
+        refs
     }
 
     // =========================================================================
@@ -1498,14 +1496,18 @@ impl World {
             .attach_fluid_input_to_network(factory, input_index, network_ref)
             .map_err(map_network_error)?;
 
-        // Register entity in node graph
+        // Register entity in node graph; roll back network attach on failure
         let entity = FluidEntityId::FactoryInput(factory.local, input_index as u8);
         let segment_arc = self
             .segments
             .get(&factory.segment)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        segment.fluid_node_graph.attach_entity(entity, node)?;
+        if let Err(e) = segment.fluid_node_graph.attach_entity(entity, node) {
+            drop(segment);
+            let _ = self.detach_fluid_input(factory, input_index);
+            return Err(e);
+        }
 
         Ok(result)
     }
@@ -1520,19 +1522,32 @@ impl World {
     ) -> Result<FluidDetachResult, FluidNodeError> {
         let entity = FluidEntityId::FactoryInput(factory.local, input_index as u8);
 
-        // Detach from node graph first
-        {
+        // Save the node before detaching so we can roll back
+        let node = {
             let segment_arc = self
                 .segments
                 .get(&factory.segment)
                 .ok_or(FluidNodeError::SegmentNotFound)?;
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
+            let node = segment
+                .fluid_node_graph
+                .node_for_entity(entity)
+                .ok_or(FluidNodeError::EntityNotFound)?;
             segment.fluid_node_graph.detach_entity(entity)?;
-        }
+            node
+        };
 
-        // Then detach from network
-        self.detach_fluid_input(factory, input_index)
-            .map_err(|_| FluidNodeError::EntityNotFound)
+        // Then detach from network; roll back graph detach on failure
+        match self.detach_fluid_input(factory, input_index) {
+            Ok(result) => Ok(result),
+            Err(_) => {
+                // Re-attach to graph to maintain consistency
+                let segment_arc = self.segments.get(&factory.segment).unwrap();
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                let _ = segment.fluid_node_graph.attach_entity(entity, node);
+                Err(FluidNodeError::EntityNotFound)
+            }
+        }
     }
 
     /// Attach a factory's fluid output buffer to a fluid node.
@@ -1564,14 +1579,18 @@ impl World {
             .attach_fluid_output_to_network(factory, output_index, network_ref)
             .map_err(map_network_error)?;
 
-        // Register entity in node graph
+        // Register entity in node graph; roll back network attach on failure
         let entity = FluidEntityId::FactoryOutput(factory.local, output_index as u8);
         let segment_arc = self
             .segments
             .get(&factory.segment)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        segment.fluid_node_graph.attach_entity(entity, node)?;
+        if let Err(e) = segment.fluid_node_graph.attach_entity(entity, node) {
+            drop(segment);
+            let _ = self.detach_fluid_output(factory, output_index);
+            return Err(e);
+        }
 
         Ok(result)
     }
@@ -1586,19 +1605,32 @@ impl World {
     ) -> Result<FluidDetachResult, FluidNodeError> {
         let entity = FluidEntityId::FactoryOutput(factory.local, output_index as u8);
 
-        // Detach from node graph first
-        {
+        // Save the node before detaching so we can roll back
+        let node = {
             let segment_arc = self
                 .segments
                 .get(&factory.segment)
                 .ok_or(FluidNodeError::SegmentNotFound)?;
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
+            let node = segment
+                .fluid_node_graph
+                .node_for_entity(entity)
+                .ok_or(FluidNodeError::EntityNotFound)?;
             segment.fluid_node_graph.detach_entity(entity)?;
-        }
+            node
+        };
 
-        // Then detach from network
-        self.detach_fluid_output(factory, output_index)
-            .map_err(|_| FluidNodeError::EntityNotFound)
+        // Then detach from network; roll back graph detach on failure
+        match self.detach_fluid_output(factory, output_index) {
+            Ok(result) => Ok(result),
+            Err(_) => {
+                // Re-attach to graph to maintain consistency
+                let segment_arc = self.segments.get(&factory.segment).unwrap();
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                let _ = segment.fluid_node_graph.attach_entity(entity, node);
+                Err(FluidNodeError::EntityNotFound)
+            }
+        }
     }
 
     /// Attach a factory fluid port to a node (dispatches to input or output).
@@ -1680,28 +1712,18 @@ impl World {
             .unwrap_or(0)
     }
 
-    /// Returns a snapshot of all fluid network satisfactions, indexed by
-    /// `FluidNetworkId`. Missing networks default to `FLUID_SCALE` (100%).
-    ///
-    /// Use with `Segment::set_fluid_satisfactions` for client-side cache sync.
-    pub fn collect_fluid_network_satisfactions(&self) -> Vec<u64> {
-        // Find the maximum network ID across all segments
-        let max_id = self
-            .segments
-            .values()
-            .flat_map(|arc| {
-                let segment = arc.lock().expect("segment lock poisoned");
-                segment.fluid_network_ids().collect::<Vec<_>>()
-            })
-            .map(|id| id.0)
-            .max()
-            .unwrap_or(0);
-        let mut satisfactions: Vec<u64> = vec![crate::fluid::FLUID_SCALE; max_id as usize + 1];
-        for arc in self.segments.values() {
+    /// Returns a snapshot of all fluid network satisfactions keyed by
+    /// `FluidNetworkRef`. Each segment's networks are queried independently
+    /// to avoid ID collisions across segments.
+    pub fn collect_fluid_network_satisfactions(
+        &self,
+    ) -> std::collections::HashMap<FluidNetworkRef, u64> {
+        let mut satisfactions = std::collections::HashMap::new();
+        for (&seg_id, arc) in &self.segments {
             let segment = arc.lock().expect("segment lock poisoned");
             for id in segment.fluid_network_ids() {
                 if let Some(network) = segment.fluid_network(id) {
-                    satisfactions[id.0 as usize] = network.satisfaction();
+                    satisfactions.insert(FluidNetworkRef::new(seg_id, id), network.satisfaction());
                 }
             }
         }
