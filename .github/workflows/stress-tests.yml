@@ -93,3 +93,12 @@ jobs:
         with:
           path: .last-stress-test-sha
           key: stress-tests-last-sha-${{ github.sha }}
+
+      - name: Set commit status
+        run: |
+          gh api repos/${{ github.repository }}/statuses/${{ github.sha }} \
+            -f state="success" \
+            -f context="Stress Tests" \
+            -f description="Stress tests passed"
+        env:
+          GH_TOKEN: ${{ github.token }}
