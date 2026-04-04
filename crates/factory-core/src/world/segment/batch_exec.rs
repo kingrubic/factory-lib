@@ -690,9 +690,13 @@ impl Segment {
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
 
-        // Ensure emission_pending bitmap is large enough for all factory indices.
+        // Ensure per-factory bitmaps are large enough for all factory indices.
         if self.emission_pending.len() < self.factory_arrays.len() {
             self.emission_pending.resize(self.factory_arrays.len());
+        }
+        if self.fluid_production_reported.len() < self.factory_arrays.len() {
+            self.fluid_production_reported
+                .resize(self.factory_arrays.len());
         }
 
         // Filter to only due factories (from drain_due_factories at tick start)
@@ -958,6 +962,7 @@ impl Segment {
                 &self.factory_arrays,
                 &self.fluid_buffers,
                 &[fid],
+                &mut self.fluid_production_reported,
                 &mut self.fluid_reports,
             );
             // Sync consumer delivery counters so the factory doesn't get
@@ -1035,6 +1040,7 @@ impl Segment {
             &mut self.fluid_buffers,
             completing,
             &self.fluid_delivered,
+            &mut self.delivery_fill_totals,
         );
 
         // Step A: Check output space and research cap, then partition (items + fluids)
@@ -1086,6 +1092,14 @@ impl Segment {
         };
         // Deposit fluid outputs for emitted factories
         deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &emitted);
+        // Report deferred fluid production online for first-time emitters
+        collect_fluid_production_online(
+            &self.factory_arrays,
+            &self.fluid_buffers,
+            &emitted,
+            &mut self.fluid_production_reported,
+            &mut self.fluid_reports,
+        );
         // Clear emission_pending for factories that successfully emitted
         for &fid in &emitted {
             self.emission_pending.clear_bit(fid.idx());
@@ -1184,6 +1198,7 @@ impl Segment {
             &mut self.fluid_buffers,
             idle_factories,
             &self.fluid_delivered,
+            &mut self.delivery_fill_totals,
         );
 
         // Check if factory can start (items + fluids + research: both inputs and outputs)
@@ -1458,10 +1473,10 @@ pub(super) fn consume_fluid_inputs(
     }
 }
 
-/// Collects fluid online reports for factories that just started a cycle.
+/// Collects fluid **consumption** online reports for factories that just started a cycle.
 ///
-/// For each started factory with fluid requirements, records consumption/production
-/// online events. These are processed by World after `run()` returns.
+/// Production online reports are deferred until the factory actually deposits fluid
+/// (see `collect_fluid_production_online`).
 pub(super) fn collect_fluid_reports_online(
     factory_arrays: &crate::production::FactoryArrays,
     fluid_buffers: &FluidBufferArrays,
@@ -1486,7 +1501,34 @@ pub(super) fn collect_fluid_reports_online(
                 });
             }
         }
-        // Report production online for fluid outputs
+        // NOTE: Production online is NOT reported here. It is deferred until
+        // the factory completes its first cycle and deposits fluid — see
+        // `collect_fluid_production_online`.
+    }
+}
+
+/// Collects deferred fluid **production** online reports for factories that just
+/// deposited fluid outputs after completing a cycle.
+///
+/// Only reports once per factory (tracked via `already_reported` bitmap).
+pub(super) fn collect_fluid_production_online(
+    factory_arrays: &crate::production::FactoryArrays,
+    fluid_buffers: &FluidBufferArrays,
+    emitted: &[FactoryId],
+    already_reported: &mut crate::utils::PackedBitmap,
+    reports: &mut Vec<super::FluidReport>,
+) {
+    for &fid in emitted {
+        if already_reported.get(fid.idx()) {
+            continue; // Already reported in a previous cycle
+        }
+        let Some(config) = factory_arrays.config(fid) else {
+            continue;
+        };
+        if config.fluid_outputs.is_empty() {
+            continue;
+        }
+        let tpc = factory_arrays.ticks_per_cycle(fid);
         let producer_ids = factory_arrays.fluid_producer_ids(fid);
         debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
         for (i, &pid) in producer_ids.iter().enumerate() {
@@ -1499,17 +1541,20 @@ pub(super) fn collect_fluid_reports_online(
                 });
             }
         }
+        already_reported.set(fid.idx());
     }
 }
 
 /// Collects fluid offline reports for factories that went idle.
 ///
 /// For each idle factory with fluid requirements, records consumption/production
-/// offline events. These are processed by World after `run()` returns.
+/// offline events. Production offline is only reported if the factory had
+/// previously reported production online (tracked via `production_reported`).
 pub(super) fn collect_fluid_reports_offline(
     factory_arrays: &crate::production::FactoryArrays,
     fluid_buffers: &FluidBufferArrays,
     idle: &[FactoryId],
+    production_reported: &mut crate::utils::PackedBitmap,
     reports: &mut Vec<super::FluidReport>,
 ) {
     for &fid in idle {
@@ -1530,18 +1575,21 @@ pub(super) fn collect_fluid_reports_offline(
                 });
             }
         }
-        // Report production offline for fluid outputs
-        let producer_ids = factory_arrays.fluid_producer_ids(fid);
-        debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
-        for (i, &pid) in producer_ids.iter().enumerate() {
-            if let Some(network_id) = fluid_buffers.producer_network_id(pid) {
-                let vpc = config.fluid_outputs[i].volume_per_cycle;
-                reports.push(super::FluidReport {
-                    network_id,
-                    rate: crate::fluid::fluid_rate_per_tick(vpc as u64, tpc as u64),
-                    kind: super::FluidReportKind::ProductionOffline,
-                });
+        // Report production offline only if production was previously reported online
+        if production_reported.get(fid.idx()) {
+            let producer_ids = factory_arrays.fluid_producer_ids(fid);
+            debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
+            for (i, &pid) in producer_ids.iter().enumerate() {
+                if let Some(network_id) = fluid_buffers.producer_network_id(pid) {
+                    let vpc = config.fluid_outputs[i].volume_per_cycle;
+                    reports.push(super::FluidReport {
+                        network_id,
+                        rate: crate::fluid::fluid_rate_per_tick(vpc as u64, tpc as u64),
+                        kind: super::FluidReportKind::ProductionOffline,
+                    });
+                }
             }
+            production_reported.clear_bit(fid.idx());
         }
     }
 }
@@ -1553,11 +1601,12 @@ pub(super) fn flush_fluid_consumers(
     fluid_buffers: &mut FluidBufferArrays,
     factories: &[FactoryId],
     fluid_delivered: &[u64],
+    delivery_fill_totals: &mut [u64],
 ) {
     for &fid in factories {
         let consumer_ids = factory_arrays.fluid_consumer_ids(fid);
         if !consumer_ids.is_empty() {
-            fluid_buffers.flush_consumers(consumer_ids, fluid_delivered);
+            fluid_buffers.flush_consumers(consumer_ids, fluid_delivered, delivery_fill_totals);
         }
     }
 }

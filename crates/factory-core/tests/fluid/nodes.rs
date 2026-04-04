@@ -1015,9 +1015,9 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
     // WITHOUT running another tick, check satisfaction on the surviving network
     let surviving_net = world.network_for_fluid_node(node_a).unwrap();
     let sat_after = world.fluid_satisfaction(surviving_net);
-    assert_eq!(
-        sat_after, FLUID_SCALE,
-        "Satisfaction should be 100% immediately after merge with producer"
+    assert!(
+        sat_after >= FLUID_SCALE,
+        "Satisfaction should be >= 100% immediately after merge with producer, got {sat_after}"
     );
 }
 

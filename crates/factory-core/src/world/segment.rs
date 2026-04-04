@@ -231,16 +231,19 @@ pub struct Segment {
     pub(super) fluid_drain_accepted: Vec<u64>,
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_drain_remaining: Vec<u64>,
+    /// Accumulates actual (capacity-clamped) consumer fills per network during
+    /// `flush_consumers`. Withdrawn from pools in `run_fluid_post_execution`.
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) fluid_surplus_per_consumer: Vec<u64>,
-    #[rkyv(with = rkyv::with::Skip)]
-    pub(super) fluid_surplus_counts: Vec<u32>,
-    #[rkyv(with = rkyv::with::Skip)]
-    pub(super) fluid_surplus_distributed: Vec<u64>,
+    pub(super) delivery_fill_totals: Vec<u64>,
     /// Deferred fluid network reports from batch execution.
     /// Accumulated during `execute_factory_batch` Phase 4, processed after `run()`.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_reports: Vec<FluidReport>,
+    /// Tracks which factories have had their fluid production rate reported to
+    /// the network.  Production is reported only after the first cycle completes
+    /// and fluid is actually deposited (deferred reporting).  Persistent so that
+    /// offline reports are emitted correctly after reload.
+    pub(super) fluid_production_reported: PackedBitmap,
     /// Reusable scratch for fluid wake/satisfaction-changed network IDs.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) fluid_networks_scratch: Vec<FluidNetworkId>,
@@ -453,11 +456,10 @@ impl Segment {
             fluid_drain_totals: Vec::new(),
             fluid_drain_accepted: Vec::new(),
             fluid_drain_remaining: Vec::new(),
-            fluid_surplus_per_consumer: Vec::new(),
-            fluid_surplus_counts: Vec::new(),
-            fluid_surplus_distributed: Vec::new(),
+            delivery_fill_totals: Vec::new(),
             // Fluid reports (deferred during batch execution)
             fluid_reports: Vec::new(),
+            fluid_production_reported: PackedBitmap::default(),
             fluid_networks_scratch: Vec::new(),
             fluid_networks_scratch2: Vec::new(),
             research_counters: DenseMap::new(),

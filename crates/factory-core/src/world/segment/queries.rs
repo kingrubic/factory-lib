@@ -183,12 +183,16 @@ impl Segment {
             slot_limit_config,
             &mut self.connection_buffers,
         );
-        // Clear stale emission_pending bit in case this slot was reused from a
-        // tombstoned factory that had a pending emission when it was removed.
+        // Clear stale bits in case this slot was reused from a tombstoned factory.
         if self.emission_pending.len() < self.factory_arrays.len() {
             self.emission_pending.resize(self.factory_arrays.len());
         }
+        if self.fluid_production_reported.len() < self.factory_arrays.len() {
+            self.fluid_production_reported
+                .resize(self.factory_arrays.len());
+        }
         self.emission_pending.clear_bit(id.idx());
+        self.fluid_production_reported.clear_bit(id.idx());
         id
     }
 

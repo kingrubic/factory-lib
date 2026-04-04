@@ -329,8 +329,9 @@ impl Segment {
         networks: &[&PowerNetwork],
     ) {
         use super::batch_exec::{
-            collect_fluid_reports_offline, collect_fluid_reports_online, consume_fluid_inputs,
-            deposit_fluid_outputs, has_fluid_inputs, has_fluid_output_space,
+            collect_fluid_production_online, collect_fluid_reports_offline,
+            collect_fluid_reports_online, consume_fluid_inputs, deposit_fluid_outputs,
+            has_fluid_inputs, has_fluid_output_space,
         };
 
         let _factory_span = tracing::trace_span!("run_factory_scalar").entered();
@@ -351,8 +352,11 @@ impl Segment {
             {
                 let consumer_ids = self.factory_arrays.fluid_consumer_ids(factory_id);
                 if !consumer_ids.is_empty() {
-                    self.fluid_buffers
-                        .flush_consumers(consumer_ids, &self.fluid_delivered);
+                    self.fluid_buffers.flush_consumers(
+                        consumer_ids,
+                        &self.fluid_delivered,
+                        &mut self.delivery_fill_totals,
+                    );
                 }
             }
 
@@ -380,6 +384,7 @@ impl Segment {
                         &self.factory_arrays,
                         &self.fluid_buffers,
                         &[factory_id],
+                        &mut self.fluid_production_reported,
                         &mut self.fluid_reports,
                     );
                     // Sync consumer delivery counters so the factory doesn't get
@@ -447,6 +452,14 @@ impl Segment {
         // Deposit fluid outputs if factory completed a cycle
         if produced {
             deposit_fluid_outputs(&self.factory_arrays, &mut self.fluid_buffers, &[factory_id]);
+            // Report deferred fluid production online for first-time emitters
+            collect_fluid_production_online(
+                &self.factory_arrays,
+                &self.fluid_buffers,
+                &[factory_id],
+                &mut self.fluid_production_reported,
+                &mut self.fluid_reports,
+            );
 
             // Accumulate research points for completed cycle
             if let Some(config) = self.factory_arrays.config(factory_id) {
@@ -498,6 +511,7 @@ impl Segment {
                 &self.factory_arrays,
                 &self.fluid_buffers,
                 &[factory_id],
+                &mut self.fluid_production_reported,
                 &mut self.fluid_reports,
             );
         }

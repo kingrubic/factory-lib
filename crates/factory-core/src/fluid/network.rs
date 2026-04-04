@@ -1,25 +1,39 @@
 //! Fluid network with conserved pool and satisfaction-based distribution.
 //!
 //! Fluid networks track production and consumption rates, computing a satisfaction
-//! ratio (0-1024, where 1024 = 100%). Unlike power networks, fluids are conserved:
-//! the network maintains a pool that accumulates and depletes over time.
+//! ratio. Unlike power networks, fluids are conserved: the network maintains a pool
+//! that accumulates and depletes over time.
 //!
 //! # Three Satisfaction Regimes
 //!
-//! 1. **Pool draining** (pool > 0, consumption > production): satisfaction = 100%.
-//!    Consumers get full demand. Pool depletes at (consumption - production) per tick.
+//! 1. **Pool draining** (pool > consumption/tick, consumption > production):
+//!    satisfaction = `FLUID_SCALE` (100%). Pool depletes via accumulate-and-withdraw.
 //!
-//! 2. **Pool empty** (pool = 0, consumption > production): satisfaction = production/consumption.
-//!    Same brownout formula as power. Pool stays at 0.
+//! 2. **Pool empty/near-empty** (pool ≤ consumption/tick, consumption > production):
+//!    satisfaction = `production * FLUID_SCALE / consumption` (brownout).
 //!
-//! 3. **Pool filling** (production >= consumption): satisfaction = 100%.
-//!    Pool grows at (production - consumption) per tick, capped at capacity.
+//! 3. **Surplus** (production ≥ consumption): satisfaction = `production * FLUID_SCALE
+//!    / consumption` — **uncapped**, may exceed `FLUID_SCALE`. This drives demand-
+//!    proportional surplus delivery: consumers fill above their demand rate in
+//!    proportion to their share of total demand. Uncapping is gated on `pool > 0`
+//!    to prevent phantom surplus fills before producers have deposited.
 //!
 //! # Cumulative Delivery Counter
 //!
 //! Like power's `power_delivered`, fluid uses `fluid_delivered` for lazy evaluation.
 //! Consumer buffers compute their fill via: `network.fluid_delivered(tick) - last_observed`.
 //! The counter is flushed at the old satisfaction rate before recalculation.
+//!
+//! # Conservation Model
+//!
+//! Consumer-side pool drain is handled by accumulate-and-withdraw:
+//! `flush_consumers` accumulates actual (clamped) fills into `delivery_fill_totals`,
+//! and `run_fluid_post_execution` withdraws that amount from the pool. `update_pool`
+//! does NOT deduct `online_consumption` — the withdrawal is the sole drain.
+//!
+//! This eliminates fractional accounting mismatches between rate-based drain
+//! (remainder-tracked in `update_pool`) and integer-mB delivery fills. Both
+//! creation and destruction of fluid are exactly zero in steady state.
 
 use super::FluidFlushResult;
 use factory_types::{FluidRate, FluidType, FluidVolume, SegmentId, Ticks};
@@ -490,7 +504,13 @@ impl FluidNetwork {
             return 0;
         }
         let withdrawn = amount.min(self.pool_level);
+        let was_positive = self.pool_level > 0;
         self.pool_level -= withdrawn;
+        // Mark dirty when the pool crosses the 0 boundary so the next
+        // update() recalculates satisfaction (detects brownout).
+        if was_positive && self.pool_level == 0 {
+            self.dirty = true;
+        }
         withdrawn
     }
 
@@ -567,27 +587,52 @@ impl FluidNetwork {
             } else {
                 0 // Empty network
             };
-        } else if pool > 0 || total_prod >= total_cons {
-            // Pool has fluid, or production meets/exceeds consumption
-            self.current_satisfaction = FLUID_SCALE;
+        } else if total_prod >= total_cons {
+            // Regime 3: production meets/exceeds consumption — uncapped delivery rate.
+            // Satisfaction > FLUID_SCALE lets the delivery counter fill consumers
+            // above their demand rate, proportional to (prod/cons).
+            //
+            // Safe to uncap unconditionally: ProductionOnline is only reported after
+            // a factory's first cycle completion (when fluid is actually deposited),
+            // so online_production > 0 implies the pool has received real deposits.
+            self.current_satisfaction = (total_prod * FLUID_SCALE) / total_cons;
         } else {
-            // Pool empty and consumption exceeds production: brownout
-            self.current_satisfaction = ((total_prod * FLUID_SCALE) / total_cons).min(FLUID_SCALE);
+            // Consumption exceeds production. Check if pool can cover the deficit.
+            // Because update_pool doesn't deduct consumption (that's handled by
+            // accumulate-and-withdraw), we estimate one tick of consumption here
+            // to decide between regime 1 (pool draining) and regime 2 (brownout).
+            let consumption_per_tick = total_cons / FLUID_SCALE;
+            if pool as u64 > consumption_per_tick {
+                // Regime 1: pool covers the deficit — full satisfaction
+                self.current_satisfaction = FLUID_SCALE;
+            } else {
+                // Regime 2: pool empty or near-empty — brownout
+                self.current_satisfaction = (total_prod * FLUID_SCALE) / total_cons;
+            }
         }
     }
 
-    /// Advances pool level by the net production/consumption rate.
+    /// Advances pool level by passive production only.
     ///
     /// Only passive production contributes to the rate-based pool update.
     /// Factory (online) production enters the pool via `fluid_flow_phase`
     /// deposits — including it here would double-count those mB.
+    ///
+    /// Consumer-side pool drain is handled entirely by the accumulate-and-
+    /// withdraw mechanism in `run_fluid_post_execution`, which withdraws the
+    /// exact mB that consumers received via `flush_consumers`. This avoids
+    /// fractional accounting mismatches between the rate-based drain and the
+    /// integer-mB delivery fills.
+    ///
+    /// Brownout detection works because `recalculate_satisfaction` checks
+    /// whether the pool can cover one tick of consumption (not just `pool > 0`).
     ///
     /// Rates are in scaled units (mB/tick × FLUID_SCALE). The fractional
     /// `pool_remainder` accumulates sub-mB amounts so no fluid is lost to
     /// integer truncation over time.
     fn update_pool(&mut self) {
         let total_prod = self.passive_production;
-        let total_cons = self.online_consumption;
+        let total_cons = 0u64;
         let current_level = self.pool_level as u64;
 
         // Net flow in scaled units + fractional remainder from last tick
@@ -677,7 +722,8 @@ pub struct FluidNetworkStats {
 }
 
 impl FluidNetworkStats {
-    /// Returns satisfaction as a percentage (0.0 to 1.0).
+    /// Returns satisfaction as a ratio. 1.0 = 100%, may exceed 1.0 when
+    /// production exceeds consumption (surplus delivery).
     pub fn satisfaction_percent(&self) -> f32 {
         self.satisfaction as f32 / FLUID_SCALE as f32
     }
@@ -747,12 +793,13 @@ mod tests {
     }
 
     #[test]
-    fn excess_production_clamped_to_full() {
+    fn excess_production_uncapped() {
         let mut network = FluidNetwork::new();
         network.add_passive_source(200);
         network.report_consumption_online(100 * FLUID_SCALE);
         network.update(1);
-        assert_eq!(network.satisfaction(), FLUID_SCALE);
+        // Satisfaction is uncapped: 200/100 = 2x delivery rate
+        assert_eq!(network.satisfaction(), 2 * FLUID_SCALE);
     }
 
     #[test]
@@ -788,16 +835,17 @@ mod tests {
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_passive_source(100);
-        network.report_consumption_online(60 * FLUID_SCALE);
 
         network.update(1);
-        // Net production = 40/tick. After 1 tick: pool = 40
-        assert_eq!(network.pool_level(), 40);
+        // update_pool adds passive production only (100 mB/tick). No consumption drain.
+        assert_eq!(network.pool_level(), 100);
         assert_eq!(network.regime(), FluidRegime::PoolFilling);
     }
 
     #[test]
     fn pool_drains_with_net_consumption() {
+        // update_pool only adds passive production. Consumer drain happens
+        // externally via withdraw(). Verify that passive fills, then withdraw drains.
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(1000);
@@ -805,7 +853,11 @@ mod tests {
         network.report_consumption_online(100 * FLUID_SCALE);
 
         network.update(1);
-        // Net consumption = 60/tick. After 1 tick: pool = 1000 - 60 = 940
+        // Passive adds 40 mB → pool = 1040
+        assert_eq!(network.pool_level(), 1040);
+
+        // Simulate segment-level withdraw of 100 mB (consumer demand)
+        network.withdraw(100);
         assert_eq!(network.pool_level(), 940);
     }
 
@@ -824,13 +876,14 @@ mod tests {
 
     #[test]
     fn pool_floors_at_zero() {
+        // update_pool doesn't drain. Verify withdraw() floors at zero.
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(10);
-        network.report_consumption_online(100 * FLUID_SCALE);
 
-        network.update(1);
-        // 10 - 100 = -90, floored at 0
+        // Simulate segment-level withdraw exceeding pool
+        let withdrawn = network.withdraw(100);
+        assert_eq!(withdrawn, 10); // Partial withdrawal
         assert_eq!(network.pool_level(), 0);
     }
 
@@ -840,26 +893,32 @@ mod tests {
 
     #[test]
     fn regime_transition_draining_to_empty() {
+        // Withdraw drains pool to 0. With passive_production = 0 and
+        // consumption > 0, the next update sees an empty pool → PoolEmpty.
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(100);
         network.add_passive_source(20);
         network.report_consumption_online(70 * FLUID_SCALE);
-        // Net drain = 50/tick. Pool = 100. Empty at tick 2 (100/50 = 2)
 
         network.update(1);
+        // Passive adds 20 → pool = 120. cons > prod, pool > 0 → PoolDraining.
         assert_eq!(network.regime(), FluidRegime::PoolDraining);
-        assert_eq!(network.satisfaction(), FLUID_SCALE); // Still draining = 100%
-        assert_eq!(network.pool_level(), 50); // 100 - 50
+        assert_eq!(network.satisfaction(), FLUID_SCALE); // pool(120) > consumption_per_tick(70)
+
+        // Withdraw entire pool to simulate consumer drain emptying it.
+        network.withdraw(120);
+        assert_eq!(network.pool_level(), 0);
+
+        // Remove passive so the pool stays empty across the next update.
+        network.remove_passive_source(20);
 
         network.update(2);
-        assert_eq!(network.pool_level(), 0); // 50 - 50 = 0
+        // No passive → pool stays 0. cons > prod(0), pool == 0 → PoolEmpty.
+        assert_eq!(network.pool_level(), 0);
         assert_eq!(network.regime(), FluidRegime::PoolEmpty);
-        // Now brownout: 20/70
-        assert_eq!(
-            network.satisfaction(),
-            ((20 * FLUID_SCALE) / 70).min(FLUID_SCALE)
-        );
+        // Brownout: prod=0, cons=70 → satisfaction = 0
+        assert_eq!(network.satisfaction(), 0);
     }
 
     #[test]
@@ -876,24 +935,34 @@ mod tests {
         network.add_passive_source(150);
         network.update(2);
         assert_eq!(network.regime(), FluidRegime::PoolFilling);
-        assert_eq!(network.satisfaction(), FLUID_SCALE);
-        // Pool starts filling: net = 50/tick, pool = 50 after this tick
-        assert_eq!(network.pool_level(), 50);
+        // Satisfaction uncapped: 150/100 = 1.5x
+        assert_eq!(network.satisfaction(), (150 * FLUID_SCALE) / 100);
+        // update_pool adds passive only (150 mB/tick), no consumption drain
+        assert_eq!(network.pool_level(), 150);
     }
 
     #[test]
     fn regime_transition_predicts_pool_empty_tick() {
+        // update_pool adds passive only. Use withdraw() to simulate drain, then
+        // verify the regime predictor after the pool has been reduced.
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(500);
         network.add_passive_source(20);
         network.report_consumption_online(70 * FLUID_SCALE);
-        // Net drain = 50/tick. Pool = 500. Empty at current_tick + 500/50 = +10
 
         network.update(1);
+        // Passive adds 20 → pool = 520. Simulate consumer withdraw of 70.
+        network.withdraw(70);
+        assert_eq!(network.pool_level(), 450);
+
+        // Re-update so regime predictor sees the reduced pool level.
+        // withdraw set dirty since pool didn't cross 0, but we need a fresh update.
+        network.update(2);
+        // Passive adds 20 → pool = 470. Regime: cons(70) > prod(20), pool > 0 → PoolDraining
         assert_eq!(network.regime(), FluidRegime::PoolDraining);
-        // After update: pool = 450. Predicted empty at tick 1 + 450/50 = 10
-        assert_eq!(network.regime_transition_tick(), Some(1 + 450 / 50));
+        // Predicted empty at tick 2 + 470 * 1024 / (70-20)*1024 = 2 + 470/50 = 2 + 9 = 11
+        assert_eq!(network.regime_transition_tick(), Some(2 + 470 / 50));
     }
 
     // =========================================================================
@@ -902,25 +971,30 @@ mod tests {
 
     #[test]
     fn satisfaction_decreased_on_pool_to_empty_transition() {
+        // Use withdraw() to simulate consumer drain. Verify satisfaction
+        // transitions from full (pool covers deficit) to brownout (pool empty).
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_passive_source(50);
         network.report_consumption_online(100 * FLUID_SCALE);
-        // Net drain = 50/tick. Start with pool = 100 so it survives tick 1.
         network.add_fluid(100);
 
         network.update(1);
-        // Pool = 100 - 50 = 50 (still > 0), satisfaction = 100%
-        assert_eq!(network.pool_level(), 50);
+        // Passive adds 50 → pool = 150. consumption_per_tick = 100.
+        // pool(150) > 100 → full satisfaction.
+        assert_eq!(network.pool_level(), 150);
         assert_eq!(network.satisfaction(), FLUID_SCALE);
 
-        network.update(2);
-        // Pool = 50 - 50 = 0, brownout: 50/100 = 50%
+        // Withdraw all fluid to simulate consumer drain emptying the pool.
+        network.withdraw(150);
         assert_eq!(network.pool_level(), 0);
-        assert_eq!(
-            network.satisfaction(),
-            ((50 * FLUID_SCALE) / 100).min(FLUID_SCALE)
-        );
+        // withdraw sets dirty when pool crosses 0 boundary.
+
+        network.update(2);
+        // Passive adds 50 → pool = 50. Pool boundary crossed (was empty, now not).
+        // Recalculate: pool(50) > consumption_per_tick(100) is false → brownout.
+        assert_eq!(network.pool_level(), 50);
+        assert_eq!(network.satisfaction(), (50 * FLUID_SCALE) / 100);
         // Satisfaction dropped from 100% to 50%
         assert!(network.satisfaction_changed());
         assert!(!network.satisfaction_increased());
@@ -978,10 +1052,12 @@ mod tests {
     #[test]
     fn fluid_delivered_flushes_on_satisfaction_change() {
         let mut network = FluidNetwork::new();
-        network.add_passive_source(100);
+        // No passive production — only online, so pool stays empty
+        network.report_production_online(100 * FLUID_SCALE);
         network.report_consumption_online(100 * FLUID_SCALE);
 
         network.update(0);
+        // Pool is 0, but total_prod == total_cons → regime 3 with FLUID_SCALE
         assert_eq!(network.satisfaction(), FLUID_SCALE);
 
         // 5 ticks at 100%
@@ -990,7 +1066,7 @@ mod tests {
         }
         assert_eq!(network.fluid_delivered(5), 5 * FLUID_SCALE);
 
-        // Another consumer → 50%
+        // Double consumption → brownout (pool is 0, prod < cons)
         network.report_consumption_online(100 * FLUID_SCALE);
         network.update(6);
         assert_eq!(network.satisfaction(), FLUID_SCALE / 2);
@@ -1174,7 +1250,8 @@ mod tests {
 
         let stats = network.stats();
         assert_eq!(stats.fluid_type, Some(WATER));
-        assert_eq!(stats.satisfaction, FLUID_SCALE);
+        // Uncapped: 80/60 * 1024 = 1365
+        assert_eq!(stats.satisfaction, (80 * FLUID_SCALE) / 60);
         assert_eq!(stats.pool_capacity, 1000);
         assert_eq!(stats.production, 80);
         assert_eq!(stats.consumption, 60);
@@ -1216,18 +1293,20 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn conservation_balanced_network() {
+    fn conservation_passive_accumulates_without_drain() {
+        // update_pool only adds passive production. Without external withdraw(),
+        // the pool grows by passive_production each tick.
         let mut network = FluidNetwork::new();
-        network.add_tank_capacity(10000);
+        network.add_tank_capacity(15000);
         network.add_fluid(5000);
         network.add_passive_source(100);
         network.report_consumption_online(100 * FLUID_SCALE);
 
-        // Run for many ticks: pool should stay at 5000 (balanced)
+        // 100 ticks × 100 mB/tick passive = 10000 mB added. Pool: 5000 + 10000 = 15000.
         for tick in 1..=100 {
             network.update(tick);
         }
-        assert_eq!(network.pool_level(), 5000);
+        assert_eq!(network.pool_level(), 15000);
     }
 
     // =========================================================================
@@ -1236,22 +1315,20 @@ mod tests {
 
     #[test]
     fn remainder_cleared_when_pool_underflows_to_zero() {
+        // Withdraw drains pool to 0. Then add passive production and verify
+        // no phantom debt from remainder delays pool filling.
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(1);
-        // Net consumption: 100 mB/tick scaled
-        network.report_consumption_online(100 * FLUID_SCALE);
 
-        // Pool = 1, drains to 0 and clamps. Remainder should be cleared.
-        network.update(1);
+        // Withdraw all fluid (simulating consumer drain)
+        network.withdraw(1);
         assert_eq!(network.pool_level(), 0);
 
-        // Now reverse flow: add production that exceeds consumption.
-        // Without remainder fix, phantom debt would delay pool filling.
-        network.report_consumption_offline(100 * FLUID_SCALE);
+        // Add passive production
         network.add_passive_source(100);
-        network.update(2);
-        // Pool should gain exactly 100 mB (no phantom debt from remainder)
+        network.update(1);
+        // Pool should gain exactly 100 mB (no phantom debt)
         assert_eq!(network.pool_level(), 100);
     }
 
@@ -1260,95 +1337,91 @@ mod tests {
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(100);
         network.add_fluid(99);
-        // Net production: 100 mB/tick
+        // Passive production: 100 mB/tick
         network.add_passive_source(100);
 
         // Pool = 99 + 100 = 199, clamped to 100. Remainder cleared.
         network.update(1);
         assert_eq!(network.pool_level(), 100);
 
-        // Reverse: drain with consumption > production.
-        // Without fix, phantom credit would delay pool draining.
+        // Reverse: remove passive, drain via withdraw.
+        // Without remainder fix, phantom credit would delay pool draining.
         network.remove_passive_source(100);
-        network.report_consumption_online(100 * FLUID_SCALE);
-        network.update(2);
+        network.withdraw(100);
         // Pool should lose exactly 100 mB (no phantom credit from remainder)
         assert_eq!(network.pool_level(), 0);
     }
 
     #[test]
     fn remainder_preserved_when_pool_not_clamped() {
-        // Passive production at 10 mB/tick, consumption at a raw rate that
-        // leaves a fractional remainder.
-        // passive = 10 * 1024 = 10240 scaled. consumption = 9 * 1024 + 683 = 9899 scaled.
-        // Net = 10240 - 9899 = 341 scaled/tick → 0.333 mB/tick.
-        // After 3 ticks: 3 * 341 = 1023 scaled. whole_mb = 0, remainder = 1023.
-        // After 4 ticks: 1023 + 341 = 1364. whole_mb = 1, remainder = 340.
+        // With only passive production in update_pool, rates are always
+        // FLUID_SCALE-aligned (whole mB/tick), so remainder is always 0.
+        // Verify that passive accumulation produces exact whole mB per tick
+        // with no leftover remainder.
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
-        network.add_passive_source(10); // 10 mB/tick → 10240 scaled
-        network.report_consumption_online(9899); // 9899 scaled units ≈ 9.667 mB/tick
+        network.add_passive_source(7); // 7 mB/tick → 7168 scaled
 
-        for tick in 1..=3 {
+        for tick in 1..=5 {
             network.update(tick);
         }
-        assert_eq!(network.pool_level(), 0); // 1023/1024 < 1 whole mB
-
-        network.update(4);
-        assert_eq!(network.pool_level(), 1); // Crosses the 1 mB threshold
+        // 5 ticks × 7 mB/tick = 35 mB exactly (no fractional remainder)
+        assert_eq!(network.pool_level(), 35);
     }
 
     #[test]
     fn pool_level_unaffected_by_online_production() {
         // Online (factory) production doesn't affect pool rate — it enters
         // via fluid_flow_phase deposits. Only passive production fills the pool.
+        // update_pool no longer deducts consumption either (handled by withdraw).
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(1000);
-        // Equal online rates → no pool change from rates
         network.report_production_online(100 * FLUID_SCALE);
         network.report_consumption_online(100 * FLUID_SCALE);
 
-        // With the fix, pool drains at consumption rate (100/tick) since
-        // only passive (0) is in update_pool.
+        // update_pool adds only passive (0 here). Pool unchanged.
         network.update(1);
-        assert_eq!(network.pool_level(), 900); // drained 100
+        assert_eq!(network.pool_level(), 1000);
 
-        // Deposit simulates fluid_flow_phase
-        network.deposit(100);
-        assert_eq!(network.pool_level(), 1000); // back to initial
-
-        // Satisfaction should still be full (total_prod >= total_cons)
+        // Satisfaction should be full (total_prod >= total_cons)
         assert_eq!(network.satisfaction(), FLUID_SCALE);
     }
 
     #[test]
     fn conservation_net_drain_then_recovery() {
+        // Simulate drain via withdraw(), then add production to recover.
         let mut network = FluidNetwork::new();
         network.add_tank_capacity(10000);
         network.add_fluid(500);
         network.add_passive_source(50);
         network.report_consumption_online(100 * FLUID_SCALE);
 
-        // Drain phase: 500 pool, net drain 50/tick → empty at tick 10
+        // Drain phase: each tick adds 50 mB passive, then withdraw 100 mB.
+        // Net drain = 50/tick. After 10 ticks: added 500, withdrew 1000, pool = 0.
         for tick in 1..=10 {
             network.update(tick);
+            let level = network.pool_level();
+            network.withdraw(100.min(level));
         }
         assert_eq!(network.pool_level(), 0);
-        assert_eq!(network.regime(), FluidRegime::PoolEmpty);
 
-        // Add more production to recover
-        network.add_passive_source(100); // total prod = 150, cons = 100
+        // Add more passive to recover: total passive = 150, cons = 100.
+        network.add_passive_source(100);
+
+        // Recovery phase: passive fills at 150 mB/tick (no consumption drain).
+        // Tick 11: passive adds 150 → pool = 150.
         network.update(11);
         assert_eq!(network.regime(), FluidRegime::PoolFilling);
-        assert_eq!(network.satisfaction(), FLUID_SCALE);
+        assert_eq!(network.satisfaction(), (150 * FLUID_SCALE) / 100);
+        assert_eq!(network.pool_level(), 150);
 
-        // Pool should fill at 50/tick
+        // Ticks 12-20 (9 ticks): 9 × 150 = 1350.
         for tick in 12..=20 {
             network.update(tick);
         }
-        // 10 ticks of filling at 50/tick = 500
-        assert_eq!(network.pool_level(), 500);
+        // Total: 150 + 1350 = 1500.
+        assert_eq!(network.pool_level(), 1500);
     }
 
     // =========================================================================

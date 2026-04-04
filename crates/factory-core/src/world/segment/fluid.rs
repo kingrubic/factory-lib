@@ -81,7 +81,8 @@ impl Segment {
 
     /// Returns the fluid network satisfaction ratio for a given network.
     ///
-    /// Returns a value in `0..=1024` where 1024 means 100% satisfied.
+    /// Returns a scaled value where 1024 = 100%. May exceed 1024 when
+    /// production exceeds consumption (surplus → faster delivery fills).
     /// Returns 0 if the network is not owned by this segment.
     pub fn fluid_network_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
         self.fluid_networks
@@ -171,6 +172,7 @@ impl Segment {
             self.fluid_satisfactions.clear();
             self.fluid_delivered.clear();
             self.fluid_pool_drain_rates.clear();
+            self.delivery_fill_totals.clear();
             return;
         }
 
@@ -183,6 +185,10 @@ impl Segment {
         self.fluid_delivered.fill(0);
         self.fluid_pool_drain_rates.resize(buf_len, 0);
         self.fluid_pool_drain_rates.fill(0);
+        // Zero the delivery fill accumulator for this tick. Filled during
+        // flush_consumers, consumed in run_fluid_post_execution.
+        self.delivery_fill_totals.resize(buf_len, 0);
+        self.delivery_fill_totals.fill(0);
 
         let tick = self.current_tick;
         for (&nid, network) in &self.fluid_networks {
@@ -196,10 +202,7 @@ impl Segment {
     /// Runs the fluid flow phase after factory execution.
     ///
     /// 1. Drains producer buffers into network pools (proportional drain)
-    /// 2. Distributes pool surplus to consumer buffers
-    ///
-    /// This replaces the old World-level `fluid_flow_phase()` and
-    /// `distribute_pool_surplus()` methods.
+    /// 2. Withdraws delivery fills from pools (accumulate-and-withdraw)
     pub(super) fn run_fluid_post_execution(&mut self) {
         if self.fluid_networks.is_empty() {
             return;
@@ -249,87 +252,18 @@ impl Segment {
             });
         }
 
-        // === Phase 2: Surplus distribution ===
-        self.fluid_surplus_per_consumer.resize(buf_len, 0);
-        self.fluid_surplus_per_consumer.fill(0);
-        self.fluid_surplus_counts.resize(buf_len, 0);
-        self.fluid_surplus_counts.fill(0);
-        self.fluid_surplus_distributed.resize(buf_len, 0);
-        self.fluid_surplus_distributed.fill(0);
-
-        let mut any_surplus = false;
-
-        // Step 1: Identify networks with surplus
-        for (&nid, network) in &self.fluid_networks {
-            let idx = nid.0 as usize;
-            let total_prod = network.total_production() as u64;
-            let total_cons = network.online_consumption() as u64;
-            if total_prod <= total_cons {
-                continue;
-            }
-            let surplus_mb = total_prod - total_cons;
-            let pool_available = network.pool_level() as u64;
-            if surplus_mb == 0 || pool_available == 0 {
-                continue;
-            }
-            self.fluid_surplus_per_consumer[idx] = surplus_mb.min(pool_available);
-            any_surplus = true;
-        }
-
-        if !any_surplus {
-            return;
-        }
-
-        // Step 2: Count consumers per network
-        self.fluid_buffers
-            .count_consumers_by_network(&mut self.fluid_surplus_counts);
-
-        // Step 3: Compute per-consumer share
-        any_surplus = false;
-        for idx in 0..buf_len {
-            let total_surplus = self.fluid_surplus_per_consumer[idx];
-            if total_surplus == 0 {
-                continue;
-            }
-            let n = self.fluid_surplus_counts[idx];
-            if n == 0 {
-                self.fluid_surplus_per_consumer[idx] = 0;
-                continue;
-            }
-            let per_consumer = total_surplus / n as u64;
-            if per_consumer == 0 {
-                self.fluid_surplus_per_consumer[idx] = 0;
-                continue;
-            }
-            self.fluid_surplus_per_consumer[idx] = per_consumer;
-            any_surplus = true;
-        }
-
-        if !any_surplus {
-            return;
-        }
-
-        // Step 4: Distribute to consumer buffers
-        {
-            let next_tick = self.current_tick + 1;
-            let fluid_buffers = &mut self.fluid_buffers;
-            let factory_arrays = &mut self.factory_arrays;
-            let sync_bitmap = &mut self.sync_satisfaction_changed;
-            let surplus = &self.fluid_surplus_per_consumer;
-            let distributed = &mut self.fluid_surplus_distributed;
-            fluid_buffers.distribute_surplus(surplus, distributed, |fid| {
-                factory_arrays.wake(fid, next_tick);
-                sync_bitmap.set(fid.idx());
-            });
-        }
-
-        // Step 5: Withdraw distributed amounts from pools
+        // === Phase 2: Withdraw delivery fills from pools ===
+        // Consumer buffers were filled via the delivery counter during
+        // flush_consumers (execution phase). The actual fill amounts were
+        // accumulated into delivery_fill_totals. Withdraw those amounts from
+        // the pool to maintain conservation. update_pool does NOT deduct
+        // consumption — this withdrawal is the sole consumer-side drain.
         for (&nid, network) in &mut self.fluid_networks {
             let idx = nid.0 as usize;
-            let dist = self.fluid_surplus_distributed[idx];
-            if dist > 0 {
+            let fill_total = self.delivery_fill_totals.get(idx).copied().unwrap_or(0);
+            if fill_total > 0 {
                 let amount =
-                    dist.min(factory_types::FluidVolume::MAX as u64) as factory_types::FluidVolume;
+                    fill_total.min(network.pool_level() as u64) as factory_types::FluidVolume;
                 network.withdraw(amount);
             }
         }
