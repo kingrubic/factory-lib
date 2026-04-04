@@ -2666,6 +2666,9 @@ impl<'a> SegmentMutation<'a> {
                     if id.idx() < segment.emission_pending.len() {
                         segment.emission_pending.clear_bit(id.idx());
                     }
+                    if id.idx() < segment.fluid_production_reported.len() {
+                        segment.fluid_production_reported.clear_bit(id.idx());
+                    }
                     segment.factory_arrays.remove(id);
                     result.removed_factories.push(id);
                 }

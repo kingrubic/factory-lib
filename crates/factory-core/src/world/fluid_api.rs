@@ -2150,6 +2150,14 @@ impl World {
             network.report_production_offline(rate);
         }
 
+        // Clear deferred production reporting state so re-attachment to a
+        // different network will correctly report ProductionOnline again.
+        if factory.local.idx() < segment.fluid_production_reported.len() {
+            segment
+                .fluid_production_reported
+                .clear_bit(factory.local.idx());
+        }
+
         Ok(FluidDetachResult {
             previous_network: old_network,
             retained_level: level,

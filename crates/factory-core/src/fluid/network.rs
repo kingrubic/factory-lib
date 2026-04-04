@@ -631,41 +631,30 @@ impl FluidNetwork {
     /// `pool_remainder` accumulates sub-mB amounts so no fluid is lost to
     /// integer truncation over time.
     fn update_pool(&mut self) {
-        let total_prod = self.passive_production;
-        let total_cons = 0u64;
+        // Only passive production enters the pool via rate. Consumer drain is
+        // handled by accumulate-and-withdraw (see run_fluid_post_execution).
+        let passive = self.passive_production;
+        if passive == 0 {
+            return;
+        }
         let current_level = self.pool_level as u64;
 
-        // Net flow in scaled units + fractional remainder from last tick
-        let net_scaled = total_prod as i64 - total_cons as i64;
-        let accum = self.pool_remainder as i64 + net_scaled;
+        // Accumulate scaled production + fractional remainder from last tick
+        let accum = self.pool_remainder as i64 + passive as i64;
+        let whole_mb = accum / FLUID_SCALE as i64;
+        self.pool_remainder = (accum % FLUID_SCALE as i64) as u16;
 
-        // Extract whole mB (floor division) and non-negative remainder
-        let whole_mb = accum.div_euclid(FLUID_SCALE as i64);
-        self.pool_remainder = accum.rem_euclid(FLUID_SCALE as i64) as u16;
-
-        let new_level = if whole_mb >= 0 {
+        if whole_mb > 0 {
             let unclamped = current_level + whole_mb as u64;
-            if unclamped > self.pool_capacity as u64 {
+            self.pool_level = if unclamped > self.pool_capacity as u64 {
                 // Overflow clamped: discard fractional remainder to prevent
                 // phantom credit when flow reverses.
                 self.pool_remainder = 0;
                 self.pool_capacity
             } else {
                 unclamped as FluidVolume
-            }
-        } else {
-            let abs_drain = whole_mb.unsigned_abs();
-            if abs_drain > current_level {
-                // Underflow clamped: discard fractional remainder to prevent
-                // phantom debt when flow reverses.
-                self.pool_remainder = 0;
-                0
-            } else {
-                (current_level - abs_drain) as FluidVolume
-            }
-        };
-
-        self.pool_level = new_level;
+            };
+        }
     }
 
     /// Updates regime tracking and predicts next transition.
@@ -705,7 +694,8 @@ impl FluidNetwork {
 pub struct FluidNetworkStats {
     /// The fluid type this network carries, or `None` if untyped.
     pub fluid_type: Option<FluidType>,
-    /// Satisfaction ratio (0-1024, where 1024 = 100%).
+    /// Satisfaction ratio (scaled by `FLUID_SCALE`). 1024 = 100%.
+    /// May exceed 1024 when production exceeds consumption (surplus delivery).
     pub satisfaction: u64,
     /// Current pool level (mB).
     pub pool_level: FluidVolume,
