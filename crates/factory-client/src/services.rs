@@ -365,7 +365,9 @@ impl ClientServices {
                 let id = FactoryId::from_parts(idx as u32, generation);
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
-                    entry.sync(id, segment, tick);
+                    // Use satisfaction-only sync to avoid overwriting interpolation
+                    // state with stale SoA values from sleeping factories.
+                    entry.sync_satisfaction_only(id, segment);
 
                     if let Some(ref mut fc) = fluid_cache
                         && fc.is_observed(id)

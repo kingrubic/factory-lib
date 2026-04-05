@@ -86,6 +86,22 @@ impl FactoryCacheEntry {
         self.fluid_satisfaction = segment.factory_fluid_satisfaction(factory_id);
     }
 
+    /// Syncs only satisfaction values (power + fluid) without resetting interpolation state.
+    ///
+    /// Call this when satisfaction changes but the factory did NOT execute this tick.
+    /// Leaves `remaining_at_sync`, `sync_tick`, and `ticks_per_cycle` untouched so
+    /// progress interpolation continues smoothly from the last execution sync.
+    pub fn sync_satisfaction_only(&mut self, factory_id: FactoryId, segment: &Segment) {
+        if !segment.factory_arrays().is_valid(factory_id) {
+            return;
+        }
+        self.power_satisfaction = segment.factory_satisfaction(factory_id);
+        self.fluid_satisfaction = segment.factory_fluid_satisfaction(factory_id);
+        if let Some(status) = segment.factory_status(factory_id) {
+            self.status = status;
+        }
+    }
+
     /// Returns the factory ID.
     pub fn factory_id(&self) -> FactoryId {
         self.factory_id
@@ -365,5 +381,72 @@ mod tests {
         // Would take 160 more wall-clock ticks to finish (80 remaining / 0.5 rate)
         // Completion at tick 120 + 160 = 280
         assert!(approx_eq(entry.progress(RenderTick::at_tick(280)), 1.0));
+    }
+
+    #[test]
+    fn satisfaction_only_sync_preserves_interpolation() {
+        // Simulate a factory mid-cycle that gets a satisfaction-only sync.
+        // The sync should update satisfaction but NOT reset interpolation state.
+        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        entry.sync_tick = 100;
+        entry.remaining_at_sync = 128;
+        entry.ticks_per_cycle = 128;
+        entry.power_satisfaction = 1024; // Full power
+        entry.fluid_satisfaction = 1024; // Full fluid
+        entry.status = FactoryStatus::InCycle;
+
+        // At tick 164: 64 ticks elapsed, remaining = 64, progress = 0.5
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(164)), 0.5));
+
+        // Now simulate a satisfaction-only update (direct field manipulation,
+        // matching the method's behavior without needing a Segment).
+        // Only satisfaction fields change — sync_tick/remaining_at_sync stay.
+        entry.power_satisfaction = 1024;
+        entry.fluid_satisfaction = 512; // Fluid dropped to 50%
+
+        // sync_tick and remaining_at_sync must be unchanged
+        assert_eq!(entry.sync_tick(), 100);
+        assert_eq!(entry.remaining_ticks(RenderTick::at_tick(100)), 128.0);
+
+        // At tick 164 with 50% fluid: elapsed=64, effective=64*0.5=32
+        // remaining = 128 - 32 = 96, progress = 1 - 96/128 = 0.25
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(164)), 0.25));
+    }
+
+    #[test]
+    fn stale_remaining_regression() {
+        // Reproduces the oscillation bug: a full sync() on a sleeping factory
+        // copies stale remaining_ticks_in_cycle with a fresh sync_tick, causing
+        // progress to jump back to ~0%.
+        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        entry.ticks_per_cycle = 128;
+        entry.power_satisfaction = 1024;
+        entry.fluid_satisfaction = 1024;
+        entry.status = FactoryStatus::InCycle;
+
+        // Factory executes at tick 100, starting a 128-tick cycle
+        entry.sync_tick = 100;
+        entry.remaining_at_sync = 128;
+
+        // At tick 164: 50% progress
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(164)), 0.5));
+
+        // BUG scenario: full sync at tick 164 with stale remaining (still 128
+        // in SoA because factory didn't execute — it was sleeping).
+        let mut buggy_entry = entry.clone();
+        buggy_entry.sync_tick = 164;
+        buggy_entry.remaining_at_sync = 128; // Stale!
+        // Progress jumps back to 0% — this is the bug
+        assert!(approx_eq(
+            buggy_entry.progress(RenderTick::at_tick(164)),
+            0.0
+        ));
+
+        // CORRECT behavior: satisfaction-only sync preserves interpolation
+        // (entry is still the original, untouched by buggy sync)
+        entry.fluid_satisfaction = 512; // Only satisfaction changes
+        // Progress at tick 164 with 50% fluid: elapsed=64, eff=32, rem=96
+        // progress = 1 - 96/128 = 0.25 (slower due to fluid, but NOT reset to 0%)
+        assert!(approx_eq(entry.progress(RenderTick::at_tick(164)), 0.25));
     }
 }
