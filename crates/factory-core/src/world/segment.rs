@@ -1095,7 +1095,7 @@ impl Segment {
         networks: &[&PowerNetwork],
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Result<(), super::compiled_state::DecompileReason> {
-        let _phase = tracing::trace_span!("run_compiled").entered();
+        let _phase = tracing::info_span!("run_compiled").entered();
 
         let compiled = match self.compiled_state.as_ref() {
             Some(c) => c,
@@ -1218,7 +1218,7 @@ impl Segment {
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
-        let _phase = tracing::trace_span!("run_interpreted").entered();
+        let _phase = tracing::info_span!("run_interpreted").entered();
         // 1. Check if segment should run
         // (Skip this check for now - always run to maintain backward compatibility)
 
@@ -1234,9 +1234,12 @@ impl Segment {
 
         // 4. Collect components due to run this tick (sets bits on sync bitmaps)
         //    Work set is fixed at tick start - no mid-tick additions
-        self.process_factory_timed_wakes();
-        self.process_belt_timed_wakes();
-        self.process_router_timed_wakes();
+        {
+            let _span = tracing::trace_span!("process_timed_wakes").entered();
+            self.process_factory_timed_wakes();
+            self.process_belt_timed_wakes();
+            self.process_router_timed_wakes();
+        }
 
         // Track belt timed wakes for SIMD viability analysis
         self.batch_metrics.belts_timed_wakes += self.sync_executed_belts.count_ones() as u64;

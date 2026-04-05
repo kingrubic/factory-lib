@@ -59,7 +59,7 @@ impl Segment {
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
-        let _span = tracing::trace_span!("run_batched").entered();
+        let _span = tracing::info_span!("run_batched").entered();
         let current_tick = self.current_tick;
 
         // Cache network power delivered once per tick (reused across all factory batches).
@@ -189,30 +189,36 @@ impl Segment {
             due_router_set: &due_router_set,
         };
 
-        for (layer_idx, layer) in schedule.layers.iter().enumerate() {
-            let _layer_span = tracing::trace_span!("execute_layer", layer_idx).entered();
-            for step in &layer.steps {
-                self.execute_batch_step(step, layer, &ctx);
+        {
+            let _span = tracing::info_span!("execute_layers").entered();
+            for (layer_idx, layer) in schedule.layers.iter().enumerate() {
+                let _layer_span = tracing::trace_span!("execute_layer", layer_idx).entered();
+                for step in &layer.steps {
+                    self.execute_batch_step(step, layer, &ctx);
+                }
             }
         }
 
         // Apply fluid reports to segment-local networks.
         // Reports are generated during factory execution (online/offline transitions)
         // and must be applied to update network production/consumption rates.
-        for report in &self.fluid_reports {
-            if let Some(network) = self.fluid_networks.get_mut(&report.network_id) {
-                match report.kind {
-                    super::FluidReportKind::ConsumptionOnline => {
-                        network.report_consumption_online(report.rate);
-                    }
-                    super::FluidReportKind::ConsumptionOffline => {
-                        network.report_consumption_offline(report.rate);
-                    }
-                    super::FluidReportKind::ProductionOnline => {
-                        network.report_production_online(report.rate);
-                    }
-                    super::FluidReportKind::ProductionOffline => {
-                        network.report_production_offline(report.rate);
+        {
+            let _span = tracing::trace_span!("apply_fluid_reports").entered();
+            for report in &self.fluid_reports {
+                if let Some(network) = self.fluid_networks.get_mut(&report.network_id) {
+                    match report.kind {
+                        super::FluidReportKind::ConsumptionOnline => {
+                            network.report_consumption_online(report.rate);
+                        }
+                        super::FluidReportKind::ConsumptionOffline => {
+                            network.report_consumption_offline(report.rate);
+                        }
+                        super::FluidReportKind::ProductionOnline => {
+                            network.report_production_online(report.rate);
+                        }
+                        super::FluidReportKind::ProductionOffline => {
+                            network.report_production_offline(report.rate);
+                        }
                     }
                 }
             }
