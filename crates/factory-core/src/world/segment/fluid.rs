@@ -111,29 +111,36 @@ impl Segment {
     pub fn targeted_fluid_wake(&mut self, network_id: FluidNetworkId) {
         let next_tick = self.current_tick + 1;
 
-        // Destructure for disjoint field borrows (fluid_buffers + factory_arrays).
+        // Take membership lists to iterate without borrowing self.fluid_networks
+        // alongside self.factory_arrays. Lists are small (~tens to hundreds of entries).
+        let Some(network) = self.fluid_networks.get_mut(&network_id) else {
+            return;
+        };
+        let consumers = network.take_consumers();
+        let producers = network.take_producers();
+
         let fluid_buffers = &self.fluid_buffers;
         let factory_arrays = &mut self.factory_arrays;
 
-        // Wake consumer-blocked factories whose threshold is on this network.
-        fluid_buffers.for_each_alive_consumer(|cid| {
-            if fluid_buffers.consumer_network_id(cid) == Some(network_id)
-                && fluid_buffers.consumer_has_wake_threshold(cid)
+        for &cid in &consumers {
+            if fluid_buffers.consumer_has_wake_threshold(cid)
                 && let Some(owner) = fluid_buffers.factory_for_consumer(cid)
             {
                 factory_arrays.wake(owner, next_tick);
             }
-        });
-
-        // Wake producer-blocked factories whose threshold is on this network
-        fluid_buffers.for_each_alive_producer(|pid| {
-            if fluid_buffers.producer_network_id(pid) == Some(network_id)
-                && fluid_buffers.producer_has_wake_threshold(pid)
+        }
+        for &pid in &producers {
+            if fluid_buffers.producer_has_wake_threshold(pid)
                 && let Some(owner) = fluid_buffers.producer_owner(pid)
             {
                 factory_arrays.wake(owner, next_tick);
             }
-        });
+        }
+
+        // Restore membership lists (take_consumers/take_producers left them empty)
+        let network = self.fluid_networks.get_mut(&network_id).unwrap();
+        network.restore_consumers(consumers);
+        network.restore_producers(producers);
     }
 
     /// Builds a fluid_delivered array from owned networks, indexed by FluidNetworkId.

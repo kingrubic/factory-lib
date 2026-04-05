@@ -810,6 +810,26 @@ impl World {
                 }
             }
 
+            // Move membership lists from absorbed → keep before merge removes the absorbed network.
+            {
+                let consumers = segment
+                    .fluid_network_mut(absorbed_network)
+                    .map(|n| n.take_consumers())
+                    .unwrap_or_default();
+                let producers = segment
+                    .fluid_network_mut(absorbed_network)
+                    .map(|n| n.take_producers())
+                    .unwrap_or_default();
+                if let Some(keep_net) = segment.fluid_network_mut(result.resulting_network) {
+                    for cid in consumers {
+                        keep_net.push_consumer(cid);
+                    }
+                    for pid in producers {
+                        keep_net.push_producer(pid);
+                    }
+                }
+            }
+
             // Merge the FluidNetwork objects (pool, capacity, passive sources)
             merge_fluid_networks(&mut segment, result.resulting_network, absorbed_network);
 
@@ -884,6 +904,48 @@ impl World {
                     result.network_b,
                 );
                 sync_fluid_entity_network(&mut segment, entity, result.network_b, &delivered);
+            }
+
+            // Move membership lists: resolve consumer/producer IDs from entities_b,
+            // remove from network_a, add to network_b.
+            {
+                let mut moved_consumers = Vec::new();
+                let mut moved_producers = Vec::new();
+                for entity in &entities_b {
+                    match *entity {
+                        FluidEntityId::FactoryInput(factory_id, idx) => {
+                            if let Ok(cid) =
+                                resolve_fluid_consumer(&segment, factory_id, idx as usize)
+                            {
+                                moved_consumers.push(cid);
+                            }
+                        }
+                        FluidEntityId::FactoryOutput(factory_id, idx) => {
+                            if let Ok(pid) =
+                                resolve_fluid_producer(&segment, factory_id, idx as usize)
+                            {
+                                moved_producers.push(pid);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(net_a) = segment.fluid_network_mut(result.network_a) {
+                    for &cid in &moved_consumers {
+                        net_a.remove_consumer(cid);
+                    }
+                    for &pid in &moved_producers {
+                        net_a.remove_producer(pid);
+                    }
+                }
+                if let Some(net_b) = segment.fluid_network_mut(result.network_b) {
+                    for cid in moved_consumers {
+                        net_b.push_consumer(cid);
+                    }
+                    for pid in moved_producers {
+                        net_b.push_producer(pid);
+                    }
+                }
             }
 
             // Collect ALL factories on both halves — satisfaction changes on
@@ -1987,6 +2049,10 @@ impl World {
         {
             return Err(FluidNetworkError::AlreadyAttached(existing));
         }
+        segment
+            .fluid_network_mut(network_id)
+            .expect("network verified above")
+            .push_consumer(cid);
 
         // Report online if factory is mid-cycle
         if segment.factory_arrays().is_online(factory.local)
@@ -2022,6 +2088,9 @@ impl World {
             .fluid_buffers_mut()
             .detach_consumer(cid)
             .ok_or(FluidNetworkError::AlreadyDetached)?;
+        if let Some(network) = segment.fluid_network_mut(old_network) {
+            network.remove_consumer(cid);
+        }
 
         // Report offline if factory is mid-cycle
         if segment.factory_arrays().is_online(factory.local)
@@ -2085,6 +2154,10 @@ impl World {
         if let Some(existing) = segment.fluid_buffers_mut().attach_producer(pid, network_id) {
             return Err(FluidNetworkError::AlreadyAttached(existing));
         }
+        segment
+            .fluid_network_mut(network_id)
+            .expect("network verified above")
+            .push_producer(pid);
 
         // Add implicit tank capacity from producer's vpc (producer buffer acts as pool extension)
         let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
@@ -2131,6 +2204,9 @@ impl World {
             .fluid_buffers_mut()
             .detach_producer(pid)
             .ok_or(FluidNetworkError::AlreadyDetached)?;
+        if let Some(network) = segment.fluid_network_mut(old_network) {
+            network.remove_producer(pid);
+        }
 
         // Remove implicit pool capacity from producer's vpc
         if vpc > 0

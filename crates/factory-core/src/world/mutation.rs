@@ -2650,16 +2650,44 @@ impl<'a> SegmentMutation<'a> {
                         }
                     }
 
-                    // Tombstone fluid buffers (disjoint field access avoids .to_vec() copies)
+                    // Tombstone fluid buffers and remove from network membership lists.
+                    // Read network IDs before tombstoning clears them.
                     {
                         let consumer_ids = segment.factory_arrays.fluid_consumer_ids(id);
                         let producer_ids = segment.factory_arrays.fluid_producer_ids(id);
                         let fluid_buffers = &mut segment.fluid_buffers;
+
+                        // Collect (cid, network_id) pairs before tombstoning
+                        let consumer_networks: Vec<_> = consumer_ids
+                            .iter()
+                            .filter_map(|&cid| {
+                                fluid_buffers.consumer_network_id(cid).map(|nid| (cid, nid))
+                            })
+                            .collect();
+                        let producer_networks: Vec<_> = producer_ids
+                            .iter()
+                            .filter_map(|&pid| {
+                                fluid_buffers.producer_network_id(pid).map(|nid| (pid, nid))
+                            })
+                            .collect();
+
                         for &cid in consumer_ids {
                             fluid_buffers.tombstone_consumer(cid);
                         }
                         for &pid in producer_ids {
                             fluid_buffers.tombstone_producer(pid);
+                        }
+
+                        // Remove from network membership lists
+                        for (cid, nid) in consumer_networks {
+                            if let Some(network) = segment.fluid_networks.get_mut(&nid) {
+                                network.remove_consumer(cid);
+                            }
+                        }
+                        for (pid, nid) in producer_networks {
+                            if let Some(network) = segment.fluid_networks.get_mut(&nid) {
+                                network.remove_producer(pid);
+                            }
                         }
                     }
 

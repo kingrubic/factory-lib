@@ -91,58 +91,57 @@ impl Segment {
                     self.fluid_networks_scratch2.push(nid);
                 }
             }
-            // Wake factories blocked on fluid — single pass over all buffers,
-            // checking membership against the (small) scratch set of changed networks.
+            // Wake factories blocked on fluid using per-network membership lists.
             if !self.fluid_networks_scratch.is_empty() {
                 let scratch = std::mem::take(&mut self.fluid_networks_scratch);
                 let next_tick = self.current_tick + 1;
+                let fluid_networks = &self.fluid_networks;
                 let fluid_buffers = &self.fluid_buffers;
                 let factory_arrays = &mut self.factory_arrays;
 
-                fluid_buffers.for_each_alive_consumer(|cid| {
-                    if fluid_buffers.consumer_has_wake_threshold(cid)
-                        && let Some(nid) = fluid_buffers.consumer_network_id(cid)
-                        && scratch.contains(&nid)
-                        && let Some(owner) = fluid_buffers.factory_for_consumer(cid)
-                    {
-                        factory_arrays.wake(owner, next_tick);
+                for &nid in &scratch {
+                    if let Some(network) = fluid_networks.get(&nid) {
+                        for &cid in network.consumers() {
+                            if fluid_buffers.consumer_has_wake_threshold(cid)
+                                && let Some(owner) = fluid_buffers.factory_for_consumer(cid)
+                            {
+                                factory_arrays.wake(owner, next_tick);
+                            }
+                        }
+                        for &pid in network.producers() {
+                            if fluid_buffers.producer_has_wake_threshold(pid)
+                                && let Some(owner) = fluid_buffers.producer_owner(pid)
+                            {
+                                factory_arrays.wake(owner, next_tick);
+                            }
+                        }
                     }
-                });
-                fluid_buffers.for_each_alive_producer(|pid| {
-                    if fluid_buffers.producer_has_wake_threshold(pid)
-                        && let Some(nid) = fluid_buffers.producer_network_id(pid)
-                        && scratch.contains(&nid)
-                        && let Some(owner) = fluid_buffers.producer_owner(pid)
-                    {
-                        factory_arrays.wake(owner, next_tick);
-                    }
-                });
+                }
 
                 self.fluid_networks_scratch = scratch;
             }
 
-            // Mark factories on networks with changed satisfaction — single pass.
+            // Mark factories on networks with changed satisfaction.
             if !self.fluid_networks_scratch2.is_empty() {
                 let scratch2 = std::mem::take(&mut self.fluid_networks_scratch2);
+                let fluid_networks = &self.fluid_networks;
                 let fluid_buffers = &self.fluid_buffers;
                 let satisfaction_changed = &mut self.sync_satisfaction_changed;
 
-                fluid_buffers.for_each_alive_consumer(|cid| {
-                    if let Some(nid) = fluid_buffers.consumer_network_id(cid)
-                        && scratch2.contains(&nid)
-                        && let Some(owner) = fluid_buffers.factory_for_consumer(cid)
-                    {
-                        satisfaction_changed.set(owner.idx());
+                for &nid in &scratch2 {
+                    if let Some(network) = fluid_networks.get(&nid) {
+                        for &cid in network.consumers() {
+                            if let Some(owner) = fluid_buffers.factory_for_consumer(cid) {
+                                satisfaction_changed.set(owner.idx());
+                            }
+                        }
+                        for &pid in network.producers() {
+                            if let Some(owner) = fluid_buffers.producer_owner(pid) {
+                                satisfaction_changed.set(owner.idx());
+                            }
+                        }
                     }
-                });
-                fluid_buffers.for_each_alive_producer(|pid| {
-                    if let Some(nid) = fluid_buffers.producer_network_id(pid)
-                        && scratch2.contains(&nid)
-                        && let Some(owner) = fluid_buffers.producer_owner(pid)
-                    {
-                        satisfaction_changed.set(owner.idx());
-                    }
-                });
+                }
 
                 self.fluid_networks_scratch2 = scratch2;
             }

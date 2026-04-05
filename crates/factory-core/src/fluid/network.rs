@@ -36,7 +36,9 @@
 //! creation and destruction of fluid are exactly zero in steady state.
 
 use super::FluidFlushResult;
-use factory_types::{FluidRate, FluidType, FluidVolume, SegmentId, Ticks};
+use factory_types::{
+    FluidConsumerId, FluidProducerId, FluidRate, FluidType, FluidVolume, SegmentId, Ticks,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
@@ -143,6 +145,13 @@ pub struct FluidNetwork {
     /// Set when production or consumption changes.
     /// Recalculation only happens in update() when this is set.
     dirty: bool,
+
+    // === Membership Lists ===
+    /// Consumer buffer IDs attached to this network. Updated on attach/detach/tombstone.
+    consumers: Vec<FluidConsumerId>,
+
+    /// Producer buffer IDs attached to this network. Updated on attach/detach/tombstone.
+    producers: Vec<FluidProducerId>,
 }
 
 impl Default for FluidNetwork {
@@ -176,6 +185,8 @@ impl FluidNetwork {
             passive_stalled: false,
             segment_id: None,
             dirty: true, // Start dirty to ensure first update() recalculates
+            consumers: Vec::new(),
+            producers: Vec::new(),
         }
     }
 
@@ -544,6 +555,64 @@ impl FluidNetwork {
         self.segment_id = None;
         self.dirty = true;
         FluidFlushResult { fluid_type, volume }
+    }
+
+    // === Membership Lists ===
+
+    /// Returns the consumer buffer IDs attached to this network.
+    pub fn consumers(&self) -> &[FluidConsumerId] {
+        &self.consumers
+    }
+
+    /// Returns the producer buffer IDs attached to this network.
+    pub fn producers(&self) -> &[FluidProducerId] {
+        &self.producers
+    }
+
+    /// Adds a consumer to this network's membership list.
+    pub fn push_consumer(&mut self, id: FluidConsumerId) {
+        self.consumers.push(id);
+    }
+
+    /// Adds a producer to this network's membership list.
+    pub fn push_producer(&mut self, id: FluidProducerId) {
+        self.producers.push(id);
+    }
+
+    /// Removes a consumer from this network's membership list (swap-remove).
+    pub fn remove_consumer(&mut self, id: FluidConsumerId) {
+        if let Some(pos) = self.consumers.iter().position(|&c| c == id) {
+            self.consumers.swap_remove(pos);
+        }
+    }
+
+    /// Removes a producer from this network's membership list (swap-remove).
+    pub fn remove_producer(&mut self, id: FluidProducerId) {
+        if let Some(pos) = self.producers.iter().position(|&p| p == id) {
+            self.producers.swap_remove(pos);
+        }
+    }
+
+    /// Takes all consumers out of this network, leaving the list empty.
+    pub fn take_consumers(&mut self) -> Vec<FluidConsumerId> {
+        std::mem::take(&mut self.consumers)
+    }
+
+    /// Takes all producers out of this network, leaving the list empty.
+    pub fn take_producers(&mut self) -> Vec<FluidProducerId> {
+        std::mem::take(&mut self.producers)
+    }
+
+    /// Restores a previously taken consumer list.
+    pub fn restore_consumers(&mut self, consumers: Vec<FluidConsumerId>) {
+        debug_assert!(self.consumers.is_empty(), "restore into non-empty list");
+        self.consumers = consumers;
+    }
+
+    /// Restores a previously taken producer list.
+    pub fn restore_producers(&mut self, producers: Vec<FluidProducerId>) {
+        debug_assert!(self.producers.is_empty(), "restore into non-empty list");
+        self.producers = producers;
     }
 
     // === Statistics ===
