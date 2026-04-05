@@ -1746,13 +1746,13 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
 }
 
 // =========================================================================
-// Test Coverage Gap: Multiple Segments Sharing a Fluid Network
+// Test Coverage Gap: Producer + Consumer Sharing a Fluid Network
 // =========================================================================
 
 /// Producer and consumer factories on the same segment sharing a fluid network
 /// should both contribute to and draw from the same pool.
 #[test]
-fn multi_segment_shared_fluid_network() {
+fn producer_and_consumer_share_fluid_network() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
@@ -3799,5 +3799,619 @@ fn conservation_with_factory_production() {
     assert!(
         level >= initial_level,
         "Pool should grow with production-only network"
+    );
+}
+
+// =========================================================================
+// Multiple Fluid Inputs Per Factory
+// =========================================================================
+
+/// Factory with two fluid inputs (water + steam) should only start cycles
+/// when BOTH buffers are satisfied.
+#[test]
+fn factory_with_two_fluid_inputs_gates_on_both() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    // Factory requires both WATER and STEAM fluid inputs.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500)
+                .with_fluid_input(STEAM, vpc, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Both networks have abundant supply.
+    let water_net = world.add_fluid_network(segment_id).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    let steam_net = world.add_fluid_network(segment_id).unwrap();
+    world
+        .add_passive_production_to_network(steam_net, 500)
+        .unwrap();
+    world.add_tank_capacity(steam_net, 100_000).unwrap();
+    world.add_fluid_to_pool(steam_net, 50_000).unwrap();
+
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, water_net)
+        .unwrap();
+    world
+        .attach_fluid_input_to_network(factory_ref, 1, steam_net)
+        .unwrap();
+
+    for _ in 0..300 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 5,
+        "Factory with two fluid inputs (both supplied) should produce items, got {items}"
+    );
+    drop(seg);
+
+    // Both networks should report consumption.
+    let water_stats = world.fluid_network_stats(water_net).unwrap();
+    let steam_stats = world.fluid_network_stats(steam_net).unwrap();
+    assert!(
+        water_stats.consumption > 0,
+        "Water network should have consumption"
+    );
+    assert!(
+        steam_stats.consumption > 0,
+        "Steam network should have consumption"
+    );
+
+    // Buffer info should show two consumers.
+    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    assert_eq!(info.consumers.len(), 2, "Should have 2 consumer buffers");
+    assert_eq!(info.consumers[0].fluid_type, WATER);
+    assert_eq!(info.consumers[1].fluid_type, STEAM);
+}
+
+/// Factory with two fluid inputs blocks when ONE input has no supply,
+/// even if the other is abundant.
+#[test]
+fn dual_fluid_input_blocks_when_one_starved() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500)
+                .with_fluid_input(STEAM, vpc, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Water: abundant supply.
+    let water_net = world.add_fluid_network(segment_id).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    // Steam: NO source, NO pool fluid → zero satisfaction.
+    let steam_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(steam_net, 100_000).unwrap();
+    // Intentionally no production and no pool fluid.
+
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, water_net)
+        .unwrap();
+    world
+        .attach_fluid_input_to_network(factory_ref, 1, steam_net)
+        .unwrap();
+
+    for _ in 0..200 {
+        world.run();
+    }
+
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert_eq!(
+        items, 0,
+        "Factory should NOT produce when one fluid input is starved, got {items}"
+    );
+}
+
+/// Factory with two fluid inputs resumes production when the starved
+/// input receives supply.
+#[test]
+fn dual_fluid_input_resumes_when_starved_input_supplied() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500)
+                .with_fluid_input(STEAM, vpc, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Water: abundant.
+    let water_net = world.add_fluid_network(segment_id).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    // Steam: starts empty.
+    let steam_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(steam_net, 100_000).unwrap();
+
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, water_net)
+        .unwrap();
+    world
+        .attach_fluid_input_to_network(factory_ref, 1, steam_net)
+        .unwrap();
+
+    // Phase 1: stalled (no steam).
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let items_stalled = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert_eq!(items_stalled, 0, "Should be stalled without steam");
+
+    // Phase 2: add steam supply → factory should resume.
+    world
+        .add_passive_production_to_network(steam_net, 500)
+        .unwrap();
+    world.add_fluid_to_pool(steam_net, 50_000).unwrap();
+
+    for _ in 0..300 {
+        world.run();
+    }
+
+    let items_after = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert!(
+        items_after >= 5,
+        "Factory should resume after steam supply added, got {items_after}"
+    );
+}
+
+// =========================================================================
+// Multiple Fluid Inputs + Outputs Combined
+// =========================================================================
+
+/// Factory with two fluid inputs AND two fluid outputs (refinery-style)
+/// should gate on all four buffers.
+#[test]
+fn factory_with_dual_inputs_and_dual_outputs() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+
+    // Refinery-style: consumes water + steam, produces heavy oil + light oil.
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 100, 500)
+                .with_fluid_input(STEAM, 50, 300)
+                .with_fluid_output(HEAVY_OIL, 80, 500)
+                .with_fluid_output(LIGHT_OIL, 40, 300),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Input networks: abundant supply.
+    let water_net = world.add_fluid_network(segment_id).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    let steam_net = world.add_fluid_network(segment_id).unwrap();
+    world
+        .add_passive_production_to_network(steam_net, 500)
+        .unwrap();
+    world.add_tank_capacity(steam_net, 100_000).unwrap();
+    world.add_fluid_to_pool(steam_net, 50_000).unwrap();
+
+    // Output networks: large tanks.
+    let heavy_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(heavy_net, 100_000).unwrap();
+
+    let light_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(light_net, 100_000).unwrap();
+
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, water_net)
+        .unwrap();
+    world
+        .attach_fluid_input_to_network(factory_ref, 1, steam_net)
+        .unwrap();
+    world
+        .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
+        .unwrap();
+    world
+        .attach_fluid_output_to_network(factory_ref, 1, light_net)
+        .unwrap();
+
+    for _ in 0..300 {
+        world.run();
+    }
+
+    // Factory should produce items.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 5,
+        "Factory with 2 inputs + 2 outputs should produce items, got {items}"
+    );
+    drop(seg);
+
+    // All four networks should show activity.
+    assert!(world.fluid_network_stats(water_net).unwrap().consumption > 0);
+    assert!(world.fluid_network_stats(steam_net).unwrap().consumption > 0);
+    assert!(world.fluid_pool_level(heavy_net).unwrap().0 > 0);
+    assert!(world.fluid_pool_level(light_net).unwrap().0 > 0);
+
+    // Buffer info should show 2 consumers + 2 producers.
+    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    assert_eq!(info.consumers.len(), 2);
+    assert_eq!(info.producers.len(), 2);
+}
+
+/// Factory with dual inputs + dual outputs blocks when one output pool
+/// is full, even if all inputs are satisfied and the other output has space.
+#[test]
+fn dual_io_blocks_when_one_output_full() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, 100, 500)
+                .with_fluid_output(HEAVY_OIL, 100, 150)
+                .with_fluid_output(LIGHT_OIL, 50, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Input: abundant.
+    let water_net = world.add_fluid_network(segment_id).unwrap();
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    // Heavy oil: tiny pool → will fill and block.
+    let heavy_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(heavy_net, 100).unwrap();
+
+    // Light oil: large pool → never blocks.
+    let light_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(light_net, 100_000).unwrap();
+
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, water_net)
+        .unwrap();
+    world
+        .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
+        .unwrap();
+    world
+        .attach_fluid_output_to_network(factory_ref, 1, light_net)
+        .unwrap();
+
+    for _ in 0..300 {
+        world.run();
+    }
+
+    // Heavy oil pool should be at capacity (the bottleneck).
+    let (heavy_level, heavy_cap) = world.fluid_pool_level(heavy_net).unwrap();
+    assert_eq!(
+        heavy_level, heavy_cap,
+        "Heavy oil pool should be at capacity"
+    );
+
+    // Factory throughput limited by heavy oil blocking.
+    let seg = world.segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let items = seg.storages()[0].total_item_count();
+    assert!(
+        items >= 1,
+        "Factory should produce at least one item before blocking: got {items}"
+    );
+}
+
+/// Factory with input + output resumes when the blocked input receives supply.
+/// Phase 1: input starved (no production on input network).
+/// Phase 2: add passive source → factory resumes producing items AND fluid.
+#[test]
+fn dual_io_resumes_when_input_supplied() {
+    let mut world = World::new_sequential();
+
+    let power_node = world.add_power_node();
+    let _gen = world.add_passive_generator(10_000);
+    world.attach_passive_generator(_gen, power_node).unwrap();
+
+    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    // Factory: consumes water (input), produces heavy oil (output).
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(ITEM_A, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(WATER, vpc, 500)
+                .with_fluid_output(HEAVY_OIL, vpc, 500),
+        )
+        .storage(10_000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+
+    let segment_id = world.add_segment(segment).unwrap();
+
+    // Water input: NO source, NO pool → factory can't fill consumer buffer.
+    let water_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(water_net, 100_000).unwrap();
+
+    // Heavy oil output: large pool.
+    let heavy_net = world.add_fluid_network(segment_id).unwrap();
+    world.add_tank_capacity(heavy_net, 100_000).unwrap();
+
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    world
+        .attach_fluid_input_to_network(factory_ref, 0, water_net)
+        .unwrap();
+    world
+        .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
+        .unwrap();
+
+    // Phase 1: stalled — no water.
+    for _ in 0..100 {
+        world.run();
+    }
+
+    let items_stalled = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert_eq!(items_stalled, 0, "Should be stalled without water");
+
+    let (heavy_level_stalled, _) = world.fluid_pool_level(heavy_net).unwrap();
+    assert_eq!(
+        heavy_level_stalled, 0,
+        "No heavy oil should be produced while stalled"
+    );
+
+    // Phase 2: add water supply → factory should resume.
+    world
+        .add_passive_production_to_network(water_net, 500)
+        .unwrap();
+    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+
+    for _ in 0..300 {
+        world.run();
+    }
+
+    let items_after = {
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+    assert!(
+        items_after >= 5,
+        "Factory should resume after water supply added, got {items_after}"
+    );
+
+    // Heavy oil should now be produced.
+    let (heavy_level_after, _) = world.fluid_pool_level(heavy_net).unwrap();
+    assert!(
+        heavy_level_after > 0,
+        "Heavy oil should be produced after resume: level={heavy_level_after}"
+    );
+}
+
+/// Brownout on one of two fluid inputs should reduce throughput
+/// proportionally — the starved input is the bottleneck.
+#[test]
+fn dual_fluid_input_brownout_on_one_reduces_throughput() {
+    let tpc: u16 = 10;
+    let vpc: u16 = 100;
+
+    // --- Control: both inputs at 100% satisfaction ---
+    let control_items = {
+        let mut world = World::new_sequential();
+
+        let power_node = world.add_power_node();
+        let _gen = world.add_passive_generator(10_000);
+        world.attach_passive_generator(_gen, power_node).unwrap();
+
+        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_A, 1, tpc)
+                    .with_power_consumer(power_node, 100)
+                    .with_fluid_input(WATER, vpc, 500)
+                    .with_fluid_input(STEAM, vpc, 500),
+            )
+            .storage(100_000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(&world);
+
+        let segment_id = world.add_segment(segment).unwrap();
+
+        // Both networks: production matches consumption → 100%.
+        let water_net = world.add_fluid_network(segment_id).unwrap();
+        world
+            .add_passive_production_to_network(water_net, 10)
+            .unwrap();
+        let steam_net = world.add_fluid_network(segment_id).unwrap();
+        world
+            .add_passive_production_to_network(steam_net, 10)
+            .unwrap();
+
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+        world
+            .attach_fluid_input_to_network(factory_ref, 0, water_net)
+            .unwrap();
+        world
+            .attach_fluid_input_to_network(factory_ref, 1, steam_net)
+            .unwrap();
+
+        for _ in 0..1000 {
+            world.run();
+        }
+
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+
+    // --- Brownout: water at 50%, steam at 100% ---
+    let brownout_items = {
+        let mut world = World::new_sequential();
+
+        let power_node = world.add_power_node();
+        let _gen = world.add_passive_generator(10_000);
+        world.attach_passive_generator(_gen, power_node).unwrap();
+
+        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM_A, 1, tpc)
+                    .with_power_consumer(power_node, 100)
+                    .with_fluid_input(WATER, vpc, 500)
+                    .with_fluid_input(STEAM, vpc, 500),
+            )
+            .storage(100_000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_with_world(&world);
+
+        let segment_id = world.add_segment(segment).unwrap();
+
+        // Water: half production → 50% satisfaction.
+        let water_net = world.add_fluid_network(segment_id).unwrap();
+        world
+            .add_passive_production_to_network(water_net, 5)
+            .unwrap();
+        // Steam: full production → 100% satisfaction.
+        let steam_net = world.add_fluid_network(segment_id).unwrap();
+        world
+            .add_passive_production_to_network(steam_net, 10)
+            .unwrap();
+
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+        world
+            .attach_fluid_input_to_network(factory_ref, 0, water_net)
+            .unwrap();
+        world
+            .attach_fluid_input_to_network(factory_ref, 1, steam_net)
+            .unwrap();
+
+        for _ in 0..1000 {
+            world.run();
+        }
+
+        let seg = world.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.storages()[0].total_item_count()
+    };
+
+    assert!(control_items > 0, "Control should produce items");
+    assert!(
+        brownout_items > 0,
+        "Brownout should still produce some items"
+    );
+    assert!(
+        brownout_items < control_items,
+        "Brownout on one input should reduce throughput: brownout={brownout_items}, control={control_items}"
     );
 }
