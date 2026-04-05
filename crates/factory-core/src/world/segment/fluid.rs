@@ -136,30 +136,6 @@ impl Segment {
         });
     }
 
-    /// Marks factories with fluid buffers on changed networks in the
-    /// `sync_satisfaction_changed` bitmap, so client caches resync fill rates.
-    pub fn collect_fluid_satisfaction_changed(&mut self, networks_changed: &[FluidNetworkId]) {
-        // Mark factories with consumer buffers on changed networks
-        self.fluid_buffers.for_each_alive_consumer(|cid| {
-            if let Some(nid) = self.fluid_buffers.consumer_network_id(cid)
-                && networks_changed.contains(&nid)
-                && let Some(owner) = self.fluid_buffers.factory_for_consumer(cid)
-            {
-                self.sync_satisfaction_changed.set(owner.idx());
-            }
-        });
-
-        // Mark factories with producer buffers on changed networks
-        self.fluid_buffers.for_each_alive_producer(|pid| {
-            if let Some(nid) = self.fluid_buffers.producer_network_id(pid)
-                && networks_changed.contains(&nid)
-                && let Some(owner) = self.fluid_buffers.producer_owner(pid)
-            {
-                self.sync_satisfaction_changed.set(owner.idx());
-            }
-        });
-    }
-
     /// Builds a fluid_delivered array from owned networks, indexed by FluidNetworkId.
     ///
     /// Allocates a new Vec. Used by attach paths (not per-tick hot path).
