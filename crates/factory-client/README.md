@@ -155,7 +155,7 @@ if let Some(cache) = services.factory_cache(segment_id) {
 
 ### Fluid Buffer Cache
 
-Fluid buffers share the factory observation set. Consumer buffers interpolate fill level based on network satisfaction; producer buffers are static snapshots:
+Fluid buffers share the factory observation set. Consumer buffers interpolate fill level based on network satisfaction; producer buffers interpolate drain based on the network's pool drain rate:
 
 ```rust
 let services = client.services_mut();
@@ -169,8 +169,8 @@ if let Some(cache) = services.fluid_buffer_cache(segment_id) {
         let fill = entry.consumer_fill_ratio(0, render);  // Option<f32>, 0.0-1.0
         let level = entry.consumer_level(0, render);       // Option<f32>, in mB
 
-        // Producer buffers are static snapshots (no interpolation)
-        let fill = entry.producer_fill_ratio(0);           // Option<f32>, 0.0-1.0
+        // Producer buffers interpolate drain based on pool drain rate
+        let fill = entry.producer_fill_ratio(0, render);   // Option<f32>, 0.0-1.0
     }
 }
 ```

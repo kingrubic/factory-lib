@@ -120,8 +120,8 @@ if let Some(cache) = services.fluid_buffer_cache(segment_id) {
         let fill = entry.consumer_fill_ratio(0, render_tick);  // Option<f32>, 0.0-1.0
         let level = entry.consumer_level(0, render_tick);      // Option<f32>, mB
 
-        // Producer buffers are static snapshots (no interpolation)
-        let fill = entry.producer_fill_ratio(0);               // Option<f32>, 0.0-1.0
+        // Producer buffers interpolate drain based on pool drain rate
+        let fill = entry.producer_fill_ratio(0, render_tick);  // Option<f32>, 0.0-1.0
     }
 }
 ```

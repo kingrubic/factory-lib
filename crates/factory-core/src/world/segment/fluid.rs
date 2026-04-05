@@ -91,6 +91,18 @@ impl Segment {
             .unwrap_or(0)
     }
 
+    /// Returns the net pool drain rate for a fluid network in FLUID_SCALE units.
+    ///
+    /// Positive when consumption exceeds production (pool is draining, producers
+    /// have space to deposit). Zero when production meets or exceeds consumption.
+    /// Returns 0 if the network is not owned by this segment.
+    pub fn fluid_network_pool_drain_rate(&self, network_id: FluidNetworkId) -> u64 {
+        self.fluid_networks
+            .get(&network_id)
+            .map(|n| n.pool_net_drain_rate())
+            .unwrap_or(0)
+    }
+
     /// Wakes factories with active fluid wake thresholds on a given network.
     ///
     /// Called when a fluid network's satisfaction increases. Only factories
