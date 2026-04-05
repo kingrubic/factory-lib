@@ -241,6 +241,7 @@ impl FluidNetwork {
     /// Adds tank capacity to the network's pool.
     pub fn add_tank_capacity(&mut self, capacity: FluidVolume) {
         self.pool_capacity = self.pool_capacity.saturating_add(capacity);
+        self.dirty = true;
     }
 
     /// Removes tank capacity from the network's pool.
@@ -252,6 +253,7 @@ impl FluidNetwork {
         if self.pool_level > self.pool_capacity {
             self.pool_level = self.pool_capacity;
         }
+        self.dirty = true;
     }
 
     /// Adds fluid directly to the pool (e.g., tank with initial contents).
@@ -261,10 +263,8 @@ impl FluidNetwork {
         let space = self.pool_capacity.saturating_sub(self.pool_level);
         let added = amount.min(space);
         if added > 0 {
-            if self.pool_level == 0 {
-                self.dirty = true;
-            }
             self.pool_level += added;
+            self.dirty = true;
         }
         added
     }

@@ -36,6 +36,8 @@ pub enum FluidNodeError {
     HasAttachedEntities,
     /// Cannot remove network: it still has nodes in the graph.
     NetworkHasNodes,
+    /// Cannot flush: network has online production or consumption.
+    NetworkInUse,
     /// Segment referenced by the factory was not found.
     SegmentNotFound,
     /// Factory referenced by the entity was not found.
@@ -80,6 +82,12 @@ impl std::fmt::Display for FluidNodeError {
             }
             Self::NetworkHasNodes => {
                 write!(f, "cannot remove network: it still has nodes in the graph")
+            }
+            Self::NetworkInUse => {
+                write!(
+                    f,
+                    "cannot flush: network has online production or consumption"
+                )
             }
             Self::SegmentNotFound => write!(f, "segment not found"),
             Self::FactoryNotFound => write!(f, "factory not found"),
