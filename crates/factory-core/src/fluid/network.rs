@@ -388,6 +388,16 @@ impl FluidNetwork {
         self.previous_drain_rate == 0 && self.current_drain_rate > 0
     }
 
+    /// Returns true if the pool drain rate changed since the last update.
+    ///
+    /// Used to gate lazy cache rebuilds — drain rate can change without
+    /// satisfaction changing (e.g., production increases while pool still
+    /// covers the deficit → satisfaction stays at FLUID_SCALE but drain
+    /// rate decreases).
+    pub fn drain_rate_changed(&self) -> bool {
+        self.previous_drain_rate != self.current_drain_rate
+    }
+
     /// Returns the previous satisfaction ratio (before the last update).
     pub fn previous_satisfaction(&self) -> u64 {
         self.previous_satisfaction

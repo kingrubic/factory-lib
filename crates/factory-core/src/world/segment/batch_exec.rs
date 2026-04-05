@@ -72,15 +72,29 @@ impl Segment {
         }
         self.network_power_delivered_set_by_world = false;
 
+        // === Fluid phase: update networks, wake blocked factories, rebuild caches ===
+        let _fluid_span = tracing::info_span!("fluid_phase").entered();
+
         // Update fluid networks (advance pool, recalculate satisfaction if dirty).
-        let current_tick_for_fluid = self.current_tick;
-        for network in self.fluid_networks.values_mut() {
-            network.update(current_tick_for_fluid);
+        // Track whether any network's rates changed to gate lazy cache rebuild.
+        let fluid_rates_changed;
+        {
+            let _span = tracing::trace_span!("update_fluid_networks").entered();
+            let current_tick_for_fluid = self.current_tick;
+            let mut rates_changed = false;
+            for network in self.fluid_networks.values_mut() {
+                network.update(current_tick_for_fluid);
+                if network.satisfaction_changed() || network.drain_rate_changed() {
+                    rates_changed = true;
+                }
+            }
+            fluid_rates_changed = rates_changed;
         }
 
         // Wake factories blocked on fluid when conditions improve.
         // Uses scratch buffers to avoid per-tick Vec allocations.
         {
+            let _span = tracing::trace_span!("fluid_wake_scan").entered();
             self.fluid_networks_scratch.clear();
             self.fluid_networks_scratch2.clear();
             for (&nid, network) in &self.fluid_networks {
@@ -147,8 +161,10 @@ impl Segment {
             }
         }
 
-        // Rebuild fluid caches from owned networks (in-place, no allocation)
-        self.rebuild_fluid_caches();
+        // Rebuild fluid caches from owned networks (in-place, no allocation).
+        // Satisfaction and drain rate arrays are only rebuilt when rates changed.
+        self.rebuild_fluid_caches(fluid_rates_changed);
+        drop(_fluid_span);
 
         // Increment tick counter for metrics
         self.batch_metrics.ticks_executed += 1;

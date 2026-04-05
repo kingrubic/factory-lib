@@ -154,7 +154,13 @@ impl Segment {
     /// Rebuilds all three fluid cache arrays in-place (satisfaction, delivered, drain rates).
     ///
     /// Reuses existing allocations via resize+fill instead of allocating new Vecs.
-    pub(super) fn rebuild_fluid_caches(&mut self) {
+    ///
+    /// When `rates_changed` is false, skips rebuilding `fluid_satisfactions` and
+    /// `fluid_pool_drain_rates` — their values from last tick remain correct.
+    /// `fluid_delivered` (tick-dependent cumulative counter) and
+    /// `delivery_fill_totals` (per-tick accumulator) are always rebuilt.
+    pub(super) fn rebuild_fluid_caches(&mut self, rates_changed: bool) {
+        let _span = tracing::trace_span!("rebuild_fluid_caches", rates_changed).entered();
         if self.fluid_networks.is_empty() {
             self.fluid_satisfactions.clear();
             self.fluid_delivered.clear();
@@ -166,23 +172,29 @@ impl Segment {
         let max_id = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
         let buf_len = max_id + 1;
 
-        self.fluid_satisfactions.resize(buf_len, 0);
-        self.fluid_satisfactions.fill(0);
+        // Always: rebuild fluid_delivered (cumulative counter depends on current tick).
         self.fluid_delivered.resize(buf_len, 0);
         self.fluid_delivered.fill(0);
-        self.fluid_pool_drain_rates.resize(buf_len, 0);
-        self.fluid_pool_drain_rates.fill(0);
-        // Zero the delivery fill accumulator for this tick. Filled during
+        // Always: zero the delivery fill accumulator for this tick. Filled during
         // flush_consumers, consumed in run_fluid_post_execution.
         self.delivery_fill_totals.resize(buf_len, 0);
         self.delivery_fill_totals.fill(0);
 
+        if rates_changed {
+            self.fluid_satisfactions.resize(buf_len, 0);
+            self.fluid_satisfactions.fill(0);
+            self.fluid_pool_drain_rates.resize(buf_len, 0);
+            self.fluid_pool_drain_rates.fill(0);
+        }
+
         let tick = self.current_tick;
         for (&nid, network) in &self.fluid_networks {
             let idx = nid.0 as usize;
-            self.fluid_satisfactions[idx] = network.satisfaction();
             self.fluid_delivered[idx] = network.fluid_delivered(tick);
-            self.fluid_pool_drain_rates[idx] = network.pool_net_drain_rate();
+            if rates_changed {
+                self.fluid_satisfactions[idx] = network.satisfaction();
+                self.fluid_pool_drain_rates[idx] = network.pool_net_drain_rate();
+            }
         }
     }
 
@@ -191,6 +203,7 @@ impl Segment {
     /// 1. Drains producer buffers into network pools (proportional drain)
     /// 2. Withdraws delivery fills from pools (accumulate-and-withdraw)
     pub(super) fn run_fluid_post_execution(&mut self) {
+        let _span = tracing::info_span!("run_fluid_post_execution").entered();
         if self.fluid_networks.is_empty() {
             return;
         }
@@ -199,44 +212,48 @@ impl Segment {
         let buf_len = max_nid + 1;
 
         // === Phase 1: Producer buffer drain → pool deposit ===
-        // Reuse scratch buffers (resize + zero instead of allocating)
-        self.fluid_drain_totals.resize(buf_len, 0);
-        self.fluid_drain_totals.fill(0);
-        self.fluid_drain_accepted.resize(buf_len, 0);
-        self.fluid_drain_accepted.fill(0);
-        self.fluid_drain_remaining.resize(buf_len, 0);
-        self.fluid_drain_remaining.fill(0);
-
-        // Step 1: Sum producer levels per network
-        self.fluid_buffers
-            .sum_producer_levels_by_network(&mut self.fluid_drain_totals);
-
-        // Step 2: Deposit to pools, compute accepted amounts
-        for (&nid, network) in &mut self.fluid_networks {
-            let idx = nid.0 as usize;
-            let total = self.fluid_drain_totals[idx];
-            if total == 0 {
-                continue;
-            }
-            let passive_surplus = network.passive_surplus_per_tick();
-            let pool_space = network.pool_capacity().saturating_sub(network.pool_level()) as u64;
-            let factory_space = pool_space.saturating_sub(passive_surplus);
-            let capped_total = total.min(factory_space);
-            let overflow = network.deposit(capped_total as factory_types::FluidVolume) as u64;
-            self.fluid_drain_accepted[idx] = capped_total - overflow;
-            self.fluid_drain_remaining[idx] = total;
-        }
-
-        // Step 3: Proportional drain from producer buffers
         {
-            let next_tick = self.current_tick + 1;
-            let fluid_buffers = &mut self.fluid_buffers;
-            let factory_arrays = &mut self.factory_arrays;
-            let drain_accepted = &mut self.fluid_drain_accepted;
-            let drain_remaining = &mut self.fluid_drain_remaining;
-            fluid_buffers.apply_proportional_drain(drain_accepted, drain_remaining, |fid| {
-                factory_arrays.wake(fid, next_tick);
-            });
+            let _span = tracing::trace_span!("proportional_drain").entered();
+            // Reuse scratch buffers (resize + zero instead of allocating)
+            self.fluid_drain_totals.resize(buf_len, 0);
+            self.fluid_drain_totals.fill(0);
+            self.fluid_drain_accepted.resize(buf_len, 0);
+            self.fluid_drain_accepted.fill(0);
+            self.fluid_drain_remaining.resize(buf_len, 0);
+            self.fluid_drain_remaining.fill(0);
+
+            // Step 1: Sum producer levels per network
+            self.fluid_buffers
+                .sum_producer_levels_by_network(&mut self.fluid_drain_totals);
+
+            // Step 2: Deposit to pools, compute accepted amounts
+            for (&nid, network) in &mut self.fluid_networks {
+                let idx = nid.0 as usize;
+                let total = self.fluid_drain_totals[idx];
+                if total == 0 {
+                    continue;
+                }
+                let passive_surplus = network.passive_surplus_per_tick();
+                let pool_space =
+                    network.pool_capacity().saturating_sub(network.pool_level()) as u64;
+                let factory_space = pool_space.saturating_sub(passive_surplus);
+                let capped_total = total.min(factory_space);
+                let overflow = network.deposit(capped_total as factory_types::FluidVolume) as u64;
+                self.fluid_drain_accepted[idx] = capped_total - overflow;
+                self.fluid_drain_remaining[idx] = total;
+            }
+
+            // Step 3: Proportional drain from producer buffers
+            {
+                let next_tick = self.current_tick + 1;
+                let fluid_buffers = &mut self.fluid_buffers;
+                let factory_arrays = &mut self.factory_arrays;
+                let drain_accepted = &mut self.fluid_drain_accepted;
+                let drain_remaining = &mut self.fluid_drain_remaining;
+                fluid_buffers.apply_proportional_drain(drain_accepted, drain_remaining, |fid| {
+                    factory_arrays.wake(fid, next_tick);
+                });
+            }
         }
 
         // === Phase 2: Withdraw delivery fills from pools ===
@@ -245,6 +262,7 @@ impl Segment {
         // accumulated into delivery_fill_totals. Withdraw those amounts from
         // the pool to maintain conservation. update_pool does NOT deduct
         // consumption — this withdrawal is the sole consumer-side drain.
+        let _span = tracing::trace_span!("pool_withdrawal").entered();
         for (&nid, network) in &mut self.fluid_networks {
             let idx = nid.0 as usize;
             let fill_total = self.delivery_fill_totals.get(idx).copied().unwrap_or(0);
