@@ -24,7 +24,7 @@ jobs:
           fetch-depth: 0
 
       - name: Restore last successful SHA
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v5
         with:
           path: .last-stress-test-sha
           key: stress-tests-last-sha-${{ github.sha }}
@@ -93,7 +93,7 @@ jobs:
         run: echo "${{ github.sha }}" > .last-stress-test-sha
 
       - name: Cache successful SHA
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v5
         with:
           path: .last-stress-test-sha
           key: stress-tests-last-sha-${{ github.sha }}
