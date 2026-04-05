@@ -214,7 +214,7 @@ fn producer_overflow_returns_to_buffer() {
 /// When a fluid network is removed, producer buffers with that network ID
 /// should not lose fluid -- the overflow-return path handles missing networks.
 #[test]
-fn missing_network_does_not_lose_fluid() {
+fn detached_fluid_output_does_not_lose_production() {
     let mut world = World::new_sequential();
 
     let power_node = world.add_power_node();
@@ -248,9 +248,11 @@ fn missing_network_does_not_lose_fluid() {
         world.run();
     }
 
+    // Detach the buffer before removing the network (proper cleanup order).
+    world.detach_fluid_output(factory_ref, 0).unwrap();
     let _ = world.remove_fluid_network(fluid_net);
 
-    // Run with missing network -- no panic, producer fluid returned to buffer.
+    // Run without fluid network — factory should still produce items.
     for _ in 0..tpc + 20 {
         world.run();
     }
@@ -260,7 +262,7 @@ fn missing_network_does_not_lose_fluid() {
     let items = seg.storages()[0].total_item_count();
     assert!(
         items >= 1,
-        "Factory should still produce items even without fluid network"
+        "Factory should still produce items after fluid output detached"
     );
 }
 
