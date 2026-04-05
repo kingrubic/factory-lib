@@ -18,6 +18,25 @@
 //!    proportion to their share of total demand. Uncapping is gated on `pool > 0`
 //!    to prevent phantom surplus fills before producers have deposited.
 //!
+//! # Satisfaction Oscillation in Surplus Networks
+//!
+//! In networks where production exceeds consumption, the consumer fill rate varies
+//! with producer activity. This is expected behavior, not a bug.
+//!
+//! When a producer factory is actively cycling, its rate is included in
+//! `online_production`, giving satisfaction > `FLUID_SCALE` (e.g., 1.5x if production
+//! is 50% above consumption). Consumers fill faster than their nominal rate during
+//! this period. When the producer goes idle (output-blocked, input-blocked, or between
+//! cycles), `ProductionOffline` is reported, `online_production` drops, and
+//! satisfaction falls — typically to `FLUID_SCALE` (1x) if the pool covers the
+//! deficit, or below if the pool is depleted.
+//!
+//! The result is a "pulsing" fill rate that oscillates at the producer's cycle
+//! frequency. Consumers are never starved (the pool covers deficits), but the
+//! surplus delivery is concentrated during the producer's active periods. The
+//! accounting is exact: `recalculate_satisfaction` flushes pending delivery at the
+//! old rate before changing, so no fluid is lost or gained at transitions.
+//!
 //! # Cumulative Delivery Counter
 //!
 //! Like power's `power_delivered`, fluid uses `fluid_delivered` for lazy evaluation.
@@ -657,6 +676,14 @@ impl FluidNetwork {
     ///
     /// Before changing satisfaction, flushes pending delivery at the old rate.
     /// This ensures exact accounting for lazy consumer buffer evaluation.
+    ///
+    /// In surplus networks (production ≥ consumption), satisfaction is uncapped
+    /// at `total_prod / total_cons * FLUID_SCALE`, which may exceed `FLUID_SCALE`.
+    /// This value changes when producers go online/offline (see module-level
+    /// "Satisfaction Oscillation" docs), causing consumer fill rates to pulse at
+    /// the producer's cycle frequency. This is intentional — the pool smooths
+    /// delivery over time, and the flush-before-recalculate ensures no fluid is
+    /// lost at transitions.
     fn recalculate_satisfaction(&mut self) {
         // Flush pending delivery at OLD rate before changing satisfaction
         let elapsed = self.current_tick.saturating_sub(self.last_delivery_tick);

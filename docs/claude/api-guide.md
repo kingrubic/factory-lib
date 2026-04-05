@@ -126,6 +126,8 @@ if let Some(cache) = services.fluid_buffer_cache(segment_id) {
 }
 ```
 
+**Note on fluid fill rate pulsing:** In surplus networks (production > consumption), consumer fill rates oscillate with producer activity. When a producer factory is actively cycling, satisfaction exceeds 100% and consumers fill faster than their nominal rate. When the producer goes idle (between cycles or output-blocked), satisfaction drops to ~100% and consumers fill at their nominal rate. This "pulsing" is expected — consumers are never starved, but the surplus delivery concentrates during active periods. If rendering fluid gauges, consider smoothing the displayed fill rate to avoid visible jitter.
+
 **Active Power Buffer Cache** - For animating charge bars on turrets and similar entities:
 ```rust
 // Register which active power buffers to observe (after frustum culling)
