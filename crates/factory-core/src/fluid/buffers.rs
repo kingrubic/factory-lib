@@ -116,8 +116,8 @@ pub struct FluidBufferArrays {
 
     // === Consumer tombstone/slot reuse ===
     consumer_is_alive: PackedBitmap,
-    consumer_generations: Vec<u32>,
-    consumer_free_list: Vec<u32>,
+    consumer_generations: Vec<u16>,
+    consumer_free_list: Vec<u16>,
 
     // === Producer (output) buffers — WARM PATH (drain/predict) ===
     producer_levels: Vec<CompactFluidVolume>,
@@ -137,8 +137,8 @@ pub struct FluidBufferArrays {
 
     // === Producer tombstone/slot reuse ===
     producer_is_alive: PackedBitmap,
-    producer_generations: Vec<u32>,
-    producer_free_list: Vec<u32>,
+    producer_generations: Vec<u16>,
+    producer_free_list: Vec<u16>,
 }
 
 impl FluidBufferArrays {
@@ -243,7 +243,7 @@ impl FluidBufferArrays {
             self.consumer_fluid_types.push(fluid_type);
             self.consumer_wake_thresholds.push(THRESHOLD_NONE);
             self.consumer_owners.push(FactoryId::NONE);
-            FluidConsumerId::new(idx as u32, 0)
+            FluidConsumerId::new(idx as u16, 0)
         }
     }
 
@@ -256,7 +256,7 @@ impl FluidBufferArrays {
     pub fn for_each_alive_consumer(&self, mut f: impl FnMut(FluidConsumerId)) {
         for idx in self.consumer_is_alive.iter_set_bits() {
             f(FluidConsumerId::new(
-                idx as u32,
+                idx as u16,
                 self.consumer_generations[idx],
             ));
         }
@@ -515,7 +515,7 @@ impl FluidBufferArrays {
         self.consumer_wake_thresholds[idx] = THRESHOLD_NONE;
         self.consumer_owners[idx] = FactoryId::NONE;
         self.consumer_is_alive.clear_bit(idx);
-        self.consumer_free_list.push(idx as u32);
+        self.consumer_free_list.push(idx as u16);
     }
 
     /// Tombstones a producer buffer: clears its network, level, threshold, and owner.
@@ -527,7 +527,7 @@ impl FluidBufferArrays {
         self.producer_wake_thresholds[idx] = THRESHOLD_NONE;
         self.producer_owners[idx] = FactoryId::NONE;
         self.producer_is_alive.clear_bit(idx);
-        self.producer_free_list.push(idx as u32);
+        self.producer_free_list.push(idx as u16);
     }
 
     // =========================================================================
@@ -767,7 +767,7 @@ impl FluidBufferArrays {
             self.producer_fluid_types.push(fluid_type);
             self.producer_wake_thresholds.push(THRESHOLD_NONE);
             self.producer_owners.push(FactoryId::NONE);
-            FluidProducerId::new(idx as u32, 0)
+            FluidProducerId::new(idx as u16, 0)
         }
     }
 
@@ -780,7 +780,7 @@ impl FluidBufferArrays {
     pub fn for_each_alive_producer(&self, mut f: impl FnMut(FluidProducerId)) {
         for idx in self.producer_is_alive.iter_set_bits() {
             f(FluidProducerId::new(
-                idx as u32,
+                idx as u16,
                 self.producer_generations[idx],
             ));
         }

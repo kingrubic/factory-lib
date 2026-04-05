@@ -48,6 +48,12 @@ pub trait DenseId: Copy {
 /// ```
 macro_rules! define_generational_id {
     ($name:ident) => {
+        define_generational_id!($name, u32);
+    };
+    ($name:ident, ord) => {
+        define_generational_id!($name, u32, ord);
+    };
+    ($name:ident, $inner:ty) => {
         #[derive(
             Debug,
             Clone,
@@ -65,15 +71,15 @@ macro_rules! define_generational_id {
         #[rkyv(derive(Hash, PartialEq, Eq))]
         pub struct $name {
             /// Slot index into arrays.
-            pub index: u32,
+            pub index: $inner,
             /// Generation counter for stale ID detection.
-            pub generation: u32,
+            pub generation: $inner,
         }
 
         impl $name {
             /// Creates a new ID with the given index and generation.
             #[inline]
-            pub const fn new(index: u32, generation: u32) -> Self {
+            pub const fn new(index: $inner, generation: $inner) -> Self {
                 Self { index, generation }
             }
 
@@ -85,20 +91,20 @@ macro_rules! define_generational_id {
 
             /// Returns the generation counter.
             #[inline]
-            pub const fn generation(&self) -> u32 {
+            pub const fn generation(&self) -> $inner {
                 self.generation
             }
 
             /// Sentinel value representing "no ID" / "not assigned".
             pub const NONE: Self = Self {
-                index: u32::MAX,
-                generation: u32::MAX,
+                index: <$inner>::MAX,
+                generation: <$inner>::MAX,
             };
 
             /// Returns `true` if this is the sentinel "none" value.
             #[inline]
             pub const fn is_none(self) -> bool {
-                self.index == u32::MAX
+                self.index == <$inner>::MAX
             }
 
             /// Converts to `Option`, returning `None` for the sentinel value.
@@ -108,7 +114,7 @@ macro_rules! define_generational_id {
             }
         }
     };
-    ($name:ident, ord) => {
+    ($name:ident, $inner:ty, ord) => {
         #[derive(
             Debug,
             Clone,
@@ -128,15 +134,15 @@ macro_rules! define_generational_id {
         #[rkyv(derive(Hash, PartialEq, Eq))]
         pub struct $name {
             /// Slot index into arrays.
-            pub index: u32,
+            pub index: $inner,
             /// Generation counter for stale ID detection.
-            pub generation: u32,
+            pub generation: $inner,
         }
 
         impl $name {
             /// Creates a new ID with the given index and generation.
             #[inline]
-            pub const fn new(index: u32, generation: u32) -> Self {
+            pub const fn new(index: $inner, generation: $inner) -> Self {
                 Self { index, generation }
             }
 
@@ -148,20 +154,20 @@ macro_rules! define_generational_id {
 
             /// Returns the generation counter.
             #[inline]
-            pub const fn generation(&self) -> u32 {
+            pub const fn generation(&self) -> $inner {
                 self.generation
             }
 
             /// Sentinel value representing "no ID" / "not assigned".
             pub const NONE: Self = Self {
-                index: u32::MAX,
-                generation: u32::MAX,
+                index: <$inner>::MAX,
+                generation: <$inner>::MAX,
             };
 
             /// Returns `true` if this is the sentinel "none" value.
             #[inline]
             pub const fn is_none(self) -> bool {
-                self.index == u32::MAX
+                self.index == <$inner>::MAX
             }
 
             /// Converts to `Option`, returning `None` for the sentinel value.
@@ -673,18 +679,18 @@ pub type FluidRate = u32;
 /// A fluid type identifier (parallel to [`ItemType`] for solid items).
 pub type FluidType = u16;
 
-define_simple_id!(FluidNetworkId, u32);
-define_simple_id!(FluidNodeId, u32);
+define_simple_id!(FluidNetworkId, u16);
+define_simple_id!(FluidNodeId, u16);
 define_ref_type!(FluidNodeRef, FluidNodeId);
 define_ref_type!(FluidNetworkRef, FluidNetworkId);
-define_generational_id!(FluidTankId, ord);
-define_generational_id!(PassiveFluidSourceId, ord);
+define_generational_id!(FluidTankId, u16, ord);
+define_generational_id!(PassiveFluidSourceId, u16, ord);
 
 // Segment-local fluid consumer buffer ID (indexes into FluidBufferArrays).
-define_generational_id!(FluidConsumerId, ord);
+define_generational_id!(FluidConsumerId, u16, ord);
 
 // Segment-local fluid producer buffer ID (indexes into FluidBufferArrays).
-define_generational_id!(FluidProducerId, ord);
+define_generational_id!(FluidProducerId, u16, ord);
 
 /// A factory's fluid requirement for one input or output slot.
 ///

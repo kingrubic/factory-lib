@@ -117,7 +117,7 @@ pub struct Segment {
     /// Fluid node graph (topology + entity attachments) for this segment.
     pub(super) fluid_node_graph: FluidNodeGraph,
     /// Counter for generating unique fluid network IDs within this segment.
-    pub(super) next_fluid_network_id: u32,
+    pub(super) next_fluid_network_id: u16,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,
     /// Unified connection buffer arrays for all belt endpoints.

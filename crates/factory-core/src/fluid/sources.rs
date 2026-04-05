@@ -22,9 +22,9 @@ pub struct PassiveFluidSourceArrays {
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection.
-    generations: Vec<u32>,
+    generations: Vec<u16>,
     /// Free list of reusable slot indices.
-    free_list: Vec<u32>,
+    free_list: Vec<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
     /// Number of alive (non-tombstoned) sources.
@@ -60,7 +60,7 @@ impl PassiveFluidSourceArrays {
             self.rate.push(rate);
             self.node.push(FluidNodeId::NONE);
             self.alive_count += 1;
-            PassiveFluidSourceId::new(idx as u32, 0)
+            PassiveFluidSourceId::new(idx as u16, 0)
         }
     }
 
@@ -85,7 +85,7 @@ impl PassiveFluidSourceArrays {
         self.is_alive.clear_bit(idx);
         self.dead_count += 1;
         self.alive_count -= 1;
-        self.free_list.push(idx as u32);
+        self.free_list.push(idx as u16);
         Some(self.rate[idx])
     }
 

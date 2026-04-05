@@ -22,9 +22,9 @@ pub struct FluidTankArrays {
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection.
-    generations: Vec<u32>,
+    generations: Vec<u16>,
     /// Free list of reusable slot indices.
-    free_list: Vec<u32>,
+    free_list: Vec<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
     /// Number of alive (non-tombstoned) tanks.
@@ -57,7 +57,7 @@ impl FluidTankArrays {
             self.capacity.push(capacity);
             self.node.push(node);
             self.alive_count += 1;
-            FluidTankId::new(idx as u32, 0)
+            FluidTankId::new(idx as u16, 0)
         }
     }
 
@@ -82,7 +82,7 @@ impl FluidTankArrays {
         self.is_alive.clear_bit(idx);
         self.dead_count += 1;
         self.alive_count -= 1;
-        self.free_list.push(idx as u32);
+        self.free_list.push(idx as u16);
         Some(self.capacity[idx])
     }
 
@@ -112,7 +112,7 @@ impl FluidTankArrays {
     fn alive_tanks(&self) -> impl Iterator<Item = FluidTankId> + '_ {
         self.is_alive
             .iter_set_bits()
-            .map(|idx| FluidTankId::new(idx as u32, self.generations[idx]))
+            .map(|idx| FluidTankId::new(idx as u16, self.generations[idx]))
     }
 
     /// Returns total capacity for all tanks attached to a given node.

@@ -59,6 +59,7 @@ crate::utils::node_graph::define_node_graph! {
     internal_node: PowerNode,
     node_id: PowerNodeId,
     network_id: PowerNetworkId,
+    counter_type: u32,
     entity_id: PoweredEntityId,
     error_type: PowerNodeError,
     connection_result: ConnectionResult,

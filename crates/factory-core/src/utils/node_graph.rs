@@ -21,6 +21,7 @@ macro_rules! define_node_graph {
         internal_node: $NodeName:ident,
         node_id: $NodeId:ty,
         network_id: $NetworkId:ident,
+        counter_type: $CounterType:ty,
         entity_id: $EntityId:ty,
         error_type: $ErrorType:ty,
         connection_result: $ConnectionResult:ident,
@@ -175,7 +176,7 @@ macro_rules! define_node_graph {
                 &mut self,
                 a: $NodeId,
                 b: $NodeId,
-                next_network_id: &mut u32,
+                next_network_id: &mut $CounterType,
             ) -> Result<$DisconnectionResult, $ErrorType> {
                 if !self.nodes.contains_key(&a) {
                     return Err(<$ErrorType>::$err_node_not_found(a));
@@ -379,7 +380,7 @@ macro_rules! define_node_graph {
                 &mut self,
                 old_network: $NetworkId,
                 seed_nodes: &HashSet<$NodeId>,
-                next_network_id: &mut u32,
+                next_network_id: &mut $CounterType,
             ) -> Vec<$NetworkId> {
                 let mut visited = HashSet::new();
                 let mut components = Vec::new();

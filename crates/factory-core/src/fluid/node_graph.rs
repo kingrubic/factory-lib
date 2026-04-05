@@ -121,6 +121,7 @@ crate::utils::node_graph::define_node_graph! {
     internal_node: FluidNode,
     node_id: FluidNodeId,
     network_id: FluidNetworkId,
+    counter_type: u16,
     entity_id: FluidEntityId,
     error_type: FluidNodeError,
     connection_result: FluidConnectionResult,
@@ -138,8 +139,8 @@ impl FluidNodeGraph {
     ///
     /// `next_network_id` is the segment-local counter for allocating unique
     /// network IDs within this segment.
-    pub fn add_node(&mut self, next_network_id: &mut u32) -> (FluidNodeId, FluidNetworkId) {
-        let node_id = FluidNodeId(self.next_node_id as u32);
+    pub fn add_node(&mut self, next_network_id: &mut u16) -> (FluidNodeId, FluidNetworkId) {
+        let node_id = FluidNodeId(self.next_node_id as u16);
         self.next_node_id += 1;
 
         let network_id = FluidNetworkId(*next_network_id);
@@ -178,7 +179,7 @@ impl FluidNodeGraph {
     pub fn remove_node(
         &mut self,
         node_id: FluidNodeId,
-        next_network_id: &mut u32,
+        next_network_id: &mut u16,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         let node = self
             .nodes
@@ -260,7 +261,7 @@ mod tests {
     #[test]
     fn test_add_node_creates_singleton_network() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node_a, net_a) = graph.add_node(&mut nid);
         let (node_b, net_b) = graph.add_node(&mut nid);
 
@@ -274,7 +275,7 @@ mod tests {
     #[test]
     fn test_connect_nodes_merges_networks() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node_a, net_a) = graph.add_node(&mut nid);
         let (node_b, net_b) = graph.add_node(&mut nid);
         assert_ne!(net_a, net_b);
@@ -294,7 +295,7 @@ mod tests {
     #[test]
     fn test_disconnect_without_split() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node_a, _) = graph.add_node(&mut nid);
         let (node_b, _) = graph.add_node(&mut nid);
         let (node_c, _) = graph.add_node(&mut nid);
@@ -317,7 +318,7 @@ mod tests {
     #[test]
     fn test_disconnect_with_split() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node_a, _) = graph.add_node(&mut nid);
         let (node_b, _) = graph.add_node(&mut nid);
 
@@ -332,7 +333,7 @@ mod tests {
     #[test]
     fn test_attach_tank_entity() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
@@ -350,7 +351,7 @@ mod tests {
     #[test]
     fn test_attach_factory_port_entity() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node, _) = graph.add_node(&mut nid);
         let factory_id = FactoryId::new(0, 0);
         let entity = FluidEntityId::FactoryInput(factory_id, 0);
@@ -364,7 +365,7 @@ mod tests {
     #[test]
     fn test_detach_entity() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
@@ -379,7 +380,7 @@ mod tests {
     #[test]
     fn test_remove_node_requires_detach() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
@@ -398,7 +399,7 @@ mod tests {
     #[test]
     fn test_entities_in_network() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
         let (node_a, _) = graph.add_node(&mut nid);
         let (node_b, _) = graph.add_node(&mut nid);
 
@@ -422,7 +423,7 @@ mod tests {
     #[test]
     fn test_merge_keeps_larger_network() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
 
         // Build a 3-node network
         let (a1, _) = graph.add_node(&mut nid);
@@ -449,7 +450,7 @@ mod tests {
     #[test]
     fn test_reverse_index_after_remove_bridge() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = 0u16;
 
         // A - B - C  (B is a bridge)
         let (a, _) = graph.add_node(&mut nid);
