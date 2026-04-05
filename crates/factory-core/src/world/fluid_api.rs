@@ -672,7 +672,8 @@ impl World {
                 segment.insert_fluid_network(network_id, network);
             }
 
-            // For each new network: sync buffer network IDs and transfer online rates
+            // For each new network: sync buffer network IDs, transfer online rates,
+            // and move membership from old network to new network.
             let delivered = segment.build_fluid_delivered_array();
             for &network_id in &result.resulting_networks {
                 let entities = segment.fluid_node_graph.entities_in_network(network_id);
@@ -688,6 +689,36 @@ impl World {
                         result
                             .affected_factories
                             .push(FactoryRef::new(segment_id, factory_id));
+                    }
+                    // Move membership from old network to new network
+                    match entity {
+                        FluidEntityId::FactoryInput(factory_id, idx) => {
+                            if let Ok(cid) =
+                                resolve_fluid_consumer(&segment, *factory_id, *idx as usize)
+                            {
+                                if let Some(old_net) = segment.fluid_network_mut(result.old_network)
+                                {
+                                    old_net.remove_consumer(cid);
+                                }
+                                if let Some(new_net) = segment.fluid_network_mut(network_id) {
+                                    new_net.push_consumer(cid);
+                                }
+                            }
+                        }
+                        FluidEntityId::FactoryOutput(factory_id, idx) => {
+                            if let Ok(pid) =
+                                resolve_fluid_producer(&segment, *factory_id, *idx as usize)
+                            {
+                                if let Some(old_net) = segment.fluid_network_mut(result.old_network)
+                                {
+                                    old_net.remove_producer(pid);
+                                }
+                                if let Some(new_net) = segment.fluid_network_mut(network_id) {
+                                    new_net.push_producer(pid);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -906,8 +937,10 @@ impl World {
                 sync_fluid_entity_network(&mut segment, entity, result.network_b, &delivered);
             }
 
-            // Move membership lists: resolve consumer/producer IDs from entities_b,
-            // remove from network_a, add to network_b.
+            // Move membership lists: resolve consumer/producer IDs from entities_b
+            // that are still attached to network_a, remove from a, add to b.
+            // Some entities may already be detached (e.g., disconnect_fluid_output
+            // detaches before remove_fluid_node triggers the split).
             {
                 let mut moved_consumers = Vec::new();
                 let mut moved_producers = Vec::new();
@@ -917,14 +950,24 @@ impl World {
                             if let Ok(cid) =
                                 resolve_fluid_consumer(&segment, factory_id, idx as usize)
                             {
-                                moved_consumers.push(cid);
+                                // Only move if still attached to network_a
+                                if segment.fluid_buffers().consumer_network_id(cid)
+                                    == Some(result.network_a)
+                                {
+                                    moved_consumers.push(cid);
+                                }
                             }
                         }
                         FluidEntityId::FactoryOutput(factory_id, idx) => {
                             if let Ok(pid) =
                                 resolve_fluid_producer(&segment, factory_id, idx as usize)
                             {
-                                moved_producers.push(pid);
+                                // Only move if still attached to network_a
+                                if segment.fluid_buffers().producer_network_id(pid)
+                                    == Some(result.network_a)
+                                {
+                                    moved_producers.push(pid);
+                                }
                             }
                         }
                         _ => {}

@@ -554,6 +554,16 @@ impl FluidNetwork {
         self.passive_stalled = false;
         self.segment_id = None;
         self.dirty = true;
+        debug_assert!(
+            self.consumers.is_empty(),
+            "flush called with attached consumers"
+        );
+        debug_assert!(
+            self.producers.is_empty(),
+            "flush called with attached producers"
+        );
+        self.consumers.clear();
+        self.producers.clear();
         FluidFlushResult { fluid_type, volume }
     }
 
@@ -571,24 +581,36 @@ impl FluidNetwork {
 
     /// Adds a consumer to this network's membership list.
     pub fn push_consumer(&mut self, id: FluidConsumerId) {
+        debug_assert!(!self.consumers.contains(&id), "duplicate consumer {id:?}");
         self.consumers.push(id);
     }
 
     /// Adds a producer to this network's membership list.
     pub fn push_producer(&mut self, id: FluidProducerId) {
+        debug_assert!(!self.producers.contains(&id), "duplicate producer {id:?}");
         self.producers.push(id);
     }
 
     /// Removes a consumer from this network's membership list (swap-remove).
     pub fn remove_consumer(&mut self, id: FluidConsumerId) {
-        if let Some(pos) = self.consumers.iter().position(|&c| c == id) {
+        let pos = self.consumers.iter().position(|&c| c == id);
+        debug_assert!(
+            pos.is_some(),
+            "consumer {id:?} not in network membership list"
+        );
+        if let Some(pos) = pos {
             self.consumers.swap_remove(pos);
         }
     }
 
     /// Removes a producer from this network's membership list (swap-remove).
     pub fn remove_producer(&mut self, id: FluidProducerId) {
-        if let Some(pos) = self.producers.iter().position(|&p| p == id) {
+        let pos = self.producers.iter().position(|&p| p == id);
+        debug_assert!(
+            pos.is_some(),
+            "producer {id:?} not in network membership list"
+        );
+        if let Some(pos) = pos {
             self.producers.swap_remove(pos);
         }
     }
@@ -601,18 +623,6 @@ impl FluidNetwork {
     /// Takes all producers out of this network, leaving the list empty.
     pub fn take_producers(&mut self) -> Vec<FluidProducerId> {
         std::mem::take(&mut self.producers)
-    }
-
-    /// Restores a previously taken consumer list.
-    pub fn restore_consumers(&mut self, consumers: Vec<FluidConsumerId>) {
-        debug_assert!(self.consumers.is_empty(), "restore into non-empty list");
-        self.consumers = consumers;
-    }
-
-    /// Restores a previously taken producer list.
-    pub fn restore_producers(&mut self, producers: Vec<FluidProducerId>) {
-        debug_assert!(self.producers.is_empty(), "restore into non-empty list");
-        self.producers = producers;
     }
 
     // === Statistics ===

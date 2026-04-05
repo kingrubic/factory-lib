@@ -2313,6 +2313,18 @@ impl<'a> SegmentMutation<'a> {
                             source,
                         })?;
 
+                    // Remove tombstoned buffers from network membership lists
+                    for (cid, nid) in &r.removed_consumer_networks {
+                        if let Some(network) = segment.fluid_networks.get_mut(nid) {
+                            network.remove_consumer(*cid);
+                        }
+                    }
+                    for (pid, nid) in &r.removed_producer_networks {
+                        if let Some(network) = segment.fluid_networks.get_mut(nid) {
+                            network.remove_producer(*pid);
+                        }
+                    }
+
                     result
                         .recipe_changes
                         .push(RecipeChangeInfo::FluidBufferResize {

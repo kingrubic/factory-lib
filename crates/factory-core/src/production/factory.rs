@@ -209,9 +209,9 @@ use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidProducerId, FluidRequirement,
-    FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole,
-    ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
+    CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidNetworkId, FluidProducerId,
+    FluidRequirement, FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId,
+    PowerRole, ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -469,6 +469,12 @@ pub struct FluidBufferResizeResult {
     pub removed_consumers: Vec<FluidConsumerId>,
     /// Producer buffer IDs that were removed (shrinking).
     pub removed_producers: Vec<FluidProducerId>,
+    /// (consumer, network) pairs for removed consumers that were attached.
+    /// Used by the caller to clean up FluidNetwork membership lists.
+    pub removed_consumer_networks: Vec<(FluidConsumerId, FluidNetworkId)>,
+    /// (producer, network) pairs for removed producers that were attached.
+    /// Used by the caller to clean up FluidNetwork membership lists.
+    pub removed_producer_networks: Vec<(FluidProducerId, FluidNetworkId)>,
     /// New consumer buffer IDs allocated (growing).
     pub new_consumers: Vec<FluidConsumerId>,
     /// New producer buffer IDs allocated (growing).
@@ -2003,6 +2009,10 @@ impl FactoryArrays {
                     source: DisplacedFluidSource::Consumer(cid),
                 });
             }
+            // Capture network ID before tombstoning clears it
+            if let Some(nid) = fluid_buffers.consumer_network_id(cid) {
+                result.removed_consumer_networks.push((cid, nid));
+            }
             fluid_buffers.tombstone_consumer(cid);
             result.removed_consumers.push(cid);
         }
@@ -2030,6 +2040,10 @@ impl FactoryArrays {
                     volume: level as FluidVolume,
                     source: DisplacedFluidSource::Producer(pid),
                 });
+            }
+            // Capture network ID before tombstoning clears it
+            if let Some(nid) = fluid_buffers.producer_network_id(pid) {
+                result.removed_producer_networks.push((pid, nid));
             }
             fluid_buffers.tombstone_producer(pid);
             result.removed_producers.push(pid);
