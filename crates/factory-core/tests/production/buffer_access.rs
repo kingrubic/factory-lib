@@ -300,3 +300,83 @@ fn push_out_of_range_port_returns_err() {
         "should return Err for out-of-range port index"
     );
 }
+
+// =========================================================================
+// Item Return on Factory Destruction
+// =========================================================================
+
+#[test]
+fn remove_handfed_factory_returns_unconsumed_items() {
+    let (mut world, segment_id, factory_ref) = setup_processor();
+
+    // Hand-feed 6 items into the input buffer (recipe needs 2 per cycle)
+    let leftover = world
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_A, 6),
+        )
+        .unwrap();
+    assert_eq!(leftover, 0);
+
+    // Don't run any ticks — factory hasn't started a cycle, all items are unconsumed
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            m.remove_factory(FactoryId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // All 6 hand-fed items should appear in the loss report
+    assert!(result.item_loss.has_losses());
+    assert_eq!(result.item_loss.factory_buffers.len(), 1);
+    let (lost_id, lost_stacks) = &result.item_loss.factory_buffers[0];
+    assert_eq!(*lost_id, FactoryId::new(0, 0));
+    let total: u16 = lost_stacks.iter().map(|s| s.item_count).sum();
+    assert_eq!(total, 6, "all hand-fed items should be returned");
+}
+
+#[test]
+fn remove_handfed_factory_mid_production_returns_remaining_items() {
+    let (mut world, segment_id, factory_ref) = setup_processor();
+
+    // Hand-feed 10 items (recipe consumes 2 per 5-tick cycle)
+    let leftover = world
+        .factory_buffer_push(
+            factory_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(ITEM_A, 10),
+        )
+        .unwrap();
+    assert_eq!(leftover, 0);
+
+    // Run enough ticks for at least one cycle to complete
+    run_checked(&mut world, segment_id, u32::from(CYCLE_TICKS) + 2);
+
+    // Snapshot the buffer state — some items were consumed, some produced
+    let info = world.factory_buffer_info(factory_ref).unwrap();
+    let input_remaining = info.inputs[0].item_count;
+    let output_produced = info.outputs[0].item_count;
+    assert!(
+        input_remaining < 10,
+        "factory should have consumed some input items"
+    );
+
+    // Destroy the factory
+    let result = world
+        .mutate_segment(segment_id, |m| {
+            m.remove_factory(FactoryId::new(0, 0));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Loss report should match exactly what was in the buffers at removal time
+    assert!(result.item_loss.has_losses());
+    let (_, lost_stacks) = &result.item_loss.factory_buffers[0];
+    let total_lost: u16 = lost_stacks.iter().map(|s| s.item_count).sum();
+    assert_eq!(
+        total_lost,
+        input_remaining + output_produced,
+        "loss report should contain all remaining buffer items (input + output)"
+    );
+}
