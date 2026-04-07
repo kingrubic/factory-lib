@@ -197,7 +197,7 @@ mod tests {
     use super::*;
     use factory_types::FactoryId;
 
-    fn make_id(idx: u32) -> FactoryId {
+    fn make_id(idx: u16) -> FactoryId {
         FactoryId::new(idx, 0)
     }
 

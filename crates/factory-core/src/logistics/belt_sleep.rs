@@ -26,11 +26,11 @@ pub struct BeltSleepArrays {
     /// Whether each slot is alive (not removed). Used for validity checks.
     is_alive: PackedBitmap,
     /// Generation counter per slot. Incremented on removal for ABA protection.
-    generations: Vec<u32>,
+    generations: Vec<u16>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
     /// Free list of reusable slot indices (from removed belts).
-    free_list: Vec<u32>,
+    free_list: Vec<u16>,
 
     // === HOT PATH ===
     /// Scheduled wake tick - checked during drain_due_belts.
@@ -85,7 +85,7 @@ impl BeltSleepArrays {
             self.generations.push(0);
             self.wake_at_tick.push(wake_tick);
             self.last_computed_tick.push(current_tick);
-            BeltId::from_parts(idx as u32, 0)
+            BeltId::from_parts(idx as u16, 0)
         }
     }
 
@@ -111,7 +111,7 @@ impl BeltSleepArrays {
         for idx in alive.iter_set_bits() {
             if wake_ticks[idx] <= current_tick {
                 wake_ticks[idx] = Self::DRAIN_CLEARED;
-                result.push(BeltId::from_parts(idx as u32, generations[idx]));
+                result.push(BeltId::from_parts(idx as u16, generations[idx]));
             }
         }
         result
@@ -184,7 +184,7 @@ impl BeltSleepArrays {
     ///
     /// Used for constructing valid BeltIds when iterating.
     #[inline]
-    pub fn generation(&self, idx: usize) -> u32 {
+    pub fn generation(&self, idx: usize) -> u16 {
         self.generations.get(idx).copied().unwrap_or(0)
     }
 
@@ -304,7 +304,7 @@ impl WakeableArrays for BeltSleepArrays {
         &mut self.wake_at_tick
     }
 
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u32], &mut [Ticks]) {
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u16], &mut [Ticks]) {
         (&self.is_alive, &self.generations, &mut self.wake_at_tick)
     }
 

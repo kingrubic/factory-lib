@@ -142,7 +142,7 @@ impl ClientServices {
         let fa = segment.factory_arrays();
         for idx in segment.executed_factories_bitmap().iter_set_bits() {
             let generation = fa.generations().get(idx).copied().unwrap_or(0);
-            let id = FactoryId::from_parts(idx as u32, generation);
+            let id = FactoryId::from_parts(idx as u16, generation);
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
                 entry.sync(id, segment, tick);
@@ -341,7 +341,7 @@ impl ClientServices {
             // Sync executed factories
             for idx in executed_bitmap.iter_set_bits() {
                 let generation = fa.generations().get(idx).copied().unwrap_or(0);
-                let id = FactoryId::from_parts(idx as u32, generation);
+                let id = FactoryId::from_parts(idx as u16, generation);
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
                     entry.sync(id, segment, tick);
@@ -362,7 +362,7 @@ impl ClientServices {
                     continue; // Already synced above — O(1) bit check replaces HashSet lookup
                 }
                 let generation = fa.generations().get(idx).copied().unwrap_or(0);
-                let id = FactoryId::from_parts(idx as u32, generation);
+                let id = FactoryId::from_parts(idx as u16, generation);
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
                     // Use satisfaction-only sync to avoid overwriting interpolation

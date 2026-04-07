@@ -23,7 +23,7 @@ use factory_types::{
     StorageId,
 };
 
-fn dummy_buffer_ref(idx: u32) -> BufferRef {
+fn dummy_buffer_ref(idx: u16) -> BufferRef {
     BufferRef::Buffer(ConnectionBufferId::new(idx, 0))
 }
 

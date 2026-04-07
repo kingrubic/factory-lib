@@ -44,7 +44,7 @@ pub trait DenseId: Copy {
 ///
 /// ```ignore
 /// define_generational_id!(BeltId);
-/// define_generational_id!(FactoryId, ord);  // Also derives PartialOrd, Ord
+/// define_generational_id!(FactoryId, u16, ord);  // Also derives PartialOrd, Ord
 /// ```
 macro_rules! define_generational_id {
     ($name:ident) => {
@@ -467,17 +467,17 @@ impl SegmentId {
 // Logistics IDs (Segment-Local - require SegmentId for cross-segment use)
 // =============================================================================
 
-define_generational_id!(BeltId, ord);
+define_generational_id!(BeltId, u16, ord);
 
-define_generational_id!(RouterId, ord);
+define_generational_id!(RouterId, u16, ord);
 
-define_generational_id!(StorageId);
+define_generational_id!(StorageId, u16);
 
 // =============================================================================
 // Production IDs (Segment-Local)
 // =============================================================================
 
-define_generational_id!(FactoryId, ord);
+define_generational_id!(FactoryId, u16, ord);
 
 // =============================================================================
 // Cross-Segment Reference Types
@@ -533,7 +533,7 @@ define_simple_id!(SlotLimitConfigId, u32);
 
 define_simple_id!(PowerNetworkId, u32);
 define_simple_id!(PowerNodeId, u32);
-define_generational_id!(PowerConsumerId, ord);
+define_generational_id!(PowerConsumerId, u16, ord);
 define_generational_id!(EnergyBufferId, ord);
 define_generational_id!(PassiveConsumerId, ord);
 define_generational_id!(ActivePowerBufferId, ord);

@@ -89,33 +89,10 @@ impl EnergyBufferArrays {
     #[cfg(feature = "sanity-check")]
     pub(crate) fn sanity_check(&self) {
         let len = self.capacity.len();
-
-        // 1. Parallel array lengths
         debug_assert_eq!(self.charge.len(), len);
         debug_assert_eq!(self.node.len(), len);
-        debug_assert_eq!(self.generations.len(), len);
+        self.sanity_check_tombstone_invariants(len);
 
-        // 2. Bitmap capacity
-        debug_assert!(self.is_alive.len() >= len);
-
-        // 3. Free list validity
-        for &idx in &self.free_list {
-            let i = idx as usize;
-            debug_assert!(
-                i < len,
-                "free_list index {} out of bounds (len={})",
-                idx,
-                len
-            );
-            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
-        }
-
-        // 4. Alive count consistency
-        let actual_alive = self.is_alive.iter_set_bits().count();
-        let expected_alive = len - self.dead_count;
-        debug_assert_eq!(actual_alive, expected_alive);
-
-        // 5. Per-alive invariants
         for idx in self.is_alive.iter_set_bits() {
             debug_assert!(
                 self.charge[idx] <= self.capacity[idx] || self.charge[idx] == CHARGE_POOLED,
@@ -183,30 +160,8 @@ impl PassiveConsumerArrays {
     #[cfg(feature = "sanity-check")]
     pub(crate) fn sanity_check(&self) {
         let len = self.power.len();
-
-        // 1. Parallel array lengths
         debug_assert_eq!(self.node.len(), len);
-        debug_assert_eq!(self.generations.len(), len);
-
-        // 2. Bitmap capacity
-        debug_assert!(self.is_alive.len() >= len);
-
-        // 3. Free list validity
-        for &idx in &self.free_list {
-            let i = idx as usize;
-            debug_assert!(
-                i < len,
-                "free_list index {} out of bounds (len={})",
-                idx,
-                len
-            );
-            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
-        }
-
-        // 4. Alive count consistency
-        let actual_alive = self.is_alive.iter_set_bits().count();
-        let expected_alive = len - self.dead_count;
-        debug_assert_eq!(actual_alive, expected_alive);
+        self.sanity_check_tombstone_invariants(len);
     }
 }
 
@@ -266,21 +221,7 @@ impl PassiveGeneratorArrays {
     pub(crate) fn sanity_check(&self) {
         let len = self.output.len();
         debug_assert_eq!(self.node.len(), len);
-        debug_assert_eq!(self.generations.len(), len);
-        debug_assert!(self.is_alive.len() >= len);
-        for &idx in &self.free_list {
-            let i = idx as usize;
-            debug_assert!(
-                i < len,
-                "free_list index {} out of bounds (len={})",
-                idx,
-                len
-            );
-            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
-        }
-        let actual_alive = self.is_alive.iter_set_bits().count();
-        let expected_alive = len - self.dead_count;
-        debug_assert_eq!(actual_alive, expected_alive);
+        self.sanity_check_tombstone_invariants(len);
     }
 }
 
@@ -350,21 +291,7 @@ impl CyclicGeneratorArrays {
         let len = self.cycle_id.len();
         debug_assert_eq!(self.peak_power.len(), len);
         debug_assert_eq!(self.node.len(), len);
-        debug_assert_eq!(self.generations.len(), len);
-        debug_assert!(self.is_alive.len() >= len);
-        for &idx in &self.free_list {
-            let i = idx as usize;
-            debug_assert!(
-                i < len,
-                "free_list index {} out of bounds (len={})",
-                idx,
-                len
-            );
-            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
-        }
-        let actual_alive = self.is_alive.iter_set_bits().count();
-        let expected_alive = len - self.dead_count;
-        debug_assert_eq!(actual_alive, expected_alive);
+        self.sanity_check_tombstone_invariants(len);
     }
 }
 
@@ -448,36 +375,13 @@ impl ActivePowerBufferArrays {
     #[cfg(feature = "sanity-check")]
     pub(crate) fn sanity_check(&self) {
         let len = self.capacity.len();
-
-        // 1. Parallel array lengths
         debug_assert_eq!(self.charge.len(), len);
         debug_assert_eq!(self.energy_remainder.len(), len);
         debug_assert_eq!(self.is_charging_online.len(), len);
         debug_assert_eq!(self.charge_rate.len(), len);
         debug_assert_eq!(self.node.len(), len);
-        debug_assert_eq!(self.generations.len(), len);
+        self.sanity_check_tombstone_invariants(len);
 
-        // 2. Bitmap capacity
-        debug_assert!(self.is_alive.len() >= len);
-
-        // 3. Free list validity
-        for &idx in &self.free_list {
-            let i = idx as usize;
-            debug_assert!(
-                i < len,
-                "free_list index {} out of bounds (len={})",
-                idx,
-                len
-            );
-            debug_assert!(!self.is_alive.get(i), "free_list index {} is alive", idx);
-        }
-
-        // 4. Alive count consistency
-        let actual_alive = self.is_alive.iter_set_bits().count();
-        let expected_alive = len - self.dead_count;
-        debug_assert_eq!(actual_alive, expected_alive);
-
-        // 5. Per-alive invariants
         for idx in self.is_alive.iter_set_bits() {
             debug_assert!(
                 self.charge[idx] <= self.capacity[idx],

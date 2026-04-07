@@ -5,6 +5,8 @@
 
 use super::network::POWER_SCALE;
 use crate::utils::PackedBitmap;
+use crate::utils::soa_lifecycle::TombstonedArrays;
+use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
     CompactEnergy, CompactPower, Power, PowerConsumerId, PowerNetworkId, PowerRemainder,
     SegmentLocalStationId,
@@ -55,12 +57,16 @@ pub struct StationPowerBuffers {
 
     // === Generational slot reuse ===
     /// Per-slot generation counters for stale ID detection.
-    generations: Vec<u32>,
+    generations: Vec<u16>,
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Free list of reusable slot indices.
-    free_list: Vec<u32>,
+    free_list: Vec<u16>,
+    /// Number of dead (tombstoned) slots.
+    dead_count: usize,
 }
+
+impl_tombstoned_arrays!(StationPowerBuffers, PowerConsumerId);
 
 impl StationPowerBuffers {
     pub fn new() -> Self {
@@ -76,6 +82,7 @@ impl StationPowerBuffers {
             generations: Vec::new(),
             is_alive: PackedBitmap::default(),
             free_list: Vec::new(),
+            dead_count: 0,
         }
     }
 
@@ -104,6 +111,7 @@ impl StationPowerBuffers {
             self.energy_remainder[idx] = 0;
             self.charge_rates[idx] = charge_rate;
             self.is_charging_online.clear_bit(idx);
+            self.dead_count -= 1;
             PowerConsumerId::new(reuse_idx, generation)
         } else {
             let idx = self.energy_buffers.len();
@@ -118,16 +126,8 @@ impl StationPowerBuffers {
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
-            PowerConsumerId::new(idx as u32, 0)
+            PowerConsumerId::new(idx as u16, 0)
         }
-    }
-
-    /// Returns whether an ID is valid (alive with matching generation).
-    fn is_valid(&self, id: PowerConsumerId) -> bool {
-        let idx = id.idx();
-        idx < self.generations.len()
-            && self.is_alive.get(idx)
-            && self.generations[idx] == id.generation()
     }
 
     /// Marks a consumer as waiting for power (will be woken when power arrives).
@@ -204,10 +204,7 @@ impl StationPowerBuffers {
         }
         let idx = id.idx();
 
-        self.is_alive.clear_bit(idx);
-        self.free_list.push(idx as u32);
-
-        // Clear all data fields to defaults.
+        // Clear all data fields to defaults before tombstoning.
         self.energy_buffers[idx] = 0;
         self.energy_capacities[idx] = 0;
         self.network_ids[idx] = PowerNetworkId::NONE;
@@ -215,6 +212,8 @@ impl StationPowerBuffers {
         self.energy_remainder[idx] = 0;
         self.charge_rates[idx] = 0;
         self.is_charging_online.clear_bit(idx);
+
+        self.mark_removed(id);
     }
 
     /// Fills station buffers based on network satisfaction ratios and reports

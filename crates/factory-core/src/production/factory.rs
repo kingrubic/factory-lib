@@ -769,11 +769,11 @@ pub struct FactoryArrays {
     /// Whether each slot is alive (not removed). Used for validity checks.
     is_alive: PackedBitmap,
     /// Generation counter per slot. Incremented on removal for ABA protection.
-    generations: Vec<u32>,
+    generations: Vec<u16>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
     /// Free list of reusable slot indices (from removed factories).
-    free_list: Vec<u32>,
+    free_list: Vec<u16>,
 
     // === HOT PATH (every tick) ===
     /// Scheduled wake tick - component runs when wake_at_tick <= current_tick.
@@ -889,7 +889,7 @@ impl FactoryArrays {
         } else {
             // Append new slot
             let idx = self.wake_at_tick.len();
-            let id = FactoryId::new(idx as u32, 0);
+            let id = FactoryId::new(idx as u16, 0);
 
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
@@ -1127,7 +1127,7 @@ impl FactoryArrays {
     pub fn alive_factory_ids(&self) -> impl Iterator<Item = FactoryId> + '_ {
         self.is_alive
             .iter_set_bits()
-            .map(move |idx| FactoryId::new(idx as u32, self.generations[idx]))
+            .map(move |idx| FactoryId::new(idx as u16, self.generations[idx]))
     }
 
     // === Observation API (for rendering) ===
@@ -1363,7 +1363,7 @@ impl FactoryArrays {
         self.drain_due_into(current_tick, &mut bitmap);
         bitmap
             .iter_set_bits()
-            .map(|idx| FactoryId::from_parts(idx as u32, self.generations[idx]))
+            .map(|idx| FactoryId::from_parts(idx as u16, self.generations[idx]))
             .collect()
     }
 
@@ -3005,7 +3005,7 @@ impl FactoryArrays {
                 // Track only completed factories - classification handles mid_cycle naturally
                 for &idx in &factory_indices {
                     if self.remaining_ticks_in_cycle[idx] == 0 {
-                        let fid = FactoryId::new(idx as u32, self.generations[idx]);
+                        let fid = FactoryId::new(idx as u16, self.generations[idx]);
                         result.completed.push(fid);
                     }
                 }
@@ -3400,7 +3400,7 @@ impl WakeableArrays for FactoryArrays {
         &mut self.wake_at_tick
     }
 
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u32], &mut [Ticks]) {
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u16], &mut [Ticks]) {
         (&self.is_alive, &self.generations, &mut self.wake_at_tick)
     }
 }

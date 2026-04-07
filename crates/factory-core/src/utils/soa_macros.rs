@@ -1,21 +1,61 @@
-//! Macros for reducing SoA tombstone boilerplate.
+//! Macros for reducing SoA tombstone and generational ID boilerplate.
 //!
-//! The `impl_tombstoned_arrays!` macro generates the `TombstonedArrays` trait
-//! implementation for SoA types that use the standard tombstone fields:
-//! `is_alive`, `generations`, `dead_count`, and `free_list`.
+//! - `impl_generational_id!`: Generates `GenerationalId` trait impl for an ID type.
+//! - `impl_tombstoned_arrays!`: Generates `TombstonedArrays` trait impl for a SoA type.
+
+/// Generates a `GenerationalId` trait implementation for an ID type.
+///
+/// The target type must have pub fields `index: $width` and `generation: $width`.
+///
+/// # Example
+///
+/// ```ignore
+/// impl_generational_id!(factory_types::FactoryId, u16);
+/// impl_generational_id!(factory_types::EnergyBufferId, u32);
+/// ```
+macro_rules! impl_generational_id {
+    ($Type:ty, $width:ty) => {
+        impl $crate::utils::soa_lifecycle::GenerationalId for $Type {
+            type Width = $width;
+
+            #[inline]
+            fn idx(&self) -> usize {
+                self.index as usize
+            }
+
+            #[inline]
+            fn generation(&self) -> $width {
+                self.generation
+            }
+
+            #[inline]
+            fn raw_index(&self) -> $width {
+                self.index
+            }
+
+            #[inline]
+            fn from_parts(index: $width, generation: $width) -> Self {
+                Self { index, generation }
+            }
+        }
+    };
+}
+
+pub(crate) use impl_generational_id;
 
 /// Generates a `TombstonedArrays` trait implementation for a SoA type.
 ///
 /// The target type must have these fields:
 /// - `is_alive: PackedBitmap`
-/// - `generations: Vec<u32>`
+/// - `generations: Vec<Width>`  (where Width matches the ID's `GenerationalId::Width`)
 /// - `dead_count: usize`
-/// - `free_list: Vec<u32>`
+/// - `free_list: Vec<Width>`
 ///
 /// # Example
 ///
 /// ```ignore
 /// impl_tombstoned_arrays!(BeltSleepArrays, BeltId);
+/// impl_tombstoned_arrays!(EnergyBufferArrays, EnergyBufferId);
 /// ```
 macro_rules! impl_tombstoned_arrays {
     ($Type:ty, $IdType:ty) => {
@@ -33,12 +73,16 @@ macro_rules! impl_tombstoned_arrays {
             }
 
             #[inline]
-            fn generations(&self) -> &[u32] {
+            fn generations(
+                &self,
+            ) -> &[<$IdType as $crate::utils::soa_lifecycle::GenerationalId>::Width] {
                 &self.generations
             }
 
             #[inline]
-            fn generations_mut(&mut self) -> &mut Vec<u32> {
+            fn generations_mut(
+                &mut self,
+            ) -> &mut Vec<<$IdType as $crate::utils::soa_lifecycle::GenerationalId>::Width> {
                 &mut self.generations
             }
 
@@ -53,7 +97,16 @@ macro_rules! impl_tombstoned_arrays {
             }
 
             #[inline]
-            fn free_list_mut(&mut self) -> &mut Vec<u32> {
+            fn free_list(
+                &self,
+            ) -> &[<$IdType as $crate::utils::soa_lifecycle::GenerationalId>::Width] {
+                &self.free_list
+            }
+
+            #[inline]
+            fn free_list_mut(
+                &mut self,
+            ) -> &mut Vec<<$IdType as $crate::utils::soa_lifecycle::GenerationalId>::Width> {
                 &mut self.free_list
             }
         }

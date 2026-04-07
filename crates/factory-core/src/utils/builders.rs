@@ -1110,7 +1110,7 @@ impl SegmentBuilder {
 
         // Resolve network_id for factories with power_node_id set
         for idx in 0..segment.factory_count() {
-            let factory_id = FactoryId::new(idx as u32, 0);
+            let factory_id = FactoryId::new(idx as u16, 0);
             if let Some(config) = segment.factory_arrays().config(factory_id)
                 && let Some(power_node_id) = config.power_node_id
                 && config.network_id.is_none()

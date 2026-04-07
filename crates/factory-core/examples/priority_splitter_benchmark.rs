@@ -211,7 +211,7 @@ fn main() {
     // Check sink storages for items received
     let mut total_sink_items = 0u64;
     for chain in 0..config.num_chains {
-        let sink_storage_id = factory_types::StorageId::new((1 + chain * 2) as u32, 0);
+        let sink_storage_id = factory_types::StorageId::new((1 + chain * 2) as u16, 0);
         let count = world
             .storage_item_count(StorageRef::new(seg_id, sink_storage_id))
             .unwrap_or(0);

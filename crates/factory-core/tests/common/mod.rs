@@ -76,31 +76,26 @@ pub const DEFAULT_GENERATOR_WATTS: Power = 10_000;
 /// let segment_id = world.add_segment(segment).unwrap();
 /// ```
 pub fn setup_powered_world(power: Power) -> (World, PowerNodeId, PowerNetworkId) {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let network = world
-        .network_for_node(power_node)
-        .expect("power node should have network");
-    let _gen = world.add_passive_generator(power as CompactPower);
-    world
-        .attach_passive_generator(_gen, power_node)
-        .expect("node should exist");
-    (world, power_node, network)
+    setup_powered_world_with(power, false)
 }
 
 /// Creates a World with a single power node and passive generator (sequential mode).
 ///
 /// Same as [`setup_powered_world`] but uses `World::new_sequential()`.
 pub fn setup_powered_world_sequential(power: Power) -> (World, PowerNodeId, PowerNetworkId) {
-    let mut world = World::new_sequential();
-    let power_node = world.add_power_node();
-    let network = world
-        .network_for_node(power_node)
-        .expect("power node should have network");
-    let _gen = world.add_passive_generator(power as CompactPower);
-    world
-        .attach_passive_generator(_gen, power_node)
-        .expect("node should exist");
+    setup_powered_world_with(power, true)
+}
+
+fn setup_powered_world_with(
+    power: Power,
+    sequential: bool,
+) -> (World, PowerNodeId, PowerNetworkId) {
+    let mut world = if sequential {
+        World::new_sequential()
+    } else {
+        World::new()
+    };
+    let (power_node, network) = add_power_network(&mut world, power);
     (world, power_node, network)
 }
 

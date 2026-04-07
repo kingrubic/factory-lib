@@ -357,7 +357,7 @@ mod tests {
     use super::*;
     use crate::logistics::ConnectionBufferId;
 
-    fn dummy_endpoint(node: GraphNode, kind: GraphConnectionKind, idx: u32) -> GraphEndpoint {
+    fn dummy_endpoint(node: GraphNode, kind: GraphConnectionKind, idx: u16) -> GraphEndpoint {
         GraphEndpoint::new(
             GraphConnectionHandle::new(node, kind, 0),
             BufferRef::Buffer(ConnectionBufferId::new(idx, 0)),

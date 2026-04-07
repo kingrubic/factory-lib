@@ -495,7 +495,7 @@ impl LocalBeltCache {
         let belt_sleep = segment.belt_sleep_arrays();
         for idx in segment.executed_belts_bitmap().iter_set_bits() {
             let generation = belt_sleep.generations().get(idx).copied().unwrap_or(0);
-            let belt_id = BeltId::from_parts(idx as u32, generation);
+            let belt_id = BeltId::from_parts(idx as u16, generation);
             if let Some(belt) = belts.get(idx) {
                 self.sync(belt_id, belt, tick);
             }

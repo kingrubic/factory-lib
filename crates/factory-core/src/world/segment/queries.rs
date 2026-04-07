@@ -32,7 +32,7 @@ impl Segment {
     /// Returns the StorageId for the newly added storage.
     /// This marks the execution order as dirty.
     pub(in crate::world) fn add_storage(&mut self, storage: Storage) -> StorageId {
-        let id = StorageId::new(self.storages.len() as u32, 0);
+        let id = StorageId::new(self.storages.len() as u16, 0);
         self.storages.push(storage);
         self.order_dirty = true;
         id

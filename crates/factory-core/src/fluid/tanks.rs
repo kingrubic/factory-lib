@@ -5,6 +5,8 @@
 //! tanks across all fluid networks.
 
 use crate::utils::PackedBitmap;
+use crate::utils::soa_lifecycle::TombstonedArrays;
+use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{FluidNodeId, FluidTankId, FluidVolume};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
@@ -27,9 +29,9 @@ pub struct FluidTankArrays {
     free_list: Vec<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
-    /// Number of alive (non-tombstoned) tanks.
-    alive_count: usize,
 }
+
+impl_tombstoned_arrays!(FluidTankArrays, FluidTankId);
 
 impl FluidTankArrays {
     /// Creates an empty tank array.
@@ -47,7 +49,6 @@ impl FluidTankArrays {
             self.capacity[idx] = capacity;
             self.node[idx] = node;
             self.dead_count -= 1;
-            self.alive_count += 1;
             FluidTankId::new(reuse_idx, generation)
         } else {
             let idx = self.capacity.len();
@@ -56,18 +57,8 @@ impl FluidTankArrays {
             self.generations.push(0);
             self.capacity.push(capacity);
             self.node.push(node);
-            self.alive_count += 1;
             FluidTankId::new(idx as u16, 0)
         }
-    }
-
-    /// Returns whether an ID is valid (alive with matching generation).
-    fn is_valid(&self, id: FluidTankId) -> bool {
-        let idx = id.idx();
-        if idx >= self.generations.len() {
-            return false;
-        }
-        self.is_alive.get(idx) && self.generations[idx] == id.generation()
     }
 
     /// Removes a tank by ID.
@@ -77,13 +68,9 @@ impl FluidTankArrays {
         if !self.is_valid(id) {
             return None;
         }
-        let idx = id.idx();
-
-        self.is_alive.clear_bit(idx);
-        self.dead_count += 1;
-        self.alive_count -= 1;
-        self.free_list.push(idx as u16);
-        Some(self.capacity[idx])
+        let capacity = self.capacity[id.idx()];
+        self.mark_removed(id);
+        Some(capacity)
     }
 
     /// Returns the capacity of a tank.
@@ -104,7 +91,7 @@ impl FluidTankArrays {
 
     /// Returns the number of alive tanks.
     pub fn alive_count(&self) -> usize {
-        self.alive_count
+        self.generations.len().saturating_sub(self.dead_count)
     }
 
     /// Returns an iterator over all alive tank IDs with correct generations.

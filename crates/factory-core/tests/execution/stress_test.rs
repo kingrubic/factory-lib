@@ -188,7 +188,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
 
     // Set factory buffer IDs (for pool-based execution path)
     for (producer_idx, &output_buf) in producer_output_buffers.iter().enumerate() {
-        let producer_id = FactoryId::new(producer_idx as u32, 0);
+        let producer_id = FactoryId::new(producer_idx as u16, 0);
         factory_arrays.set_output_buffer_ids(producer_id, &[output_buf]);
     }
     factory_arrays.set_input_buffer_ids(processor_id, &processor_input_buffers);
@@ -212,10 +212,10 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     let mut edges: Vec<GraphEdge> = Vec::new();
     for producer_idx in 0..NUM_PRODUCERS {
         edges.push(GraphEdge::new(
-            BeltId::new(producer_idx as u32, 0),
+            BeltId::new(producer_idx as u16, 0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(producer_idx as u32, 0)),
+                    GraphNode::Factory(FactoryId::new(producer_idx as u16, 0)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -223,7 +223,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
+                    GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16, 0)), // The processor
                     GraphConnectionKind::Input,
                     producer_idx,
                 ),
@@ -235,10 +235,10 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     // Add edge from processor to storage
     let storage_id = StorageId::new(0, 0);
     edges.push(GraphEdge::new(
-        BeltId::new(NUM_PRODUCERS as u32, 0),
+        BeltId::new(NUM_PRODUCERS as u16, 0),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
+                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16, 0)),
                 GraphConnectionKind::Output,
                 0,
             ),
@@ -353,7 +353,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
 
     // Set factory buffer IDs (for pool-based execution path)
     for (producer_idx, &output_buf) in producer_output_buffers.iter().enumerate() {
-        let producer_id = FactoryId::new(producer_idx as u32, 0);
+        let producer_id = FactoryId::new(producer_idx as u16, 0);
         factory_arrays.set_output_buffer_ids(producer_id, &[output_buf]);
     }
     factory_arrays.set_input_buffer_ids(processor_id, &processor_input_buffers);
@@ -387,10 +387,10 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     let mut edges: Vec<GraphEdge> = Vec::new();
     for producer_idx in 0..NUM_PRODUCERS {
         edges.push(GraphEdge::new(
-            BeltId::new(producer_idx as u32, 0),
+            BeltId::new(producer_idx as u16, 0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(producer_idx as u32, 0)),
+                    GraphNode::Factory(FactoryId::new(producer_idx as u16, 0)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -398,7 +398,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)), // The processor
+                    GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16, 0)), // The processor
                     GraphConnectionKind::Input,
                     producer_idx,
                 ),
@@ -410,10 +410,10 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     // Add edge from processor to storage
     let storage_id = StorageId::new(0, 0);
     edges.push(GraphEdge::new(
-        BeltId::new(NUM_PRODUCERS as u32, 0),
+        BeltId::new(NUM_PRODUCERS as u16, 0),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u32, 0)),
+                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16, 0)),
                 GraphConnectionKind::Output,
                 0,
             ),

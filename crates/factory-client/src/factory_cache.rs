@@ -190,7 +190,7 @@ impl Default for FactoryCacheEntry {
 mod tests {
     use super::*;
 
-    fn make_factory_id(idx: u32) -> FactoryId {
+    fn make_factory_id(idx: u16) -> FactoryId {
         FactoryId::new(idx, 0)
     }
 

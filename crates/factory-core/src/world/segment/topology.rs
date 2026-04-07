@@ -53,13 +53,13 @@ impl Segment {
             }
             let generation = factory_gens.get(i).copied().unwrap_or(0);
             let step =
-                ExecutionStep::Node(GraphNode::Factory(FactoryId::new(i as u32, generation)));
+                ExecutionStep::Node(GraphNode::Factory(FactoryId::new(i as u16, generation)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
         // Storages don't use tombstoning
         for i in 0..self.storages.len() {
-            let step = ExecutionStep::Node(GraphNode::Storage(StorageId::new(i as u32, 0)));
+            let step = ExecutionStep::Node(GraphNode::Storage(StorageId::new(i as u16, 0)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
@@ -70,7 +70,7 @@ impl Segment {
                 continue;
             }
             let generation = belt_gens.get(i).copied().unwrap_or(0);
-            let step = ExecutionStep::Belt(BeltId::new(i as u32, generation));
+            let step = ExecutionStep::Belt(BeltId::new(i as u16, generation));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
@@ -81,7 +81,7 @@ impl Segment {
                 continue;
             }
             let generation = router_gens.get(i).copied().unwrap_or(0);
-            let step = ExecutionStep::Node(GraphNode::Router(RouterId::new(i as u32, generation)));
+            let step = ExecutionStep::Node(GraphNode::Router(RouterId::new(i as u16, generation)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }

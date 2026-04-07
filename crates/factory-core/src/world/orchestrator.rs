@@ -312,7 +312,7 @@ impl World {
         let mut to_attach = Vec::new();
         for i in 0..segment.factory_arrays().len() {
             // Use generation 0 since factories are created with generation 0
-            let factory_id = FactoryId::new(i as u32, 0);
+            let factory_id = FactoryId::new(i as u16, 0);
             if let Some(config) = segment.factory_arrays().config(factory_id) {
                 // If factory uses power_node_id, collect for attachment
                 // Only attach if factory participates in power (consumes or produces)
@@ -340,13 +340,13 @@ impl World {
             // Verify power node exists
             let Some(network_id) = self.power_node_graph.network_for_node(*node_id) else {
                 return Err(AddSegmentError::PowerNodeNotFound {
-                    factory_id: FactoryId::new(*idx as u32, 0),
+                    factory_id: FactoryId::new(*idx as u16, 0),
                     power_node_id: *node_id,
                 });
             };
 
             // Set network_id for power network participation (consumption or production)
-            let factory_id = FactoryId::new(*idx as u32, 0);
+            let factory_id = FactoryId::new(*idx as u16, 0);
             segment.set_factory_network(factory_id, Some(network_id));
 
             // Register theoretical consumption/production capacity in the network
@@ -369,7 +369,7 @@ impl World {
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
         for (idx, node_id) in to_attach {
-            let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u32, 0));
+            let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u16, 0));
             // attach_entity just registers the entity-to-node mapping, no sync needed
             // since we already set network_id above
             let _ = self
@@ -1362,7 +1362,7 @@ impl World {
             let segment_arc = self.segments.get(&segment).unwrap();
             let segment = segment_arc.lock().expect("segment lock poisoned");
             for i in 0..segment.factory_arrays().len() {
-                let factory_id = FactoryId::new(i as u32, 0);
+                let factory_id = FactoryId::new(i as u16, 0);
                 if let Some(config) = segment.factory_arrays().config(factory_id)
                     && let Some(network_id) = config.network_id
                     && let Some(network_arc) = self.power_networks.get(network_id)

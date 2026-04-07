@@ -685,7 +685,7 @@ impl Segment {
     pub fn alive_belts(&self) -> impl Iterator<Item = (BeltId, &Belt)> + '_ {
         self.belts.iter().enumerate().filter_map(|(i, belt)| {
             let generation = self.belt_sleep_arrays.generation(i);
-            let id = BeltId::new(i as u32, generation);
+            let id = BeltId::new(i as u16, generation);
             if self.belt_sleep_arrays.is_valid(id) {
                 Some((id, belt))
             } else {
@@ -933,7 +933,7 @@ impl Segment {
         // Wake all belts for next tick
         for belt_idx in 0..self.belts.len() {
             self.belt_sleep_arrays
-                .wake(BeltId::new(belt_idx as u32, 0), self.current_tick + 1);
+                .wake(BeltId::new(belt_idx as u16, 0), self.current_tick + 1);
         }
 
         // Mark execution order as potentially dirty since we're resuming interpreted mode

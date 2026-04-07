@@ -313,11 +313,11 @@ pub struct RouterArrays {
     /// Whether each slot is alive (not removed). Used for validity checks.
     is_alive: PackedBitmap,
     /// Generation counter per slot. Incremented on removal for ABA protection.
-    generations: Vec<u32>,
+    generations: Vec<u16>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
     /// Free list of reusable slot indices (from removed routers).
-    free_list: Vec<u32>,
+    free_list: Vec<u16>,
 
     // === HOT PATH (every tick) ===
     /// Wake state - router runs when wake_at_tick <= current_tick.
@@ -402,7 +402,7 @@ impl RouterArrays {
         } else {
             // Append new slot
             let idx = self.wake_at_tick.len();
-            let id = RouterId::new(idx as u32, 0);
+            let id = RouterId::new(idx as u16, 0);
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
@@ -1110,7 +1110,7 @@ impl WakeableArrays for RouterArrays {
         &mut self.wake_at_tick
     }
 
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u32], &mut [Ticks]) {
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u16], &mut [Ticks]) {
         (&self.is_alive, &self.generations, &mut self.wake_at_tick)
     }
 }
@@ -1120,7 +1120,7 @@ mod tests {
     use super::*;
     use crate::logistics::buffer::ConnectionBufferId;
 
-    fn buf(idx: u32) -> ConnectionBufferId {
+    fn buf(idx: u16) -> ConnectionBufferId {
         ConnectionBufferId::new(idx, 0)
     }
 

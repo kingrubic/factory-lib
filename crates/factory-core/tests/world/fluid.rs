@@ -2773,14 +2773,14 @@ fn fluid_stress_many_factories_shared_network() {
 
     // Attach producers (factory indices 0..NUM_FACTORIES) to fluid output
     for i in 0..NUM_FACTORIES {
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u32, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16, 0));
         world
             .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
             .unwrap();
     }
     // Attach consumers (factory indices NUM_FACTORIES..NUM_FACTORIES*2) to fluid input
     for i in NUM_FACTORIES..(NUM_FACTORIES * 2) {
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u32, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16, 0));
         world
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();

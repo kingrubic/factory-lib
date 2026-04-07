@@ -5,6 +5,8 @@
 //! data, used by World to track sources across all fluid networks.
 
 use crate::utils::PackedBitmap;
+use crate::utils::soa_lifecycle::TombstonedArrays;
+use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{FluidNodeId, FluidRate, PassiveFluidSourceId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
@@ -27,9 +29,9 @@ pub struct PassiveFluidSourceArrays {
     free_list: Vec<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
-    /// Number of alive (non-tombstoned) sources.
-    alive_count: usize,
 }
+
+impl_tombstoned_arrays!(PassiveFluidSourceArrays, PassiveFluidSourceId);
 
 impl PassiveFluidSourceArrays {
     /// Creates an empty source array.
@@ -50,7 +52,6 @@ impl PassiveFluidSourceArrays {
             self.rate[idx] = rate;
             self.node[idx] = FluidNodeId::NONE;
             self.dead_count -= 1;
-            self.alive_count += 1;
             PassiveFluidSourceId::new(reuse_idx, generation)
         } else {
             let idx = self.rate.len();
@@ -59,18 +60,8 @@ impl PassiveFluidSourceArrays {
             self.generations.push(0);
             self.rate.push(rate);
             self.node.push(FluidNodeId::NONE);
-            self.alive_count += 1;
             PassiveFluidSourceId::new(idx as u16, 0)
         }
-    }
-
-    /// Returns whether an ID is valid (alive with matching generation).
-    pub(crate) fn is_valid(&self, id: PassiveFluidSourceId) -> bool {
-        let idx = id.idx();
-        if idx >= self.generations.len() {
-            return false;
-        }
-        self.is_alive.get(idx) && self.generations[idx] == id.generation()
     }
 
     /// Removes a source by ID.
@@ -80,13 +71,9 @@ impl PassiveFluidSourceArrays {
         if !self.is_valid(id) {
             return None;
         }
-        let idx = id.idx();
-
-        self.is_alive.clear_bit(idx);
-        self.dead_count += 1;
-        self.alive_count -= 1;
-        self.free_list.push(idx as u16);
-        Some(self.rate[idx])
+        let rate = self.rate[id.idx()];
+        self.mark_removed(id);
+        Some(rate)
     }
 
     /// Returns the rate of a source.
@@ -108,7 +95,7 @@ impl PassiveFluidSourceArrays {
 
     /// Returns the number of alive sources.
     pub fn alive_count(&self) -> usize {
-        self.alive_count
+        self.generations.len().saturating_sub(self.dead_count)
     }
 
     /// Returns total production rate for all sources attached to a given node.

@@ -19,22 +19,57 @@ use crate::utils::PackedBitmap;
 use factory_types::{TICK_NEVER, Ticks};
 
 // =============================================================================
+// WidthToUsize — portable u16/u32 → usize conversion
+// =============================================================================
+
+/// Converts an ID width integer to `usize`.
+///
+/// `Into<usize>` doesn't hold for `u32` on 32-bit platforms (since `From<u32>`
+/// is not implemented for `usize` there). This trait provides `as usize` casts
+/// which are always valid for the widths we use (u16, u32).
+pub trait WidthToUsize {
+    fn to_usize(self) -> usize;
+}
+
+impl WidthToUsize for u16 {
+    #[inline]
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+}
+
+impl WidthToUsize for u32 {
+    #[inline]
+    fn to_usize(self) -> usize {
+        self as usize
+    }
+}
+
+// =============================================================================
 // GenerationalId Trait
 // =============================================================================
 
 /// Trait for ID types that use generational indexing.
 ///
 /// Generational IDs combine an index with a generation counter to detect
-/// stale references after slot reuse.
+/// stale references after slot reuse. The associated `Width` type determines
+/// the storage width for both index and generation (e.g., `u16` for
+/// segment-local IDs, `u32` for global IDs).
 pub trait GenerationalId: Copy {
+    /// The integer width used for index and generation storage.
+    type Width: Copy + Eq + std::fmt::Display + WidthToUsize;
+
     /// Returns the slot index as usize for array indexing.
     fn idx(&self) -> usize;
 
-    /// Returns the generation counter.
-    fn generation(&self) -> u32;
+    /// Returns the generation counter in its native width.
+    fn generation(&self) -> Self::Width;
+
+    /// Returns the raw index in its native width (for free list storage).
+    fn raw_index(&self) -> Self::Width;
 
     /// Creates an ID from index and generation.
-    fn from_parts(index: u32, generation: u32) -> Self;
+    fn from_parts(index: Self::Width, generation: Self::Width) -> Self;
 }
 
 // =============================================================================
@@ -69,10 +104,10 @@ pub trait TombstonedArrays {
     fn is_alive_mut(&mut self) -> &mut PackedBitmap;
 
     /// Returns the generation counters.
-    fn generations(&self) -> &[u32];
+    fn generations(&self) -> &[<Self::Id as GenerationalId>::Width];
 
     /// Returns mutable access to the generation counters.
-    fn generations_mut(&mut self) -> &mut Vec<u32>;
+    fn generations_mut(&mut self) -> &mut Vec<<Self::Id as GenerationalId>::Width>;
 
     /// Returns the dead count.
     fn dead_count(&self) -> usize;
@@ -80,8 +115,11 @@ pub trait TombstonedArrays {
     /// Sets the dead count.
     fn set_dead_count(&mut self, count: usize);
 
+    /// Returns the free list.
+    fn free_list(&self) -> &[<Self::Id as GenerationalId>::Width];
+
     /// Returns mutable access to the free list.
-    fn free_list_mut(&mut self) -> &mut Vec<u32>;
+    fn free_list_mut(&mut self) -> &mut Vec<<Self::Id as GenerationalId>::Width>;
 
     // === Default Implementations ===
 
@@ -119,7 +157,7 @@ pub trait TombstonedArrays {
         let idx = id.idx();
         self.is_alive_mut().clear_bit(idx);
         self.set_dead_count(self.dead_count() + 1);
-        self.free_list_mut().push(idx as u32);
+        self.free_list_mut().push(id.raw_index());
         true
     }
 
@@ -127,6 +165,37 @@ pub trait TombstonedArrays {
     #[inline]
     fn alive_count(&self) -> usize {
         self.generations().len().saturating_sub(self.dead_count())
+    }
+
+    /// Checks tombstone invariants shared by all SoA types.
+    ///
+    /// Verifies:
+    /// 1. Generation array length matches `array_len`
+    /// 2. Bitmap capacity is sufficient
+    /// 3. Free list indices are in bounds and point to dead slots
+    /// 4. Alive count (bitmap set bits) matches `array_len - dead_count`
+    ///
+    /// Callers should check type-specific parallel array lengths and per-alive
+    /// invariants separately.
+    #[cfg(feature = "sanity-check")]
+    fn sanity_check_tombstone_invariants(&self, array_len: usize) {
+        debug_assert_eq!(self.generations().len(), array_len);
+        debug_assert!(self.is_alive().len() >= array_len);
+
+        for &idx in self.free_list() {
+            let i = idx.to_usize();
+            debug_assert!(
+                i < array_len,
+                "free_list index {} out of bounds (len={})",
+                idx,
+                array_len
+            );
+            debug_assert!(!self.is_alive().get(i), "free_list index {} is alive", idx);
+        }
+
+        let actual_alive = self.is_alive().iter_set_bits().count();
+        let expected_alive = array_len - self.dead_count();
+        debug_assert_eq!(actual_alive, expected_alive);
     }
 }
 
@@ -189,10 +258,16 @@ pub trait WakeableArrays: TombstonedArrays {
 
     /// Returns disjoint borrows for single-pass drain_due iteration.
     ///
-    /// Implementors return `(&PackedBitmap, &[u32], &mut [Ticks])` giving
+    /// Implementors return `(&PackedBitmap, &[Width], &mut [Ticks])` giving
     /// simultaneous read access to alive bitmap and generations, plus write
     /// access to wake_at_tick for clearing one-shot wakes.
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u32], &mut [Ticks]);
+    fn drain_due_parts(
+        &mut self,
+    ) -> (
+        &PackedBitmap,
+        &[<Self::Id as GenerationalId>::Width],
+        &mut [Ticks],
+    );
 
     /// Drains entities that are due to run at the current tick into a bitmap.
     ///
@@ -216,155 +291,25 @@ pub trait WakeableArrays: TombstonedArrays {
 // GenerationalId implementations for ID types
 // =============================================================================
 
-impl GenerationalId for factory_types::FactoryId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
+use super::soa_macros::impl_generational_id;
 
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
+// Segment-local IDs (u16)
+impl_generational_id!(factory_types::FactoryId, u16);
+impl_generational_id!(factory_types::BeltId, u16);
+impl_generational_id!(factory_types::RouterId, u16);
+impl_generational_id!(factory_types::StorageId, u16);
+impl_generational_id!(crate::logistics::ConnectionBufferId, u16);
+impl_generational_id!(factory_types::PowerConsumerId, u16);
 
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-}
+// Global power IDs (stay u32)
+impl_generational_id!(factory_types::EnergyBufferId, u32);
+impl_generational_id!(factory_types::PassiveConsumerId, u32);
+impl_generational_id!(factory_types::ActivePowerBufferId, u32);
+impl_generational_id!(factory_types::PassiveGeneratorId, u32);
+impl_generational_id!(factory_types::CyclicGeneratorId, u32);
 
-impl GenerationalId for factory_types::RouterId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-}
-
-impl GenerationalId for factory_types::BeltId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-}
-
-impl GenerationalId for crate::logistics::ConnectionBufferId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self::new(index, generation)
-    }
-}
-
-impl GenerationalId for factory_types::EnergyBufferId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-}
-
-impl GenerationalId for factory_types::PassiveConsumerId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-}
-
-impl GenerationalId for factory_types::ActivePowerBufferId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-}
-
-impl GenerationalId for factory_types::PassiveGeneratorId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-}
-
-impl GenerationalId for factory_types::CyclicGeneratorId {
-    #[inline]
-    fn idx(&self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn generation(&self) -> u32 {
-        self.generation
-    }
-
-    #[inline]
-    fn from_parts(index: u32, generation: u32) -> Self {
-        Self { index, generation }
-    }
-}
+// Segment-local fluid IDs (already u16)
+impl_generational_id!(factory_types::FluidTankId, u16);
+impl_generational_id!(factory_types::PassiveFluidSourceId, u16);
+impl_generational_id!(factory_types::FluidConsumerId, u16);
+impl_generational_id!(factory_types::FluidProducerId, u16);

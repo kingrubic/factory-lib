@@ -24,7 +24,7 @@ const ITEM_A: u16 = 1; // Raw material
 const ITEM_B: u16 = 2; // Processed output
 
 /// Number of factories in the pipeline (source + 4 transformers + sink).
-const FACTORY_COUNT: u32 = 6;
+const FACTORY_COUNT: u16 = 6;
 
 // Note: Using default belt lengths (ITEM_SIZE) via splitter/merger patterns.
 // For custom belt speeds, use EdgeSpec::to_router/from_router with .with_belt().

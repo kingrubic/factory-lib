@@ -1171,14 +1171,14 @@ impl OutputBatch {
 )]
 pub struct ConnectionBufferId {
     /// Slot index into the buffer arrays.
-    pub index: u32,
+    pub index: u16,
     /// Generation counter for stale ID detection.
-    pub generation: u32,
+    pub generation: u16,
 }
 
 impl ConnectionBufferId {
     /// Creates a new buffer ID.
-    pub fn new(index: u32, generation: u32) -> Self {
+    pub fn new(index: u16, generation: u16) -> Self {
         Self { index, generation }
     }
 
@@ -1455,11 +1455,11 @@ pub struct ConnectionBufferArrays {
     /// The actual buffer storage.
     buffers: Vec<ConnectionBuffer>,
     /// Generation counter per slot for stale ID detection.
-    generations: Vec<u32>,
+    generations: Vec<u16>,
     /// Bitmap tracking which slots are alive.
     is_alive: PackedBitmap,
     /// Free list for slot reuse.
-    free_list: Vec<u32>,
+    free_list: Vec<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
@@ -1522,7 +1522,7 @@ impl ConnectionBufferArrays {
                 self.is_alive.resize(idx + 1);
             }
             self.is_alive.set(idx);
-            ConnectionBufferId::new(idx as u32, 0)
+            ConnectionBufferId::new(idx as u16, 0)
         }
     }
 
@@ -1891,7 +1891,7 @@ impl ConnectionBufferArrays {
     pub fn iter_ids(&self) -> impl Iterator<Item = ConnectionBufferId> + '_ {
         self.is_alive
             .iter_set_bits()
-            .map(|idx| ConnectionBufferId::new(idx as u32, self.generations[idx]))
+            .map(|idx| ConnectionBufferId::new(idx as u16, self.generations[idx]))
     }
 
     /// Returns the total capacity (including dead slots).

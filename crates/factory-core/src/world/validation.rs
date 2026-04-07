@@ -728,17 +728,17 @@ impl FlowGraph {
 
         // 1. Add all factories as nodes
         for fid in 0..segment.factory_arrays().len() {
-            let node = GraphNode::Factory(FactoryId::new(fid as u32, 0));
+            let node = GraphNode::Factory(FactoryId::new(fid as u16, 0));
             graph.add_node(node);
 
             // Set production and consumption rates
             if let Some(config) = segment
                 .factory_arrays()
-                .config(FactoryId::new(fid as u32, 0))
+                .config(FactoryId::new(fid as u16, 0))
             {
                 let ticks_per_cycle = segment
                     .factory_arrays()
-                    .ticks_per_cycle(FactoryId::new(fid as u32, 0));
+                    .ticks_per_cycle(FactoryId::new(fid as u16, 0));
                 if ticks_per_cycle > 0 {
                     // Production rates
                     for product in config.output_products() {
@@ -762,12 +762,12 @@ impl FlowGraph {
 
         // 2. Add all storages as nodes
         for sid in 0..segment.storages().len() {
-            graph.add_node(GraphNode::Storage(StorageId::new(sid as u32, 0)));
+            graph.add_node(GraphNode::Storage(StorageId::new(sid as u16, 0)));
         }
 
         // 3. Add all routers as pseudo-nodes
         for rid in 0..segment.router_arrays().len() {
-            graph.add_node(GraphNode::Router(RouterId::new(rid as u32, 0)));
+            graph.add_node(GraphNode::Router(RouterId::new(rid as u16, 0)));
         }
 
         // 4. Add edges from the segment's graph edge list
@@ -1093,7 +1093,7 @@ pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibi
     {
         let mut fluid_factories = Vec::new();
         for fid_idx in 0..segment.factory_arrays().len() {
-            let fid = FactoryId::new(fid_idx as u32, 0);
+            let fid = FactoryId::new(fid_idx as u16, 0);
             if let Some(config) = segment.factory_arrays().config(fid)
                 && (!config.fluid_inputs.is_empty() || !config.fluid_outputs.is_empty())
             {
@@ -1138,7 +1138,7 @@ pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibi
 
     // Add power generators to executed set
     for fid_idx in 0..segment.factory_arrays().len() {
-        let fid = FactoryId::new(fid_idx as u32, 0);
+        let fid = FactoryId::new(fid_idx as u16, 0);
         if let Some(config) = segment.factory_arrays().config(fid)
             && config.power_role.is_producer()
         {
@@ -1150,7 +1150,7 @@ pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibi
 
     // Intermediate factories = all factories - executed factories
     let intermediate_factories: Vec<FactoryId> = (0..segment.factory_arrays().len())
-        .map(|i| FactoryId::new(i as u32, 0))
+        .map(|i| FactoryId::new(i as u16, 0))
         .filter(|fid| !executed_set.contains(fid))
         .collect();
 
@@ -1249,7 +1249,7 @@ fn validate_single_power_network(
     let mut network_ids: HashSet<PowerNetworkId> = HashSet::new();
 
     for fid_idx in 0..segment.factory_arrays().len() {
-        let fid = FactoryId::new(fid_idx as u32, 0);
+        let fid = FactoryId::new(fid_idx as u16, 0);
         if let Some(config) = segment.factory_arrays().config(fid)
             && let Some(network_id) = config.network_id
         {
@@ -1319,7 +1319,7 @@ pub fn snapshot_router_state(segment: &Segment) -> HashMap<RouterId, RouterState
     let mut snapshots = HashMap::new();
 
     for rid_idx in 0..segment.router_arrays().len() {
-        let rid = RouterId::new(rid_idx as u32, 0);
+        let rid = RouterId::new(rid_idx as u16, 0);
         if segment.router_arrays().is_valid(rid) {
             let (input_rr_index, output_rr_index) = segment.router_arrays().rr_indices(rid);
             snapshots.insert(
@@ -1340,7 +1340,7 @@ pub fn snapshot_factory_phases(segment: &Segment) -> HashMap<FactoryId, u16> {
     let mut phases = HashMap::new();
 
     for fid_idx in 0..segment.factory_arrays().len() {
-        let fid = FactoryId::new(fid_idx as u32, 0);
+        let fid = FactoryId::new(fid_idx as u16, 0);
         let remaining = segment.factory_arrays().remaining_ticks_in_cycle(fid);
         phases.insert(fid, remaining);
     }

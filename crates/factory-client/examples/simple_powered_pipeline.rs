@@ -31,7 +31,7 @@ const TOTAL_POWER_NEEDED: u64 = POWER_PER_TRANSFORMER * 4; // 200 J/tick total
 const GENERATOR_OUTPUT: u64 = TOTAL_POWER_NEEDED; // Exactly match consumption
 
 /// Number of factories in the pipeline (source + 4 transformers + sink).
-const FACTORY_COUNT: u32 = 6;
+const FACTORY_COUNT: u16 = 6;
 
 /// Builds the simple powered pipeline segment.
 ///
