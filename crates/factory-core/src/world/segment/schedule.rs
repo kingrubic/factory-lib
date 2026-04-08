@@ -830,16 +830,60 @@ impl Segment {
 
         // Map components in SCC blocks
         for (block_idx, block) in scc_blocks.iter().enumerate() {
+            let scc_location = |step_idx: usize| BatchLocation {
+                layer_idx: usize::MAX, // SCC blocks don't have a single layer
+                batch_type: BatchType::LinearScc,
+                batch_idx: block_idx,
+                idx_in_batch: step_idx,
+            };
+
             for (step_idx, batch_step) in block.steps.iter().enumerate() {
-                if let BatchStep::Scalar(step) = batch_step
-                    && let Some(&order_idx) = step_to_order.get(step)
-                {
-                    order_to_batch[order_idx] = BatchLocation {
-                        layer_idx: usize::MAX, // SCC blocks don't have a single layer
-                        batch_type: BatchType::LinearScc,
-                        batch_idx: block_idx,
-                        idx_in_batch: step_idx,
-                    };
+                match batch_step {
+                    BatchStep::Scalar(step) => {
+                        if let Some(&order_idx) = step_to_order.get(step) {
+                            order_to_batch[order_idx] = scc_location(step_idx);
+                        }
+                    }
+                    BatchStep::BeltBatch(batch_idx) => {
+                        for &bid in &block.belt_batches[*batch_idx].ids {
+                            let step = ExecutionStep::Belt(bid);
+                            if let Some(&order_idx) = step_to_order.get(&step) {
+                                order_to_batch[order_idx] = scc_location(step_idx);
+                            }
+                        }
+                    }
+                    BatchStep::FactoryBatch(batch_idx) => {
+                        for &fid in &block.factory_batches[*batch_idx].ids {
+                            let step = ExecutionStep::Node(GraphNode::Factory(fid));
+                            if let Some(&order_idx) = step_to_order.get(&step) {
+                                order_to_batch[order_idx] = scc_location(step_idx);
+                            }
+                        }
+                    }
+                    BatchStep::RouterBatch(batch_idx) => {
+                        for &rid in &block.router_batches[*batch_idx].ids {
+                            let step = ExecutionStep::Node(GraphNode::Router(rid));
+                            if let Some(&order_idx) = step_to_order.get(&step) {
+                                order_to_batch[order_idx] = scc_location(step_idx);
+                            }
+                        }
+                    }
+                    BatchStep::Storage(sid) => {
+                        let step = ExecutionStep::Node(GraphNode::Storage(*sid));
+                        if let Some(&order_idx) = step_to_order.get(&step) {
+                            order_to_batch[order_idx] = scc_location(step_idx);
+                        }
+                    }
+                    BatchStep::StationSlot(station_id, slot_id) => {
+                        let step =
+                            ExecutionStep::Node(GraphNode::StationSlot(*station_id, *slot_id));
+                        if let Some(&order_idx) = step_to_order.get(&step) {
+                            order_to_batch[order_idx] = scc_location(step_idx);
+                        }
+                    }
+                    BatchStep::SccBlock(_) => {
+                        unreachable!("nested SCC blocks are not expected")
+                    }
                 }
             }
         }

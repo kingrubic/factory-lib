@@ -637,3 +637,46 @@ fn test_batch_locations_are_valid() {
         }
     }
 }
+
+/// Circular storage configuration (A→B→C→A) must not crash during topology recomputation.
+///
+/// Regression test: `build_order_to_batch_mapping` previously only handled `BatchStep::Scalar`
+/// inside SCC blocks, leaving non-Scalar batch steps (Storage, BeltBatch, etc.) unmapped.
+#[test]
+fn circular_storage_belt_cycle() {
+    use factory_core::utils::builders::{EdgeSpec, Endpoint, SegmentBuilder};
+
+    let segment = SegmentBuilder::new()
+        .storage(100, TEST_CFG)
+        .storage(100, TEST_CFG)
+        .storage(100, TEST_CFG)
+        .edge(
+            EdgeSpec::new(Endpoint::storage(0), Endpoint::storage(1))
+                .with_belt(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed),
+        )
+        .edge(
+            EdgeSpec::new(Endpoint::storage(1), Endpoint::storage(2))
+                .with_belt(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed),
+        )
+        .edge(
+            EdgeSpec::new(Endpoint::storage(2), Endpoint::storage(0))
+                .with_belt(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed),
+        )
+        .build();
+
+    let schedule = segment.batch_schedule();
+
+    // The cycle should be detected as an SCC
+    assert!(
+        !schedule.scc_blocks.is_empty(),
+        "Expected at least one SCC block for circular storage topology"
+    );
+
+    // All components must be mapped (no Unknown batch types)
+    for (idx, loc) in schedule.order_to_batch.iter().enumerate() {
+        assert!(
+            loc.batch_type != BatchType::Unknown,
+            "Component {idx} has Unknown batch type in circular topology"
+        );
+    }
+}
