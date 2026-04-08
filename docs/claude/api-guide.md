@@ -240,6 +240,41 @@ if result.item_loss.has_losses() {
 }
 ```
 
+### Best-Effort Commit (Blueprint Placement)
+
+Mutations support two commit modes:
+
+- **Atomic** (`commit()` / `mutate_segment()`): All operations succeed or all fail. Default mode.
+- **Best-effort** (`commit_best_effort()` / `mutate_segment_best_effort()`): Apply as many operations as possible, skip failures, and report which operations failed.
+
+Best-effort mode is designed for blueprint placement where the player places a batch of buildings and belts, and the game should place what it can rather than rejecting the entire blueprint.
+
+```rust
+// Best-effort commit — applies what it can
+let mut mutation = segment.begin_mutation();
+let f1 = mutation.add_factory(spec_a);
+let f2 = mutation.add_factory(spec_b); // might fail (e.g., bad config)
+let belt = mutation.add_edge(PendingEdgeSpec {
+    from: BeltEndpointRef::pending_factory(f2, 0),
+    to: BeltEndpointRef::Dangling,
+    belt_length: 1000, belt_speed: 10,
+});
+let result = mutation.commit_best_effort(&registry);
+
+// result.failures contains (op_index, OperationFailure) pairs
+// If f2 failed, the belt referencing it is automatically skipped
+// with FailureKind::DependencyFailed
+for (op_index, failure) in &result.failures {
+    match failure.kind {
+        FailureKind::Direct => { /* this op itself failed */ }
+        FailureKind::DependencyFailed => { /* a dependency failed */ }
+    }
+}
+// result.result contains CommitResult for successful ops only
+```
+
+On the wire protocol, `MutationRequest` has a `commit_mode: CommitMode` field (`Atomic` or `BestEffort`). The server's `AppliedMutation` response includes `operation_failures: Vec<(u32, OperationFailureInfo)>` for best-effort commits.
+
 ## Test Setup with Builders
 
 ```rust

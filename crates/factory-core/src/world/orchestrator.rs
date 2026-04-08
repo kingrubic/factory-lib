@@ -1216,9 +1216,53 @@ impl World {
             mutation.commit(&self.slot_limit_registry)
         };
 
+        if let Ok(ref commit_result) = result {
+            self.apply_commit_side_effects(segment, &segment_arc, commit_result);
+        }
+
+        Some(result)
+    }
+
+    /// Mutates a segment in best-effort mode: applies as many operations as
+    /// possible, skipping failures instead of aborting.
+    ///
+    /// Returns `None` if the segment doesn't exist.
+    /// Otherwise returns a [`BestEffortCommitResult`] with successful operations
+    /// and a list of per-operation failures.
+    pub fn mutate_segment_best_effort<F>(
+        &mut self,
+        segment: SegmentId,
+        f: F,
+    ) -> Option<super::mutation::BestEffortCommitResult>
+    where
+        F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
+    {
+        let segment_arc = self.segments.get(&segment)?.clone();
+
+        let best_effort_result = {
+            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+            let mut mutation = seg.begin_mutation();
+            f(&mut mutation);
+            mutation.commit_best_effort(&self.slot_limit_registry)
+        };
+
+        self.apply_commit_side_effects(segment, &segment_arc, &best_effort_result.result);
+
+        Some(best_effort_result)
+    }
+
+    /// Applies post-commit side effects for a mutation result: resolves power
+    /// network memberships for new factories, processes power/fluid offline
+    /// reports, and detaches fluid entities from removed factories.
+    fn apply_commit_side_effects(
+        &mut self,
+        segment: SegmentId,
+        segment_arc: &Arc<Mutex<Segment>>,
+        commit_result: &super::mutation::CommitResult,
+    ) {
         // Resolve power_node_id for newly added factories (like insert_segment_internal does).
         // This sets network_id, registers theoretical capacity, and attaches to the node graph.
-        if let Ok(ref commit_result) = result {
+        {
             let mut seg = segment_arc.lock().expect("segment lock poisoned");
             for &factory_id in commit_result.factory_id_map.values() {
                 let power_info = seg.factory_arrays().config(factory_id).and_then(|config| {
@@ -1247,102 +1291,97 @@ impl World {
                         .attach_entity(PoweredEntityId::Factory(factory_ref), node_id);
                 }
             }
-            drop(seg);
         }
 
-        // Process side effects (segment lock is released)
-        if let Ok(ref commit_result) = result {
-            for &(network_id, power_output) in &commit_result.power_generators_offline {
-                if let Some(network_arc) = self.power_networks.get(network_id) {
-                    network_arc
-                        .read()
-                        .expect("network lock poisoned")
-                        .report_capacity_offline(power_output);
+        // Process power side effects (segment lock is released)
+        for &(network_id, power_output) in &commit_result.power_generators_offline {
+            if let Some(network_arc) = self.power_networks.get(network_id) {
+                network_arc
+                    .read()
+                    .expect("network lock poisoned")
+                    .report_capacity_offline(power_output);
+            }
+        }
+        for &(network_id, power) in &commit_result.power_consumers_offline {
+            if let Some(network_arc) = self.power_networks.get(network_id) {
+                network_arc
+                    .read()
+                    .expect("network lock poisoned")
+                    .report_consumer_offline(power);
+            }
+        }
+        for &(network_id, power) in &commit_result.power_generators_removed {
+            if let Some(network_arc) = self.power_networks.get(network_id) {
+                network_arc
+                    .write()
+                    .expect("network lock poisoned")
+                    .unregister_fuel_generator(power);
+            }
+        }
+        for &(network_id, power) in &commit_result.power_consumers_removed {
+            if let Some(network_arc) = self.power_networks.get(network_id) {
+                network_arc
+                    .write()
+                    .expect("network lock poisoned")
+                    .unregister_consumer(power);
+            }
+        }
+
+        // Process fluid consumer/producer removals — networks are on the segment
+        {
+            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+            for &(network_id, rate) in &commit_result.fluid_consumers_offline {
+                if let Some(network) = seg.fluid_network_mut(network_id) {
+                    network.report_consumption_offline(rate);
                 }
             }
-            for &(network_id, power) in &commit_result.power_consumers_offline {
-                if let Some(network_arc) = self.power_networks.get(network_id) {
-                    network_arc
-                        .read()
-                        .expect("network lock poisoned")
-                        .report_consumer_offline(power);
+            for &(network_id, rate) in &commit_result.fluid_producers_offline {
+                if let Some(network) = seg.fluid_network_mut(network_id) {
+                    network.report_production_offline(rate);
                 }
             }
-            for &(network_id, power) in &commit_result.power_generators_removed {
-                if let Some(network_arc) = self.power_networks.get(network_id) {
-                    network_arc
-                        .write()
-                        .expect("network lock poisoned")
-                        .unregister_fuel_generator(power);
+            // Remove implicit pool capacity from removed producer buffers
+            for &(network_id, capacity) in &commit_result.fluid_producer_capacity_removed {
+                if let Some(network) = seg.fluid_network_mut(network_id) {
+                    network.remove_tank_capacity(capacity);
                 }
             }
-            for &(network_id, power) in &commit_result.power_consumers_removed {
-                if let Some(network_arc) = self.power_networks.get(network_id) {
-                    network_arc
-                        .write()
-                        .expect("network lock poisoned")
-                        .unregister_consumer(power);
-                }
-            }
-            // Process fluid consumer/producer removals — networks are on the segment
+        }
+
+        // Detach fluid entities from segment-local node graph and remove implicit nodes.
+        // Collect nodes to remove first, then remove them (to avoid re-entrancy).
+        if !commit_result.fluid_port_factories_removed.is_empty() {
+            let mut nodes_to_remove = Vec::new();
             {
-                let segment_arc = self.segments.get(&segment).expect("segment exists");
                 let mut seg = segment_arc.lock().expect("segment lock poisoned");
-                for &(network_id, rate) in &commit_result.fluid_consumers_offline {
-                    if let Some(network) = seg.fluid_network_mut(network_id) {
-                        network.report_consumption_offline(rate);
+                for &(factory_id, num_inputs, num_outputs) in
+                    &commit_result.fluid_port_factories_removed
+                {
+                    for i in 0..num_inputs {
+                        let entity = FluidEntityId::FactoryInput(factory_id, i);
+                        if let Some(node) = seg.fluid_node_graph.node_for_entity(entity) {
+                            let _ = seg.fluid_node_graph.detach_entity(entity);
+                            if seg.fluid_node_graph.entities_on_node(node).is_empty() {
+                                nodes_to_remove.push(node);
+                            }
+                        }
                     }
-                }
-                for &(network_id, rate) in &commit_result.fluid_producers_offline {
-                    if let Some(network) = seg.fluid_network_mut(network_id) {
-                        network.report_production_offline(rate);
-                    }
-                }
-                // Remove implicit pool capacity from removed producer buffers
-                for &(network_id, capacity) in &commit_result.fluid_producer_capacity_removed {
-                    if let Some(network) = seg.fluid_network_mut(network_id) {
-                        network.remove_tank_capacity(capacity);
+                    for i in 0..num_outputs {
+                        let entity = FluidEntityId::FactoryOutput(factory_id, i);
+                        if let Some(node) = seg.fluid_node_graph.node_for_entity(entity) {
+                            let _ = seg.fluid_node_graph.detach_entity(entity);
+                            if seg.fluid_node_graph.entities_on_node(node).is_empty() {
+                                nodes_to_remove.push(node);
+                            }
+                        }
                     }
                 }
             }
-            // Detach fluid entities from segment-local node graph and remove implicit nodes.
-            // Collect nodes to remove first, then remove them (to avoid re-entrancy).
-            if !commit_result.fluid_port_factories_removed.is_empty() {
-                let mut nodes_to_remove = Vec::new();
-                {
-                    let segment_arc = self.segments.get(&segment).expect("segment exists");
-                    let mut seg = segment_arc.lock().expect("segment lock poisoned");
-                    for &(factory_id, num_inputs, num_outputs) in
-                        &commit_result.fluid_port_factories_removed
-                    {
-                        for i in 0..num_inputs {
-                            let entity = FluidEntityId::FactoryInput(factory_id, i);
-                            if let Some(node) = seg.fluid_node_graph.node_for_entity(entity) {
-                                let _ = seg.fluid_node_graph.detach_entity(entity);
-                                if seg.fluid_node_graph.entities_on_node(node).is_empty() {
-                                    nodes_to_remove.push(node);
-                                }
-                            }
-                        }
-                        for i in 0..num_outputs {
-                            let entity = FluidEntityId::FactoryOutput(factory_id, i);
-                            if let Some(node) = seg.fluid_node_graph.node_for_entity(entity) {
-                                let _ = seg.fluid_node_graph.detach_entity(entity);
-                                if seg.fluid_node_graph.entities_on_node(node).is_empty() {
-                                    nodes_to_remove.push(node);
-                                }
-                            }
-                        }
-                    }
-                }
-                // Remove empty implicit nodes (this calls remove_fluid_node which locks the segment)
-                for node in nodes_to_remove {
-                    let _ = self.remove_fluid_node(FluidNodeRef::new(segment, node));
-                }
+            // Remove empty implicit nodes (this calls remove_fluid_node which locks the segment)
+            for node in nodes_to_remove {
+                let _ = self.remove_fluid_node(FluidNodeRef::new(segment, node));
             }
         }
-
-        Some(result)
     }
 
     /// Removes a segment from the world.

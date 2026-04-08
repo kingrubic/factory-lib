@@ -37,8 +37,8 @@ use std::collections::{BTreeMap, HashMap};
 use factory_core::world::{CommitResult, ItemLossReport, MutationError, World, WorldSnapshot};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
-    AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
-    MutationScheduled,
+    AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
+    MutationRequest, MutationScheduled, OperationFailureInfo,
 };
 use factory_types::{SegmentId, Ticks};
 use tracing::{debug, info, warn};
@@ -145,6 +145,7 @@ struct ScheduledMutation {
     operation_metadata: Vec<Option<Vec<u8>>>,
     accepted_at_tick: Ticks,
     apply_at_tick: Ticks,
+    commit_mode: CommitMode,
 }
 
 /// Default apply delay: apply on the very next tick.
@@ -371,6 +372,7 @@ impl FactorySubsystem {
                 operation_metadata: m.operation_metadata.clone(),
                 accepted_at_tick: m.accepted_at_tick,
                 apply_at_tick: m.apply_at_tick,
+                commit_mode: m.commit_mode,
             })
             .collect();
 
@@ -442,6 +444,7 @@ impl FactorySubsystem {
             operation_metadata: request.operation_metadata.clone(),
             accepted_at_tick: current,
             apply_at_tick,
+            commit_mode: request.commit_mode,
         };
 
         self.pending_mutations
@@ -454,6 +457,7 @@ impl FactorySubsystem {
                 operation_metadata: request.operation_metadata,
                 accepted_at_tick: current,
                 apply_at_tick,
+                commit_mode: request.commit_mode,
             });
 
         debug!(
@@ -542,6 +546,7 @@ impl FactorySubsystem {
                         operation_metadata: vec![],
                         id_mappings: IdMappings::default(),
                         item_loss: ItemLossReport::default(),
+                        operation_failures: vec![],
                     });
                 }
             }
@@ -551,6 +556,16 @@ impl FactorySubsystem {
     }
 
     fn apply_single_mutation(
+        &mut self,
+        mutation: &ScheduledMutation,
+    ) -> Result<AppliedMutation, MutationErrorKind> {
+        match mutation.commit_mode {
+            CommitMode::Atomic => self.apply_single_mutation_atomic(mutation),
+            CommitMode::BestEffort => self.apply_single_mutation_best_effort(mutation),
+        }
+    }
+
+    fn apply_single_mutation_atomic(
         &mut self,
         mutation: &ScheduledMutation,
     ) -> Result<AppliedMutation, MutationErrorKind> {
@@ -568,9 +583,53 @@ impl FactorySubsystem {
                     operation_metadata: mutation.operation_metadata.clone(),
                     id_mappings,
                     item_loss: commit_result.item_loss,
+                    operation_failures: vec![],
                 })
             }
             Some(Err(err)) => Err(mutation_error_to_kind(err)),
+            None => Err(MutationErrorKind::NodeNotFound {
+                description: format!("segment {:?} not found at apply time", mutation.segment_id),
+            }),
+        }
+    }
+
+    fn apply_single_mutation_best_effort(
+        &mut self,
+        mutation: &ScheduledMutation,
+    ) -> Result<AppliedMutation, MutationErrorKind> {
+        let result = self
+            .world
+            .mutate_segment_best_effort(mutation.segment_id, |m| {
+                apply_ops_to_mutation(m, &mutation.operations);
+            });
+
+        match result {
+            Some(best_effort) => {
+                let id_mappings = build_id_mappings(&best_effort.result);
+                let operation_failures = best_effort
+                    .failures
+                    .iter()
+                    .map(|(idx, failure)| {
+                        (
+                            *idx as u32,
+                            OperationFailureInfo {
+                                reason: failure.error.to_string(),
+                                is_dependency_failure: failure.kind
+                                    == factory_core::world::FailureKind::DependencyFailed,
+                            },
+                        )
+                    })
+                    .collect();
+                Ok(AppliedMutation {
+                    request_id: mutation.request_id,
+                    segment_id: mutation.segment_id,
+                    operations: mutation.operations.clone(),
+                    operation_metadata: mutation.operation_metadata.clone(),
+                    id_mappings,
+                    item_loss: best_effort.result.item_loss,
+                    operation_failures,
+                })
+            }
             None => Err(MutationErrorKind::NodeNotFound {
                 description: format!("segment {:?} not found at apply time", mutation.segment_id),
             }),
@@ -688,6 +747,7 @@ impl FactorySubsystem {
                     operation_metadata: m.operation_metadata.clone(),
                     accepted_at_tick: m.accepted_at_tick,
                     apply_at_tick: m.apply_at_tick,
+                    commit_mode: m.commit_mode,
                 })
                 .collect();
 
@@ -1093,6 +1153,7 @@ mod tests {
                 segment_id: SegmentId::new(0, 0),
                 operations: vec![],
                 operation_metadata: vec![],
+                commit_mode: CommitMode::Atomic,
             },
         });
         assert!(outputs.is_empty());
@@ -1113,6 +1174,7 @@ mod tests {
                 segment_id: SegmentId::new(99, 0), // Not assigned
                 operations: vec![],
                 operation_metadata: vec![],
+                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -1147,6 +1209,7 @@ mod tests {
                 segment_id: seg,
                 operations: vec![],
                 operation_metadata: vec![],
+                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -1171,6 +1234,7 @@ mod tests {
                     spec: StorageSpec::new(500, cfg),
                 }],
                 operation_metadata: vec![None],
+                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -1210,6 +1274,7 @@ mod tests {
                     spec: StorageSpec::new(500, cfg),
                 }],
                 operation_metadata: vec![None],
+                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -1295,6 +1360,7 @@ mod tests {
                     spec: StorageSpec::new(500, cfg),
                 }],
                 operation_metadata: vec![None],
+                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -1325,6 +1391,7 @@ mod tests {
                     spec: StorageSpec::new(100, cfg),
                 }],
                 operation_metadata: vec![],
+                commit_mode: CommitMode::Atomic,
             },
         });
         subsystem.process(FactoryInput::ClientMutation {
@@ -1336,6 +1403,7 @@ mod tests {
                     spec: StorageSpec::new(200, cfg),
                 }],
                 operation_metadata: vec![],
+                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -1379,6 +1447,7 @@ mod tests {
                     },
                 ],
                 operation_metadata: vec![],
+                commit_mode: CommitMode::Atomic,
             },
         });
 

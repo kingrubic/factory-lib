@@ -20,10 +20,11 @@ pub use compiled_state::{
 };
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
-    BeltEnd, BeltEndpointRef, BufferedNodeRef, CommitResult, CompactionResult, ConnectionTarget,
-    EndpointChange, FactorySpec, ItemLossReport, MutationError, PendingBeltId, PendingEdgeSpec,
-    PendingFactoryId, PendingRouterId, PendingStorageId, RecipeChangeInfo, RouterRef, RouterSpec,
-    SegmentMutation, StationSpec, StorageSpec,
+    BeltEnd, BeltEndpointRef, BestEffortCommitResult, BufferedNodeRef, CommitResult,
+    CompactionResult, ConnectionTarget, EndpointChange, FactorySpec, FailureKind, ItemLossReport,
+    MutationError, OperationFailure, PendingBeltId, PendingEdgeSpec, PendingFactoryId,
+    PendingRouterId, PendingStorageId, RecipeChangeInfo, RouterRef, RouterSpec, SegmentMutation,
+    StationSpec, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, World};
 pub use segment::Segment;

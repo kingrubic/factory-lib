@@ -42,6 +42,20 @@ pub struct MutationRequest {
     /// Core protocol treats as opaque bytes; game layer encodes/decodes
     /// positions, visuals, and other game-specific data.
     pub operation_metadata: Vec<Option<Vec<u8>>>,
+    /// How to commit this mutation batch.
+    /// `Atomic` (default): all-or-nothing — any failure rejects the entire batch.
+    /// `BestEffort`: apply what succeeds, report per-operation failures.
+    pub commit_mode: CommitMode,
+}
+
+/// How a mutation batch should be committed.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CommitMode {
+    /// All operations succeed or all fail (default).
+    #[default]
+    Atomic,
+    /// Apply as many operations as possible; report which ones failed.
+    BestEffort,
 }
 
 /// A single mutation operation mirroring the `SegmentMutation` API.
@@ -124,6 +138,8 @@ pub struct MutationScheduled {
     /// May equal `accepted_at_tick + 1` (immediate) or be further in the future
     /// (construction delay, configured by the game layer).
     pub apply_at_tick: Ticks,
+    /// The commit mode for this mutation (passthrough from request).
+    pub commit_mode: CommitMode,
 }
 
 /// A mutation that has been applied by the server at the current tick.
@@ -145,6 +161,19 @@ pub struct AppliedMutation {
     pub id_mappings: IdMappings,
     /// Report of any items lost during removal operations.
     pub item_loss: ItemLossReport,
+    /// Per-operation failures for best-effort commits.
+    /// Each entry is `(op_index, failure_info)` where `op_index` is the position
+    /// in `operations`. Empty for atomic commits.
+    pub operation_failures: Vec<(u32, OperationFailureInfo)>,
+}
+
+/// Describes why a single operation failed in a best-effort commit.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct OperationFailureInfo {
+    /// Human-readable description of the error.
+    pub reason: String,
+    /// Whether this was a direct failure or cascaded from a dependency.
+    pub is_dependency_failure: bool,
 }
 
 /// Mapping from pending operation indices to actual entity IDs.
@@ -223,6 +252,7 @@ mod tests {
             segment_id: SegmentId::new(1, 0),
             operations: vec![],
             operation_metadata: vec![],
+            commit_mode: CommitMode::Atomic,
         };
         let rt = roundtrip!(req, MutationRequest);
         assert_eq!(rt.request_id, 42);
@@ -244,6 +274,7 @@ mod tests {
                 },
             ],
             operation_metadata: vec![None, Some(vec![1, 2, 3])],
+            commit_mode: CommitMode::BestEffort,
         };
         let rt = roundtrip!(req, MutationRequest);
         assert_eq!(rt.operations.len(), 2);
@@ -419,6 +450,7 @@ mod tests {
             operation_metadata: vec![None],
             accepted_at_tick: 100,
             apply_at_tick: 101,
+            commit_mode: CommitMode::Atomic,
         };
         let rt = roundtrip!(msg, MutationScheduled);
         assert_eq!(rt.request_id, 99);
@@ -448,6 +480,7 @@ mod tests {
                 belts: vec![],
             },
             item_loss: ItemLossReport::default(),
+            operation_failures: vec![],
         };
         let rt = roundtrip!(msg, AppliedMutation);
         assert_eq!(rt.request_id, 7);

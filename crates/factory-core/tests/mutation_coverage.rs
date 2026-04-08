@@ -376,14 +376,13 @@ fn test_error_display_router_not_found() {
 #[test]
 fn test_error_display_invalid_edge_endpoint() {
     let error = MutationError::InvalidEdgeEndpoint {
-        edge_index: 0,
         endpoint: ConnectionTarget::pending_factory(
             factory_core::world::mutation::PendingFactoryId(5),
             0,
         ),
     };
     let display = format!("{}", error);
-    assert!(display.contains("Invalid endpoint"));
+    assert!(display.contains("Invalid edge endpoint"));
 }
 
 #[test]
@@ -2517,4 +2516,197 @@ fn test_router_create_remove_create_reuses_slots() {
     // Old ID is invalid, new ID is valid
     assert!(!segment.router_arrays().is_valid(router_id_1));
     assert!(segment.router_arrays().is_valid(router_id_2));
+}
+
+// =============================================================================
+// Best-Effort Commit Tests
+// =============================================================================
+
+mod best_effort {
+    use super::*;
+    use factory_core::world::mutation::FailureKind;
+    use factory_types::SlotLimitConfigId;
+
+    #[test]
+    fn all_ops_succeed_matches_atomic_behavior() {
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut segment = empty_segment();
+
+        let mut mutation = segment.begin_mutation();
+        let f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, cfg));
+        let s = mutation.add_storage(StorageSpec::new(100, cfg));
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(f, 0),
+            to: BeltEndpointRef::pending_storage(s),
+            belt_length: 1000,
+            belt_speed: 10,
+        });
+        let result = mutation.commit_best_effort_default();
+
+        assert!(result.failures.is_empty());
+        assert_eq!(result.result.factory_id_map.len(), 1);
+        assert_eq!(result.result.storage_id_map.len(), 1);
+        assert_eq!(result.result.belt_id_map.len(), 1);
+    }
+
+    #[test]
+    fn factory_failure_cascades_to_dependent_belt() {
+        let mut segment = empty_segment();
+        let (_, good_cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let bad_cfg = SlotLimitConfigId(99); // Not registered
+
+        let mut mutation = segment.begin_mutation();
+        // This factory will fail — bad config ID
+        let bad_f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, bad_cfg));
+        // This storage will succeed
+        let s = mutation.add_storage(StorageSpec::new(100, good_cfg));
+        // This belt depends on the failed factory — should cascade
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(bad_f, 0),
+            to: BeltEndpointRef::pending_storage(s),
+            belt_length: 1000,
+            belt_speed: 10,
+        });
+        let result = mutation.commit_best_effort_default();
+
+        assert_eq!(result.failures.len(), 2);
+
+        // Factory failure (op index 0)
+        let (idx0, ref fail0) = result.failures[0];
+        assert_eq!(idx0, 0);
+        assert_eq!(fail0.kind, FailureKind::Direct);
+        assert!(matches!(
+            fail0.error,
+            MutationError::InvalidSlotLimitConfigId { .. }
+        ));
+
+        // Belt dependency failure (op index 2)
+        let (idx1, ref fail1) = result.failures[1];
+        assert_eq!(idx1, 2);
+        assert_eq!(fail1.kind, FailureKind::DependencyFailed);
+
+        // Storage succeeded
+        assert_eq!(result.result.storage_id_map.len(), 1);
+        // Factory and belt did not
+        assert!(result.result.factory_id_map.is_empty());
+        assert!(result.result.belt_id_map.is_empty());
+    }
+
+    #[test]
+    fn independent_edge_failure_does_not_cascade() {
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut segment = empty_segment();
+
+        let mut mutation = segment.begin_mutation();
+        let f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, cfg));
+        let s = mutation.add_storage(StorageSpec::new(100, cfg));
+        // Good belt
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(f, 0),
+            to: BeltEndpointRef::pending_storage(s),
+            belt_length: 1000,
+            belt_speed: 10,
+        });
+        // Bad belt — references a non-existent existing factory
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::factory(FactoryId::new(999, 0), 0),
+            to: BeltEndpointRef::Dangling,
+            belt_length: 500,
+            belt_speed: 5,
+        });
+        let result = mutation.commit_best_effort_default();
+
+        // Only the bad edge failed
+        assert_eq!(result.failures.len(), 1);
+        let (idx, ref fail) = result.failures[0];
+        assert_eq!(idx, 3); // op index 3 (factory=0, storage=1, good_belt=2, bad_belt=3)
+        assert_eq!(fail.kind, FailureKind::Direct);
+
+        // Good entities all succeeded
+        assert_eq!(result.result.factory_id_map.len(), 1);
+        assert_eq!(result.result.storage_id_map.len(), 1);
+        assert_eq!(result.result.belt_id_map.len(), 1);
+    }
+
+    #[test]
+    fn storage_failure_cascades_to_belt() {
+        let mut segment = empty_segment();
+        let (_, good_cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let bad_cfg = SlotLimitConfigId(99);
+
+        let mut mutation = segment.begin_mutation();
+        let f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, good_cfg));
+        let bad_s = mutation.add_storage(StorageSpec::new(100, bad_cfg));
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(f, 0),
+            to: BeltEndpointRef::pending_storage(bad_s),
+            belt_length: 1000,
+            belt_speed: 10,
+        });
+        let result = mutation.commit_best_effort_default();
+
+        assert_eq!(result.failures.len(), 2);
+
+        // Storage failure
+        let (_, ref fail0) = result.failures[0];
+        assert_eq!(fail0.kind, FailureKind::Direct);
+
+        // Belt dependency failure
+        let (_, ref fail1) = result.failures[1];
+        assert_eq!(fail1.kind, FailureKind::DependencyFailed);
+
+        // Factory succeeded
+        assert_eq!(result.result.factory_id_map.len(), 1);
+    }
+
+    #[test]
+    fn mixed_success_and_failure_commit_result_correct() {
+        let mut segment = empty_segment();
+        let (_, good_cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let bad_cfg = SlotLimitConfigId(99);
+
+        let mut mutation = segment.begin_mutation();
+        // Good factory (op 0)
+        let good_f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, good_cfg));
+        // Bad factory (op 1)
+        let bad_f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, bad_cfg));
+        // Good storage (op 2)
+        let good_s = mutation.add_storage(StorageSpec::new(100, good_cfg));
+        // Belt to good factory — succeeds (op 3)
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(good_f, 0),
+            to: BeltEndpointRef::pending_storage(good_s),
+            belt_length: 1000,
+            belt_speed: 10,
+        });
+        // Belt to bad factory — cascaded failure (op 4)
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(bad_f, 0),
+            to: BeltEndpointRef::Dangling,
+            belt_length: 500,
+            belt_speed: 5,
+        });
+        let result = mutation.commit_best_effort_default();
+
+        // Two failures: bad factory (op 1) + dependent belt (op 4)
+        assert_eq!(result.failures.len(), 2);
+        assert_eq!(result.failures[0].0, 1); // bad factory
+        assert_eq!(result.failures[1].0, 4); // dependent belt
+
+        // Good entities in result
+        assert_eq!(result.result.factory_id_map.len(), 1);
+        assert!(result.result.factory_id_map.contains_key(&good_f));
+        assert_eq!(result.result.storage_id_map.len(), 1);
+        assert_eq!(result.result.belt_id_map.len(), 1);
+    }
+
+    #[test]
+    fn empty_best_effort_commit_succeeds() {
+        let mut segment = empty_segment();
+        let mutation = segment.begin_mutation();
+        let result = mutation.commit_best_effort_default();
+
+        assert!(result.failures.is_empty());
+        assert!(result.result.factory_id_map.is_empty());
+    }
 }

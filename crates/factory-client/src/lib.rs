@@ -132,7 +132,7 @@ use factory_core::world::segment::Segment;
 use factory_core::world::{World, WorldSnapshot};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
-    AppliedMutation, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
+    AppliedMutation, CommitMode, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
     MutationScheduled,
 };
 use factory_types::{
@@ -222,7 +222,7 @@ pub enum ClientOutput {
         error: MutationErrorKind,
     },
     /// A mutation was applied at this tick (includes ID mappings).
-    MutationApplied(AppliedMutation),
+    MutationApplied(Box<AppliedMutation>),
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
 }
@@ -461,6 +461,7 @@ impl ClientSubsystem {
             segment_id,
             operations,
             operation_metadata: metadata,
+            commit_mode: CommitMode::Atomic,
         };
 
         (request_id, vec![ClientOutput::SendMutationRequest(request)])
@@ -2070,7 +2071,7 @@ impl ClientSubsystem {
 
         // Emit MutationApplied outputs for each applied mutation (ID mapping confirmation)
         for applied in mutations_applied {
-            outputs.push(ClientOutput::MutationApplied(applied));
+            outputs.push(ClientOutput::MutationApplied(Box::new(applied)));
         }
 
         // In networked mode, also send ack
@@ -3515,6 +3516,7 @@ mod tests {
             operation_metadata: vec![],
             accepted_at_tick: 0,
             apply_at_tick: 2,
+            commit_mode: CommitMode::Atomic,
         }));
 
         assert!(outputs.iter().any(|o| matches!(
@@ -3540,6 +3542,7 @@ mod tests {
             operation_metadata: vec![],
             accepted_at_tick: 0,
             apply_at_tick: 2,
+            commit_mode: CommitMode::Atomic,
         }));
 
         // No MutationAccepted output since this isn't our request
@@ -3603,6 +3606,7 @@ mod tests {
                 operation_metadata: vec![None],
                 accepted_at_tick: 0,
                 apply_at_tick: 2,
+                commit_mode: CommitMode::Atomic,
             });
 
         // Tick 1: mutation should NOT be applied yet (apply_at_tick = 2)
@@ -3625,6 +3629,7 @@ mod tests {
             operation_metadata: vec![],
             id_mappings: factory_protocol::mutation::IdMappings::default(),
             item_loss: factory_core::world::ItemLossReport::default(),
+            operation_failures: vec![],
         };
 
         let outputs = client.process(ClientInput::ReceiveTick {

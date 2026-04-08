@@ -8,7 +8,7 @@ use factory_client::{ClientInput, ClientOutput, ClientSubsystem};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{StorageSpec, World};
-use factory_protocol::mutation::{MutationOp, MutationRequest};
+use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
 use factory_server::{
     ClientHandle, ClientSyncState, FactoryInput, FactoryOutput, FactorySubsystem,
 };
@@ -88,6 +88,7 @@ impl TestHarness {
             segment_id: self.segment_id,
             operations: ops,
             operation_metadata: vec![],
+            commit_mode: CommitMode::Atomic,
         };
 
         let outputs = self.server.process(FactoryInput::ClientMutation {
@@ -236,6 +237,7 @@ fn invalid_mutation_rejected_no_state_change() {
             spec: StorageSpec::new(500, h.cfg),
         }],
         operation_metadata: vec![],
+        commit_mode: CommitMode::Atomic,
     };
 
     let outputs = h.server.process(FactoryInput::ClientMutation {
@@ -524,6 +526,7 @@ fn snapshot_includes_pending_mutations() {
             spec: StorageSpec::new(500, cfg),
         }],
         operation_metadata: vec![None],
+        commit_mode: CommitMode::Atomic,
     };
     let outputs = server.process(FactoryInput::ClientMutation {
         client: handle_a,
@@ -759,6 +762,7 @@ fn snapshot_sync_after_mutations_applied() {
                 spec: StorageSpec::new(500, cfg),
             }],
             operation_metadata: vec![],
+            commit_mode: CommitMode::Atomic,
         };
         let outputs = server.process(FactoryInput::ClientMutation {
             client: handle_a,

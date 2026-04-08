@@ -81,7 +81,7 @@ use factory_types::{
     SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Default output stack size for factory outputs when created via mutation API.
 const DEFAULT_OUTPUT_STACK_SIZE: u16 = 10;
@@ -418,10 +418,7 @@ pub enum MutationError {
     /// Referenced belt was not found or has been removed.
     BeltNotFound(BeltId),
     /// Invalid edge endpoint (pending ID doesn't exist or node type mismatch).
-    InvalidEdgeEndpoint {
-        edge_index: usize,
-        endpoint: ConnectionTarget,
-    },
+    InvalidEdgeEndpoint { endpoint: ConnectionTarget },
     /// Duplicate connection on the same slot.
     DuplicateConnection { target: ConnectionTarget },
     /// Belt has both endpoints pointing to dead/removed nodes.
@@ -463,11 +460,8 @@ impl std::fmt::Display for MutationError {
             Self::StorageNotFound(id) => write!(f, "Storage not found: {:?}", id),
             Self::RouterNotFound(id) => write!(f, "Router not found: {:?}", id),
             Self::BeltNotFound(id) => write!(f, "Belt not found: {:?}", id),
-            Self::InvalidEdgeEndpoint {
-                edge_index,
-                endpoint,
-            } => {
-                write!(f, "Invalid endpoint {:?} for edge {}", endpoint, edge_index)
+            Self::InvalidEdgeEndpoint { endpoint } => {
+                write!(f, "Invalid edge endpoint {:?}", endpoint)
             }
             Self::DuplicateConnection { target } => {
                 write!(f, "Duplicate connection on {:?}", target)
@@ -1837,6 +1831,14 @@ impl<'a> SegmentMutation<'a> {
         self.commit(&registry)
     }
 
+    /// Convenience best-effort commit using an unlimited slot-limit registry.
+    ///
+    /// Suitable for tests and examples that only use `SlotLimitConfigId(0)`.
+    pub fn commit_best_effort_default(self) -> BestEffortCommitResult {
+        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+        self.commit_best_effort(&registry)
+    }
+
     /// Applies all pending changes atomically.
     ///
     /// The `registry` is used to resolve slot limit configs for initial storage
@@ -1854,1261 +1856,1689 @@ impl<'a> SegmentMutation<'a> {
     pub fn commit(self, registry: &SlotLimitConfigRegistry) -> Result<CommitResult, MutationError> {
         let mut result = CommitResult::default();
         let segment = self.segment;
-        let pending = self.pending;
-
-        // Phase 1: Apply all additions (order matters for pending ID resolution)
-        // Collect operations by type for ordered processing
-        let mut factory_adds = Vec::new();
-        let mut storage_adds = Vec::new();
-        let mut edge_adds = Vec::new();
-        let mut router_adds = Vec::new();
-        let mut station_adds = Vec::new();
-        let mut removals = Vec::new();
-        let mut reconnects = Vec::new();
-        let mut recipe_ops = Vec::new();
-        let mut belt_modifications = Vec::new();
+        let ops = categorize_operations(self.pending);
         let mut routers_to_wake: Vec<RouterId> = Vec::new();
         let mut factories_to_wake: Vec<FactoryId> = Vec::new();
 
-        for op in pending {
-            match op {
-                PendingOperation::AddFactory { pending_id, spec } => {
-                    factory_adds.push((pending_id, spec));
+        for (_, pending_id, spec) in ops.factory_adds {
+            add_factory_to_segment(segment, pending_id, spec, registry, &mut result)?;
+        }
+        for (_, pending_id, spec) in ops.storage_adds {
+            add_storage_to_segment(segment, pending_id, spec, registry, &mut result)?;
+        }
+        for (_, pending_id, spec) in ops.station_adds {
+            add_station_to_segment(segment, pending_id, spec, &mut result);
+        }
+        for (_, pending_id, spec) in ops.router_adds {
+            add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
+        }
+        for (_, pending_id, spec) in ops.edge_adds {
+            add_edge_to_segment(
+                segment,
+                pending_id,
+                spec,
+                &mut result,
+                registry,
+                &mut routers_to_wake,
+                &mut factories_to_wake,
+            )
+            .map_err(|e| e.error)?;
+        }
+        for (_, recipe_op) in ops.recipe_ops {
+            apply_recipe_op(segment, recipe_op, registry, &mut result)?;
+        }
+        for (_, belt_id, end, amount, is_extend) in ops.belt_modifications {
+            apply_belt_modification(segment, belt_id, end, amount, is_extend, &mut result)?;
+        }
+        for (_, removal_op) in ops.removals {
+            apply_removal(segment, removal_op, &mut result);
+        }
+        // Two-pass reconnections for atomicity
+        let mut resolved = Vec::with_capacity(ops.reconnects.len());
+        for (_, belt_id, new_from, new_to) in ops.reconnects {
+            resolved.push(resolve_reconnect(
+                segment, belt_id, &new_from, &new_to, &result,
+            )?);
+        }
+        for r in resolved {
+            apply_resolved_reconnect(
+                segment,
+                r,
+                &mut result,
+                registry,
+                &mut routers_to_wake,
+                &mut factories_to_wake,
+            );
+        }
+        finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
+        Ok(result)
+    }
+
+    /// Applies all pending changes in best-effort mode.
+    ///
+    /// Unlike [`commit()`], this method does not abort on error. Each operation
+    /// is attempted independently; failures are collected and returned alongside
+    /// the successful results. Operations that depend on a failed predecessor
+    /// (e.g., an edge whose source factory failed to add) are skipped with a
+    /// `DependencyFailed` failure kind.
+    ///
+    /// The segment is always left in a valid state after this call.
+    pub fn commit_best_effort(self, registry: &SlotLimitConfigRegistry) -> BestEffortCommitResult {
+        let mut result = CommitResult::default();
+        let mut failures = Vec::new();
+        let segment = self.segment;
+        let ops = categorize_operations(self.pending);
+        let mut routers_to_wake: Vec<RouterId> = Vec::new();
+        let mut factories_to_wake: Vec<FactoryId> = Vec::new();
+        // Track failed pending IDs for dependency propagation.
+        // Routers and stations are infallible today — make `mut` if that changes.
+        let mut failed_factories: HashSet<PendingFactoryId> = HashSet::new();
+        let mut failed_storages: HashSet<PendingStorageId> = HashSet::new();
+        let failed_routers: HashSet<PendingRouterId> = HashSet::new();
+        let failed_stations: HashSet<PendingStationId> = HashSet::new();
+
+        for (op_index, pending_id, spec) in ops.factory_adds {
+            if let Err(e) = add_factory_to_segment(segment, pending_id, spec, registry, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+                failed_factories.insert(pending_id);
+            }
+        }
+        for (op_index, pending_id, spec) in ops.storage_adds {
+            if let Err(e) = add_storage_to_segment(segment, pending_id, spec, registry, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+                failed_storages.insert(pending_id);
+            }
+        }
+        for (_, pending_id, spec) in ops.station_adds {
+            add_station_to_segment(segment, pending_id, spec, &mut result);
+        }
+        for (_, pending_id, spec) in ops.router_adds {
+            add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
+        }
+        // Edge adds with dependency checking
+        for (op_index, pending_id, spec) in ops.edge_adds {
+            if let Some(dep_error) = endpoint_depends_on_failed(
+                &spec.from,
+                &failed_factories,
+                &failed_storages,
+                &failed_routers,
+                &failed_stations,
+            )
+            .or_else(|| {
+                endpoint_depends_on_failed(
+                    &spec.to,
+                    &failed_factories,
+                    &failed_storages,
+                    &failed_routers,
+                    &failed_stations,
+                )
+            }) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            match add_edge_to_segment(
+                segment,
+                pending_id,
+                spec,
+                &mut result,
+                registry,
+                &mut routers_to_wake,
+                &mut factories_to_wake,
+            ) {
+                Ok(()) => {}
+                Err(e) => {
+                    segment.belt_sleep_arrays.remove(e.belt_id);
+                    failures.push((
+                        op_index,
+                        OperationFailure {
+                            error: e.error,
+                            kind: FailureKind::Direct,
+                        },
+                    ));
                 }
-                PendingOperation::AddStorage { pending_id, spec } => {
-                    storage_adds.push((pending_id, spec));
+            }
+        }
+        for (op_index, recipe_op) in ops.recipe_ops {
+            // Skip recipe ops on factories that are no longer valid
+            if !segment.factory_arrays().is_valid(recipe_op.factory_id()) {
+                continue;
+            }
+            if let Err(e) = apply_recipe_op(segment, recipe_op, registry, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, belt_id, end, amount, is_extend) in ops.belt_modifications {
+            if let Err(e) =
+                apply_belt_modification(segment, belt_id, end, amount, is_extend, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (_, removal_op) in ops.removals {
+            apply_removal(segment, removal_op, &mut result);
+        }
+        // Single-pass reconnections with dependency checking
+        for (op_index, belt_id, new_from, new_to) in ops.reconnects {
+            if let Some(dep_error) = reconnect_depends_on_failed(
+                &new_from,
+                &new_to,
+                &failed_factories,
+                &failed_storages,
+                &failed_routers,
+                &failed_stations,
+            ) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            match resolve_reconnect(segment, belt_id, &new_from, &new_to, &result) {
+                Ok(resolved) => {
+                    apply_resolved_reconnect(
+                        segment,
+                        resolved,
+                        &mut result,
+                        registry,
+                        &mut routers_to_wake,
+                        &mut factories_to_wake,
+                    );
                 }
-                PendingOperation::AddEdge { pending_id, spec } => {
-                    edge_adds.push((pending_id, spec));
+                Err(e) => {
+                    failures.push((
+                        op_index,
+                        OperationFailure {
+                            error: e,
+                            kind: FailureKind::Direct,
+                        },
+                    ));
                 }
-                PendingOperation::AddRouter { pending_id, spec } => {
-                    router_adds.push((pending_id, spec));
-                }
-                PendingOperation::RemoveFactory { id, cascade } => {
-                    removals.push(RemovalOp::Factory(id, cascade));
-                }
-                PendingOperation::RemoveStorage { id, cascade } => {
-                    removals.push(RemovalOp::Storage(id, cascade));
-                }
-                PendingOperation::RemoveRouter { id, cascade } => {
-                    removals.push(RemovalOp::Router(id, cascade));
-                }
-                PendingOperation::RemoveBelt { id } => {
-                    removals.push(RemovalOp::Belt(id));
-                }
-                PendingOperation::ReconnectEdge {
-                    belt,
-                    new_from,
-                    new_to,
-                } => {
-                    reconnects.push((belt, new_from, new_to));
-                }
-                PendingOperation::ResizeFactoryBuffers {
-                    id,
-                    target_inputs,
-                    target_outputs,
-                } => {
-                    recipe_ops.push(RecipeOp::Resize(id, target_inputs, target_outputs));
-                }
-                PendingOperation::ResizeFluidBuffers {
-                    id,
-                    target_consumers,
-                    target_producers,
-                    consumer_capacity,
-                    producer_capacity,
-                } => {
-                    recipe_ops.push(RecipeOp::ResizeFluid(
+            }
+        }
+        finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
+        BestEffortCommitResult { result, failures }
+    }
+}
+
+// =============================================================================
+// Best-effort commit result types
+// =============================================================================
+
+/// Result of a best-effort commit.
+#[derive(Debug, Clone)]
+pub struct BestEffortCommitResult {
+    /// The successful commit result (ID maps, item losses, etc.).
+    pub result: CommitResult,
+    /// Operations that failed, with their original index in the pending list.
+    pub failures: Vec<(usize, OperationFailure)>,
+}
+
+/// A single operation failure in a best-effort commit.
+#[derive(Debug, Clone)]
+pub struct OperationFailure {
+    /// The error that occurred.
+    pub error: MutationError,
+    /// Whether this was a direct failure or caused by a dependency failing.
+    pub kind: FailureKind,
+}
+
+/// Whether an operation failed directly or because a dependency failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FailureKind {
+    /// The operation itself failed.
+    Direct,
+    /// The operation was skipped because a dependency (e.g., pending factory) failed.
+    DependencyFailed,
+}
+
+// =============================================================================
+// Categorized operations
+// =============================================================================
+
+/// Operations categorized by type for ordered processing.
+///
+/// Each tuple's first element is the original index in the pending list
+/// (used by best-effort for failure reporting; ignored by atomic commit).
+struct CategorizedOps {
+    factory_adds: Vec<(usize, PendingFactoryId, FactorySpec)>,
+    storage_adds: Vec<(usize, PendingStorageId, StorageSpec)>,
+    station_adds: Vec<(usize, PendingStationId, StationSpec)>,
+    router_adds: Vec<(usize, PendingRouterId, RouterSpec)>,
+    edge_adds: Vec<(usize, PendingBeltId, PendingEdgeSpec)>,
+    recipe_ops: Vec<(usize, RecipeOp)>,
+    belt_modifications: Vec<(usize, BeltId, BeltEnd, BeltDistance, bool)>,
+    removals: Vec<(usize, RemovalOp)>,
+    reconnects: Vec<(usize, BeltId, EndpointChange, EndpointChange)>,
+}
+
+/// Private error type for edge-add failures that carries the belt ID
+/// so the caller can tombstone the belt in best-effort mode.
+struct EdgeAddError {
+    belt_id: BeltId,
+    error: MutationError,
+}
+
+// =============================================================================
+// Shared helper functions
+// =============================================================================
+
+/// Categorizes pending operations by type for ordered processing.
+fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
+    let mut factory_adds = Vec::new();
+    let mut storage_adds = Vec::new();
+    let mut edge_adds = Vec::new();
+    let mut router_adds = Vec::new();
+    let mut station_adds = Vec::new();
+    let mut removals = Vec::new();
+    let mut reconnects = Vec::new();
+    let mut recipe_ops = Vec::new();
+    let mut belt_modifications = Vec::new();
+
+    for (op_index, op) in pending.into_iter().enumerate() {
+        match op {
+            PendingOperation::AddFactory { pending_id, spec } => {
+                factory_adds.push((op_index, pending_id, spec));
+            }
+            PendingOperation::AddStorage { pending_id, spec } => {
+                storage_adds.push((op_index, pending_id, spec));
+            }
+            PendingOperation::AddEdge { pending_id, spec } => {
+                edge_adds.push((op_index, pending_id, spec));
+            }
+            PendingOperation::AddRouter { pending_id, spec } => {
+                router_adds.push((op_index, pending_id, spec));
+            }
+            PendingOperation::RemoveFactory { id, cascade } => {
+                removals.push((op_index, RemovalOp::Factory(id, cascade)));
+            }
+            PendingOperation::RemoveStorage { id, cascade } => {
+                removals.push((op_index, RemovalOp::Storage(id, cascade)));
+            }
+            PendingOperation::RemoveRouter { id, cascade } => {
+                removals.push((op_index, RemovalOp::Router(id, cascade)));
+            }
+            PendingOperation::RemoveBelt { id } => {
+                removals.push((op_index, RemovalOp::Belt(id)));
+            }
+            PendingOperation::ReconnectEdge {
+                belt,
+                new_from,
+                new_to,
+            } => {
+                reconnects.push((op_index, belt, new_from, new_to));
+            }
+            PendingOperation::ResizeFactoryBuffers {
+                id,
+                target_inputs,
+                target_outputs,
+            } => {
+                recipe_ops.push((
+                    op_index,
+                    RecipeOp::Resize(id, target_inputs, target_outputs),
+                ));
+            }
+            PendingOperation::ResizeFluidBuffers {
+                id,
+                target_consumers,
+                target_producers,
+                consumer_capacity,
+                producer_capacity,
+            } => {
+                recipe_ops.push((
+                    op_index,
+                    RecipeOp::ResizeFluid(
                         id,
                         target_consumers,
                         target_producers,
                         consumer_capacity,
                         producer_capacity,
-                    ));
-                }
-                PendingOperation::SetFactoryRecipe {
+                    ),
+                ));
+            }
+            PendingOperation::SetFactoryRecipe {
+                id,
+                recipe,
+                ticks_per_cycle,
+            } => {
+                recipe_ops.push((op_index, RecipeOp::Set(id, recipe, ticks_per_cycle)));
+            }
+            PendingOperation::ClearFactoryRecipe { id } => {
+                recipe_ops.push((op_index, RecipeOp::Clear(id)));
+            }
+            PendingOperation::ExtendBelt { belt, end, amount } => {
+                belt_modifications.push((op_index, belt, end, amount, true)); // true = extend
+            }
+            PendingOperation::ShrinkBelt { belt, end, amount } => {
+                belt_modifications.push((op_index, belt, end, amount, false)); // false = shrink
+            }
+            PendingOperation::AddStation { pending_id, spec } => {
+                station_adds.push((op_index, pending_id, spec));
+            }
+        }
+    }
+
+    CategorizedOps {
+        factory_adds,
+        storage_adds,
+        station_adds,
+        router_adds,
+        edge_adds,
+        recipe_ops,
+        belt_modifications,
+        removals,
+        reconnects,
+    }
+}
+
+/// Adds a factory to the segment with pre-allocated buffers.
+///
+/// Factories own their internal buffers. Buffer count is max of:
+/// - Recipe slots (input_requirements.len() / output_products.len())
+/// - Declared connection count (num_inputs / num_outputs)
+fn add_factory_to_segment(
+    segment: &mut Segment,
+    pending_id: PendingFactoryId,
+    spec: FactorySpec,
+    registry: &SlotLimitConfigRegistry,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let slot_limit_config = registry.try_get(spec.slot_limit_config_id).ok_or(
+        MutationError::InvalidSlotLimitConfigId {
+            config_id: spec.slot_limit_config_id,
+        },
+    )?;
+    let buffer_config = FactoryBufferConfig {
+        slot_limit_config_id: spec.slot_limit_config_id,
+        output_stack_size: spec.output_stack_size.map(|s| s as u16),
+    };
+    let factory_id = segment.add_factory_with_buffers(
+        spec.to_config(),
+        spec.ticks_per_cycle,
+        buffer_config,
+        slot_limit_config,
+    );
+
+    // Allocate additional buffers if num_inputs/num_outputs exceeds recipe slot count
+    let recipe_inputs = spec.recipe_input_count();
+    let recipe_outputs = spec.recipe_output_count();
+    if spec.num_inputs > recipe_inputs {
+        let extra_count = spec.num_inputs - recipe_inputs;
+        let mut extra_ids: Vec<_> = (0..extra_count)
+            .map(|_| {
+                segment.connection_buffers.allocate_input_item(
+                    spec.slot_limit_config_id,
+                    slot_limit_config,
+                    BufferFilter::RejectAll,
+                )
+            })
+            .collect();
+        // Append to existing buffer IDs
+        let mut all_ids = segment
+            .factory_arrays()
+            .input_buffer_ids(factory_id)
+            .to_vec();
+        all_ids.append(&mut extra_ids);
+        segment
+            .factory_arrays
+            .set_input_buffer_ids(factory_id, &all_ids);
+    }
+    if spec.num_outputs > recipe_outputs {
+        let extra_count = spec.num_outputs - recipe_outputs;
+        let mut extra_ids: Vec<_> = (0..extra_count)
+            .map(|_| {
+                segment.connection_buffers.allocate_output_item(
+                    spec.slot_limit_config_id,
+                    slot_limit_config,
+                    spec.output_stack_size.map(|s| s as u16),
+                    BufferFilter::RejectAll,
+                )
+            })
+            .collect();
+        // Append to existing buffer IDs
+        let mut all_ids = segment
+            .factory_arrays()
+            .output_buffer_ids(factory_id)
+            .to_vec();
+        all_ids.append(&mut extra_ids);
+        segment
+            .factory_arrays
+            .set_output_buffer_ids(factory_id, &all_ids);
+    }
+
+    // Allocate fluid buffers in segment's FluidBufferArrays
+    // Buffers start unattached; network attachment is a separate operation.
+    if !spec.fluid_inputs.is_empty() {
+        let consumer_ids: Vec<_> = spec
+            .fluid_inputs
+            .iter()
+            .map(|req| {
+                segment.fluid_buffers_mut().add_consumer(
+                    req.buffer_capacity,
+                    req.volume_per_cycle,
+                    spec.ticks_per_cycle,
+                    req.fluid_type,
+                )
+            })
+            .collect();
+        for &cid in &consumer_ids {
+            segment
+                .fluid_buffers_mut()
+                .register_consumer_owner(cid, factory_id);
+        }
+        segment
+            .factory_arrays
+            .set_fluid_consumer_ids(factory_id, &consumer_ids);
+    }
+    if !spec.fluid_outputs.is_empty() {
+        let producer_ids: Vec<_> = spec
+            .fluid_outputs
+            .iter()
+            .map(|req| {
+                segment.fluid_buffers_mut().add_producer(
+                    req.buffer_capacity,
+                    req.volume_per_cycle,
+                    req.fluid_type,
+                )
+            })
+            .collect();
+        for &pid in &producer_ids {
+            segment
+                .fluid_buffers_mut()
+                .register_producer_owner(pid, factory_id);
+        }
+        segment
+            .factory_arrays
+            .set_fluid_producer_ids(factory_id, &producer_ids);
+    }
+
+    result.factory_id_map.insert(pending_id, factory_id);
+    Ok(())
+}
+
+/// Adds a storage container to the segment.
+fn add_storage_to_segment(
+    segment: &mut Segment,
+    pending_id: PendingStorageId,
+    spec: StorageSpec,
+    registry: &SlotLimitConfigRegistry,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let config = registry.try_get(spec.slot_limit_config_id).ok_or(
+        MutationError::InvalidSlotLimitConfigId {
+            config_id: spec.slot_limit_config_id,
+        },
+    )?;
+    let mut storage = Storage::new(spec.capacity, spec.slot_limit_config_id);
+    storage.set_mode(spec.mode);
+    if let Some(override_size) = spec.output_stack_size {
+        storage.set_output_stack_size_override(Some(override_size as u16));
+    }
+    for stack in spec.initial_contents {
+        // Push item_count items (not multiplicity - multiplicity is for batch representation)
+        storage.push(stack.item_type, stack.item_count, config);
+    }
+    let storage_id = segment.add_storage(storage);
+    result.storage_id_map.insert(pending_id, storage_id);
+    Ok(())
+}
+
+/// Adds a station to the segment. Infallible.
+fn add_station_to_segment(
+    segment: &mut Segment,
+    pending_id: PendingStationId,
+    spec: StationSpec,
+    result: &mut CommitResult,
+) {
+    let station_ref = segment.add_station(
+        spec.config,
+        spec.coordinates,
+        spec.network_id,
+        spec.power_network_id,
+    );
+    result.station_id_map.insert(pending_id, station_ref.local);
+}
+
+/// Adds a router to the segment with pre-allocated stack buffers. Infallible.
+///
+/// Routers start with empty port lists. Buffers are pre-allocated and stored
+/// in `RouterArrays::preallocated_buffers` so they persist for later runtime
+/// connection. Ports are only registered (via append_port) when a belt connects.
+fn add_router_to_segment(
+    segment: &mut Segment,
+    pending_id: PendingRouterId,
+    spec: RouterSpec,
+    result: &mut CommitResult,
+    routers_to_wake: &mut Vec<RouterId>,
+) {
+    let router_id = segment.router_arrays.add_buffer_only();
+
+    // Pre-allocate stack buffers and store them in the router
+    let port_groups: [(RouterPort, usize); 4] = [
+        (RouterPort::PRIORITY_INPUT, spec.priority_input_count),
+        (RouterPort::RR_INPUT, spec.rr_input_count),
+        (RouterPort::PRIORITY_OUTPUT, spec.priority_output_count),
+        (RouterPort::RR_OUTPUT, spec.rr_output_count),
+    ];
+    for (port, count) in port_groups {
+        for _ in 0..count {
+            let buffer_id = if port.is_input() {
+                segment.connection_buffers.allocate_input_stack()
+            } else {
+                segment.connection_buffers.allocate_output_stack()
+            };
+            segment
+                .router_arrays
+                .store_preallocated_buffer(router_id, port, buffer_id);
+        }
+    }
+
+    result.router_id_map.insert(pending_id, router_id);
+
+    if spec.priority_input_count > 0
+        || spec.rr_input_count > 0
+        || spec.priority_output_count > 0
+        || spec.rr_output_count > 0
+    {
+        routers_to_wake.push(router_id);
+    }
+}
+
+/// Adds an edge (belt) to the segment.
+///
+/// All endpoint types (buffered nodes, routers, dangling) are handled uniformly.
+/// Returns `EdgeAddError` on failure so the caller can tombstone the belt
+/// (best-effort) or propagate the error (atomic).
+fn add_edge_to_segment(
+    segment: &mut Segment,
+    pending_id: PendingBeltId,
+    spec: PendingEdgeSpec,
+    result: &mut CommitResult,
+    registry: &SlotLimitConfigRegistry,
+    routers_to_wake: &mut Vec<RouterId>,
+    factories_to_wake: &mut Vec<FactoryId>,
+) -> Result<(), EdgeAddError> {
+    let belt = Belt::new(spec.belt_length, spec.belt_speed);
+    let belt_id = segment.add_belt(belt);
+
+    // Track existing routers connected for waking
+    for endpoint in [&spec.from, &spec.to] {
+        if let BeltEndpointRef::Connected(ConnectionTarget::Router {
+            router: RouterRef::Existing(router_id),
+            ..
+        }) = endpoint
+        {
+            routers_to_wake.push(*router_id);
+        }
+    }
+
+    // Resolve each endpoint
+    let from_resolved = resolve_belt_endpoint(segment, &spec.from, result, false, registry)
+        .map_err(|error| EdgeAddError { belt_id, error })?;
+    let to_resolved = resolve_belt_endpoint(segment, &spec.to, result, true, registry)
+        .map_err(|error| EdgeAddError { belt_id, error })?;
+
+    // Track source-side factories for waking (may be output-blocked and sleeping)
+    if let Some((ref from_handle, _)) = from_resolved
+        && let GraphNode::Factory(fid) = from_handle.node
+    {
+        factories_to_wake.push(fid);
+    }
+
+    let graph_edge = match (from_resolved, to_resolved) {
+        (Some((from_handle, from_buf)), Some((to_handle, to_buf))) => GraphEdge::new(
+            belt_id,
+            GraphEndpoint::new(from_handle, from_buf),
+            GraphEndpoint::new(to_handle, to_buf),
+        ),
+        (Some((from_handle, from_buf)), None) => {
+            GraphEdge::dangling_from_source(belt_id, GraphEndpoint::new(from_handle, from_buf))
+        }
+        (None, Some((to_handle, to_buf))) => {
+            GraphEdge::dangling_to_sink(belt_id, GraphEndpoint::new(to_handle, to_buf))
+        }
+        (None, None) => GraphEdge::disconnected(belt_id),
+    };
+
+    segment.add_graph_edge(graph_edge);
+    result.belt_id_map.insert(pending_id, belt_id);
+    Ok(())
+}
+
+/// Applies a recipe modification operation (resize, set, or clear).
+///
+/// Skips factories that were removed in the same mutation batch (returns `Ok(())`).
+fn apply_recipe_op(
+    segment: &mut Segment,
+    recipe_op: RecipeOp,
+    registry: &SlotLimitConfigRegistry,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    match recipe_op {
+        RecipeOp::Resize(id, target_inputs, target_outputs) => {
+            // Skip factories that were removed in this same mutation batch
+            if !segment.factory_arrays().is_valid(id) {
+                return Ok(());
+            }
+            let config_id = segment.factory_arrays().slot_limit_config_id(id);
+            let slot_limit_config = registry.get(config_id);
+            let r = segment
+                .resize_factory_buffers(
                     id,
-                    recipe,
-                    ticks_per_cycle,
-                } => {
-                    recipe_ops.push(RecipeOp::Set(id, recipe, ticks_per_cycle));
-                }
-                PendingOperation::ClearFactoryRecipe { id } => {
-                    recipe_ops.push(RecipeOp::Clear(id));
-                }
-                PendingOperation::ExtendBelt { belt, end, amount } => {
-                    belt_modifications.push((belt, end, amount, true)); // true = extend
-                }
-                PendingOperation::ShrinkBelt { belt, end, amount } => {
-                    belt_modifications.push((belt, end, amount, false)); // false = shrink
-                }
-                PendingOperation::AddStation { pending_id, spec } => {
-                    station_adds.push((pending_id, spec));
-                }
-            }
-        }
+                    target_inputs,
+                    target_outputs,
+                    slot_limit_config,
+                    BufferParams::default(),
+                )
+                .map_err(|source| MutationError::RecipeOperationFailed {
+                    factory: id,
+                    source,
+                })?;
 
-        // Step 1: Add factories (with pre-allocated buffers)
-        // Factories own their internal buffers. Buffer count is max of:
-        // - Recipe slots (input_requirements.len() / output_products.len())
-        // - Declared connection count (num_inputs / num_outputs)
-        for (pending_id, spec) in factory_adds {
-            let slot_limit_config = registry.try_get(spec.slot_limit_config_id).ok_or(
-                MutationError::InvalidSlotLimitConfigId {
-                    config_id: spec.slot_limit_config_id,
-                },
-            )?;
-            let buffer_config = FactoryBufferConfig {
-                slot_limit_config_id: spec.slot_limit_config_id,
-                output_stack_size: spec.output_stack_size.map(|s| s as u16),
-            };
-            let factory_id = segment.add_factory_with_buffers(
-                spec.to_config(),
-                spec.ticks_per_cycle,
-                buffer_config,
-                slot_limit_config,
-            );
+            // Disconnect graph edges that reference removed buffers.
+            // Without this, belts would hold stale BufferRef::Buffer(id)
+            // references to deallocated connection buffer slots.
+            let removed_buffer_refs: Vec<BufferRef> = r
+                .removed_inputs
+                .iter()
+                .chain(r.removed_outputs.iter())
+                .map(|&buf_id| BufferRef::Buffer(buf_id))
+                .collect();
 
-            // Allocate additional buffers if num_inputs/num_outputs exceeds recipe slot count
-            let recipe_inputs = spec.recipe_input_count();
-            let recipe_outputs = spec.recipe_output_count();
-            if spec.num_inputs > recipe_inputs {
-                let extra_count = spec.num_inputs - recipe_inputs;
-                let mut extra_ids: Vec<_> = (0..extra_count)
-                    .map(|_| {
-                        segment.connection_buffers.allocate_input_item(
-                            spec.slot_limit_config_id,
-                            slot_limit_config,
-                            BufferFilter::RejectAll,
-                        )
-                    })
-                    .collect();
-                // Append to existing buffer IDs
-                let mut all_ids = segment
-                    .factory_arrays()
-                    .input_buffer_ids(factory_id)
-                    .to_vec();
-                all_ids.append(&mut extra_ids);
-                segment
-                    .factory_arrays
-                    .set_input_buffer_ids(factory_id, &all_ids);
-            }
-            if spec.num_outputs > recipe_outputs {
-                let extra_count = spec.num_outputs - recipe_outputs;
-                let mut extra_ids: Vec<_> = (0..extra_count)
-                    .map(|_| {
-                        segment.connection_buffers.allocate_output_item(
-                            spec.slot_limit_config_id,
-                            slot_limit_config,
-                            spec.output_stack_size.map(|s| s as u16),
-                            BufferFilter::RejectAll,
-                        )
-                    })
-                    .collect();
-                // Append to existing buffer IDs
-                let mut all_ids = segment
-                    .factory_arrays()
-                    .output_buffer_ids(factory_id)
-                    .to_vec();
-                all_ids.append(&mut extra_ids);
-                segment
-                    .factory_arrays
-                    .set_output_buffer_ids(factory_id, &all_ids);
-            }
-
-            // Allocate fluid buffers in segment's FluidBufferArrays
-            // Buffers start unattached; network attachment is a separate operation.
-            if !spec.fluid_inputs.is_empty() {
-                let consumer_ids: Vec<_> = spec
-                    .fluid_inputs
+            if !removed_buffer_refs.is_empty() {
+                let next_tick = segment.current_tick + 1;
+                let affected_belts: Vec<BeltId> = segment
+                    .graph_edges()
                     .iter()
-                    .map(|req| {
-                        segment.fluid_buffers_mut().add_consumer(
-                            req.buffer_capacity,
-                            req.volume_per_cycle,
-                            spec.ticks_per_cycle,
-                            req.fluid_type,
-                        )
+                    .filter(|e| {
+                        e.from_buffer()
+                            .as_ref()
+                            .is_some_and(|b| removed_buffer_refs.contains(b))
+                            || e.to_buffer()
+                                .as_ref()
+                                .is_some_and(|b| removed_buffer_refs.contains(b))
                     })
+                    .map(|e| e.belt)
                     .collect();
-                for &cid in &consumer_ids {
-                    segment
-                        .fluid_buffers_mut()
-                        .register_consumer_owner(cid, factory_id);
-                }
-                segment
-                    .factory_arrays
-                    .set_fluid_consumer_ids(factory_id, &consumer_ids);
-            }
-            if !spec.fluid_outputs.is_empty() {
-                let producer_ids: Vec<_> = spec
-                    .fluid_outputs
-                    .iter()
-                    .map(|req| {
-                        segment.fluid_buffers_mut().add_producer(
-                            req.buffer_capacity,
-                            req.volume_per_cycle,
-                            req.fluid_type,
-                        )
-                    })
-                    .collect();
-                for &pid in &producer_ids {
-                    segment
-                        .fluid_buffers_mut()
-                        .register_producer_owner(pid, factory_id);
-                }
-                segment
-                    .factory_arrays
-                    .set_fluid_producer_ids(factory_id, &producer_ids);
-            }
 
-            result.factory_id_map.insert(pending_id, factory_id);
-        }
-
-        // Step 2: Add storages
-        for (pending_id, spec) in storage_adds {
-            let config = registry.try_get(spec.slot_limit_config_id).ok_or(
-                MutationError::InvalidSlotLimitConfigId {
-                    config_id: spec.slot_limit_config_id,
-                },
-            )?;
-            let mut storage = Storage::new(spec.capacity, spec.slot_limit_config_id);
-            storage.set_mode(spec.mode);
-            if let Some(override_size) = spec.output_stack_size {
-                storage.set_output_stack_size_override(Some(override_size as u16));
-            }
-            for stack in spec.initial_contents {
-                // Push item_count items (not multiplicity - multiplicity is for batch representation)
-                storage.push(stack.item_type, stack.item_count, config);
-            }
-            let storage_id = segment.add_storage(storage);
-            result.storage_id_map.insert(pending_id, storage_id);
-        }
-
-        // Step 2.25: Add stations
-        for (pending_id, spec) in station_adds {
-            let station_ref = segment.add_station(
-                spec.config,
-                spec.coordinates,
-                spec.network_id,
-                spec.power_network_id,
-            );
-            result.station_id_map.insert(pending_id, station_ref.local);
-        }
-
-        // Step 2.5: Create routers and pre-allocate stack buffers.
-        // Routers start with empty port lists. Buffers are pre-allocated and stored
-        // in `RouterArrays::preallocated_buffers` so they persist for later runtime
-        // connection. Ports are only registered (via append_port) when a belt connects.
-        for (pending_id, spec) in router_adds {
-            let router_id = segment.router_arrays.add_buffer_only();
-
-            // Pre-allocate stack buffers and store them in the router
-            let port_groups: [(RouterPort, usize); 4] = [
-                (RouterPort::PRIORITY_INPUT, spec.priority_input_count),
-                (RouterPort::RR_INPUT, spec.rr_input_count),
-                (RouterPort::PRIORITY_OUTPUT, spec.priority_output_count),
-                (RouterPort::RR_OUTPUT, spec.rr_output_count),
-            ];
-            for (port, count) in port_groups {
-                for _ in 0..count {
-                    let buffer_id = if port.is_input() {
-                        segment.connection_buffers.allocate_input_stack()
-                    } else {
-                        segment.connection_buffers.allocate_output_stack()
-                    };
-                    segment
-                        .router_arrays
-                        .store_preallocated_buffer(router_id, port, buffer_id);
-                }
-            }
-
-            result.router_id_map.insert(pending_id, router_id);
-
-            if spec.priority_input_count > 0
-                || spec.rr_input_count > 0
-                || spec.priority_output_count > 0
-                || spec.rr_output_count > 0
-            {
-                routers_to_wake.push(router_id);
-            }
-        }
-
-        // Step 3: Add edges (belts)
-        // All endpoint types (buffered nodes, routers, dangling) are handled uniformly.
-        for (pending_id, spec) in edge_adds {
-            let belt = Belt::new(spec.belt_length, spec.belt_speed);
-            let belt_id = segment.add_belt(belt);
-
-            // Track existing routers connected for waking
-            for endpoint in [&spec.from, &spec.to] {
-                if let BeltEndpointRef::Connected(ConnectionTarget::Router {
-                    router: RouterRef::Existing(router_id),
-                    ..
-                }) = endpoint
-                {
-                    routers_to_wake.push(*router_id);
-                }
-            }
-
-            // Resolve each endpoint
-            let from_resolved =
-                resolve_belt_endpoint(segment, &spec.from, &result, false, registry)?;
-            let to_resolved = resolve_belt_endpoint(segment, &spec.to, &result, true, registry)?;
-
-            // Track source-side factories for waking (may be output-blocked and sleeping)
-            if let Some((ref from_handle, _)) = from_resolved
-                && let GraphNode::Factory(fid) = from_handle.node
-            {
-                factories_to_wake.push(fid);
-            }
-
-            let graph_edge = match (from_resolved, to_resolved) {
-                (Some((from_handle, from_buf)), Some((to_handle, to_buf))) => GraphEdge::new(
-                    belt_id,
-                    GraphEndpoint::new(from_handle, from_buf),
-                    GraphEndpoint::new(to_handle, to_buf),
-                ),
-                (Some((from_handle, from_buf)), None) => GraphEdge::dangling_from_source(
-                    belt_id,
-                    GraphEndpoint::new(from_handle, from_buf),
-                ),
-                (None, Some((to_handle, to_buf))) => {
-                    GraphEdge::dangling_to_sink(belt_id, GraphEndpoint::new(to_handle, to_buf))
-                }
-                (None, None) => GraphEdge::disconnected(belt_id),
-            };
-
-            segment.add_graph_edge(graph_edge);
-            result.belt_id_map.insert(pending_id, belt_id);
-        }
-
-        // Step 5: Apply recipe modifications in caller-specified order.
-        for recipe_op in recipe_ops {
-            match recipe_op {
-                RecipeOp::Resize(id, target_inputs, target_outputs) => {
-                    // Skip factories that were removed in this same mutation batch
-                    if !segment.factory_arrays().is_valid(id) {
-                        continue;
-                    }
-                    let config_id = segment.factory_arrays().slot_limit_config_id(id);
-                    let slot_limit_config = registry.get(config_id);
-                    let r = segment
-                        .resize_factory_buffers(
-                            id,
-                            target_inputs,
-                            target_outputs,
-                            slot_limit_config,
-                            BufferParams::default(),
-                        )
-                        .map_err(|source| MutationError::RecipeOperationFailed {
-                            factory: id,
-                            source,
-                        })?;
-
-                    // Disconnect graph edges that reference removed buffers.
-                    // Without this, belts would hold stale BufferRef::Buffer(id)
-                    // references to deallocated connection buffer slots.
-                    let removed_buffer_refs: Vec<BufferRef> = r
-                        .removed_inputs
-                        .iter()
-                        .chain(r.removed_outputs.iter())
-                        .map(|&buf_id| BufferRef::Buffer(buf_id))
-                        .collect();
-
-                    if !removed_buffer_refs.is_empty() {
-                        let next_tick = segment.current_tick + 1;
-                        let affected_belts: Vec<BeltId> = segment
-                            .graph_edges()
-                            .iter()
-                            .filter(|e| {
-                                e.from_buffer()
-                                    .as_ref()
-                                    .is_some_and(|b| removed_buffer_refs.contains(b))
-                                    || e.to_buffer()
-                                        .as_ref()
-                                        .is_some_and(|b| removed_buffer_refs.contains(b))
-                            })
-                            .map(|e| e.belt)
-                            .collect();
-
-                        for belt_id in affected_belts {
-                            if let Some(edge) = segment.graph_edge_mut(belt_id) {
-                                if edge
-                                    .from_buffer()
-                                    .as_ref()
-                                    .is_some_and(|b| removed_buffer_refs.contains(b))
-                                {
-                                    edge.disconnect_source();
-                                }
-                                if edge
-                                    .to_buffer()
-                                    .as_ref()
-                                    .is_some_and(|b| removed_buffer_refs.contains(b))
-                                {
-                                    edge.disconnect_sink();
-                                }
-                            }
-                            segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                for belt_id in affected_belts {
+                    if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                        if edge
+                            .from_buffer()
+                            .as_ref()
+                            .is_some_and(|b| removed_buffer_refs.contains(b))
+                        {
+                            edge.disconnect_source();
+                        }
+                        if edge
+                            .to_buffer()
+                            .as_ref()
+                            .is_some_and(|b| removed_buffer_refs.contains(b))
+                        {
+                            edge.disconnect_sink();
                         }
                     }
-
-                    // Add displaced items to loss report
-                    for ds in &r.displaced_inputs {
-                        result.item_loss.factory_buffers.push((
-                            id,
-                            vec![Stack {
-                                item_type: ds.item_type,
-                                item_count: ds.count,
-                            }],
-                        ));
-                    }
-                    for ds in &r.displaced_outputs {
-                        result.item_loss.factory_buffers.push((
-                            id,
-                            vec![Stack {
-                                item_type: ds.item_type,
-                                item_count: ds.count,
-                            }],
-                        ));
-                    }
-                    result.recipe_changes.push(RecipeChangeInfo::BufferResize {
-                        factory: id,
-                        new_input_buffers: r.new_input_buffers,
-                        new_output_buffers: r.new_output_buffers,
-                        removed_input_buffers: r.removed_inputs,
-                        removed_output_buffers: r.removed_outputs,
-                        displaced_inputs: r.displaced_inputs,
-                        displaced_outputs: r.displaced_outputs,
-                    });
+                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
                 }
-                RecipeOp::ResizeFluid(
+            }
+
+            // Add displaced items to loss report
+            for ds in &r.displaced_inputs {
+                result.item_loss.factory_buffers.push((
+                    id,
+                    vec![Stack {
+                        item_type: ds.item_type,
+                        item_count: ds.count,
+                    }],
+                ));
+            }
+            for ds in &r.displaced_outputs {
+                result.item_loss.factory_buffers.push((
+                    id,
+                    vec![Stack {
+                        item_type: ds.item_type,
+                        item_count: ds.count,
+                    }],
+                ));
+            }
+            result.recipe_changes.push(RecipeChangeInfo::BufferResize {
+                factory: id,
+                new_input_buffers: r.new_input_buffers,
+                new_output_buffers: r.new_output_buffers,
+                removed_input_buffers: r.removed_inputs,
+                removed_output_buffers: r.removed_outputs,
+                displaced_inputs: r.displaced_inputs,
+                displaced_outputs: r.displaced_outputs,
+            });
+        }
+        RecipeOp::ResizeFluid(
+            id,
+            target_consumers,
+            target_producers,
+            consumer_capacity,
+            producer_capacity,
+        ) => {
+            // Skip factories that were removed in this same mutation batch
+            if !segment.factory_arrays().is_valid(id) {
+                return Ok(());
+            }
+
+            // NOTE: No offline reporting here. Resize doesn't change config
+            // or online state, matching RecipeOp::Resize (item buffers).
+            // If resize causes the factory to stall (buffer count < config
+            // entries), batch_exec will naturally transition it offline and
+            // report the old rates. RecipeOp::Set handles offline reporting
+            // when the config actually changes.
+
+            let r = segment
+                .resize_fluid_buffers(
                     id,
                     target_consumers,
                     target_producers,
                     consumer_capacity,
                     producer_capacity,
-                ) => {
-                    // Skip factories that were removed in this same mutation batch
-                    if !segment.factory_arrays().is_valid(id) {
-                        continue;
-                    }
+                )
+                .map_err(|source| MutationError::RecipeOperationFailed {
+                    factory: id,
+                    source,
+                })?;
 
-                    // NOTE: No offline reporting here. Resize doesn't change config
-                    // or online state, matching RecipeOp::Resize (item buffers).
-                    // If resize causes the factory to stall (buffer count < config
-                    // entries), batch_exec will naturally transition it offline and
-                    // report the old rates. RecipeOp::Set handles offline reporting
-                    // when the config actually changes.
-
-                    let r = segment
-                        .resize_fluid_buffers(
-                            id,
-                            target_consumers,
-                            target_producers,
-                            consumer_capacity,
-                            producer_capacity,
-                        )
-                        .map_err(|source| MutationError::RecipeOperationFailed {
-                            factory: id,
-                            source,
-                        })?;
-
-                    // Remove tombstoned buffers from network membership lists
-                    for (cid, nid) in &r.removed_consumer_networks {
-                        if let Some(network) = segment.fluid_networks.get_mut(nid) {
-                            network.remove_consumer(*cid);
-                        }
-                    }
-                    for (pid, nid) in &r.removed_producer_networks {
-                        if let Some(network) = segment.fluid_networks.get_mut(nid) {
-                            network.remove_producer(*pid);
-                        }
-                    }
-
-                    result
-                        .recipe_changes
-                        .push(RecipeChangeInfo::FluidBufferResize {
-                            factory: id,
-                            new_consumers: r.new_consumers,
-                            new_producers: r.new_producers,
-                            removed_consumers: r.removed_consumers,
-                            removed_producers: r.removed_producers,
-                            displaced_consumers: r.displaced_consumers,
-                            displaced_producers: r.displaced_producers,
-                        });
-                }
-                RecipeOp::Set(id, recipe, ticks_per_cycle) => {
-                    // Skip factories that were removed in this same mutation batch
-                    if !segment.factory_arrays().is_valid(id) {
-                        continue;
-                    }
-
-                    // Collect power and fluid offline reports BEFORE mutation if factory is online
-                    collect_power_offline_reports(segment, id, &mut result);
-                    collect_fluid_offline_reports(segment, id, &mut result);
-                    let r = segment
-                        .set_factory_recipe(id, recipe, ticks_per_cycle, registry)
-                        .map_err(|source| MutationError::RecipeOperationFailed {
-                            factory: id,
-                            source,
-                        })?;
-
-                    // Add displaced items to loss report
-                    for ds in &r.displaced_inputs {
-                        result.item_loss.factory_buffers.push((
-                            id,
-                            vec![Stack {
-                                item_type: ds.item_type,
-                                item_count: ds.count,
-                            }],
-                        ));
-                    }
-                    for ds in &r.displaced_outputs {
-                        result.item_loss.factory_buffers.push((
-                            id,
-                            vec![Stack {
-                                item_type: ds.item_type,
-                                item_count: ds.count,
-                            }],
-                        ));
-                    }
-                    result.recipe_changes.push(RecipeChangeInfo::Set {
-                        factory: id,
-                        displaced_inputs: r.displaced_inputs,
-                        displaced_outputs: r.displaced_outputs,
-                        displaced_fluid_inputs: r.displaced_fluid_inputs,
-                        displaced_fluid_outputs: r.displaced_fluid_outputs,
-                    });
-                }
-                RecipeOp::Clear(id) => {
-                    // Skip factories that were removed in this same mutation batch
-                    if !segment.factory_arrays().is_valid(id) {
-                        continue;
-                    }
-
-                    // Collect power and fluid offline reports BEFORE mutation if factory is online
-                    collect_power_offline_reports(segment, id, &mut result);
-                    collect_fluid_offline_reports(segment, id, &mut result);
-
-                    let displaced = segment.clear_factory_recipe(id).map_err(|source| {
-                        MutationError::RecipeOperationFailed {
-                            factory: id,
-                            source,
-                        }
-                    })?;
-
-                    // Add displaced items to loss report
-                    for ds in &displaced {
-                        result.item_loss.factory_buffers.push((
-                            id,
-                            vec![Stack {
-                                item_type: ds.item_type,
-                                item_count: ds.count,
-                            }],
-                        ));
-                    }
-
-                    result.recipe_changes.push(RecipeChangeInfo::Clear {
-                        factory: id,
-                        displaced,
-                    });
+            // Remove tombstoned buffers from network membership lists
+            for (cid, nid) in &r.removed_consumer_networks {
+                if let Some(network) = segment.fluid_networks.get_mut(nid) {
+                    network.remove_consumer(*cid);
                 }
             }
-        }
+            for (pid, nid) in &r.removed_producer_networks {
+                if let Some(network) = segment.fluid_networks.get_mut(nid) {
+                    network.remove_producer(*pid);
+                }
+            }
 
-        // Step 6: Apply belt modifications (extend/shrink)
-        for (belt_id, end, amount, is_extend) in belt_modifications {
-            // Validate belt exists
-            if segment.belts().get(belt_id.idx()).is_none() {
+            result
+                .recipe_changes
+                .push(RecipeChangeInfo::FluidBufferResize {
+                    factory: id,
+                    new_consumers: r.new_consumers,
+                    new_producers: r.new_producers,
+                    removed_consumers: r.removed_consumers,
+                    removed_producers: r.removed_producers,
+                    displaced_consumers: r.displaced_consumers,
+                    displaced_producers: r.displaced_producers,
+                });
+        }
+        RecipeOp::Set(id, recipe, ticks_per_cycle) => {
+            // Skip factories that were removed in this same mutation batch
+            if !segment.factory_arrays().is_valid(id) {
+                return Ok(());
+            }
+
+            // Collect power and fluid offline reports BEFORE mutation if factory is online
+            collect_power_offline_reports(segment, id, result);
+            collect_fluid_offline_reports(segment, id, result);
+            let r = segment
+                .set_factory_recipe(id, recipe, ticks_per_cycle, registry)
+                .map_err(|source| MutationError::RecipeOperationFailed {
+                    factory: id,
+                    source,
+                })?;
+
+            // Add displaced items to loss report
+            for ds in &r.displaced_inputs {
+                result.item_loss.factory_buffers.push((
+                    id,
+                    vec![Stack {
+                        item_type: ds.item_type,
+                        item_count: ds.count,
+                    }],
+                ));
+            }
+            for ds in &r.displaced_outputs {
+                result.item_loss.factory_buffers.push((
+                    id,
+                    vec![Stack {
+                        item_type: ds.item_type,
+                        item_count: ds.count,
+                    }],
+                ));
+            }
+            result.recipe_changes.push(RecipeChangeInfo::Set {
+                factory: id,
+                displaced_inputs: r.displaced_inputs,
+                displaced_outputs: r.displaced_outputs,
+                displaced_fluid_inputs: r.displaced_fluid_inputs,
+                displaced_fluid_outputs: r.displaced_fluid_outputs,
+            });
+        }
+        RecipeOp::Clear(id) => {
+            // Skip factories that were removed in this same mutation batch
+            if !segment.factory_arrays().is_valid(id) {
+                return Ok(());
+            }
+
+            // Collect power and fluid offline reports BEFORE mutation if factory is online
+            collect_power_offline_reports(segment, id, result);
+            collect_fluid_offline_reports(segment, id, result);
+
+            let displaced = segment.clear_factory_recipe(id).map_err(|source| {
+                MutationError::RecipeOperationFailed {
+                    factory: id,
+                    source,
+                }
+            })?;
+
+            // Add displaced items to loss report
+            for ds in &displaced {
+                result.item_loss.factory_buffers.push((
+                    id,
+                    vec![Stack {
+                        item_type: ds.item_type,
+                        item_count: ds.count,
+                    }],
+                ));
+            }
+
+            result.recipe_changes.push(RecipeChangeInfo::Clear {
+                factory: id,
+                displaced,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Applies a belt modification (extend or shrink).
+fn apply_belt_modification(
+    segment: &mut Segment,
+    belt_id: BeltId,
+    end: BeltEnd,
+    amount: BeltDistance,
+    is_extend: bool,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    // Validate belt exists
+    if segment.belts().get(belt_id.idx()).is_none() {
+        return Err(MutationError::BeltNotFound(belt_id));
+    }
+
+    if is_extend {
+        // Validate the end is dangling (read-only check first)
+        if let Some(&edge_idx) = segment
+            .belt_to_graph_edge
+            .get(belt_id.idx())
+            .filter(|&&v| v != NO_EDGE)
+        {
+            let edge: &GraphEdge = &segment.graph_edges[edge_idx];
+            if edge.belt != belt_id {
                 return Err(MutationError::BeltNotFound(belt_id));
             }
-
-            if is_extend {
-                // Validate the end is dangling (read-only check first)
-                if let Some(&edge_idx) = segment
-                    .belt_to_graph_edge
-                    .get(belt_id.idx())
-                    .filter(|&&v| v != NO_EDGE)
-                {
-                    let edge: &GraphEdge = &segment.graph_edges[edge_idx];
-                    if edge.belt != belt_id {
-                        return Err(MutationError::BeltNotFound(belt_id));
-                    }
-                    match end {
-                        BeltEnd::Back => {
-                            if edge.has_source() {
-                                return Err(MutationError::CannotExtendConnectedEnd {
-                                    belt: belt_id,
-                                    end,
-                                });
-                            }
-                        }
-                        BeltEnd::Front => {
-                            if edge.has_sink() {
-                                return Err(MutationError::CannotExtendConnectedEnd {
-                                    belt: belt_id,
-                                    end,
-                                });
-                            }
-                        }
+            match end {
+                BeltEnd::Back => {
+                    if edge.has_source() {
+                        return Err(MutationError::CannotExtendConnectedEnd { belt: belt_id, end });
                     }
                 }
-
-                // Apply the extension
-                let belt_obj = &mut segment.belts_mut()[belt_id.idx()];
-                match end {
-                    BeltEnd::Back => belt_obj.extend_back(amount as u32),
-                    BeltEnd::Front => belt_obj.extend_front(amount as u32),
+                BeltEnd::Front => {
+                    if edge.has_sink() {
+                        return Err(MutationError::CannotExtendConnectedEnd { belt: belt_id, end });
+                    }
                 }
-                result.belt_modifications.push(BeltModificationInfo {
-                    belt: belt_id,
-                    operation: BeltModificationOp::Extended { end, amount },
-                    displaced_items: vec![],
-                });
-            } else {
-                // Shrink - validate length first
-                let belt_length = segment.belts()[belt_id.idx()].length();
-                if amount >= belt_length {
-                    return Err(MutationError::ShrinkExceedsBeltLength {
-                        belt: belt_id,
-                        amount,
-                        length: belt_length,
-                    });
-                }
-                let belt_obj = &mut segment.belts_mut()[belt_id.idx()];
-                let displaced = match end {
-                    BeltEnd::Back => belt_obj.shrink_from_back(amount as u32),
-                    BeltEnd::Front => belt_obj.shrink_from_front(amount as u32),
-                };
-                result.belt_modifications.push(BeltModificationInfo {
-                    belt: belt_id,
-                    operation: BeltModificationOp::Shrunk { end, amount },
-                    displaced_items: displaced,
-                });
             }
-
-            // Wake the modified belt so it executes next tick and cache syncs
-            let next_tick = segment.current_tick + 1;
-            segment.belt_sleep_arrays.wake(belt_id, next_tick);
         }
 
-        // Phase 2: Apply removals
-        for removal_op in removals {
-            match removal_op {
-                RemovalOp::Factory(id, cascade) => {
-                    if !segment.factory_arrays().is_valid(id) {
-                        continue; // Already removed or invalid
-                    }
+        // Apply the extension
+        let belt_obj = &mut segment.belts_mut()[belt_id.idx()];
+        match end {
+            BeltEnd::Back => belt_obj.extend_back(amount as u32),
+            BeltEnd::Front => belt_obj.extend_front(amount as u32),
+        }
+        result.belt_modifications.push(BeltModificationInfo {
+            belt: belt_id,
+            operation: BeltModificationOp::Extended { end, amount },
+            displaced_items: vec![],
+        });
+    } else {
+        // Shrink - validate length first
+        let belt_length = segment.belts()[belt_id.idx()].length();
+        if amount >= belt_length {
+            return Err(MutationError::ShrinkExceedsBeltLength {
+                belt: belt_id,
+                amount,
+                length: belt_length,
+            });
+        }
+        let belt_obj = &mut segment.belts_mut()[belt_id.idx()];
+        let displaced = match end {
+            BeltEnd::Back => belt_obj.shrink_from_back(amount as u32),
+            BeltEnd::Front => belt_obj.shrink_from_front(amount as u32),
+        };
+        result.belt_modifications.push(BeltModificationInfo {
+            belt: belt_id,
+            operation: BeltModificationOp::Shrunk { end, amount },
+            displaced_items: displaced,
+        });
+    }
 
-                    let factory_node = GraphNode::Factory(id);
-                    if cascade {
-                        // Find and remove all edges connected to this factory
-                        let edges_to_remove: Vec<BeltId> = segment
-                            .graph_edges()
-                            .iter()
-                            .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node() == factory_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node() == factory_node)
-                            })
-                            .map(|e| e.belt)
-                            .collect();
+    // Wake the modified belt so it executes next tick and cache syncs
+    let next_tick = segment.current_tick + 1;
+    segment.belt_sleep_arrays.wake(belt_id, next_tick);
+    Ok(())
+}
 
-                        for belt_id in edges_to_remove {
-                            // Collect items from belt before removal (read-only snapshot)
-                            if let Some(belt) = segment.belts().get(belt_id.idx()) {
-                                let items: Vec<MultiStack> =
-                                    belt.items_iter().map(|(s, _, _)| *s).collect();
-                                if !items.is_empty() {
-                                    result.item_loss.belt_items.push((belt_id, items));
-                                }
-                            }
-                            segment.belt_sleep_arrays.remove(belt_id);
-                            result.removed_belts.push(belt_id);
-                        }
-                    } else {
-                        // Non-cascade: disconnect endpoints pointing to the removed node
-                        // but keep the belts alive (making them dangling).
-                        // Wake affected belts so they don't stay permanently asleep.
-                        let affected_belts: Vec<BeltId> = segment
-                            .graph_edges()
-                            .iter()
-                            .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node() == factory_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node() == factory_node)
-                            })
-                            .map(|e| e.belt)
-                            .collect();
+/// Applies a removal operation. Infallible (skips invalid IDs).
+fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut CommitResult) {
+    match removal_op {
+        RemovalOp::Factory(id, cascade) => {
+            if !segment.factory_arrays().is_valid(id) {
+                return; // Already removed or invalid
+            }
 
-                        let next_tick = segment.current_tick + 1;
-                        for belt_id in affected_belts {
-                            if let Some(edge) = segment.graph_edge_mut(belt_id) {
-                                if edge.from.as_ref().is_some_and(|f| f.node() == factory_node) {
-                                    edge.disconnect_source();
-                                }
-                                if edge.to.as_ref().is_some_and(|t| t.node() == factory_node) {
-                                    edge.disconnect_sink();
-                                }
-                            }
-                            segment.belt_sleep_arrays.wake(belt_id, next_tick);
-                        }
-                    }
+            let factory_node = GraphNode::Factory(id);
+            if cascade {
+                // Find and remove all edges connected to this factory
+                let edges_to_remove: Vec<BeltId> = segment
+                    .graph_edges()
+                    .iter()
+                    .filter(|e| {
+                        e.from.as_ref().is_some_and(|f| f.node() == factory_node)
+                            || e.to.as_ref().is_some_and(|t| t.node() == factory_node)
+                    })
+                    .map(|e| e.belt)
+                    .collect();
 
-                    // Extract items from factory connection buffers and deallocate them
-                    {
-                        let input_ids: Vec<_> =
-                            segment.factory_arrays().input_buffer_ids(id).to_vec();
-                        let output_ids: Vec<_> =
-                            segment.factory_arrays().output_buffer_ids(id).to_vec();
-                        let mut lost_stacks = Vec::new();
-                        let buffers = &mut segment.connection_buffers;
-                        for buffer_id in input_ids.iter().chain(output_ids.iter()) {
-                            // drain_and_remove always removes the slot (if valid),
-                            // returning Some(stack) only when the buffer had items.
-                            if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
-                                lost_stacks.push(stack);
-                            }
-                        }
-                        if !lost_stacks.is_empty() {
-                            result.item_loss.factory_buffers.push((id, lost_stacks));
-                        }
-                    }
-
-                    // Unregister theoretical power and report offline if mid-cycle
-                    if let Some(config) = segment.factory_arrays().config(id)
-                        && let Some(network_id) = config.network_id
-                    {
-                        // Always unregister theoretical capacity
-                        match config.power_role {
-                            PowerRole::Producer { power } => {
-                                result.power_generators_removed.push((network_id, power));
-                            }
-                            PowerRole::Consumer { power } => {
-                                result.power_consumers_removed.push((network_id, power));
-                            }
-                            PowerRole::None => {}
-                        }
-                        // Report offline only if mid-cycle
-                        if segment.factory_arrays().is_online(id) {
-                            match config.power_role {
-                                PowerRole::Producer { power } => {
-                                    result.power_generators_offline.push((network_id, power));
-                                }
-                                PowerRole::Consumer { power } => {
-                                    result.power_consumers_offline.push((network_id, power));
-                                }
-                                PowerRole::None => {}
-                            }
-                        }
-                    }
-
-                    // Check for fluid consumers/producers going offline
-                    if let Some(config) = segment.factory_arrays().config(id)
-                        && segment.factory_arrays().is_online(id)
-                    {
-                        let tpc = segment.factory_arrays().ticks_per_cycle(id);
-                        let consumer_ids = segment.factory_arrays().fluid_consumer_ids(id);
-                        debug_assert_eq!(consumer_ids.len(), config.fluid_inputs.len());
-                        for (i, &cid) in consumer_ids.iter().enumerate() {
-                            if let Some(network_id) =
-                                segment.fluid_buffers().consumer_network_id(cid)
-                            {
-                                let rate = crate::fluid::fluid_rate_per_tick(
-                                    config.fluid_inputs[i].volume_per_cycle as u64,
-                                    tpc as u64,
-                                );
-                                result.fluid_consumers_offline.push((network_id, rate));
-                            }
-                        }
-                        let producer_ids = segment.factory_arrays().fluid_producer_ids(id);
-                        debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
-                        for (i, &pid) in producer_ids.iter().enumerate() {
-                            if let Some(network_id) =
-                                segment.fluid_buffers().producer_network_id(pid)
-                            {
-                                let rate = crate::fluid::fluid_rate_per_tick(
-                                    config.fluid_outputs[i].volume_per_cycle as u64,
-                                    tpc as u64,
-                                );
-                                result.fluid_producers_offline.push((network_id, rate));
-                            }
-                        }
-                    }
-
-                    // Record producer implicit capacity removal (for all attached producers, not just online)
-                    {
-                        let producer_ids = segment.factory_arrays().fluid_producer_ids(id);
-                        for &pid in producer_ids {
-                            if let Some(network_id) =
-                                segment.fluid_buffers().producer_network_id(pid)
-                            {
-                                let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
-                                if vpc > 0 {
-                                    result
-                                        .fluid_producer_capacity_removed
-                                        .push((network_id, vpc as FluidVolume));
-                                }
-                            }
-                        }
-                    }
-
-                    // Record fluid port info for node graph cleanup (before tombstoning)
-                    if let Some(config) = segment.factory_arrays().config(id) {
-                        let num_inputs = config.fluid_inputs.len() as u8;
-                        let num_outputs = config.fluid_outputs.len() as u8;
-                        if num_inputs > 0 || num_outputs > 0 {
-                            result
-                                .fluid_port_factories_removed
-                                .push((id, num_inputs, num_outputs));
-                        }
-                    }
-
-                    // Tombstone fluid buffers and remove from network membership lists.
-                    // Read network IDs before tombstoning clears them.
-                    {
-                        let consumer_ids = segment.factory_arrays.fluid_consumer_ids(id);
-                        let producer_ids = segment.factory_arrays.fluid_producer_ids(id);
-                        let fluid_buffers = &mut segment.fluid_buffers;
-
-                        // Collect (cid, network_id) pairs before tombstoning
-                        let consumer_networks: Vec<_> = consumer_ids
-                            .iter()
-                            .filter_map(|&cid| {
-                                fluid_buffers.consumer_network_id(cid).map(|nid| (cid, nid))
-                            })
-                            .collect();
-                        let producer_networks: Vec<_> = producer_ids
-                            .iter()
-                            .filter_map(|&pid| {
-                                fluid_buffers.producer_network_id(pid).map(|nid| (pid, nid))
-                            })
-                            .collect();
-
-                        for &cid in consumer_ids {
-                            fluid_buffers.tombstone_consumer(cid);
-                        }
-                        for &pid in producer_ids {
-                            fluid_buffers.tombstone_producer(pid);
-                        }
-
-                        // Remove from network membership lists
-                        for (cid, nid) in consumer_networks {
-                            if let Some(network) = segment.fluid_networks.get_mut(&nid) {
-                                network.remove_consumer(cid);
-                            }
-                        }
-                        for (pid, nid) in producer_networks {
-                            if let Some(network) = segment.fluid_networks.get_mut(&nid) {
-                                network.remove_producer(pid);
-                            }
-                        }
-                    }
-
-                    if id.idx() < segment.emission_pending.len() {
-                        segment.emission_pending.clear_bit(id.idx());
-                    }
-                    if id.idx() < segment.fluid_production_reported.len() {
-                        segment.fluid_production_reported.clear_bit(id.idx());
-                    }
-                    segment.factory_arrays.remove(id);
-                    result.removed_factories.push(id);
-                }
-                RemovalOp::Storage(id, cascade) => {
-                    if id.idx() >= segment.storages().len() {
-                        continue; // Invalid
-                    }
-
-                    let storage_node = GraphNode::Storage(id);
-                    if cascade {
-                        // Find and remove all edges connected to this storage
-                        let edges_to_remove: Vec<BeltId> = segment
-                            .graph_edges()
-                            .iter()
-                            .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node() == storage_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node() == storage_node)
-                            })
-                            .map(|e| e.belt)
-                            .collect();
-
-                        for belt_id in edges_to_remove {
-                            if let Some(belt) = segment.belts().get(belt_id.idx()) {
-                                let items: Vec<MultiStack> =
-                                    belt.items_iter().map(|(s, _, _)| *s).collect();
-                                if !items.is_empty() {
-                                    result.item_loss.belt_items.push((belt_id, items));
-                                }
-                            }
-                            segment.belt_sleep_arrays.remove(belt_id);
-                            result.removed_belts.push(belt_id);
-                        }
-                    } else {
-                        // Non-cascade: disconnect endpoints pointing to the removed node.
-                        // Wake affected belts so they don't stay permanently asleep.
-                        let affected_belts: Vec<BeltId> = segment
-                            .graph_edges()
-                            .iter()
-                            .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node() == storage_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node() == storage_node)
-                            })
-                            .map(|e| e.belt)
-                            .collect();
-
-                        let next_tick = segment.current_tick + 1;
-                        for belt_id in affected_belts {
-                            if let Some(edge) = segment.graph_edge_mut(belt_id) {
-                                if edge.from.as_ref().is_some_and(|f| f.node() == storage_node) {
-                                    edge.disconnect_source();
-                                }
-                                if edge.to.as_ref().is_some_and(|t| t.node() == storage_node) {
-                                    edge.disconnect_sink();
-                                }
-                            }
-                            segment.belt_sleep_arrays.wake(belt_id, next_tick);
-                        }
-                    }
-
-                    // Collect items from storage before removal
-                    if let Some(storage) = segment.storages().get(id.idx()) {
-                        let items: Vec<Stack> = storage.slots().iter().flatten().cloned().collect();
-                        if !items.is_empty() {
-                            result.item_loss.storage_items.push((id, items));
-                        }
-                    }
-
-                    result.removed_storages.push(id);
-                    // TODO: Add storage tombstone tracking (currently storages aren't tombstoned)
-                }
-                RemovalOp::Router(id, cascade) => {
-                    if !segment.router_arrays().is_valid(id) {
-                        continue; // Already removed or invalid
-                    }
-
-                    let router_node = GraphNode::Router(id);
-                    if cascade {
-                        // Find all belts connected to this router via GraphEdges
-                        let router_belts: Vec<BeltId> = segment
-                            .graph_edges()
-                            .iter()
-                            .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node() == router_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node() == router_node)
-                            })
-                            .map(|e| e.belt)
-                            .collect();
-
-                        for belt_id in router_belts {
-                            if let Some(belt) = segment.belts().get(belt_id.idx()) {
-                                let items: Vec<MultiStack> =
-                                    belt.items_iter().map(|(s, _, _)| *s).collect();
-                                if !items.is_empty() {
-                                    result.item_loss.belt_items.push((belt_id, items));
-                                }
-                            }
-                            segment.belt_sleep_arrays.remove(belt_id);
-                            result.removed_belts.push(belt_id);
-                        }
-                    } else {
-                        // Non-cascade: disconnect endpoints pointing to the removed node.
-                        // Wake affected belts so they don't stay permanently asleep.
-                        let affected_belts: Vec<BeltId> = segment
-                            .graph_edges()
-                            .iter()
-                            .filter(|e| {
-                                e.from.as_ref().is_some_and(|f| f.node() == router_node)
-                                    || e.to.as_ref().is_some_and(|t| t.node() == router_node)
-                            })
-                            .map(|e| e.belt)
-                            .collect();
-
-                        let next_tick = segment.current_tick + 1;
-                        for belt_id in affected_belts {
-                            if let Some(edge) = segment.graph_edge_mut(belt_id) {
-                                if edge.from.as_ref().is_some_and(|f| f.node() == router_node) {
-                                    edge.disconnect_source();
-                                }
-                                if edge.to.as_ref().is_some_and(|t| t.node() == router_node) {
-                                    edge.disconnect_sink();
-                                }
-                            }
-                            segment.belt_sleep_arrays.wake(belt_id, next_tick);
-                        }
-                    }
-
-                    // Remove router and drain its connection buffers
-                    if let Some(buffer_ids) = segment.router_arrays.remove(id) {
-                        let buffers = &mut segment.connection_buffers;
-                        for buffer_id in &buffer_ids {
-                            if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
-                                result.item_loss.router_buffers.push((id, stack));
-                            }
-                        }
-                    }
-                    result.removed_routers.push(id);
-                }
-                RemovalOp::Belt(id) => {
-                    if !segment.belt_sleep_arrays().is_valid(id) {
-                        continue; // Already removed or invalid
-                    }
-
+                for belt_id in edges_to_remove {
                     // Collect items from belt before removal (read-only snapshot)
-                    if let Some(belt) = segment.belts().get(id.idx()) {
+                    if let Some(belt) = segment.belts().get(belt_id.idx()) {
                         let items: Vec<MultiStack> =
                             belt.items_iter().map(|(s, _, _)| *s).collect();
                         if !items.is_empty() {
-                            result.item_loss.belt_items.push((id, items));
+                            result.item_loss.belt_items.push((belt_id, items));
                         }
                     }
-
-                    segment.belt_sleep_arrays.remove(id);
-                    result.removed_belts.push(id);
+                    segment.belt_sleep_arrays.remove(belt_id);
+                    result.removed_belts.push(belt_id);
                 }
-            }
-        }
+            } else {
+                // Non-cascade: disconnect endpoints pointing to the removed node
+                // but keep the belts alive (making them dangling).
+                // Wake affected belts so they don't stay permanently asleep.
+                let affected_belts: Vec<BeltId> = segment
+                    .graph_edges()
+                    .iter()
+                    .filter(|e| {
+                        e.from.as_ref().is_some_and(|f| f.node() == factory_node)
+                            || e.to.as_ref().is_some_and(|t| t.node() == factory_node)
+                    })
+                    .map(|e| e.belt)
+                    .collect();
 
-        // Phase 3: Apply reconnections
-        // Two-pass approach: validate all reconnections first, then apply.
-        // This prevents partial mutation on error.
-
-        // Pass 1: Validate and resolve all reconnections
-        let mut resolved_reconnects: Vec<ResolvedReconnect> = Vec::with_capacity(reconnects.len());
-        for (belt_id, new_from, new_to) in reconnects {
-            let edge_idx = *segment
-                .belt_to_graph_edge
-                .get(belt_id.idx())
-                .filter(|&&v| v != NO_EDGE)
-                .ok_or(MutationError::BeltNotFound(belt_id))?;
-            let edge = segment
-                .graph_edges()
-                .get(edge_idx)
-                .filter(|e| e.belt == belt_id)
-                .ok_or(MutationError::BeltNotFound(belt_id))?;
-
-            // Validate and resolve source (back) end
-            let resolved_from = match &new_from {
-                EndpointChange::Keep => ResolvedEndpoint::Keep,
-                EndpointChange::Disconnect => {
-                    if !edge.has_source() {
-                        return Err(MutationError::BeltEndAlreadyDangling {
-                            belt: belt_id,
-                            end: BeltEnd::Back,
-                        });
-                    }
-                    ResolvedEndpoint::Disconnect
-                }
-                EndpointChange::Connect(target) => {
-                    if edge.has_source() {
-                        return Err(MutationError::BeltEndNotDangling {
-                            belt: belt_id,
-                            end: BeltEnd::Back,
-                        });
-                    }
-                    match target {
-                        ConnectionTarget::Buffered { node, index } => {
-                            let node_id = resolve_buffered_node_ref(segment, *node, &result)?;
-                            ResolvedEndpoint::ConnectBuffered {
-                                node_id,
-                                index: *index,
-                            }
+                let next_tick = segment.current_tick + 1;
+                for belt_id in affected_belts {
+                    if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                        if edge.from.as_ref().is_some_and(|f| f.node() == factory_node) {
+                            edge.disconnect_source();
                         }
-                        ConnectionTarget::Router { router, kind } => {
-                            let router_id = resolve_router_ref(segment, *router, &result)?;
-                            ResolvedEndpoint::ConnectRouter {
-                                router_id,
-                                kind: *kind,
-                            }
+                        if edge.to.as_ref().is_some_and(|t| t.node() == factory_node) {
+                            edge.disconnect_sink();
                         }
                     }
-                }
-            };
-
-            // Validate and resolve sink (front) end
-            let resolved_to = match &new_to {
-                EndpointChange::Keep => ResolvedEndpoint::Keep,
-                EndpointChange::Disconnect => {
-                    if !edge.has_sink() {
-                        return Err(MutationError::BeltEndAlreadyDangling {
-                            belt: belt_id,
-                            end: BeltEnd::Front,
-                        });
-                    }
-                    ResolvedEndpoint::Disconnect
-                }
-                EndpointChange::Connect(target) => {
-                    if edge.has_sink() {
-                        return Err(MutationError::BeltEndNotDangling {
-                            belt: belt_id,
-                            end: BeltEnd::Front,
-                        });
-                    }
-                    match target {
-                        ConnectionTarget::Buffered { node, index } => {
-                            let node_id = resolve_buffered_node_ref(segment, *node, &result)?;
-                            ResolvedEndpoint::ConnectBuffered {
-                                node_id,
-                                index: *index,
-                            }
-                        }
-                        ConnectionTarget::Router { router, kind } => {
-                            let router_id = resolve_router_ref(segment, *router, &result)?;
-                            ResolvedEndpoint::ConnectRouter {
-                                router_id,
-                                kind: *kind,
-                            }
-                        }
-                    }
-                }
-            };
-
-            // Compute final from/to nodes to check router-to-router
-            let final_from_is_router = match &resolved_from {
-                ResolvedEndpoint::Keep => edge.from.as_ref().is_some_and(|f| f.node().is_router()),
-                ResolvedEndpoint::Disconnect => false,
-                ResolvedEndpoint::ConnectBuffered { .. } => false,
-                ResolvedEndpoint::ConnectRouter { .. } => true,
-            };
-            let final_to_is_router = match &resolved_to {
-                ResolvedEndpoint::Keep => edge.to.as_ref().is_some_and(|t| t.node().is_router()),
-                ResolvedEndpoint::Disconnect => false,
-                ResolvedEndpoint::ConnectBuffered { .. } => false,
-                ResolvedEndpoint::ConnectRouter { .. } => true,
-            };
-            if final_from_is_router && final_to_is_router {
-                return Err(MutationError::RouterToRouterEdge { belt: belt_id });
-            }
-
-            resolved_reconnects.push(ResolvedReconnect {
-                belt_id,
-                from: resolved_from,
-                to: resolved_to,
-            });
-        }
-
-        // Pass 2: Apply all resolved reconnections (infallible after validation)
-        for resolved in resolved_reconnects {
-            // Apply source (back) end
-            match resolved.from {
-                ResolvedEndpoint::Keep => {}
-                ResolvedEndpoint::Disconnect => {
-                    if let Some(lost) =
-                        disconnect_source_with_router_cleanup(segment, resolved.belt_id)
-                    {
-                        result.item_loss.router_buffers.push(lost);
-                    }
-                }
-                ResolvedEndpoint::ConnectBuffered { node_id, index } => {
-                    let graph_node: GraphNode = node_id.into();
-                    let buffer = allocate_buffer_for_node(segment, node_id, index, false, registry);
-                    let handle =
-                        GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
-                    segment
-                        .graph_edge_mut(resolved.belt_id)
-                        .unwrap()
-                        .connect_source(GraphEndpoint::new(handle, buffer));
-                }
-                ResolvedEndpoint::ConnectRouter { router_id, kind } => {
-                    // Source side of belt → router output port
-                    let port = RouterPort::new(kind, PortDirection::Output);
-                    let graph_node: GraphNode = NodeId::Router(router_id).into();
-                    let buffer_id = segment
-                        .router_arrays
-                        .claim_preallocated_buffer(router_id, port)
-                        .unwrap_or_else(|| segment.connection_buffers.allocate_output_stack());
-                    let graph_kind = GraphConnectionKind::from(port);
-                    let port_index = segment
-                        .router_arrays
-                        .append_port(router_id, port, buffer_id);
-                    let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
-                    segment
-                        .graph_edge_mut(resolved.belt_id)
-                        .unwrap()
-                        .connect_source(GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)));
+                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
                 }
             }
 
-            // Apply sink (front) end
-            match resolved.to {
-                ResolvedEndpoint::Keep => {}
-                ResolvedEndpoint::Disconnect => {
-                    if let Some(lost) =
-                        disconnect_sink_with_router_cleanup(segment, resolved.belt_id)
-                    {
-                        result.item_loss.router_buffers.push(lost);
-                    }
-                }
-                ResolvedEndpoint::ConnectBuffered { node_id, index } => {
-                    let graph_node: GraphNode = node_id.into();
-                    let buffer = allocate_buffer_for_node(segment, node_id, index, true, registry);
-                    let handle =
-                        GraphConnectionHandle::new(graph_node, GraphConnectionKind::Input, index);
-                    segment
-                        .graph_edge_mut(resolved.belt_id)
-                        .unwrap()
-                        .connect_sink(GraphEndpoint::new(handle, buffer));
-                }
-                ResolvedEndpoint::ConnectRouter { router_id, kind } => {
-                    // Sink side of belt → router input port
-                    let port = RouterPort::new(kind, PortDirection::Input);
-                    let graph_node: GraphNode = NodeId::Router(router_id).into();
-                    let buffer_id = segment
-                        .router_arrays
-                        .claim_preallocated_buffer(router_id, port)
-                        .unwrap_or_else(|| segment.connection_buffers.allocate_input_stack());
-                    let graph_kind = GraphConnectionKind::from(port);
-                    let port_index = segment
-                        .router_arrays
-                        .append_port(router_id, port, buffer_id);
-                    let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
-                    segment
-                        .graph_edge_mut(resolved.belt_id)
-                        .unwrap()
-                        .connect_sink(GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)));
-                }
-            }
-
-            // Track routers connected via ConnectRouter for waking
-            if let ResolvedEndpoint::ConnectRouter { router_id, .. } = &resolved.from {
-                routers_to_wake.push(*router_id);
-            }
-            if let ResolvedEndpoint::ConnectRouter { router_id, .. } = &resolved.to {
-                routers_to_wake.push(*router_id);
-            }
-
-            // Track source-side factories for waking (may be output-blocked and sleeping)
-            if let ResolvedEndpoint::ConnectBuffered {
-                node_id: NodeId::Factory(fid),
-                ..
-            } = &resolved.from
+            // Extract items from factory connection buffers and deallocate them
             {
-                factories_to_wake.push(*fid);
+                let input_ids: Vec<_> = segment.factory_arrays().input_buffer_ids(id).to_vec();
+                let output_ids: Vec<_> = segment.factory_arrays().output_buffer_ids(id).to_vec();
+                let mut lost_stacks = Vec::new();
+                let buffers = &mut segment.connection_buffers;
+                for buffer_id in input_ids.iter().chain(output_ids.iter()) {
+                    // drain_and_remove always removes the slot (if valid),
+                    // returning Some(stack) only when the buffer had items.
+                    if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
+                        lost_stacks.push(stack);
+                    }
+                }
+                if !lost_stacks.is_empty() {
+                    result.item_loss.factory_buffers.push((id, lost_stacks));
+                }
             }
 
-            // Wake belt so it resumes execution
-            let next_tick = segment.current_tick + 1;
-            segment.belt_sleep_arrays.wake(resolved.belt_id, next_tick);
+            // Unregister theoretical power and report offline if mid-cycle
+            if let Some(config) = segment.factory_arrays().config(id)
+                && let Some(network_id) = config.network_id
+            {
+                // Always unregister theoretical capacity
+                match config.power_role {
+                    PowerRole::Producer { power } => {
+                        result.power_generators_removed.push((network_id, power));
+                    }
+                    PowerRole::Consumer { power } => {
+                        result.power_consumers_removed.push((network_id, power));
+                    }
+                    PowerRole::None => {}
+                }
+                // Report offline only if mid-cycle
+                if segment.factory_arrays().is_online(id) {
+                    match config.power_role {
+                        PowerRole::Producer { power } => {
+                            result.power_generators_offline.push((network_id, power));
+                        }
+                        PowerRole::Consumer { power } => {
+                            result.power_consumers_offline.push((network_id, power));
+                        }
+                        PowerRole::None => {}
+                    }
+                }
+            }
+
+            // Check for fluid consumers/producers going offline
+            if let Some(config) = segment.factory_arrays().config(id)
+                && segment.factory_arrays().is_online(id)
+            {
+                let tpc = segment.factory_arrays().ticks_per_cycle(id);
+                let consumer_ids = segment.factory_arrays().fluid_consumer_ids(id);
+                debug_assert_eq!(consumer_ids.len(), config.fluid_inputs.len());
+                for (i, &cid) in consumer_ids.iter().enumerate() {
+                    if let Some(network_id) = segment.fluid_buffers().consumer_network_id(cid) {
+                        let rate = crate::fluid::fluid_rate_per_tick(
+                            config.fluid_inputs[i].volume_per_cycle as u64,
+                            tpc as u64,
+                        );
+                        result.fluid_consumers_offline.push((network_id, rate));
+                    }
+                }
+                let producer_ids = segment.factory_arrays().fluid_producer_ids(id);
+                debug_assert_eq!(producer_ids.len(), config.fluid_outputs.len());
+                for (i, &pid) in producer_ids.iter().enumerate() {
+                    if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid) {
+                        let rate = crate::fluid::fluid_rate_per_tick(
+                            config.fluid_outputs[i].volume_per_cycle as u64,
+                            tpc as u64,
+                        );
+                        result.fluid_producers_offline.push((network_id, rate));
+                    }
+                }
+            }
+
+            // Record producer implicit capacity removal (for all attached producers, not just online)
+            {
+                let producer_ids = segment.factory_arrays().fluid_producer_ids(id);
+                for &pid in producer_ids {
+                    if let Some(network_id) = segment.fluid_buffers().producer_network_id(pid) {
+                        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+                        if vpc > 0 {
+                            result
+                                .fluid_producer_capacity_removed
+                                .push((network_id, vpc as FluidVolume));
+                        }
+                    }
+                }
+            }
+
+            // Record fluid port info for node graph cleanup (before tombstoning)
+            if let Some(config) = segment.factory_arrays().config(id) {
+                let num_inputs = config.fluid_inputs.len() as u8;
+                let num_outputs = config.fluid_outputs.len() as u8;
+                if num_inputs > 0 || num_outputs > 0 {
+                    result
+                        .fluid_port_factories_removed
+                        .push((id, num_inputs, num_outputs));
+                }
+            }
+
+            // Tombstone fluid buffers and remove from network membership lists.
+            // Read network IDs before tombstoning clears them.
+            {
+                let consumer_ids = segment.factory_arrays.fluid_consumer_ids(id);
+                let producer_ids = segment.factory_arrays.fluid_producer_ids(id);
+                let fluid_buffers = &mut segment.fluid_buffers;
+
+                // Collect (cid, network_id) pairs before tombstoning
+                let consumer_networks: Vec<_> = consumer_ids
+                    .iter()
+                    .filter_map(|&cid| fluid_buffers.consumer_network_id(cid).map(|nid| (cid, nid)))
+                    .collect();
+                let producer_networks: Vec<_> = producer_ids
+                    .iter()
+                    .filter_map(|&pid| fluid_buffers.producer_network_id(pid).map(|nid| (pid, nid)))
+                    .collect();
+
+                for &cid in consumer_ids {
+                    fluid_buffers.tombstone_consumer(cid);
+                }
+                for &pid in producer_ids {
+                    fluid_buffers.tombstone_producer(pid);
+                }
+
+                // Remove from network membership lists
+                for (cid, nid) in consumer_networks {
+                    if let Some(network) = segment.fluid_networks.get_mut(&nid) {
+                        network.remove_consumer(cid);
+                    }
+                }
+                for (pid, nid) in producer_networks {
+                    if let Some(network) = segment.fluid_networks.get_mut(&nid) {
+                        network.remove_producer(pid);
+                    }
+                }
+            }
+
+            if id.idx() < segment.emission_pending.len() {
+                segment.emission_pending.clear_bit(id.idx());
+            }
+            if id.idx() < segment.fluid_production_reported.len() {
+                segment.fluid_production_reported.clear_bit(id.idx());
+            }
+            segment.factory_arrays.remove(id);
+            result.removed_factories.push(id);
         }
+        RemovalOp::Storage(id, cascade) => {
+            if id.idx() >= segment.storages().len() {
+                return; // Invalid
+            }
 
-        // Wake all routers that had ports connected in this mutation
-        {
-            let next_tick = segment.current_tick + 1;
-            for router_id in &routers_to_wake {
-                segment.router_arrays.wake(*router_id, next_tick);
+            let storage_node = GraphNode::Storage(id);
+            if cascade {
+                // Find and remove all edges connected to this storage
+                let edges_to_remove: Vec<BeltId> = segment
+                    .graph_edges()
+                    .iter()
+                    .filter(|e| {
+                        e.from.as_ref().is_some_and(|f| f.node() == storage_node)
+                            || e.to.as_ref().is_some_and(|t| t.node() == storage_node)
+                    })
+                    .map(|e| e.belt)
+                    .collect();
+
+                for belt_id in edges_to_remove {
+                    if let Some(belt) = segment.belts().get(belt_id.idx()) {
+                        let items: Vec<MultiStack> =
+                            belt.items_iter().map(|(s, _, _)| *s).collect();
+                        if !items.is_empty() {
+                            result.item_loss.belt_items.push((belt_id, items));
+                        }
+                    }
+                    segment.belt_sleep_arrays.remove(belt_id);
+                    result.removed_belts.push(belt_id);
+                }
+            } else {
+                // Non-cascade: disconnect endpoints pointing to the removed node.
+                // Wake affected belts so they don't stay permanently asleep.
+                let affected_belts: Vec<BeltId> = segment
+                    .graph_edges()
+                    .iter()
+                    .filter(|e| {
+                        e.from.as_ref().is_some_and(|f| f.node() == storage_node)
+                            || e.to.as_ref().is_some_and(|t| t.node() == storage_node)
+                    })
+                    .map(|e| e.belt)
+                    .collect();
+
+                let next_tick = segment.current_tick + 1;
+                for belt_id in affected_belts {
+                    if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                        if edge.from.as_ref().is_some_and(|f| f.node() == storage_node) {
+                            edge.disconnect_source();
+                        }
+                        if edge.to.as_ref().is_some_and(|t| t.node() == storage_node) {
+                            edge.disconnect_sink();
+                        }
+                    }
+                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                }
             }
-            // Wake factories whose output buffers got new belt connections.
-            // They may be sleeping (output-blocked) and need to re-evaluate.
-            for factory_id in &factories_to_wake {
-                segment.factory_arrays.wake(*factory_id, next_tick);
+
+            // Collect items from storage before removal
+            if let Some(storage) = segment.storages().get(id.idx()) {
+                let items: Vec<Stack> = storage.slots().iter().flatten().cloned().collect();
+                if !items.is_empty() {
+                    result.item_loss.storage_items.push((id, items));
+                }
             }
+
+            result.removed_storages.push(id);
+            // TODO: Add storage tombstone tracking (currently storages aren't tombstoned)
         }
+        RemovalOp::Router(id, cascade) => {
+            if !segment.router_arrays().is_valid(id) {
+                return; // Already removed or invalid
+            }
 
-        // Rebuild execution order and caches eagerly so callers can query
-        // topology-derived state (e.g. belt_has_input) immediately after commit.
-        segment.recompute_execution_order();
+            let router_node = GraphNode::Router(id);
+            if cascade {
+                // Find all belts connected to this router via GraphEdges
+                let router_belts: Vec<BeltId> = segment
+                    .graph_edges()
+                    .iter()
+                    .filter(|e| {
+                        e.from.as_ref().is_some_and(|f| f.node() == router_node)
+                            || e.to.as_ref().is_some_and(|t| t.node() == router_node)
+                    })
+                    .map(|e| e.belt)
+                    .collect();
 
-        segment.sanity_check(registry);
+                for belt_id in router_belts {
+                    if let Some(belt) = segment.belts().get(belt_id.idx()) {
+                        let items: Vec<MultiStack> =
+                            belt.items_iter().map(|(s, _, _)| *s).collect();
+                        if !items.is_empty() {
+                            result.item_loss.belt_items.push((belt_id, items));
+                        }
+                    }
+                    segment.belt_sleep_arrays.remove(belt_id);
+                    result.removed_belts.push(belt_id);
+                }
+            } else {
+                // Non-cascade: disconnect endpoints pointing to the removed node.
+                // Wake affected belts so they don't stay permanently asleep.
+                let affected_belts: Vec<BeltId> = segment
+                    .graph_edges()
+                    .iter()
+                    .filter(|e| {
+                        e.from.as_ref().is_some_and(|f| f.node() == router_node)
+                            || e.to.as_ref().is_some_and(|t| t.node() == router_node)
+                    })
+                    .map(|e| e.belt)
+                    .collect();
 
-        Ok(result)
+                let next_tick = segment.current_tick + 1;
+                for belt_id in affected_belts {
+                    if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                        if edge.from.as_ref().is_some_and(|f| f.node() == router_node) {
+                            edge.disconnect_source();
+                        }
+                        if edge.to.as_ref().is_some_and(|t| t.node() == router_node) {
+                            edge.disconnect_sink();
+                        }
+                    }
+                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                }
+            }
+
+            // Remove router and drain its connection buffers
+            if let Some(buffer_ids) = segment.router_arrays.remove(id) {
+                let buffers = &mut segment.connection_buffers;
+                for buffer_id in &buffer_ids {
+                    if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
+                        result.item_loss.router_buffers.push((id, stack));
+                    }
+                }
+            }
+            result.removed_routers.push(id);
+        }
+        RemovalOp::Belt(id) => {
+            if !segment.belt_sleep_arrays().is_valid(id) {
+                return; // Already removed or invalid
+            }
+
+            // Collect items from belt before removal (read-only snapshot)
+            if let Some(belt) = segment.belts().get(id.idx()) {
+                let items: Vec<MultiStack> = belt.items_iter().map(|(s, _, _)| *s).collect();
+                if !items.is_empty() {
+                    result.item_loss.belt_items.push((id, items));
+                }
+            }
+
+            segment.belt_sleep_arrays.remove(id);
+            result.removed_belts.push(id);
+        }
     }
+}
+
+/// Validates and resolves one reconnection.
+fn resolve_reconnect(
+    segment: &Segment,
+    belt_id: BeltId,
+    new_from: &EndpointChange,
+    new_to: &EndpointChange,
+    result: &CommitResult,
+) -> Result<ResolvedReconnect, MutationError> {
+    let edge_idx = *segment
+        .belt_to_graph_edge
+        .get(belt_id.idx())
+        .filter(|&&v| v != NO_EDGE)
+        .ok_or(MutationError::BeltNotFound(belt_id))?;
+    let edge = segment
+        .graph_edges()
+        .get(edge_idx)
+        .filter(|e| e.belt == belt_id)
+        .ok_or(MutationError::BeltNotFound(belt_id))?;
+
+    // Validate and resolve source (back) end
+    let resolved_from = match new_from {
+        EndpointChange::Keep => ResolvedEndpoint::Keep,
+        EndpointChange::Disconnect => {
+            if !edge.has_source() {
+                return Err(MutationError::BeltEndAlreadyDangling {
+                    belt: belt_id,
+                    end: BeltEnd::Back,
+                });
+            }
+            ResolvedEndpoint::Disconnect
+        }
+        EndpointChange::Connect(target) => {
+            if edge.has_source() {
+                return Err(MutationError::BeltEndNotDangling {
+                    belt: belt_id,
+                    end: BeltEnd::Back,
+                });
+            }
+            match target {
+                ConnectionTarget::Buffered { node, index } => {
+                    let node_id = resolve_buffered_node_ref(segment, *node, result)?;
+                    ResolvedEndpoint::ConnectBuffered {
+                        node_id,
+                        index: *index,
+                    }
+                }
+                ConnectionTarget::Router { router, kind } => {
+                    let router_id = resolve_router_ref(segment, *router, result)?;
+                    ResolvedEndpoint::ConnectRouter {
+                        router_id,
+                        kind: *kind,
+                    }
+                }
+            }
+        }
+    };
+
+    // Validate and resolve sink (front) end
+    let resolved_to = match new_to {
+        EndpointChange::Keep => ResolvedEndpoint::Keep,
+        EndpointChange::Disconnect => {
+            if !edge.has_sink() {
+                return Err(MutationError::BeltEndAlreadyDangling {
+                    belt: belt_id,
+                    end: BeltEnd::Front,
+                });
+            }
+            ResolvedEndpoint::Disconnect
+        }
+        EndpointChange::Connect(target) => {
+            if edge.has_sink() {
+                return Err(MutationError::BeltEndNotDangling {
+                    belt: belt_id,
+                    end: BeltEnd::Front,
+                });
+            }
+            match target {
+                ConnectionTarget::Buffered { node, index } => {
+                    let node_id = resolve_buffered_node_ref(segment, *node, result)?;
+                    ResolvedEndpoint::ConnectBuffered {
+                        node_id,
+                        index: *index,
+                    }
+                }
+                ConnectionTarget::Router { router, kind } => {
+                    let router_id = resolve_router_ref(segment, *router, result)?;
+                    ResolvedEndpoint::ConnectRouter {
+                        router_id,
+                        kind: *kind,
+                    }
+                }
+            }
+        }
+    };
+
+    // Compute final from/to nodes to check router-to-router
+    let final_from_is_router = match &resolved_from {
+        ResolvedEndpoint::Keep => edge.from.as_ref().is_some_and(|f| f.node().is_router()),
+        ResolvedEndpoint::Disconnect => false,
+        ResolvedEndpoint::ConnectBuffered { .. } => false,
+        ResolvedEndpoint::ConnectRouter { .. } => true,
+    };
+    let final_to_is_router = match &resolved_to {
+        ResolvedEndpoint::Keep => edge.to.as_ref().is_some_and(|t| t.node().is_router()),
+        ResolvedEndpoint::Disconnect => false,
+        ResolvedEndpoint::ConnectBuffered { .. } => false,
+        ResolvedEndpoint::ConnectRouter { .. } => true,
+    };
+    if final_from_is_router && final_to_is_router {
+        return Err(MutationError::RouterToRouterEdge { belt: belt_id });
+    }
+
+    Ok(ResolvedReconnect {
+        belt_id,
+        from: resolved_from,
+        to: resolved_to,
+    })
+}
+
+/// Applies a validated reconnection. Infallible after validation.
+fn apply_resolved_reconnect(
+    segment: &mut Segment,
+    resolved: ResolvedReconnect,
+    result: &mut CommitResult,
+    registry: &SlotLimitConfigRegistry,
+    routers_to_wake: &mut Vec<RouterId>,
+    factories_to_wake: &mut Vec<FactoryId>,
+) {
+    // Apply source (back) end
+    match resolved.from {
+        ResolvedEndpoint::Keep => {}
+        ResolvedEndpoint::Disconnect => {
+            if let Some(lost) = disconnect_source_with_router_cleanup(segment, resolved.belt_id) {
+                result.item_loss.router_buffers.push(lost);
+            }
+        }
+        ResolvedEndpoint::ConnectBuffered { node_id, index } => {
+            let graph_node: GraphNode = node_id.into();
+            let buffer = allocate_buffer_for_node(segment, node_id, index, false, registry);
+            let handle = GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
+            segment
+                .graph_edge_mut(resolved.belt_id)
+                .unwrap()
+                .connect_source(GraphEndpoint::new(handle, buffer));
+        }
+        ResolvedEndpoint::ConnectRouter { router_id, kind } => {
+            // Source side of belt → router output port
+            let port = RouterPort::new(kind, PortDirection::Output);
+            let graph_node: GraphNode = NodeId::Router(router_id).into();
+            let buffer_id = segment
+                .router_arrays
+                .claim_preallocated_buffer(router_id, port)
+                .unwrap_or_else(|| segment.connection_buffers.allocate_output_stack());
+            let graph_kind = GraphConnectionKind::from(port);
+            let port_index = segment
+                .router_arrays
+                .append_port(router_id, port, buffer_id);
+            let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
+            segment
+                .graph_edge_mut(resolved.belt_id)
+                .unwrap()
+                .connect_source(GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)));
+        }
+    }
+
+    // Apply sink (front) end
+    match resolved.to {
+        ResolvedEndpoint::Keep => {}
+        ResolvedEndpoint::Disconnect => {
+            if let Some(lost) = disconnect_sink_with_router_cleanup(segment, resolved.belt_id) {
+                result.item_loss.router_buffers.push(lost);
+            }
+        }
+        ResolvedEndpoint::ConnectBuffered { node_id, index } => {
+            let graph_node: GraphNode = node_id.into();
+            let buffer = allocate_buffer_for_node(segment, node_id, index, true, registry);
+            let handle = GraphConnectionHandle::new(graph_node, GraphConnectionKind::Input, index);
+            segment
+                .graph_edge_mut(resolved.belt_id)
+                .unwrap()
+                .connect_sink(GraphEndpoint::new(handle, buffer));
+        }
+        ResolvedEndpoint::ConnectRouter { router_id, kind } => {
+            // Sink side of belt → router input port
+            let port = RouterPort::new(kind, PortDirection::Input);
+            let graph_node: GraphNode = NodeId::Router(router_id).into();
+            let buffer_id = segment
+                .router_arrays
+                .claim_preallocated_buffer(router_id, port)
+                .unwrap_or_else(|| segment.connection_buffers.allocate_input_stack());
+            let graph_kind = GraphConnectionKind::from(port);
+            let port_index = segment
+                .router_arrays
+                .append_port(router_id, port, buffer_id);
+            let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
+            segment
+                .graph_edge_mut(resolved.belt_id)
+                .unwrap()
+                .connect_sink(GraphEndpoint::new(handle, BufferRef::Buffer(buffer_id)));
+        }
+    }
+
+    // Track routers connected via ConnectRouter for waking
+    if let ResolvedEndpoint::ConnectRouter { router_id, .. } = &resolved.from {
+        routers_to_wake.push(*router_id);
+    }
+    if let ResolvedEndpoint::ConnectRouter { router_id, .. } = &resolved.to {
+        routers_to_wake.push(*router_id);
+    }
+
+    // Track source-side factories for waking (may be output-blocked and sleeping)
+    if let ResolvedEndpoint::ConnectBuffered {
+        node_id: NodeId::Factory(fid),
+        ..
+    } = &resolved.from
+    {
+        factories_to_wake.push(*fid);
+    }
+
+    // Wake belt so it resumes execution
+    let next_tick = segment.current_tick + 1;
+    segment.belt_sleep_arrays.wake(resolved.belt_id, next_tick);
+}
+
+/// Wakes routers/factories, recomputes execution order, and runs sanity check.
+fn finalize_commit(
+    segment: &mut Segment,
+    routers_to_wake: &[RouterId],
+    factories_to_wake: &[FactoryId],
+    registry: &SlotLimitConfigRegistry,
+) {
+    // Wake all routers that had ports connected in this mutation
+    let next_tick = segment.current_tick + 1;
+    for router_id in routers_to_wake {
+        segment.router_arrays.wake(*router_id, next_tick);
+    }
+    // Wake factories whose output buffers got new belt connections.
+    // They may be sleeping (output-blocked) and need to re-evaluate.
+    for factory_id in factories_to_wake {
+        segment.factory_arrays.wake(*factory_id, next_tick);
+    }
+
+    // Rebuild execution order and caches eagerly so callers can query
+    // topology-derived state (e.g. belt_has_input) immediately after commit.
+    segment.recompute_execution_order();
+
+    segment.sanity_check(registry);
+}
+
+/// Checks if a belt endpoint depends on a failed pending entity.
+///
+/// Returns `Some(MutationError)` if the endpoint references a failed pending ID.
+fn endpoint_depends_on_failed(
+    endpoint: &BeltEndpointRef,
+    failed_factories: &HashSet<PendingFactoryId>,
+    failed_storages: &HashSet<PendingStorageId>,
+    failed_routers: &HashSet<PendingRouterId>,
+    failed_stations: &HashSet<PendingStationId>,
+) -> Option<MutationError> {
+    let target = match endpoint {
+        BeltEndpointRef::Dangling => return None,
+        BeltEndpointRef::Connected(target) => target,
+    };
+    match target {
+        ConnectionTarget::Buffered { node, .. } => match node {
+            BufferedNodeRef::PendingFactory(pid) if failed_factories.contains(pid) => {
+                Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
+            }
+            BufferedNodeRef::PendingStorage(pid) if failed_storages.contains(pid) => {
+                Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
+            }
+            BufferedNodeRef::PendingStationSlot(pid, _) if failed_stations.contains(pid) => {
+                Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
+            }
+            _ => None,
+        },
+        ConnectionTarget::Router { router, .. } => match router {
+            RouterRef::Pending(pid) if failed_routers.contains(pid) => {
+                Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
+            }
+            _ => None,
+        },
+    }
+}
+
+/// Checks if a reconnection's endpoint changes depend on failed pending entities.
+fn reconnect_depends_on_failed(
+    new_from: &EndpointChange,
+    new_to: &EndpointChange,
+    failed_factories: &HashSet<PendingFactoryId>,
+    failed_storages: &HashSet<PendingStorageId>,
+    failed_routers: &HashSet<PendingRouterId>,
+    failed_stations: &HashSet<PendingStationId>,
+) -> Option<MutationError> {
+    if let EndpointChange::Connect(target) = new_from {
+        let endpoint_ref = BeltEndpointRef::Connected(*target);
+        if let Some(e) = endpoint_depends_on_failed(
+            &endpoint_ref,
+            failed_factories,
+            failed_storages,
+            failed_routers,
+            failed_stations,
+        ) {
+            return Some(e);
+        }
+    }
+    if let EndpointChange::Connect(target) = new_to {
+        let endpoint_ref = BeltEndpointRef::Connected(*target);
+        if let Some(e) = endpoint_depends_on_failed(
+            &endpoint_ref,
+            failed_factories,
+            failed_storages,
+            failed_routers,
+            failed_stations,
+        ) {
+            return Some(e);
+        }
+    }
+    None
 }
 
 /// Disconnects a belt's source endpoint, cleaning up router port if connected to a router.
@@ -3257,7 +3687,6 @@ fn resolve_buffered_node_ref(
             .get(&pending_id)
             .map(|&id| NodeId::Factory(id))
             .ok_or(MutationError::InvalidEdgeEndpoint {
-                edge_index: 0,
                 endpoint: ConnectionTarget::Buffered {
                     node: node_ref,
                     index: 0,
@@ -3268,7 +3697,6 @@ fn resolve_buffered_node_ref(
             .get(&pending_id)
             .map(|&id| NodeId::Storage(id))
             .ok_or(MutationError::InvalidEdgeEndpoint {
-                edge_index: 0,
                 endpoint: ConnectionTarget::Buffered {
                     node: node_ref,
                     index: 0,
@@ -3277,7 +3705,6 @@ fn resolve_buffered_node_ref(
         BufferedNodeRef::PendingStationSlot(pending_id, slot_id) => {
             let &local_id = result.station_id_map.get(&pending_id).ok_or(
                 MutationError::InvalidEdgeEndpoint {
-                    edge_index: 0,
                     endpoint: ConnectionTarget::Buffered {
                         node: node_ref,
                         index: 0,
@@ -3313,7 +3740,6 @@ fn resolve_router_ref(
         }
         RouterRef::Pending(pending_id) => result.router_id_map.get(&pending_id).copied().ok_or(
             MutationError::InvalidEdgeEndpoint {
-                edge_index: 0,
                 endpoint: ConnectionTarget::Router {
                     router: router_ref,
                     kind: RouterPortKind::RoundRobin,
@@ -3491,6 +3917,18 @@ enum RecipeOp {
     ),
     Set(FactoryId, Recipe, u16),
     Clear(FactoryId),
+}
+
+impl RecipeOp {
+    /// Returns the factory ID this operation targets.
+    fn factory_id(&self) -> FactoryId {
+        match self {
+            RecipeOp::Resize(id, _, _)
+            | RecipeOp::ResizeFluid(id, _, _, _, _)
+            | RecipeOp::Set(id, _, _)
+            | RecipeOp::Clear(id) => *id,
+        }
+    }
 }
 
 /// Collects fluid offline reports for a factory's current config before mutation.

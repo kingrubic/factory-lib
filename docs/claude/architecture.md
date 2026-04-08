@@ -87,12 +87,13 @@ The fluid system uses segment-local networks and node topology with pool-based d
 ## World and Segment Structure
 
 - **`World`**: Contains segments, power networks, and drone networks. Orchestrates execution phases.
-  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_passive_generator()`, `add_power_cycle()`, `add_cyclic_generator()`, `add_energy_buffer()`, `add_passive_consumer()`, `power_satisfaction()`, `add_fluid_node()`, `connect_fluid_nodes()`, `add_tank()`, `fluid_satisfaction()`, `storage_item_count()`, `mutate_segment()`
+  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_passive_generator()`, `add_power_cycle()`, `add_cyclic_generator()`, `add_energy_buffer()`, `add_passive_consumer()`, `power_satisfaction()`, `add_fluid_node()`, `connect_fluid_nodes()`, `add_tank()`, `fluid_satisfaction()`, `storage_item_count()`, `mutate_segment()`, `mutate_segment_best_effort()`
   - **Segment access**: `world.segment(id)` returns `Option<Arc<Mutex<Segment>>>` - lock immediately and release quickly
   - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the segment. No World-level fluid state exists.
 
 - **`Segment`**: Self-contained execution unit with internal SoA storage.
   - **Key methods**: `factory_count()`, `belt_count()`, `storage_count()`, `alive_belts()`, `begin_mutation()`
+  - **Mutation modes**: `SegmentMutation` supports atomic (`commit()` — all-or-nothing) and best-effort (`commit_best_effort()` — apply what succeeds, report per-operation failures with dependency cascade tracking). Best-effort is used for blueprint placement.
   - **Internal storage** (prefer high-level APIs over direct access):
     - `belts: Vec<Belt>`, `storages: Vec<Storage>`
     - `factory_arrays: FactoryArrays` (SoA factory state)
