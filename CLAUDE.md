@@ -9,6 +9,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Patterns](docs/claude/patterns.md) — safe borrowing patterns
 - [Future Work](docs/claude/future-work.md) — serialization notes
 - [Review Checklists](docs/claude/review-checklists.md) — Rust quality + domain checklists for code review
+- [Networking](docs/claude/networking.md) — client-server architecture, protocol messages, mutation flow
 
 ## Build and Test Commands
 
@@ -122,7 +123,7 @@ pub type CompactFluidVolume = u16; // Narrow FluidVolume for per-factory SoA buf
 pub type FluidRate = u32;          // Fluid flow rate in mB/tick
 ```
 
-All ID types (`PowerNetworkId`, `FluidNetworkId`, `StationId`, etc.) use `u32` internally and provide `NONE`/`is_none()`/`to_option()` sentinel methods for Option-free SoA storage. Note: `FluidNetworkId` and `FluidNodeId` are segment-local (allocated per-segment); use `FluidNetworkRef`/`FluidNodeRef` (which pair the ID with a `SegmentId`) for cross-segment references. Power IDs are globally unique.
+All ID types provide `NONE`/`is_none()`/`to_option()` sentinel methods for Option-free SoA storage. Global power IDs (`PowerNetworkId`, `PowerNodeId`, `StationId`) use `u32` internally. Segment-local IDs (`FactoryId`, `BeltId`, `RouterId`, `StorageId`, `ConnectionBufferId`, `FluidNetworkId`, `FluidNodeId`) use `u16` for cache efficiency. Note: `FluidNetworkId` and `FluidNodeId` are segment-local (allocated per-segment); use `FluidNetworkRef`/`FluidNodeRef` (which pair the ID with a `SegmentId`) for cross-segment references. Power IDs are globally unique.
 
 ## Design Philosophy
 
