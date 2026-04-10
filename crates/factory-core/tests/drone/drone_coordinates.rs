@@ -20,8 +20,8 @@ fn transport_cost_config_local_same_global_position() {
     // energy = 0 + ceil(50 * 2) = 100
     assert_eq!(cost.energy_cost, 100);
 
-    // local_static_ticks=30, local_ticks_per_distance=0.1
-    // ticks = 30 + ceil(50 * 0.1) = 35
+    // local_static_ticks=30, local_distance_per_tick=10
+    // ticks = 30 + ceil(50 / 10) = 35
     assert_eq!(cost.travel_ticks, 35);
 }
 
@@ -40,7 +40,7 @@ fn transport_cost_config_global_cross_global_position() {
 
     // global_static_energy=100, global_energy_per_distance=0
     assert_eq!(cost.energy_cost, 100);
-    // global_static_ticks=30, global_ticks_per_distance=0
+    // global_static_ticks=30, global_distance_per_tick=0
     assert_eq!(cost.travel_ticks, 30);
 }
 
@@ -63,11 +63,11 @@ fn transport_cost_config_registry_via_world() {
         local_static_energy: 10,
         local_energy_per_distance: 5,
         local_static_ticks: 20,
-        local_ticks_per_distance: 0.2,
+        local_distance_per_tick: 5,
         global_static_energy: 200,
         global_energy_per_distance: 0,
         global_static_ticks: 15,
-        global_ticks_per_distance: 0.0,
+        global_distance_per_tick: 0,
         max_drone_capacity: 0,
     });
 

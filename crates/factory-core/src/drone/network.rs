@@ -855,11 +855,11 @@ mod tests {
             local_static_energy: 0,
             local_energy_per_distance: 2,
             local_static_ticks: 0,
-            local_ticks_per_distance: 0.1,
+            local_distance_per_tick: 10,
             global_static_energy: 100,
             global_energy_per_distance: 0,
             global_static_ticks: 10,
-            global_ticks_per_distance: 0.0,
+            global_distance_per_tick: 0,
             max_drone_capacity: 0,
         };
         let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));

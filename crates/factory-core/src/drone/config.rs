@@ -314,9 +314,9 @@ pub struct TransportCostConfig {
     pub local_energy_per_distance: CompactEnergy,
     /// Fixed travel time per local trip (one-way), in ticks.
     pub local_static_ticks: Ticks,
-    /// Travel time per unit of Euclidean distance, in ticks per unit.
-    /// This is the inverse of drone speed: `ticks_per_distance = 1.0 / speed`.
-    pub local_ticks_per_distance: f32,
+    /// Distance units a drone covers per tick for local transport.
+    /// `0` means distance does not contribute to travel time (instant).
+    pub local_distance_per_tick: u32,
 
     // Global transport (any global position)
     /// Fixed energy cost per global trip (one-way).
@@ -326,9 +326,9 @@ pub struct TransportCostConfig {
     pub global_energy_per_distance: CompactEnergy,
     /// Fixed travel time per global trip (one-way), in ticks.
     pub global_static_ticks: Ticks,
-    /// Travel time per unit of Euclidean distance for global transport, in ticks per unit.
-    /// For cross-position trips where distance is undefined, only static ticks apply.
-    pub global_ticks_per_distance: f32,
+    /// Distance units a drone covers per tick for global transport.
+    /// `0` means distance does not contribute to travel time (instant).
+    pub global_distance_per_tick: u32,
 
     // Cargo capacity
     /// Maximum items a drone can carry per trip (applies to both local and global).
@@ -340,18 +340,18 @@ pub struct TransportCostConfig {
 impl TransportCostConfig {
     /// Creates a default configuration suitable for testing.
     ///
-    /// Local: 0 static + 2 energy/distance, 30 static + 0.1 ticks/distance
-    /// Global: 100 static + 0 energy/distance, 30 static + 0 ticks/distance
+    /// Local: 0 static + 2 energy/distance, 30 static + 10 distance/tick
+    /// Global: 100 static + 0 energy/distance, 30 static + 0 distance/tick
     pub fn default_config() -> Self {
         Self {
             local_static_energy: 0,
             local_energy_per_distance: 2,
             local_static_ticks: 30,
-            local_ticks_per_distance: 0.1, // 10 units per tick
+            local_distance_per_tick: 10,
             global_static_energy: 100,
             global_energy_per_distance: 0,
             global_static_ticks: 30,
-            global_ticks_per_distance: 0.0,
+            global_distance_per_tick: 0,
             max_drone_capacity: 0,
         }
     }
@@ -366,8 +366,12 @@ impl TransportCostConfig {
 
         let energy_cost = self.local_static_energy
             + (distance * self.local_energy_per_distance as f32).ceil() as CompactEnergy;
-        let travel_ticks =
-            self.local_static_ticks + (distance * self.local_ticks_per_distance).ceil() as Ticks;
+        let distance_ticks = if self.local_distance_per_tick > 0 {
+            (distance / self.local_distance_per_tick as f32).ceil() as Ticks
+        } else {
+            0
+        };
+        let travel_ticks = self.local_static_ticks + distance_ticks;
 
         TripCost::new(energy_cost, travel_ticks)
     }
@@ -379,8 +383,12 @@ impl TransportCostConfig {
     pub fn global_cost(&self, global_distance: f32) -> TripCost {
         let energy_cost = self.global_static_energy
             + (global_distance * self.global_energy_per_distance as f32).ceil() as CompactEnergy;
-        let travel_ticks = self.global_static_ticks
-            + (global_distance * self.global_ticks_per_distance).ceil() as Ticks;
+        let distance_ticks = if self.global_distance_per_tick > 0 {
+            (global_distance / self.global_distance_per_tick as f32).ceil() as Ticks
+        } else {
+            0
+        };
+        let travel_ticks = self.global_static_ticks + distance_ticks;
 
         TripCost::new(energy_cost, travel_ticks)
     }
@@ -568,11 +576,11 @@ mod tests {
             local_static_energy: 10,
             local_energy_per_distance: 2,
             local_static_ticks: 5,
-            local_ticks_per_distance: 0.1, // 10 distance units per tick
+            local_distance_per_tick: 10,
             global_static_energy: 100,
             global_energy_per_distance: 0,
             global_static_ticks: 10,
-            global_ticks_per_distance: 0.0,
+            global_distance_per_tick: 0,
             max_drone_capacity: 0,
         }
     }
@@ -592,7 +600,7 @@ mod tests {
         let cost = config.local_cost(distance);
         // energy = 10 + ceil(50 * 2) = 110
         assert_eq!(cost.energy_cost, 110);
-        // ticks = 5 + ceil(50 * 0.1) = 10
+        // ticks = 5 + ceil(50 / 10) = 10
         assert_eq!(cost.travel_ticks, 10);
     }
 
@@ -628,7 +636,7 @@ mod tests {
         let cost = config.global_cost(0.0);
         // energy = 100 + ceil(0 * 0) = 100 (static only)
         assert_eq!(cost.energy_cost, 100);
-        // ticks = 10 + ceil(0 * 0.0) = 10
+        // ticks = 10 + 0 (distance_per_tick=0, instant) = 10
         assert_eq!(cost.travel_ticks, 10);
     }
 
@@ -645,12 +653,12 @@ mod tests {
     fn global_cost_with_per_distance() {
         let mut config = test_config();
         config.global_energy_per_distance = 1;
-        config.global_ticks_per_distance = 0.05;
+        config.global_distance_per_tick = 20;
 
         let cost = config.global_cost(100.0);
         // energy = 100 + ceil(100 * 1) = 200
         assert_eq!(cost.energy_cost, 200);
-        // ticks = 10 + ceil(100 * 0.05) = 15
+        // ticks = 10 + ceil(100 / 20) = 15
         assert_eq!(cost.travel_ticks, 15);
     }
 

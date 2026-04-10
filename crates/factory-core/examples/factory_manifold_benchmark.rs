@@ -513,11 +513,11 @@ fn main() {
         local_static_energy: 0,
         local_energy_per_distance: 0,
         local_static_ticks: 1,
-        local_ticks_per_distance: 0.0,
+        local_distance_per_tick: 0,
         global_static_energy: 0,
         global_energy_per_distance: 0,
         global_static_ticks: 1,
-        global_ticks_per_distance: 0.0,
+        global_distance_per_tick: 0,
         max_drone_capacity: 0,
     });
     let drone_net = world.add_drone_network_with_config(drone_cost_id);

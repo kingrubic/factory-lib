@@ -1003,9 +1003,9 @@ fn distance_based_routing_across_segments() {
     let seg_2_id = world.add_segment(segment_2).unwrap();
 
     // Run enough ticks for at least one close trip to complete.
-    // Default config: local_static_ticks=30, ticks_per_distance=0.1
-    // Close supplier (distance 10): 30 + ceil(10*0.1) = 31 ticks one-way, 62 round-trip
-    // Far supplier (distance 150): 30 + ceil(150*0.1) = 45 ticks one-way, 90 round-trip
+    // Default config: local_static_ticks=30, distance_per_tick=10
+    // Close supplier (distance 10): 30 + ceil(10/10) = 31 ticks one-way, 62 round-trip
+    // Far supplier (distance 150): 30 + ceil(150/10) = 45 ticks one-way, 90 round-trip
     // Need extra ticks for capacity broadcast + demand scheduling overhead.
     for _ in 0..100 {
         world.run();
