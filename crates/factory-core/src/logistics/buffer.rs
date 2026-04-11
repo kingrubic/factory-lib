@@ -438,24 +438,27 @@ impl ItemBufferState {
             _ => {}
         }
 
-        let buffer = if let Some(buffer) = self.buffer.as_mut() {
-            if buffer.item_type != item_type {
-                return item_count;
+        match self.buffer.as_mut() {
+            Some(buffer) => {
+                if buffer.item_type != item_type {
+                    return item_count;
+                }
+                let allowed = self.cached_item_limit - buffer.item_count;
+                let amount_to_add = item_count.min(allowed);
+                buffer.item_count += amount_to_add;
+                item_count - amount_to_add
             }
-            buffer
-        } else {
-            self.buffer = Some(Stack {
-                item_type,
-                item_count: 0,
-            });
-            self.buffer.as_mut().expect("buffer just initialized")
-        };
-
-        let current = buffer.item_count;
-        let allowed = self.cached_item_limit - current;
-        let amount_to_add = item_count.min(allowed);
-        buffer.item_count += amount_to_add;
-        item_count - amount_to_add
+            None => {
+                let amount_to_add = item_count.min(self.cached_item_limit);
+                if amount_to_add > 0 {
+                    self.buffer = Some(Stack {
+                        item_type,
+                        item_count: amount_to_add,
+                    });
+                }
+                item_count - amount_to_add
+            }
+        }
     }
 
     pub(crate) fn dec_item_count(&mut self, item_count: u16) -> u16 {
@@ -2096,6 +2099,58 @@ mod tests {
         let third = buffer.take_next_output(2).expect("stack available");
         assert_eq!(third.item_count, 1);
         assert!(buffer.is_empty());
+    }
+
+    // === inc_item_count zombie-buffer regression tests ===
+
+    #[test]
+    fn inc_item_count_zero_items_no_zombie_input() {
+        let mut buffer = InputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            BufferFilter::Typed(1),
+        );
+        let leftover = buffer.inc_item_count(1, 0);
+        assert_eq!(leftover, 0);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn inc_item_count_zero_items_no_zombie_output() {
+        let mut buffer = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            1,
+            BufferFilter::Typed(1),
+        );
+        let leftover = buffer.inc_item_count(1, 0);
+        assert_eq!(leftover, 0);
+        assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn inc_item_count_partial_fill_input() {
+        let mut buffer = InputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(3),
+            BufferFilter::Typed(1),
+        );
+        let leftover = buffer.inc_item_count(1, 5);
+        assert_eq!(leftover, 2);
+        assert_eq!(buffer.buffered_item_count(), 3);
+    }
+
+    #[test]
+    fn inc_item_count_partial_fill_output() {
+        let mut buffer = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(3),
+            1,
+            BufferFilter::Typed(1),
+        );
+        let leftover = buffer.inc_item_count(1, 5);
+        assert_eq!(leftover, 2);
+        assert_eq!(buffer.buffered_item_count(), 3);
     }
 
     // === ConnectionBufferArrays tests ===
