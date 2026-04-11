@@ -235,6 +235,33 @@ pub struct Recipe {
 }
 
 impl Recipe {
+    /// Asserts that no batch in the recipe has a zero quantity/volume.
+    fn assert_non_zero_quantities(
+        input_requirements: &[ItemBatch],
+        output_products: &[ItemBatch],
+        fluid_inputs: &[FluidBatch],
+        fluid_outputs: &[FluidBatch],
+    ) {
+        for (i, b) in input_requirements.iter().enumerate() {
+            assert!(b.quantity > 0, "input_requirements[{i}] has zero quantity");
+        }
+        for (i, b) in output_products.iter().enumerate() {
+            assert!(b.quantity > 0, "output_products[{i}] has zero quantity");
+        }
+        for (i, b) in fluid_inputs.iter().enumerate() {
+            assert!(
+                b.volume_per_cycle > 0,
+                "fluid_inputs[{i}] has zero volume_per_cycle"
+            );
+        }
+        for (i, b) in fluid_outputs.iter().enumerate() {
+            assert!(
+                b.volume_per_cycle > 0,
+                "fluid_outputs[{i}] has zero volume_per_cycle"
+            );
+        }
+    }
+
     /// Asserts that no item type appears more than once in the given batch list.
     ///
     /// Under typed ports, each recipe slot maps 1:1 to a buffer with a unique
@@ -258,9 +285,11 @@ impl Recipe {
     ///
     /// # Panics
     ///
+    /// Panics if any batch has zero quantity.
     /// Panics if `input_requirements` or `output_products` contain duplicate
     /// item types.
     pub fn new(input_requirements: Vec<ItemBatch>, output_products: Vec<ItemBatch>) -> Self {
+        Self::assert_non_zero_quantities(&input_requirements, &output_products, &[], &[]);
         Self::assert_unique_item_types(&input_requirements, "input_requirements");
         Self::assert_unique_item_types(&output_products, "output_products");
         Self {
@@ -276,6 +305,7 @@ impl Recipe {
     ///
     /// # Panics
     ///
+    /// Panics if any batch has zero quantity.
     /// Panics if `input_requirements` or `output_products` contain duplicate
     /// item types.
     pub fn with_fluids(
@@ -284,6 +314,12 @@ impl Recipe {
         fluid_inputs: Vec<FluidBatch>,
         fluid_outputs: Vec<FluidBatch>,
     ) -> Self {
+        Self::assert_non_zero_quantities(
+            &input_requirements,
+            &output_products,
+            &fluid_inputs,
+            &fluid_outputs,
+        );
         Self::assert_unique_item_types(&input_requirements, "input_requirements");
         Self::assert_unique_item_types(&output_products, "output_products");
         Self {
@@ -562,6 +598,13 @@ pub enum RecipeChangeError {
     },
     /// `ticks_per_cycle` must be >= 1.
     ZeroTicksPerCycle,
+    /// A recipe batch has zero quantity — every input/output must produce or consume at least 1.
+    ZeroQuantity {
+        /// Which batch list: "input_requirements", "output_products", "fluid_inputs", or "fluid_outputs".
+        batch_kind: &'static str,
+        /// The slot index within that batch list.
+        slot: usize,
+    },
     /// Cannot shrink buffers below what the active recipe requires.
     ///
     /// Clear or change the recipe first, then resize.
@@ -601,6 +644,9 @@ impl std::fmt::Display for RecipeChangeError {
                 )
             }
             Self::ZeroTicksPerCycle => write!(f, "ticks_per_cycle must be >= 1"),
+            Self::ZeroQuantity { batch_kind, slot } => {
+                write!(f, "recipe {batch_kind}[{slot}] has zero quantity")
+            }
             Self::ResizeBelowActiveRecipe {
                 buffer_kind,
                 target,
@@ -1638,6 +1684,10 @@ impl FactoryArrays {
         let output_ids = self.output_buffer_ids(id);
 
         for (i, product) in output_products.iter().enumerate() {
+            debug_assert!(
+                product.quantity > 0,
+                "recipe output slot {i} has zero quantity"
+            );
             let Some(&buffer_id) = output_ids.get(i) else {
                 continue;
             };
@@ -2111,6 +2161,40 @@ impl FactoryArrays {
         // Revalidate uniqueness (fields are public, so callers may bypass constructors)
         Recipe::assert_unique_item_types(&recipe.input_requirements, "input_requirements");
         Recipe::assert_unique_item_types(&recipe.output_products, "output_products");
+
+        // Validate non-zero quantities
+        for (i, batch) in recipe.input_requirements.iter().enumerate() {
+            if batch.quantity == 0 {
+                return Err(RecipeChangeError::ZeroQuantity {
+                    batch_kind: "input_requirements",
+                    slot: i,
+                });
+            }
+        }
+        for (i, batch) in recipe.output_products.iter().enumerate() {
+            if batch.quantity == 0 {
+                return Err(RecipeChangeError::ZeroQuantity {
+                    batch_kind: "output_products",
+                    slot: i,
+                });
+            }
+        }
+        for (i, batch) in recipe.fluid_inputs.iter().enumerate() {
+            if batch.volume_per_cycle == 0 {
+                return Err(RecipeChangeError::ZeroQuantity {
+                    batch_kind: "fluid_inputs",
+                    slot: i,
+                });
+            }
+        }
+        for (i, batch) in recipe.fluid_outputs.iter().enumerate() {
+            if batch.volume_per_cycle == 0 {
+                return Err(RecipeChangeError::ZeroQuantity {
+                    batch_kind: "fluid_outputs",
+                    slot: i,
+                });
+            }
+        }
 
         let idx = id.idx();
 
