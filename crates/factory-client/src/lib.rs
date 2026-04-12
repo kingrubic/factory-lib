@@ -2202,9 +2202,9 @@ fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
                 belt_id,
                 belt_end,
                 router_id,
-                port_kind,
+                port_slot,
             } => {
-                m.connect_belt_to_router(*belt_id, *belt_end, *router_id, *port_kind);
+                m.connect_belt_to_router(*belt_id, *belt_end, *router_id, *port_slot);
             }
             MutationOp::DisconnectBeltEnd { belt_id, belt_end } => {
                 m.disconnect_belt_end(*belt_id, *belt_end);

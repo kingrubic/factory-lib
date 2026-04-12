@@ -224,7 +224,7 @@ impl RouterPort {
 /// Combines port kind (priority/round-robin) with an index into that kind's
 /// port list. Used in APIs that need positional information, such as
 /// reassignment results.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct RouterPortSlot {
     /// Whether this is a priority or round-robin port.
     pub kind: RouterPortKind,
@@ -651,6 +651,54 @@ impl RouterArrays {
         let port_index = map.entity_len(idx);
         map.push_to_entity(idx, buffer_id);
         port_index
+    }
+
+    /// Inserts a connection buffer at a specific position in a router's port list.
+    ///
+    /// `index` is clamped to the current list length (so `usize::MAX` effectively
+    /// appends). If the port is round-robin and the list is non-empty, the RR
+    /// cursor is shifted up when inserting at or before it.
+    ///
+    /// Returns the actual insert position after clamping.
+    ///
+    /// # Panics
+    /// Panics if `id` is not a valid router.
+    pub(crate) fn insert_port_at(
+        &mut self,
+        id: RouterId,
+        port: RouterPort,
+        buffer_id: ConnectionBufferId,
+        index: usize,
+    ) -> usize {
+        assert!(
+            self.is_valid(id),
+            "insert_port_at: invalid router ID {id:?}"
+        );
+        let idx = id.idx();
+        let map = self.port_map_mut(port);
+        let entity_len = map.entity_len(idx);
+        let clamped = index.min(entity_len);
+
+        if clamped == entity_len {
+            map.push_to_entity(idx, buffer_id);
+        } else {
+            map.insert_in_entity(idx, clamped, buffer_id);
+        }
+
+        // Adjust RR cursor if inserting into RR list.
+        // Only adjust when the list had elements before this insert —
+        // inserting into an empty list leaves rr_index at 0 (the only valid position).
+        if port.kind == RouterPortKind::RoundRobin && entity_len > 0 {
+            let rr_index = match port.direction {
+                PortDirection::Input => &mut self.input_rr_indices[idx],
+                PortDirection::Output => &mut self.output_rr_indices[idx],
+            };
+            if clamped <= *rr_index {
+                *rr_index += 1;
+            }
+        }
+
+        clamped
     }
 
     /// Stores a pre-allocated buffer for a router port that doesn't have a belt yet.

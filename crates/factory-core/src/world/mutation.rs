@@ -194,7 +194,7 @@ pub enum ConnectionTarget {
         /// The port index on the node (selects which buffer to use).
         index: usize,
     },
-    /// Connect to a router with the specified port kind.
+    /// Connect to a router at the specified port slot (kind + insert position).
     ///
     /// Direction (input/output) is determined by context:
     /// - `from` endpoint = output from the router
@@ -202,8 +202,8 @@ pub enum ConnectionTarget {
     Router {
         /// The router to connect to.
         router: RouterRef,
-        /// Whether this is a priority or round-robin port.
-        kind: RouterPortKind,
+        /// Port kind and insert position within that kind's list.
+        slot: RouterPortSlot,
     },
 }
 
@@ -224,22 +224,22 @@ impl ConnectionTarget {
         }
     }
 
-    /// Create a connection target for a router with the given port kind.
-    pub fn router(id: RouterId, kind: RouterPortKind) -> Self {
+    /// Create a connection target for a router at the given port slot.
+    pub fn router(id: RouterId, slot: RouterPortSlot) -> Self {
         ConnectionTarget::Router {
             router: RouterRef::Existing(id),
-            kind,
+            slot,
         }
     }
 
-    /// Create a connection target for a router with a round-robin port.
+    /// Create a connection target for a router, appending a round-robin port.
     pub fn router_rr(id: RouterId) -> Self {
-        Self::router(id, RouterPortKind::RoundRobin)
+        Self::router(id, RouterPortSlot::append(RouterPortKind::RoundRobin))
     }
 
-    /// Create a connection target for a router with a priority port.
+    /// Create a connection target for a router, appending a priority port.
     pub fn router_priority(id: RouterId) -> Self {
-        Self::router(id, RouterPortKind::Priority)
+        Self::router(id, RouterPortSlot::append(RouterPortKind::Priority))
     }
 
     /// Create a connection target for a pending factory at the given port index.
@@ -274,11 +274,11 @@ impl ConnectionTarget {
         }
     }
 
-    /// Create a connection target for a pending router with the given port kind.
-    pub fn pending_router(id: PendingRouterId, kind: RouterPortKind) -> Self {
+    /// Create a connection target for a pending router at the given port slot.
+    pub fn pending_router(id: PendingRouterId, slot: RouterPortSlot) -> Self {
         ConnectionTarget::Router {
             router: RouterRef::Pending(id),
-            kind,
+            slot,
         }
     }
 }
@@ -338,27 +338,27 @@ impl BeltEndpointRef {
         Self::Connected(ConnectionTarget::storage(id, 0))
     }
 
-    /// Creates a connected endpoint targeting a router with the given port kind.
-    pub fn router(router: impl Into<RouterRef>, kind: RouterPortKind) -> Self {
+    /// Creates a connected endpoint targeting a router at the given port slot.
+    pub fn router(router: impl Into<RouterRef>, slot: RouterPortSlot) -> Self {
         Self::Connected(ConnectionTarget::Router {
             router: router.into(),
-            kind,
+            slot,
         })
     }
 
-    /// Creates a connected endpoint targeting a pending router with round-robin port kind.
+    /// Creates a connected endpoint targeting a pending router, appending a round-robin port.
     pub fn pending_router_rr(id: PendingRouterId) -> Self {
         Self::Connected(ConnectionTarget::pending_router(
             id,
-            RouterPortKind::RoundRobin,
+            RouterPortSlot::append(RouterPortKind::RoundRobin),
         ))
     }
 
-    /// Creates a connected endpoint targeting a pending router with priority port kind.
+    /// Creates a connected endpoint targeting a pending router, appending a priority port.
     pub fn pending_router_priority(id: PendingRouterId) -> Self {
         Self::Connected(ConnectionTarget::pending_router(
             id,
-            RouterPortKind::Priority,
+            RouterPortSlot::append(RouterPortKind::Priority),
         ))
     }
 
@@ -1322,10 +1322,11 @@ impl<'a> SegmentMutation<'a> {
         self.reconnect_edge(belt, new_from, new_to)
     }
 
-    /// Connects a dangling belt end to an existing router, appending a new port.
+    /// Connects a dangling belt end to an existing router at the specified port slot.
     ///
-    /// The belt end must currently be dangling (disconnected). The `kind` parameter
-    /// specifies priority vs round-robin; direction is inferred from `end`:
+    /// The belt end must currently be dangling (disconnected). The `slot` parameter
+    /// specifies priority vs round-robin and the insert position; direction is
+    /// inferred from `end`:
     ///
     /// - `BeltEnd::Back` (source end): connects to a router output port
     /// - `BeltEnd::Front` (sink end): connects to a router input port
@@ -1334,9 +1335,9 @@ impl<'a> SegmentMutation<'a> {
         belt: BeltId,
         end: BeltEnd,
         router: RouterId,
-        kind: RouterPortKind,
+        slot: RouterPortSlot,
     ) -> &mut Self {
-        self.connect_dangling_end(belt, end, ConnectionTarget::router(router, kind))
+        self.connect_dangling_end(belt, end, ConnectionTarget::router(router, slot))
     }
 
     /// Queues reassigning a router port's kind (Priority ↔ RoundRobin).
@@ -3318,11 +3319,11 @@ fn resolve_reconnect(
                         index: *index,
                     }
                 }
-                ConnectionTarget::Router { router, kind } => {
-                    let router_id = resolve_router_ref(segment, *router, result)?;
+                ConnectionTarget::Router { router, slot } => {
+                    let router_id = resolve_router_ref(segment, *router, result, *slot)?;
                     ResolvedEndpoint::ConnectRouter {
                         router_id,
-                        kind: *kind,
+                        slot: *slot,
                     }
                 }
             }
@@ -3356,11 +3357,11 @@ fn resolve_reconnect(
                         index: *index,
                     }
                 }
-                ConnectionTarget::Router { router, kind } => {
-                    let router_id = resolve_router_ref(segment, *router, result)?;
+                ConnectionTarget::Router { router, slot } => {
+                    let router_id = resolve_router_ref(segment, *router, result, *slot)?;
                     ResolvedEndpoint::ConnectRouter {
                         router_id,
-                        kind: *kind,
+                        slot: *slot,
                     }
                 }
             }
@@ -3417,18 +3418,17 @@ fn apply_resolved_reconnect(
                 .unwrap()
                 .connect_source(GraphEndpoint::new(handle, buffer));
         }
-        ResolvedEndpoint::ConnectRouter { router_id, kind } => {
+        ResolvedEndpoint::ConnectRouter { router_id, slot } => {
             // Source side of belt → router output port
-            let port = RouterPort::new(kind, PortDirection::Output);
+            let port = RouterPort::new(slot.kind, PortDirection::Output);
             let graph_node: GraphNode = NodeId::Router(router_id).into();
             let buffer_id = segment
                 .router_arrays
                 .claim_preallocated_buffer(router_id, port)
                 .unwrap_or_else(|| segment.connection_buffers.allocate_output_stack());
             let graph_kind = GraphConnectionKind::from(port);
-            let port_index = segment
-                .router_arrays
-                .append_port(router_id, port, buffer_id);
+            let port_index =
+                insert_or_append_router_port(segment, router_id, port, buffer_id, &slot);
             let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
             segment
                 .graph_edge_mut(resolved.belt_id)
@@ -3454,18 +3454,17 @@ fn apply_resolved_reconnect(
                 .unwrap()
                 .connect_sink(GraphEndpoint::new(handle, buffer));
         }
-        ResolvedEndpoint::ConnectRouter { router_id, kind } => {
+        ResolvedEndpoint::ConnectRouter { router_id, slot } => {
             // Sink side of belt → router input port
-            let port = RouterPort::new(kind, PortDirection::Input);
+            let port = RouterPort::new(slot.kind, PortDirection::Input);
             let graph_node: GraphNode = NodeId::Router(router_id).into();
             let buffer_id = segment
                 .router_arrays
                 .claim_preallocated_buffer(router_id, port)
                 .unwrap_or_else(|| segment.connection_buffers.allocate_input_stack());
             let graph_kind = GraphConnectionKind::from(port);
-            let port_index = segment
-                .router_arrays
-                .append_port(router_id, port, buffer_id);
+            let port_index =
+                insert_or_append_router_port(segment, router_id, port, buffer_id, &slot);
             let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
             segment
                 .graph_edge_mut(resolved.belt_id)
@@ -3816,6 +3815,59 @@ fn apply_port_reassignment(
     Ok(())
 }
 
+/// Inserts or appends a port into a router's port list, fixing graph indices if needed.
+///
+/// When `slot.index == usize::MAX`, appends via `append_port` (no index fixup needed).
+/// Otherwise, inserts at the specified position via `insert_port_at` and shifts all
+/// existing graph endpoints at or beyond the insertion point.
+///
+/// # Important
+/// Must be called BEFORE the new edge's `GraphEndpoint` is written to `graph_edges`,
+/// otherwise the newly inserted port's endpoint would be double-shifted.
+fn insert_or_append_router_port(
+    segment: &mut Segment,
+    router_id: RouterId,
+    port: RouterPort,
+    buffer_id: ConnectionBufferId,
+    slot: &RouterPortSlot,
+) -> usize {
+    if slot.index == usize::MAX {
+        segment
+            .router_arrays
+            .append_port(router_id, port, buffer_id)
+    } else {
+        let idx = segment
+            .router_arrays
+            .insert_port_at(router_id, port, buffer_id, slot.index);
+        fix_router_indices_after_insert(segment, router_id, port, idx);
+        idx
+    }
+}
+
+/// Fixes graph endpoint indices after inserting a port into a router's port list.
+///
+/// All existing graph endpoints connected to the same router and port (kind + direction)
+/// with an index >= `inserted_at` are shifted up by 1.
+///
+/// Must be called BEFORE the new edge's `GraphEndpoint` is set on the graph,
+/// to avoid double-shifting the inserted port.
+fn fix_router_indices_after_insert(
+    segment: &mut Segment,
+    router_id: RouterId,
+    port: RouterPort,
+    inserted_at: usize,
+) {
+    let graph_node = GraphNode::Router(router_id);
+    let gck = GraphConnectionKind::from(port);
+    for edge in segment.graph_edges.iter_mut() {
+        for ep in [&mut edge.from, &mut edge.to].into_iter().flatten() {
+            if ep.node() == graph_node && ep.handle.kind == gck && ep.handle.index >= inserted_at {
+                ep.handle.index += 1;
+            }
+        }
+    }
+}
+
 /// Resolves a BufferedNodeRef to a concrete NodeId (factory, storage, or station slot).
 fn resolve_buffered_node_ref(
     segment: &Segment,
@@ -3904,6 +3956,7 @@ fn resolve_router_ref(
     segment: &Segment,
     router_ref: RouterRef,
     result: &CommitResult,
+    slot: RouterPortSlot,
 ) -> Result<RouterId, MutationError> {
     match router_ref {
         RouterRef::Existing(id) => {
@@ -3917,7 +3970,7 @@ fn resolve_router_ref(
             MutationError::InvalidEdgeEndpoint {
                 endpoint: ConnectionTarget::Router {
                     router: router_ref,
-                    kind: RouterPortKind::RoundRobin,
+                    slot,
                 },
             },
         ),
@@ -4010,7 +4063,8 @@ fn allocate_buffer_for_node(
 /// `is_sink` indicates whether this is the destination (input) side of the belt.
 ///
 /// For routers with pre-allocated buffers, claims one from the router's pool.
-/// Otherwise allocates a new buffer. In both cases, registers the port via `append_port`.
+/// Otherwise allocates a new buffer. Registers the port via `append_port` or
+/// `insert_port_at` depending on the slot's index.
 fn resolve_belt_endpoint(
     segment: &mut Segment,
     endpoint: &BeltEndpointRef,
@@ -4024,15 +4078,15 @@ fn resolve_belt_endpoint(
     };
 
     match target {
-        ConnectionTarget::Router { router, kind } => {
-            let router_id = resolve_router_ref(segment, *router, result)?;
+        ConnectionTarget::Router { router, slot } => {
+            let router_id = resolve_router_ref(segment, *router, result, *slot)?;
 
             let direction = if is_sink {
                 PortDirection::Input
             } else {
                 PortDirection::Output
             };
-            let port = RouterPort::new(*kind, direction);
+            let port = RouterPort::new(slot.kind, direction);
 
             // Claim a pre-allocated buffer if available, otherwise allocate a new one
             let buffer_id = if let Some(buf) = segment
@@ -4045,9 +4099,8 @@ fn resolve_belt_endpoint(
             } else {
                 segment.connection_buffers.allocate_output_stack()
             };
-            let port_index = segment
-                .router_arrays
-                .append_port(router_id, port, buffer_id);
+            let port_index =
+                insert_or_append_router_port(segment, router_id, port, buffer_id, slot);
 
             let graph_node = GraphNode::Router(router_id);
             let graph_kind = GraphConnectionKind::from(port);
@@ -4177,10 +4230,10 @@ enum ResolvedEndpoint {
         node_id: NodeId,
         index: usize,
     },
-    /// Connect to a router, appending a new port.
+    /// Connect to a router at a specific port slot.
     ConnectRouter {
         router_id: RouterId,
-        kind: RouterPortKind,
+        slot: RouterPortSlot,
     },
 }
 
@@ -4271,14 +4324,20 @@ mod tests {
         assert!(matches!(
             ConnectionTarget::router_rr(router_id),
             ConnectionTarget::Router {
-                kind: RouterPortKind::RoundRobin,
+                slot: RouterPortSlot {
+                    kind: RouterPortKind::RoundRobin,
+                    ..
+                },
                 ..
             }
         ));
         assert!(matches!(
             ConnectionTarget::router_priority(router_id),
             ConnectionTarget::Router {
-                kind: RouterPortKind::Priority,
+                slot: RouterPortSlot {
+                    kind: RouterPortKind::Priority,
+                    ..
+                },
                 ..
             }
         ));

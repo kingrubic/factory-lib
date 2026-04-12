@@ -12,7 +12,7 @@
 //! 3. At `apply_at_tick`, server applies mutation → includes `AppliedMutation` in `ServerTick`
 //! 4. All clients apply the same mutation at the same tick (deterministic)
 
-use factory_core::logistics::RouterPortKind;
+use factory_core::logistics::RouterPortSlot;
 use factory_core::production::Recipe;
 use factory_core::world::{
     BeltEnd, FactorySpec, ItemLossReport, PendingEdgeSpec, RouterSpec, StationSpec, StorageSpec,
@@ -108,7 +108,7 @@ pub enum MutationOp {
         belt_id: BeltId,
         belt_end: BeltEnd,
         router_id: RouterId,
-        port_kind: RouterPortKind,
+        port_slot: RouterPortSlot,
     },
     /// Disconnect a belt end. Maps to `SegmentMutation::disconnect_belt_end`.
     DisconnectBeltEnd { belt_id: BeltId, belt_end: BeltEnd },
@@ -231,6 +231,7 @@ pub enum MutationErrorKind {
 mod tests {
     use super::*;
     use factory_core::logistics::StorageMode;
+    use factory_core::logistics::router::RouterPortKind;
     use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
 
     /// Serialize and deserialize via rkyv zero-copy archive, returning the deserialized value.
@@ -416,7 +417,7 @@ mod tests {
             belt_id: BeltId::new(1, 0),
             belt_end: BeltEnd::Front,
             router_id: RouterId::new(2, 0),
-            port_kind: RouterPortKind::RoundRobin,
+            port_slot: RouterPortSlot::new(RouterPortKind::RoundRobin, 3),
         };
         let rt = roundtrip!(op, MutationOp);
         match rt {
@@ -424,12 +425,13 @@ mod tests {
                 belt_id,
                 belt_end,
                 router_id,
-                port_kind,
+                port_slot,
             } => {
                 assert_eq!(belt_id.index, 1);
                 assert_eq!(belt_end, BeltEnd::Front);
                 assert_eq!(router_id.index, 2);
-                assert_eq!(port_kind, RouterPortKind::RoundRobin);
+                assert_eq!(port_slot.kind, RouterPortKind::RoundRobin);
+                assert_eq!(port_slot.index, 3);
             }
             _ => panic!("expected ConnectBeltToRouter"),
         }

@@ -166,7 +166,7 @@ fn connect_belt_to_router_updates_info() {
             extra_belt_id,
             BeltEnd::Back,
             router_id,
-            RouterPortKind::Priority,
+            RouterPortSlot::append(RouterPortKind::Priority),
         );
         mutation.commit_default().unwrap();
     }
@@ -455,7 +455,7 @@ fn belt_connected_to_existing_router_rr() {
             from: BeltEndpointRef::Dangling,
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
-                RouterPortKind::RoundRobin,
+                RouterPortSlot::append(RouterPortKind::RoundRobin),
             )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
@@ -510,7 +510,7 @@ fn belt_connected_to_existing_router_priority_insert() {
             from: BeltEndpointRef::Dangling,
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
-                RouterPortKind::Priority,
+                RouterPortSlot::append(RouterPortKind::Priority),
             )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
@@ -554,7 +554,7 @@ fn disconnect_after_priority_insert() {
             from: BeltEndpointRef::Dangling,
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
-                RouterPortKind::Priority,
+                RouterPortSlot::append(RouterPortKind::Priority),
             )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
@@ -623,11 +623,11 @@ fn existing_router_belt_both_ends() {
         mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_b,
-                RouterPortKind::RoundRobin,
+                RouterPortSlot::append(RouterPortKind::RoundRobin),
             )),
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_a,
-                RouterPortKind::RoundRobin,
+                RouterPortSlot::append(RouterPortKind::RoundRobin),
             )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
@@ -712,7 +712,7 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
             from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_source, 0)),
             to: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
-                RouterPortKind::RoundRobin,
+                RouterPortSlot::append(RouterPortKind::RoundRobin),
             )),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
@@ -722,7 +722,7 @@ fn sleeping_router_wakes_when_belt_added_via_existing_router() {
         mutation.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Connected(ConnectionTarget::router(
                 router_id,
-                RouterPortKind::RoundRobin,
+                RouterPortSlot::append(RouterPortKind::RoundRobin),
             )),
             to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_dest, 0)),
             belt_length: BELT_LENGTH,
@@ -791,7 +791,7 @@ fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
             extra_belt_id,
             BeltEnd::Back,
             router_id,
-            RouterPortKind::RoundRobin,
+            RouterPortSlot::append(RouterPortKind::RoundRobin),
         );
         mutation.commit_default().unwrap();
     }

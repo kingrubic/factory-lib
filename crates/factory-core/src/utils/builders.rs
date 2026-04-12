@@ -294,7 +294,7 @@ impl FactoryBuilder {
 }
 
 // Re-export RouterPortKind from its canonical location in the router module.
-pub use crate::logistics::router::RouterPortKind;
+pub use crate::logistics::router::{RouterPortKind, RouterPortSlot};
 
 // =============================================================================
 // Endpoint - Unified Node Reference for Edges
@@ -1047,7 +1047,7 @@ impl SegmentBuilder {
                 Endpoint::Router(rid, kind) => {
                     BeltEndpointRef::Connected(ConnectionTarget::Router {
                         router: RouterRef::Pending(PendingRouterId(rid)),
-                        kind,
+                        slot: RouterPortSlot::append(kind),
                     })
                 }
             }

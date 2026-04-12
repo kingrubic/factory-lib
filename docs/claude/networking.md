@@ -56,7 +56,7 @@ Maps 1:1 to `SegmentMutation` API methods:
 | `ClearFactoryRecipe { factory_id }` | Clear recipe |
 | `ResizeFactoryBuffers { factory_id, target_inputs, target_outputs }` | Resize buffers |
 | `SetFactoryRecipeWithBuffers { factory_id, recipe, ticks_per_cycle }` | Set recipe + auto-resize |
-| `ConnectBeltToRouter { belt_id, belt_end, router_id, port_kind }` | Connect belt to router |
+| `ConnectBeltToRouter { belt_id, belt_end, router_id, port_slot }` | Connect belt to router |
 | `DisconnectBeltEnd { belt_id, belt_end }` | Disconnect belt |
 
 ### MutationErrorKind

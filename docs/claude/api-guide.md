@@ -228,7 +228,7 @@ world.mutate_segment(segment_id, |mutation| {
 
 // Connect an existing dangling belt to an existing router at runtime
 let mut mutation = segment.begin_mutation();
-mutation.connect_belt_to_router(belt_id, BeltEnd::Front, router_id, RouterPortKind::RoundRobin);
+mutation.connect_belt_to_router(belt_id, BeltEnd::Front, router_id, RouterPortSlot::append(RouterPortKind::RoundRobin));
 let result = mutation.commit(&registry).unwrap();
 
 // Disconnect reports any items lost from the connection buffer
