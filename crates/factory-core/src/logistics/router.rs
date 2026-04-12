@@ -233,9 +233,19 @@ pub struct RouterPortSlot {
 }
 
 impl RouterPortSlot {
-    /// Creates a new port slot reference.
+    /// Creates a new port slot reference at a specific index.
     pub fn new(kind: RouterPortKind, index: usize) -> Self {
         Self { kind, index }
+    }
+
+    /// Creates a port slot that appends to the end of the target list.
+    ///
+    /// Internally uses `usize::MAX` which is clamped to the list length.
+    pub fn append(kind: RouterPortKind) -> Self {
+        Self {
+            kind,
+            index: usize::MAX,
+        }
     }
 }
 
@@ -735,8 +745,9 @@ impl RouterArrays {
 
     /// Moves a connection buffer between priority/RR lists for the given direction.
     ///
-    /// `insert_index`: position in the target list to insert at. `None` appends to end.
-    /// Out-of-bounds values are clamped to the target list length (i.e., append).
+    /// `target` specifies the destination kind and insert position. Use
+    /// [`RouterPortSlot::append`] to append to the end of the target list;
+    /// out-of-bounds indices are clamped to the list length.
     ///
     /// Returns [`ReassignResult::Moved`] on success with the old and new slot positions.
     /// Returns [`ReassignResult::AlreadyCorrect`] if the buffer is already in the target list.
@@ -748,13 +759,13 @@ impl RouterArrays {
         id: RouterId,
         buffer_id: ConnectionBufferId,
         direction: PortDirection,
-        new_kind: RouterPortKind,
-        insert_index: Option<usize>,
+        target: RouterPortSlot,
     ) -> ReassignResult {
         if !self.is_valid(id) {
             return ReassignResult::NotFound;
         }
         let idx = id.idx();
+        let new_kind = target.kind;
         let old_kind = new_kind.opposite();
         let old_port = RouterPort::new(old_kind, direction);
         let new_port = RouterPort::new(new_kind, direction);
@@ -771,11 +782,9 @@ impl RouterArrays {
                 .remove_from_entity(idx, buffer_id)
                 .expect("position found but remove failed");
 
-            // Insert into the new list, clamping insert_index to bounds.
+            // Insert into the new list, clamping index to bounds.
             let target_len = self.port_map_mut(new_port).entity_len(idx);
-            let new_index = insert_index
-                .map(|i| i.min(target_len))
-                .unwrap_or(target_len);
+            let new_index = target.index.min(target_len);
             if new_index == target_len {
                 self.port_map_mut(new_port).push_to_entity(idx, buffer_id);
             } else {
@@ -1444,8 +1453,7 @@ mod tests {
             id,
             buf(10),
             PortDirection::Input,
-            RouterPortKind::Priority,
-            None,
+            RouterPortSlot::append(RouterPortKind::Priority),
         );
         assert_eq!(
             result,
@@ -1470,8 +1478,7 @@ mod tests {
             id,
             buf(10),
             PortDirection::Input,
-            RouterPortKind::Priority,
-            None,
+            RouterPortSlot::append(RouterPortKind::Priority),
         );
         assert_eq!(
             result,
@@ -1496,8 +1503,7 @@ mod tests {
             id,
             buf(30),
             PortDirection::Input,
-            RouterPortKind::Priority,
-            None,
+            RouterPortSlot::append(RouterPortKind::Priority),
         );
         let (input_rr, _) = arrays.rr_indices(id);
         assert_eq!(input_rr, 1);
@@ -1517,8 +1523,7 @@ mod tests {
             id,
             buf(10),
             PortDirection::Input,
-            RouterPortKind::Priority,
-            None,
+            RouterPortSlot::append(RouterPortKind::Priority),
         );
         let (input_rr, _) = arrays.rr_indices(id);
         assert_eq!(input_rr, 1);
@@ -1536,8 +1541,7 @@ mod tests {
             id,
             buf(30),
             PortDirection::Input,
-            RouterPortKind::Priority,
-            Some(1),
+            RouterPortSlot::new(RouterPortKind::Priority, 1),
         );
         assert_eq!(
             result,
@@ -1559,13 +1563,12 @@ mod tests {
         arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
         arrays.append_port(id, RouterPort::RR_INPUT, buf(20));
 
-        // insert_index 100 is clamped to end of list (len=1)
+        // index 100 is clamped to end of list (len=1)
         let result = arrays.reassign_port_kind(
             id,
             buf(20),
             PortDirection::Input,
-            RouterPortKind::Priority,
-            Some(100),
+            RouterPortSlot::new(RouterPortKind::Priority, 100),
         );
         assert_eq!(
             result,
@@ -1587,8 +1590,7 @@ mod tests {
             invalid,
             buf(10),
             PortDirection::Input,
-            RouterPortKind::Priority,
-            None,
+            RouterPortSlot::append(RouterPortKind::Priority),
         );
         assert_eq!(result, ReassignResult::NotFound);
     }
@@ -1604,8 +1606,7 @@ mod tests {
             id,
             buf(99),
             PortDirection::Input,
-            RouterPortKind::RoundRobin,
-            None,
+            RouterPortSlot::append(RouterPortKind::RoundRobin),
         );
         assert_eq!(result, ReassignResult::NotFound);
     }

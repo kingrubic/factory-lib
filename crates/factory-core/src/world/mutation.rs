@@ -61,7 +61,7 @@ use crate::drone::{DroneError, StationConfig};
 use crate::logistics::buffer::{BufferFilter, ConnectionBuffer};
 use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, ReassignResult, RouterPort,
-    RouterPortKind, SlotLimitConfigRegistry, Stack, Storage, StorageMode,
+    RouterPortKind, RouterPortSlot, SlotLimitConfigRegistry, Stack, Storage, StorageMode,
 };
 use crate::production::factory::{
     DisplacedFluid, DisplacedStack, FactoryBufferConfig, FactoryBufferPort,
@@ -1101,8 +1101,7 @@ pub(crate) enum PendingOperation {
     ReassignRouterPortKind {
         router: RouterId,
         belt: BeltId,
-        new_kind: RouterPortKind,
-        insert_index: Option<usize>,
+        target: RouterPortSlot,
     },
     /// Add a new station.
     AddStation {
@@ -1342,21 +1341,20 @@ impl<'a> SegmentMutation<'a> {
 
     /// Queues reassigning a router port's kind (Priority ↔ RoundRobin).
     ///
-    /// `insert_index` specifies where to insert in the target list (`None` = append).
-    /// Out-of-bounds values are clamped to the list length. Buffer contents are preserved.
-    /// Direction is inferred from the belt's endpoint.
+    /// `target` specifies the destination kind and insert position. Use
+    /// [`RouterPortSlot::append`] to append to the end of the target list;
+    /// out-of-bounds indices are clamped to the list length. Buffer contents
+    /// are preserved. Direction is inferred from the belt's endpoint.
     pub fn reassign_router_port_kind(
         &mut self,
         router: RouterId,
         belt: BeltId,
-        new_kind: RouterPortKind,
-        insert_index: Option<usize>,
+        target: RouterPortSlot,
     ) -> &mut Self {
         self.pending.push(PendingOperation::ReassignRouterPortKind {
             router,
             belt,
-            new_kind,
-            insert_index,
+            target,
         });
         self
     }
@@ -1938,15 +1936,8 @@ impl<'a> SegmentMutation<'a> {
                 &mut factories_to_wake,
             );
         }
-        for (_, router_id, belt_id, new_kind, insert_index) in ops.port_reassignments {
-            apply_port_reassignment(
-                segment,
-                router_id,
-                belt_id,
-                new_kind,
-                insert_index,
-                &mut routers_to_wake,
-            )?;
+        for (_, router_id, belt_id, target) in ops.port_reassignments {
+            apply_port_reassignment(segment, router_id, belt_id, target, &mut routers_to_wake)?;
         }
         finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
         Ok(result)
@@ -2128,15 +2119,10 @@ impl<'a> SegmentMutation<'a> {
                 }
             }
         }
-        for (op_index, router_id, belt_id, new_kind, insert_index) in ops.port_reassignments {
-            if let Err(e) = apply_port_reassignment(
-                segment,
-                router_id,
-                belt_id,
-                new_kind,
-                insert_index,
-                &mut routers_to_wake,
-            ) {
+        for (op_index, router_id, belt_id, target) in ops.port_reassignments {
+            if let Err(e) =
+                apply_port_reassignment(segment, router_id, belt_id, target, &mut routers_to_wake)
+            {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -2200,7 +2186,7 @@ struct CategorizedOps {
     belt_modifications: Vec<(usize, BeltId, BeltEnd, BeltDistance, bool)>,
     removals: Vec<(usize, RemovalOp)>,
     reconnects: Vec<(usize, BeltId, EndpointChange, EndpointChange)>,
-    port_reassignments: Vec<(usize, RouterId, BeltId, RouterPortKind, Option<usize>)>,
+    port_reassignments: Vec<(usize, RouterId, BeltId, RouterPortSlot)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -2310,10 +2296,9 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::ReassignRouterPortKind {
                 router,
                 belt,
-                new_kind,
-                insert_index,
+                target,
             } => {
-                port_reassignments.push((op_index, router, belt, new_kind, insert_index));
+                port_reassignments.push((op_index, router, belt, target));
             }
         }
     }
@@ -3717,8 +3702,7 @@ fn apply_port_reassignment(
     segment: &mut Segment,
     router_id: RouterId,
     belt_id: BeltId,
-    new_kind: RouterPortKind,
-    insert_index: Option<usize>,
+    target: RouterPortSlot,
     routers_to_wake: &mut Vec<RouterId>,
 ) -> Result<(), MutationError> {
     // 1. Look up the graph edge for this belt.
@@ -3772,20 +3756,16 @@ fn apply_port_reassignment(
         .unwrap();
         let old_port = ep.kind().to_router_port();
         match old_port {
-            Some(p) if p.kind == new_kind => return Ok(()), // already correct kind
+            Some(p) if p.kind == target.kind => return Ok(()), // already correct kind
             Some(_) => ep.kind(),
             None => return Err(MutationError::BeltNotFound(belt_id)), // not a router connection
         }
     };
 
     // 4. Move the buffer between port lists.
-    let result = segment.router_arrays.reassign_port_kind(
-        router_id,
-        buffer_id,
-        direction,
-        new_kind,
-        insert_index,
-    );
+    let result = segment
+        .router_arrays
+        .reassign_port_kind(router_id, buffer_id, direction, target);
     let ReassignResult::Moved { from, to } = result else {
         return match result {
             ReassignResult::AlreadyCorrect(_) => Ok(()),
@@ -3795,7 +3775,7 @@ fn apply_port_reassignment(
     };
 
     // 5. Compute new GraphConnectionKind.
-    let new_port = RouterPort::new(new_kind, direction);
+    let new_port = RouterPort::new(target.kind, direction);
     let new_gck = GraphConnectionKind::from(new_port);
 
     // 6. Update this edge's endpoint.

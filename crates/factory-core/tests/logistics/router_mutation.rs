@@ -6,7 +6,7 @@
 
 use super::super::common::{count_items, empty_segment, run_segment_checked};
 use factory_core::logistics::Stack;
-use factory_core::logistics::router::RouterPortKind;
+use factory_core::logistics::router::{RouterPortKind, RouterPortSlot};
 use factory_core::logistics::{BufferRef, SlotLimitConfigRegistry};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
@@ -986,8 +986,7 @@ fn reassign_rr_output_to_priority_changes_routing_order() {
         mutation.reassign_router_port_kind(
             router_id,
             belt_to_rr_dest_0,
-            RouterPortKind::Priority,
-            None,
+            RouterPortSlot::append(RouterPortKind::Priority),
         );
         mutation.commit_default().unwrap();
     }
@@ -1082,8 +1081,7 @@ fn reassign_preserves_buffer_contents() {
         mutation.reassign_router_port_kind(
             router_id,
             input_belt_id,
-            RouterPortKind::Priority,
-            None,
+            RouterPortSlot::append(RouterPortKind::Priority),
         );
         mutation.commit_default().unwrap();
     }
@@ -1154,8 +1152,7 @@ fn reassign_with_insert_index_controls_priority_order() {
         mutation.reassign_router_port_kind(
             router_id,
             belt_to_rr_dest,
-            RouterPortKind::Priority,
-            Some(0),
+            RouterPortSlot::new(RouterPortKind::Priority, 0),
         );
         mutation.commit_default().unwrap();
     }
@@ -1262,8 +1259,7 @@ fn reassign_priority_input_to_rr_changes_drain_order() {
         mutation.reassign_router_port_kind(
             router_id,
             belt_ids[1],
-            RouterPortKind::RoundRobin,
-            None,
+            RouterPortSlot::append(RouterPortKind::RoundRobin),
         );
         mutation.commit_default().unwrap();
     }
@@ -1325,7 +1321,11 @@ fn reassign_noop_when_already_correct_kind() {
     // Reassign to same kind — should be a no-op
     {
         let mut mutation = segment.begin_mutation();
-        mutation.reassign_router_port_kind(router_id, belt_id, RouterPortKind::Priority, None);
+        mutation.reassign_router_port_kind(
+            router_id,
+            belt_id,
+            RouterPortSlot::append(RouterPortKind::Priority),
+        );
         mutation.commit_default().unwrap();
     }
 
@@ -1396,8 +1396,7 @@ fn reassign_into_empty_rr_list_routes_correctly() {
         mutation.reassign_router_port_kind(
             router_id,
             belt_ids[1],
-            RouterPortKind::RoundRobin,
-            None,
+            RouterPortSlot::append(RouterPortKind::RoundRobin),
         );
         mutation.commit_default().unwrap();
     }
@@ -1436,7 +1435,11 @@ fn reassign_returns_error_for_invalid_belt() {
     // Use a belt ID that doesn't exist
     let bad_belt = BeltId::new(99, 0);
     let mut mutation = segment.begin_mutation();
-    mutation.reassign_router_port_kind(router_id, bad_belt, RouterPortKind::Priority, None);
+    mutation.reassign_router_port_kind(
+        router_id,
+        bad_belt,
+        RouterPortSlot::append(RouterPortKind::Priority),
+    );
     let err = mutation.commit_default().unwrap_err();
     assert!(
         matches!(
@@ -1486,7 +1489,11 @@ fn reassign_already_correct_is_not_error() {
 
     // Reassign to same kind — should succeed (no-op), not return an error
     let mut mutation = segment.begin_mutation();
-    mutation.reassign_router_port_kind(router_id, belt_id, RouterPortKind::Priority, None);
+    mutation.reassign_router_port_kind(
+        router_id,
+        belt_id,
+        RouterPortSlot::append(RouterPortKind::Priority),
+    );
     mutation.commit_default().unwrap(); // Must not panic or return Err
 }
 
@@ -1511,7 +1518,11 @@ fn best_effort_reports_reassignment_failure() {
     let bad_belt = BeltId::new(99, 0);
     let router_id = RouterId::new(0, 0);
     let mut mutation = segment.begin_mutation();
-    mutation.reassign_router_port_kind(router_id, bad_belt, RouterPortKind::Priority, None);
+    mutation.reassign_router_port_kind(
+        router_id,
+        bad_belt,
+        RouterPortSlot::append(RouterPortKind::Priority),
+    );
     let be_result = mutation.commit_best_effort(&registry);
     assert!(
         !be_result.failures.is_empty(),
