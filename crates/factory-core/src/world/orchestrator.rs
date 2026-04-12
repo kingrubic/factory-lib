@@ -24,7 +24,7 @@ use factory_types::{
     ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
     Ticks, TransportCostConfigId, TransportMode,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::info_span;
 
@@ -111,7 +111,10 @@ impl std::error::Error for AddSegmentError {}
 /// Uses HashMap storage for sparse/non-contiguous IDs (supports client-side
 /// sync with server-assigned IDs).
 pub struct World {
-    pub(super) segments: HashMap<SegmentId, Arc<Mutex<Segment>>>,
+    /// Segment map. **BTreeMap** (not HashMap) so iteration order is deterministic
+    /// — required for lockstep multiplayer, since merge phases (drone messages,
+    /// research accumulation, power propagation) drain segments in iteration order.
+    pub(super) segments: BTreeMap<SegmentId, Arc<Mutex<Segment>>>,
     /// Cached sorted set of segment IDs (updated on add/remove).
     /// BTreeSet provides deterministic iteration order without per-tick sorting.
     pub(super) segment_ids_cache: BTreeSet<SegmentId>,
@@ -212,7 +215,7 @@ impl World {
         };
 
         Self {
-            segments: HashMap::new(),
+            segments: BTreeMap::new(),
             segment_ids_cache: BTreeSet::new(),
             power_networks: DenseMap::new(),
             power_node_graph: PowerNodeGraph::new(),
@@ -1913,7 +1916,7 @@ impl World {
     /// Uses sequential execution (single-threaded). Call
     /// [`World::set_thread_count`] afterwards if parallel execution is needed.
     pub fn from_snapshot(snapshot: super::snapshot::WorldSnapshot) -> Self {
-        let mut segments = HashMap::new();
+        let mut segments = BTreeMap::new();
         let mut segment_ids_cache = BTreeSet::new();
 
         for (id, mut segment) in snapshot.segments {

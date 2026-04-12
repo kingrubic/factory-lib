@@ -7,7 +7,7 @@
 //! This enables parallel execution: segments can run independently while the
 //! network processes requests using its (slightly stale) cached view of capacities.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::drone::messages::CapacityUpdate;
 use crate::drone::transport::TransportDistance;
@@ -45,15 +45,20 @@ pub struct CachedCapacity {
 pub struct SupplierCache {
     /// Map: (ItemType, StationRef, SlotId) → CachedCapacity
     /// Key includes slot_id to distinguish multiple supply slots for same item type.
+    ///
+    /// **BTreeMap** (not HashMap) for deterministic iteration order. The
+    /// `find_supplier*` methods break distance ties by iteration order; with
+    /// HashMap that order is seeded per-process and would desync lockstep
+    /// peers.
     #[rkyv(with = rkyv::with::Skip)]
-    entries: HashMap<(ItemType, StationRef, StationSlotId), CachedCapacity>,
+    entries: BTreeMap<(ItemType, StationRef, StationSlotId), CachedCapacity>,
 }
 
 impl SupplierCache {
     /// Creates a new empty supplier cache.
     pub fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: BTreeMap::new(),
         }
     }
 

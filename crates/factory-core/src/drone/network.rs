@@ -8,7 +8,7 @@
 //! segments can run independently while the network processes requests using
 //! its (slightly stale) cached view of capacities.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::drone::cache::SupplierCache;
 use crate::drone::config::TransportCostConfig;
@@ -60,11 +60,16 @@ pub struct DroneNetwork {
     flight_arrays: FlightArrays,
     /// Pending demand requests awaiting scheduling.
     /// Key: RequestId allows multiple concurrent requests per (demander, slot).
-    pending_demands: HashMap<RequestId, DemandRequest>,
+    ///
+    /// **BTreeMap** for deterministic iteration. The schedule_*_trips paths
+    /// already explicitly sort candidate keys, but using a sorted map makes
+    /// future iteration sites safe by default — important for lockstep
+    /// multiplayer.
+    pending_demands: BTreeMap<RequestId, DemandRequest>,
     /// Dispatched demands awaiting confirmation or failure.
     /// Tracks demands that were dispatched but not yet confirmed delivered.
     /// On dispatch failure, moved back to pending_demands for re-scheduling.
-    pending_dispatches: HashMap<RequestId, DemandRequest>,
+    pending_dispatches: BTreeMap<RequestId, DemandRequest>,
     /// Transport cost config ID for this network (references registry in World).
     transport_cost_config_id: TransportCostConfigId,
 }
@@ -77,8 +82,8 @@ impl DroneNetwork {
             current_tick: 0,
             supplier_cache: SupplierCache::new(),
             flight_arrays: FlightArrays::new(),
-            pending_demands: HashMap::new(),
-            pending_dispatches: HashMap::new(),
+            pending_demands: BTreeMap::new(),
+            pending_dispatches: BTreeMap::new(),
             transport_cost_config_id,
         }
     }
@@ -444,8 +449,8 @@ impl DroneNetwork {
 
     /// Moves fulfilled demands from pending to dispatched for failure tracking.
     fn move_fulfilled(
-        pending_demands: &mut HashMap<RequestId, DemandRequest>,
-        pending_dispatches: &mut HashMap<RequestId, DemandRequest>,
+        pending_demands: &mut BTreeMap<RequestId, DemandRequest>,
+        pending_dispatches: &mut BTreeMap<RequestId, DemandRequest>,
         fulfilled_keys: Vec<RequestId>,
     ) {
         for request_id in fulfilled_keys {

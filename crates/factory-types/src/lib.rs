@@ -44,7 +44,11 @@ pub trait DenseId: Copy {
 ///
 /// ```ignore
 /// define_generational_id!(BeltId);
-/// define_generational_id!(FactoryId, u16, ord);  // Also derives PartialOrd, Ord
+/// define_generational_id!(FactoryId, u16);
+///
+/// All variants derive `PartialOrd`/`Ord` so the IDs can be used as
+/// `BTreeMap` keys, which is required for deterministic iteration in
+/// lockstep multiplayer.
 /// ```
 macro_rules! define_generational_id {
     ($name:ident) => {
@@ -60,6 +64,8 @@ macro_rules! define_generational_id {
             Copy,
             PartialEq,
             Eq,
+            PartialOrd,
+            Ord,
             Hash,
             Default,
             Serialize,
@@ -68,7 +74,7 @@ macro_rules! define_generational_id {
             RkyvDeserialize,
             RkyvSerialize,
         )]
-        #[rkyv(derive(Hash, PartialEq, Eq))]
+        #[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
         pub struct $name {
             /// Slot index into arrays.
             pub index: $inner,
@@ -131,7 +137,7 @@ macro_rules! define_generational_id {
             RkyvDeserialize,
             RkyvSerialize,
         )]
-        #[rkyv(derive(Hash, PartialEq, Eq))]
+        #[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
         pub struct $name {
             /// Slot index into arrays.
             pub index: $inner,
@@ -207,7 +213,7 @@ macro_rules! define_simple_id {
             RkyvDeserialize,
             RkyvSerialize,
         )]
-        #[rkyv(derive(Hash, PartialEq, Eq))]
+        #[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
         pub struct $name(pub $inner);
 
         impl $name {
@@ -259,6 +265,8 @@ macro_rules! define_ref_type {
             Copy,
             PartialEq,
             Eq,
+            PartialOrd,
+            Ord,
             Hash,
             Serialize,
             Deserialize,
@@ -266,7 +274,7 @@ macro_rules! define_ref_type {
             RkyvDeserialize,
             RkyvSerialize,
         )]
-        #[rkyv(derive(Hash, PartialEq, Eq))]
+        #[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
         pub struct $name {
             pub segment: SegmentId,
             pub local: $local,
@@ -423,7 +431,7 @@ pub struct FluidBatch {
     RkyvDeserialize,
     RkyvSerialize,
 )]
-#[rkyv(derive(Hash, PartialEq, Eq))]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
 pub struct SegmentId {
     /// Slot index for segment storage.
     pub index: u16,
@@ -801,7 +809,7 @@ define_ref_type!(StationRef, SegmentLocalStationId);
     RkyvDeserialize,
     RkyvSerialize,
 )]
-#[rkyv(derive(Hash, PartialEq, Eq))]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
 pub struct RequestId {
     /// Which segment generated this request.
     pub segment_index: u16,

@@ -136,7 +136,7 @@ impl std::fmt::Display for DroneError {
 
 impl std::error::Error for DroneError {}
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
 use factory_types::{
@@ -193,8 +193,13 @@ pub struct SegmentDroneState {
     /// IPC queues for communication with drone networks.
     drone_queues: DroneQueues,
     /// Pending logistics requests for rejection handling.
+    ///
+    /// **BTreeMap** for deterministic iteration. `retain()` over this map
+    /// has observable side effects (clears reservations, wakes stations);
+    /// HashMap iteration order would couple lockstep peers to per-process
+    /// hash seeds.
     #[rkyv(with = rkyv::with::Skip)]
-    pending_requests: HashMap<RequestId, PendingRequest>,
+    pending_requests: BTreeMap<RequestId, PendingRequest>,
 }
 
 impl Default for SegmentDroneState {
@@ -209,7 +214,7 @@ impl SegmentDroneState {
         Self {
             station_arrays: SegmentStationArrays::new(),
             drone_queues: DroneQueues::new(),
-            pending_requests: HashMap::new(),
+            pending_requests: BTreeMap::new(),
         }
     }
 
@@ -233,11 +238,11 @@ impl SegmentDroneState {
         &mut self.drone_queues
     }
 
-    pub fn pending_requests(&self) -> &HashMap<RequestId, PendingRequest> {
+    pub fn pending_requests(&self) -> &BTreeMap<RequestId, PendingRequest> {
         &self.pending_requests
     }
 
-    pub fn pending_requests_mut(&mut self) -> &mut HashMap<RequestId, PendingRequest> {
+    pub fn pending_requests_mut(&mut self) -> &mut BTreeMap<RequestId, PendingRequest> {
         &mut self.pending_requests
     }
 
