@@ -151,6 +151,16 @@ pub enum RouterPortKind {
     RoundRobin,
 }
 
+impl RouterPortKind {
+    /// Returns the opposite kind: Priority ↔ RoundRobin.
+    pub fn opposite(self) -> Self {
+        match self {
+            RouterPortKind::Priority => RouterPortKind::RoundRobin,
+            RouterPortKind::RoundRobin => RouterPortKind::Priority,
+        }
+    }
+}
+
 /// Direction of a router port: whether items flow into or out of the router.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum PortDirection {
@@ -203,6 +213,50 @@ impl RouterPort {
     pub fn is_output(self) -> bool {
         self.direction == PortDirection::Output
     }
+}
+
+// =============================================================================
+// Router Port Slot (position-aware port reference)
+// =============================================================================
+
+/// A specific position in a router's port list.
+///
+/// Combines port kind (priority/round-robin) with an index into that kind's
+/// port list. Used in APIs that need positional information, such as
+/// reassignment results.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RouterPortSlot {
+    /// Whether this is a priority or round-robin port.
+    pub kind: RouterPortKind,
+    /// Position within the port list for this kind.
+    pub index: usize,
+}
+
+impl RouterPortSlot {
+    /// Creates a new port slot reference.
+    pub fn new(kind: RouterPortKind, index: usize) -> Self {
+        Self { kind, index }
+    }
+}
+
+// =============================================================================
+// Port Reassignment Result
+// =============================================================================
+
+/// Result of a port-kind reassignment attempt on a router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReassignResult {
+    /// Buffer was moved between port lists.
+    Moved {
+        /// The slot the buffer was removed from.
+        from: RouterPortSlot,
+        /// The slot the buffer was inserted into.
+        to: RouterPortSlot,
+    },
+    /// Buffer was already in the target list (no change).
+    AlreadyCorrect(RouterPortSlot),
+    /// Buffer was not found in any port list, or the router is invalid.
+    NotFound,
 }
 
 // =============================================================================
@@ -653,15 +707,127 @@ impl RouterArrays {
             return None;
         }
         let idx = id.idx();
-        let removed = self.port_map_mut(port).remove_from_entity(idx, buffer_id)?;
+        let pos = self
+            .port_map_mut(port)
+            .get(idx)
+            .iter()
+            .position(|&v| v == buffer_id)?;
+        let removed = self
+            .port_map_mut(port)
+            .remove_from_entity(idx, buffer_id)
+            .expect("position found but remove failed");
         if port.kind == RouterPortKind::RoundRobin {
+            let new_len = self.port_map_mut(port).entity_len(idx);
             let rr_index = match port.direction {
                 PortDirection::Input => &mut self.input_rr_indices[idx],
                 PortDirection::Output => &mut self.output_rr_indices[idx],
             };
-            *rr_index = 0;
+            if new_len == 0 {
+                *rr_index = 0;
+            } else if pos < *rr_index {
+                *rr_index -= 1;
+            } else if *rr_index >= new_len {
+                *rr_index = new_len - 1;
+            }
         }
         Some(removed)
+    }
+
+    /// Moves a connection buffer between priority/RR lists for the given direction.
+    ///
+    /// `insert_index`: position in the target list to insert at. `None` appends to end.
+    /// Out-of-bounds values are clamped to the target list length (i.e., append).
+    ///
+    /// Returns [`ReassignResult::Moved`] on success with the old and new slot positions.
+    /// Returns [`ReassignResult::AlreadyCorrect`] if the buffer is already in the target list.
+    /// Returns [`ReassignResult::NotFound`] for invalid router or buffer not found in either list.
+    ///
+    /// Preserves buffer contents — only the port list membership changes.
+    pub(crate) fn reassign_port_kind(
+        &mut self,
+        id: RouterId,
+        buffer_id: ConnectionBufferId,
+        direction: PortDirection,
+        new_kind: RouterPortKind,
+        insert_index: Option<usize>,
+    ) -> ReassignResult {
+        if !self.is_valid(id) {
+            return ReassignResult::NotFound;
+        }
+        let idx = id.idx();
+        let old_kind = new_kind.opposite();
+        let old_port = RouterPort::new(old_kind, direction);
+        let new_port = RouterPort::new(new_kind, direction);
+
+        // Try to find and remove from the old (opposite kind) list.
+        let old_index = self
+            .port_map_mut(old_port)
+            .get(idx)
+            .iter()
+            .position(|&v| v == buffer_id);
+
+        if let Some(old_index) = old_index {
+            self.port_map_mut(old_port)
+                .remove_from_entity(idx, buffer_id)
+                .expect("position found but remove failed");
+
+            // Insert into the new list, clamping insert_index to bounds.
+            let target_len = self.port_map_mut(new_port).entity_len(idx);
+            let new_index = insert_index
+                .map(|i| i.min(target_len))
+                .unwrap_or(target_len);
+            if new_index == target_len {
+                self.port_map_mut(new_port).push_to_entity(idx, buffer_id);
+            } else {
+                self.port_map_mut(new_port)
+                    .insert_in_entity(idx, new_index, buffer_id);
+            }
+
+            // Adjust RR index for removal from old list.
+            if old_kind == RouterPortKind::RoundRobin {
+                let old_len = self.port_map_mut(old_port).entity_len(idx);
+                let rr_index = match direction {
+                    PortDirection::Input => &mut self.input_rr_indices[idx],
+                    PortDirection::Output => &mut self.output_rr_indices[idx],
+                };
+                if old_len == 0 {
+                    *rr_index = 0;
+                } else if old_index < *rr_index {
+                    *rr_index -= 1;
+                } else if *rr_index >= old_len {
+                    *rr_index = old_len - 1;
+                }
+            }
+
+            // Adjust RR index for insertion into new list.
+            // Only adjust when the list had elements before this insert —
+            // inserting into an empty list leaves rr_index at 0 (the only valid position).
+            if new_kind == RouterPortKind::RoundRobin && target_len > 0 {
+                let rr_index = match direction {
+                    PortDirection::Input => &mut self.input_rr_indices[idx],
+                    PortDirection::Output => &mut self.output_rr_indices[idx],
+                };
+                if new_index <= *rr_index {
+                    *rr_index += 1;
+                }
+            }
+
+            ReassignResult::Moved {
+                from: RouterPortSlot::new(old_kind, old_index),
+                to: RouterPortSlot::new(new_kind, new_index),
+            }
+        } else {
+            // Check if already in the target list (no-op).
+            let current_index = self
+                .port_map_mut(new_port)
+                .get(idx)
+                .iter()
+                .position(|&v| v == buffer_id);
+            match current_index {
+                Some(i) => ReassignResult::AlreadyCorrect(RouterPortSlot::new(new_kind, i)),
+                None => ReassignResult::NotFound,
+            }
+        }
     }
 
     // === Buffer-based Execution Helpers ===
@@ -1247,6 +1413,201 @@ mod tests {
         arrays.remove_port_by_buffer(id, RouterPort::RR_INPUT, buf(10));
         let (input_rr, _) = arrays.rr_indices(id);
         assert_eq!(input_rr, 0);
+    }
+
+    #[test]
+    fn remove_port_by_buffer_preserves_rr_index_when_after_cursor() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(20));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(30));
+        arrays.set_rr_indices(id, 1, 0);
+
+        // Remove buf(30) at index 2, cursor at 1 — cursor stays at 1
+        arrays.remove_port_by_buffer(id, RouterPort::RR_INPUT, buf(30));
+        let (input_rr, _) = arrays.rr_indices(id);
+        assert_eq!(input_rr, 1);
+    }
+
+    // =========================================================================
+    // reassign_port_kind Tests
+    // =========================================================================
+
+    #[test]
+    fn reassign_port_kind_moves_between_lists() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(10));
+
+        let result = arrays.reassign_port_kind(
+            id,
+            buf(10),
+            PortDirection::Input,
+            RouterPortKind::Priority,
+            None,
+        );
+        assert_eq!(
+            result,
+            ReassignResult::Moved {
+                from: RouterPortSlot::new(RouterPortKind::RoundRobin, 0),
+                to: RouterPortSlot::new(RouterPortKind::Priority, 0),
+            }
+        );
+
+        let info = arrays.router_info(id).unwrap();
+        assert_eq!(info.num_rr_inputs, 0);
+        assert_eq!(info.num_priority_inputs, 1);
+    }
+
+    #[test]
+    fn reassign_port_kind_noop_when_already_correct() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
+
+        let result = arrays.reassign_port_kind(
+            id,
+            buf(10),
+            PortDirection::Input,
+            RouterPortKind::Priority,
+            None,
+        );
+        assert_eq!(
+            result,
+            ReassignResult::AlreadyCorrect(RouterPortSlot::new(RouterPortKind::Priority, 0))
+        );
+
+        let info = arrays.router_info(id).unwrap();
+        assert_eq!(info.num_priority_inputs, 1);
+    }
+
+    #[test]
+    fn reassign_port_kind_preserves_rr_index_when_after_cursor() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(20));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(30));
+        arrays.set_rr_indices(id, 1, 0);
+
+        // Remove buf(30) at index 2, cursor at 1 — cursor stays at 1
+        arrays.reassign_port_kind(
+            id,
+            buf(30),
+            PortDirection::Input,
+            RouterPortKind::Priority,
+            None,
+        );
+        let (input_rr, _) = arrays.rr_indices(id);
+        assert_eq!(input_rr, 1);
+    }
+
+    #[test]
+    fn reassign_port_kind_shifts_rr_index_when_before_cursor() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(20));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(30));
+        arrays.set_rr_indices(id, 2, 0);
+
+        // Remove buf(10) at index 0, cursor at 2 — cursor becomes 1
+        arrays.reassign_port_kind(
+            id,
+            buf(10),
+            PortDirection::Input,
+            RouterPortKind::Priority,
+            None,
+        );
+        let (input_rr, _) = arrays.rr_indices(id);
+        assert_eq!(input_rr, 1);
+    }
+
+    #[test]
+    fn reassign_port_kind_insert_at_index() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(20));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(30));
+
+        let result = arrays.reassign_port_kind(
+            id,
+            buf(30),
+            PortDirection::Input,
+            RouterPortKind::Priority,
+            Some(1),
+        );
+        assert_eq!(
+            result,
+            ReassignResult::Moved {
+                from: RouterPortSlot::new(RouterPortKind::RoundRobin, 0),
+                to: RouterPortSlot::new(RouterPortKind::Priority, 1),
+            }
+        );
+
+        // Verify ordering: [buf(10), buf(30), buf(20)]
+        let priority_inputs = arrays.priority_input_connections(id);
+        assert_eq!(priority_inputs, &[buf(10), buf(30), buf(20)]);
+    }
+
+    #[test]
+    fn reassign_port_kind_insert_index_clamped() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
+        arrays.append_port(id, RouterPort::RR_INPUT, buf(20));
+
+        // insert_index 100 is clamped to end of list (len=1)
+        let result = arrays.reassign_port_kind(
+            id,
+            buf(20),
+            PortDirection::Input,
+            RouterPortKind::Priority,
+            Some(100),
+        );
+        assert_eq!(
+            result,
+            ReassignResult::Moved {
+                from: RouterPortSlot::new(RouterPortKind::RoundRobin, 0),
+                to: RouterPortSlot::new(RouterPortKind::Priority, 1),
+            }
+        );
+
+        let priority_inputs = arrays.priority_input_connections(id);
+        assert_eq!(priority_inputs, &[buf(10), buf(20)]);
+    }
+
+    #[test]
+    fn reassign_port_kind_returns_not_found_for_invalid_router() {
+        let mut arrays = RouterArrays::new();
+        let invalid = RouterId::new(99, 0);
+        let result = arrays.reassign_port_kind(
+            invalid,
+            buf(10),
+            PortDirection::Input,
+            RouterPortKind::Priority,
+            None,
+        );
+        assert_eq!(result, ReassignResult::NotFound);
+    }
+
+    #[test]
+    fn reassign_port_kind_returns_not_found_for_missing_buffer() {
+        let mut arrays = RouterArrays::new();
+        let id = arrays.add_buffer_only();
+        arrays.append_port(id, RouterPort::PRIORITY_INPUT, buf(10));
+
+        // buf(99) not in either list
+        let result = arrays.reassign_port_kind(
+            id,
+            buf(99),
+            PortDirection::Input,
+            RouterPortKind::RoundRobin,
+            None,
+        );
+        assert_eq!(result, ReassignResult::NotFound);
     }
 
     // =========================================================================

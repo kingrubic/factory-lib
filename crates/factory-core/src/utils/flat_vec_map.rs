@@ -168,6 +168,35 @@ impl<T: Copy> FlatVecMap<T> {
         }
     }
 
+    /// Inserts an element at position `pos` within entity `idx`'s slice.
+    ///
+    /// `pos` is relative to the entity's slice (0 = first element).
+    /// Panics if `idx` is out of bounds or `pos > entity_len(idx)`.
+    ///
+    /// O(N_total) due to data shift. Intended for infrequent topology changes.
+    pub fn insert_in_entity(&mut self, idx: usize, pos: usize, value: T) {
+        assert!(
+            idx < self.entity_count(),
+            "insert_in_entity: index {idx} out of bounds (entity_count={})",
+            self.entity_count()
+        );
+        let entity_len = self.entity_len(idx);
+        assert!(
+            pos <= entity_len,
+            "insert_in_entity: pos {pos} out of bounds (entity_len={entity_len})",
+        );
+        let insert_pos = self.offsets[idx] as usize + pos;
+        self.data.insert(insert_pos, value);
+        debug_assert!(
+            self.data.len() <= u32::MAX as usize,
+            "FlatVecMap data length {} exceeds u32::MAX after insert_in_entity",
+            self.data.len()
+        );
+        for o in &mut self.offsets[idx + 1..] {
+            *o += 1;
+        }
+    }
+
     /// Removes the last element from entity `idx`'s slice.
     ///
     /// O(N_total) due to data shift. Intended for infrequent topology changes.

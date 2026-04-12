@@ -4,10 +4,10 @@
 //! the World/Segment API, connecting and disconnecting belts at runtime, and
 //! verifying end-to-end item flow through mutation-created routers.
 
-use super::super::common::{empty_segment, run_segment_checked};
-use factory_core::logistics::SlotLimitConfigRegistry;
+use super::super::common::{count_items, empty_segment, run_segment_checked};
 use factory_core::logistics::Stack;
 use factory_core::logistics::router::RouterPortKind;
+use factory_core::logistics::{BufferRef, SlotLimitConfigRegistry};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
@@ -15,10 +15,12 @@ use factory_core::world::mutation::{
 };
 use factory_core::world::{Segment, World};
 use factory_types::{
-    BeltDistance, BeltSpeed, ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER,
+    BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER,
 };
 
 const ITEM_A: ItemType = 1;
+const ITEM_B: ItemType = 2;
+const ITEM_C: ItemType = 3;
 
 const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 10;
 const BELT_SPEED: BeltSpeed = ITEM_SIZE as BeltSpeed;
@@ -853,5 +855,666 @@ fn mutation_created_router_processes_items_without_manual_wake() {
     assert_eq!(
         dest_count, 20,
         "all 20 items should have reached destination via mutation-created router"
+    );
+}
+
+// =========================================================================
+// Port Reassignment Tests
+// =========================================================================
+
+/// Build a router topology via mutation and return the segment.
+///
+/// Topology: source_storage → belt → router → N output belts → N dest storages.
+/// The router has `priority_output_count` priority outputs and `rr_output_count`
+/// round-robin outputs. All inputs are priority.
+fn build_splitter_topology(
+    source_items: Vec<Stack>,
+    priority_output_count: usize,
+    rr_output_count: usize,
+) -> Segment {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    {
+        let mut mutation = segment.begin_mutation();
+
+        let source = mutation.add_storage(StorageSpec::with_contents(1000, cfg, source_items));
+
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count,
+            rr_output_count,
+        });
+
+        // Belt from source → router priority input
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        // Priority output belts
+        for _ in 0..priority_output_count {
+            let dest = mutation.add_storage(StorageSpec::new(1000, cfg));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_router_priority(router),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+                belt_length: BELT_LENGTH,
+                belt_speed: BELT_SPEED,
+            });
+        }
+
+        // RR output belts
+        for _ in 0..rr_output_count {
+            let dest = mutation.add_storage(StorageSpec::new(1000, cfg));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_router_rr(router),
+                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+                belt_length: BELT_LENGTH,
+                belt_speed: BELT_SPEED,
+            });
+        }
+
+        mutation.commit_default().unwrap();
+    }
+
+    segment
+}
+
+#[test]
+fn reassign_rr_output_to_priority_changes_routing_order() {
+    // Topology: source → router (1 priority input) → 1 priority output + 2 RR outputs
+    // Source has 3 unique items so we can track which output each item goes to.
+    let mut segment = build_splitter_topology(
+        vec![
+            Stack::new(ITEM_A, 1),
+            Stack::new(ITEM_B, 1),
+            Stack::new(ITEM_C, 1),
+        ],
+        1,
+        2,
+    );
+
+    // Run until all items flow through.
+    // storages: [0]=source, [1]=priority_dest, [2]=rr_dest_0, [3]=rr_dest_1
+    run_segment_checked(&mut segment, &[], 2000);
+
+    // With 1 priority output, items go there first. Once that's busy, RR outputs get items.
+    {
+        let total = segment.storages()[1].total_item_count()
+            + segment.storages()[2].total_item_count()
+            + segment.storages()[3].total_item_count();
+        assert_eq!(total, 3, "all 3 items should have arrived");
+    }
+
+    // Now refill source and reassign rr_dest_0's belt from RR → Priority
+    {
+        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+        let mut mutation = segment.begin_mutation();
+        mutation.storage_push_stacks(
+            factory_types::StorageId::new(0, 0),
+            &[
+                Stack::new(ITEM_A, 1),
+                Stack::new(ITEM_B, 1),
+                Stack::new(ITEM_C, 1),
+            ],
+            &registry,
+        );
+        mutation.commit_default().unwrap();
+    }
+
+    // Find the belt connected to rr_dest_0 (storage index 2) and reassign it
+    let router_id = RouterId::new(0, 0);
+    let belt_to_rr_dest_0 = segment
+        .graph_edges()
+        .iter()
+        .find(|e| {
+            e.to.as_ref().is_some_and(|ep| {
+                ep.node()
+                    == factory_core::world::graph::GraphNode::Storage(
+                        factory_types::StorageId::new(2, 0),
+                    )
+            })
+        })
+        .map(|e| e.belt)
+        .expect("should find belt to rr_dest_0");
+
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.reassign_router_port_kind(
+            router_id,
+            belt_to_rr_dest_0,
+            RouterPortKind::Priority,
+            None,
+        );
+        mutation.commit_default().unwrap();
+    }
+
+    // Verify router now has 2 priority outputs and 1 RR output
+    let info = segment.router_info(router_id).unwrap();
+    assert_eq!(info.num_priority_outputs, 2);
+    assert_eq!(info.num_rr_outputs, 1);
+
+    // Run again
+    run_segment_checked(&mut segment, &[], 2000);
+
+    // Both priority outputs should receive items before the RR output.
+    // The 2 priority outputs each get filled in order, then RR gets the rest.
+    let priority_total =
+        segment.storages()[1].total_item_count() + segment.storages()[2].total_item_count();
+    assert!(
+        priority_total >= 2,
+        "priority outputs should have received at least 2 of the 3 new items, got {priority_total}"
+    );
+}
+
+#[test]
+fn reassign_preserves_buffer_contents() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    // Create: source_storage → belt → router (1 RR input, 1 priority output) → belt → dest_storage
+    let (router_id, input_belt_id) = {
+        let mut mutation = segment.begin_mutation();
+
+        let source = mutation.add_storage(StorageSpec::new(1000, cfg));
+        let dest = mutation.add_storage(StorageSpec::new(1000, cfg));
+
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 0,
+            rr_input_count: 1,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+
+        let input_belt = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::pending_router_rr(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let result = mutation.commit_default().unwrap();
+        (
+            result.router(router).unwrap(),
+            result.belt(input_belt).unwrap(),
+        )
+    };
+
+    // Place an item into the RR input buffer
+    let buffer_id = {
+        let edge = segment
+            .graph_edges()
+            .iter()
+            .find(|e| e.belt == input_belt_id)
+            .unwrap();
+        match edge.to_buffer() {
+            Some(BufferRef::Buffer(id)) => id,
+            _ => panic!("expected connection buffer"),
+        }
+    };
+    {
+        let mut mutation = segment.begin_mutation();
+        assert!(mutation.buffer_stack_put(buffer_id, Stack::new(ITEM_A, 5)));
+    }
+
+    // Verify item is in the buffer
+    assert_eq!(
+        segment
+            .connection_buffers()
+            .buffer_stack(buffer_id)
+            .map(|s| s.item_type),
+        Some(ITEM_A),
+    );
+
+    // Reassign RR input → Priority input
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.reassign_router_port_kind(
+            router_id,
+            input_belt_id,
+            RouterPortKind::Priority,
+            None,
+        );
+        mutation.commit_default().unwrap();
+    }
+
+    // Buffer should still contain the item
+    assert_eq!(
+        segment
+            .connection_buffers()
+            .buffer_stack(buffer_id)
+            .map(|s| s.item_type),
+        Some(ITEM_A),
+        "buffer contents should survive reassignment"
+    );
+    assert_eq!(
+        segment
+            .connection_buffers()
+            .buffer_stack(buffer_id)
+            .map(|s| s.item_count),
+        Some(5),
+    );
+
+    // Verify router info updated
+    let info = segment.router_info(router_id).unwrap();
+    assert_eq!(info.num_priority_inputs, 1);
+    assert_eq!(info.num_rr_inputs, 0);
+
+    // Run and verify item routes through
+    run_segment_checked(&mut segment, &[], 2000);
+    let dest_count = count_items(&segment.storages()[1], ITEM_A);
+    assert_eq!(dest_count, 5, "item from buffer should reach destination");
+}
+
+#[test]
+fn reassign_with_insert_index_controls_priority_order() {
+    // Topology: source → router (1 priority input) → 2 priority outputs + 1 RR output
+    // Each output goes to a different dest storage.
+    let mut segment = build_splitter_topology(
+        vec![
+            Stack::new(ITEM_A, 1),
+            Stack::new(ITEM_B, 1),
+            Stack::new(ITEM_C, 1),
+        ],
+        2,
+        1,
+    );
+
+    // storages: [0]=source, [1]=priority_dest_0, [2]=priority_dest_1, [3]=rr_dest
+    let router_id = RouterId::new(0, 0);
+
+    // Find the belt connected to rr_dest (storage 3)
+    let belt_to_rr_dest = segment
+        .graph_edges()
+        .iter()
+        .find(|e| {
+            e.to.as_ref().is_some_and(|ep| {
+                ep.node()
+                    == factory_core::world::graph::GraphNode::Storage(
+                        factory_types::StorageId::new(3, 0),
+                    )
+            })
+        })
+        .map(|e| e.belt)
+        .expect("should find belt to rr_dest");
+
+    // Reassign RR output → Priority output, insert at index 0 (front of priority list)
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.reassign_router_port_kind(
+            router_id,
+            belt_to_rr_dest,
+            RouterPortKind::Priority,
+            Some(0),
+        );
+        mutation.commit_default().unwrap();
+    }
+
+    // Now we have 3 priority outputs. The formerly-RR output is at index 0.
+    let info = segment.router_info(router_id).unwrap();
+    assert_eq!(info.num_priority_outputs, 3);
+    assert_eq!(info.num_rr_outputs, 0);
+
+    // Run simulation
+    run_segment_checked(&mut segment, &[], 2000);
+
+    // The first priority output (storage 3, the reassigned one) should receive the first item.
+    let rr_dest_items = segment.storages()[3].total_item_count();
+    assert!(
+        rr_dest_items >= 1,
+        "reassigned port at priority[0] should receive at least 1 item, got {rr_dest_items}"
+    );
+
+    // All items should have arrived somewhere
+    let total: u32 = (1..=3)
+        .map(|i| segment.storages()[i].total_item_count())
+        .sum();
+    assert_eq!(total, 3, "all 3 items should arrive");
+}
+
+#[test]
+fn reassign_priority_input_to_rr_changes_drain_order() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    // Create: 3 source storages → 3 input belts (2 priority + 1 RR) → router → 1 output belt → dest
+    let router_id;
+    let belt_ids: Vec<factory_types::BeltId>;
+    {
+        let mut mutation = segment.begin_mutation();
+
+        let source_a = mutation.add_storage(StorageSpec::with_contents(
+            1000,
+            cfg,
+            vec![Stack::new(ITEM_A, 10)],
+        ));
+        let source_b = mutation.add_storage(StorageSpec::with_contents(
+            1000,
+            cfg,
+            vec![Stack::new(ITEM_B, 10)],
+        ));
+        let source_c = mutation.add_storage(StorageSpec::with_contents(
+            1000,
+            cfg,
+            vec![Stack::new(ITEM_C, 10)],
+        ));
+        let dest = mutation.add_storage(StorageSpec::new(1000, cfg));
+
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 2,
+            rr_input_count: 1,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+
+        // 2 priority inputs
+        let belt_a = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source_a, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        let belt_b = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source_b, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        // 1 RR input
+        let belt_c = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source_c, 0)),
+            to: BeltEndpointRef::pending_router_rr(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        // 1 priority output
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let result = mutation.commit_default().unwrap();
+        router_id = result.router(router).unwrap();
+        belt_ids = vec![
+            result.belt(belt_a).unwrap(),
+            result.belt(belt_b).unwrap(),
+            result.belt(belt_c).unwrap(),
+        ];
+    }
+
+    // Reassign priority input[1] (belt_b) → RR
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.reassign_router_port_kind(
+            router_id,
+            belt_ids[1],
+            RouterPortKind::RoundRobin,
+            None,
+        );
+        mutation.commit_default().unwrap();
+    }
+
+    // Verify: 1 priority input, 2 RR inputs
+    let info = segment.router_info(router_id).unwrap();
+    assert_eq!(info.num_priority_inputs, 1);
+    assert_eq!(info.num_rr_inputs, 2);
+
+    // Run simulation
+    run_segment_checked(&mut segment, &[], 2000);
+
+    // All items should have reached the destination
+    let dest = &segment.storages()[3];
+    let total = dest.total_item_count();
+    assert_eq!(total, 30, "all 30 items should reach destination");
+
+    // ITEM_A (from priority input) should be present — it gets processed first
+    let a_count = count_items(dest, ITEM_A);
+    assert!(a_count > 0, "ITEM_A from priority input should reach dest");
+}
+
+#[test]
+fn reassign_noop_when_already_correct_kind() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    let (router_id, belt_id) = {
+        let mut mutation = segment.begin_mutation();
+
+        let source = mutation.add_storage(StorageSpec::new(1000, cfg));
+        let dest = mutation.add_storage(StorageSpec::new(1000, cfg));
+
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+
+        let belt = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let result = mutation.commit_default().unwrap();
+        (result.router(router).unwrap(), result.belt(belt).unwrap())
+    };
+
+    // Reassign to same kind — should be a no-op
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.reassign_router_port_kind(router_id, belt_id, RouterPortKind::Priority, None);
+        mutation.commit_default().unwrap();
+    }
+
+    // Router info should be unchanged
+    let info = segment.router_info(router_id).unwrap();
+    assert_eq!(info.num_priority_inputs, 1);
+    assert_eq!(info.num_rr_inputs, 0);
+}
+
+#[test]
+fn reassign_into_empty_rr_list_routes_correctly() {
+    // Regression test: reassigning Priority → RR when the RR list is empty
+    // must not corrupt the round-robin index.
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    // Create: source → router (2 priority outputs, 0 RR outputs) → 2 dest storages
+    let (router_id, belt_ids) = {
+        let mut mutation = segment.begin_mutation();
+
+        let source = mutation.add_storage(StorageSpec::with_contents(
+            1000,
+            cfg,
+            vec![Stack::new(ITEM_A, 10)],
+        ));
+        let dest_0 = mutation.add_storage(StorageSpec::new(1000, cfg));
+        let dest_1 = mutation.add_storage(StorageSpec::new(1000, cfg));
+
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 2,
+            rr_output_count: 0,
+        });
+
+        // Input belt
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        // 2 priority output belts
+        let belt_0 = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest_0, 0)),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+        let belt_1 = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest_1, 0)),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let result = mutation.commit_default().unwrap();
+        (
+            result.router(router).unwrap(),
+            vec![result.belt(belt_0).unwrap(), result.belt(belt_1).unwrap()],
+        )
+    };
+
+    // Reassign priority output[1] → RR (empty target RR list)
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.reassign_router_port_kind(
+            router_id,
+            belt_ids[1],
+            RouterPortKind::RoundRobin,
+            None,
+        );
+        mutation.commit_default().unwrap();
+    }
+
+    // Verify: 1 priority output, 1 RR output
+    let info = segment.router_info(router_id).unwrap();
+    assert_eq!(info.num_priority_outputs, 1);
+    assert_eq!(info.num_rr_outputs, 1);
+
+    // Run and verify all items reach destinations
+    run_segment_checked(&mut segment, &[], 2000);
+    let total = segment.storages()[1].total_item_count() + segment.storages()[2].total_item_count();
+    assert_eq!(
+        total, 10,
+        "all 10 items should reach destinations after Priority→RR reassignment"
+    );
+}
+
+#[test]
+fn reassign_returns_error_for_invalid_belt() {
+    let (_, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    let router_id = {
+        let mut mutation = segment.begin_mutation();
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 0,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
+        });
+        let result = mutation.commit_default().unwrap();
+        result.router(router).unwrap()
+    };
+
+    // Use a belt ID that doesn't exist
+    let bad_belt = BeltId::new(99, 0);
+    let mut mutation = segment.begin_mutation();
+    mutation.reassign_router_port_kind(router_id, bad_belt, RouterPortKind::Priority, None);
+    let err = mutation.commit_default().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            factory_core::world::mutation::MutationError::BeltNotFound(_)
+        ),
+        "expected BeltNotFound, got {:?}",
+        err,
+    );
+}
+
+#[test]
+fn reassign_already_correct_is_not_error() {
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    let (router_id, belt_id) = {
+        let mut mutation = segment.begin_mutation();
+
+        let source = mutation.add_storage(StorageSpec::new(1000, cfg));
+        let dest = mutation.add_storage(StorageSpec::new(1000, cfg));
+
+        let router = mutation.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+
+        let belt = mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        mutation.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+            belt_length: BELT_LENGTH,
+            belt_speed: BELT_SPEED,
+        });
+
+        let result = mutation.commit_default().unwrap();
+        (result.router(router).unwrap(), result.belt(belt).unwrap())
+    };
+
+    // Reassign to same kind — should succeed (no-op), not return an error
+    let mut mutation = segment.begin_mutation();
+    mutation.reassign_router_port_kind(router_id, belt_id, RouterPortKind::Priority, None);
+    mutation.commit_default().unwrap(); // Must not panic or return Err
+}
+
+#[test]
+fn best_effort_reports_reassignment_failure() {
+    let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    // Create a router so the segment isn't empty
+    {
+        let mut mutation = segment.begin_mutation();
+        mutation.add_router(RouterSpec {
+            priority_input_count: 0,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 0,
+        });
+        mutation.commit_default().unwrap();
+    }
+
+    // Queue a reassignment with a bad belt ID via best-effort
+    let bad_belt = BeltId::new(99, 0);
+    let router_id = RouterId::new(0, 0);
+    let mut mutation = segment.begin_mutation();
+    mutation.reassign_router_port_kind(router_id, bad_belt, RouterPortKind::Priority, None);
+    let be_result = mutation.commit_best_effort(&registry);
+    assert!(
+        !be_result.failures.is_empty(),
+        "best-effort should report the reassignment failure"
     );
 }

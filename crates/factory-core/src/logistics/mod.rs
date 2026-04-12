@@ -23,8 +23,8 @@ pub use buffer::{
 pub use config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 pub(crate) use router::RouterPort;
 pub use router::{
-    PortDirection, RouterArrays, RouterBatchClassification, RouterClassificationResult, RouterInfo,
-    RouterPortKind,
+    PortDirection, ReassignResult, RouterArrays, RouterBatchClassification,
+    RouterClassificationResult, RouterInfo, RouterPortKind, RouterPortSlot,
 };
 pub use stack::{MultiStack, Stack};
 pub use storage::{ObservedStorageState, Storage, StorageMode};
