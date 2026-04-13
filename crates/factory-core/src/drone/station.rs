@@ -1042,7 +1042,7 @@ impl SegmentStationArrays {
         self.power_consumer_ids
             .get(id.0 as usize)
             .copied()
-            .unwrap_or(PowerConsumerId::new(0, 0))
+            .unwrap_or(PowerConsumerId::new(0))
     }
 
     /// Returns the global station ID.
@@ -1631,7 +1631,7 @@ mod tests {
             simple_config(2, 5),
             test_coords(),
             DroneNetworkId(1),
-            PowerConsumerId::new(7, 0),
+            PowerConsumerId::new(7),
         );
 
         // Stations start awake with no scheduled wake.
@@ -1647,7 +1647,7 @@ mod tests {
             dual_mode_config(1, 3, 2),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert_eq!(
@@ -1669,12 +1669,12 @@ mod tests {
             simple_config(1, 0),
             coords,
             DroneNetworkId(5),
-            PowerConsumerId::new(3, 0),
+            PowerConsumerId::new(3),
         );
 
         assert_eq!(arrays.coordinates(id), coords);
         assert_eq!(arrays.network_id(id), DroneNetworkId(5));
-        assert_eq!(arrays.power_consumer_id(id), PowerConsumerId::new(3, 0));
+        assert_eq!(arrays.power_consumer_id(id), PowerConsumerId::new(3));
     }
 
     #[test]
@@ -1685,7 +1685,7 @@ mod tests {
             simple_config(3, 0),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // Slot states should have 3 slots for this station, all zero.
@@ -1703,14 +1703,14 @@ mod tests {
             simple_config(1, 0),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
         let id1 = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert_eq!(id0.0, 0);
@@ -1728,7 +1728,7 @@ mod tests {
             simple_config(1, 0),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // Starts awake.
@@ -1761,21 +1761,21 @@ mod tests {
             simple_config(1, 0),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
         let id1 = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
         let _id2 = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // All start awake.
@@ -1799,7 +1799,7 @@ mod tests {
             simple_config(1, 0),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert_eq!(arrays.wake_at_tick(id), TICK_NEVER);
@@ -1830,7 +1830,7 @@ mod tests {
             simple_config(1, 3),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // Start with 3 local drones available.
@@ -1876,7 +1876,7 @@ mod tests {
             dual_mode_config(1, 0, 2),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert_eq!(
@@ -1912,7 +1912,7 @@ mod tests {
             simple_config(1, 0), // zero drones
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert!(!arrays.dispatch_drone_for_mode(id, TransportMode::Local));
@@ -1927,7 +1927,7 @@ mod tests {
             dual_mode_config(1, 2, 3),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // Dispatch local drone.
@@ -1954,7 +1954,7 @@ mod tests {
             simple_config(1, 2),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // No drones in flight. Returning should be a no-op.
@@ -1975,7 +1975,7 @@ mod tests {
             dual_mode_config(1, 0, 3),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // No global drones in flight. Returning should be a no-op.
@@ -1994,7 +1994,7 @@ mod tests {
             simple_config(1, 1),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // Dispatch and return the single drone.
@@ -2028,7 +2028,7 @@ mod tests {
             simple_config(1, 2),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         let old = arrays.set_drone_count(id, TransportMode::Local, 5).unwrap();
@@ -2047,7 +2047,7 @@ mod tests {
             simple_config(1, 5),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         let old = arrays.set_drone_count(id, TransportMode::Local, 2).unwrap();
@@ -2066,7 +2066,7 @@ mod tests {
             simple_config(1, 4),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // Dispatch 2 drones.
@@ -2091,7 +2091,7 @@ mod tests {
             dual_mode_config(1, 0, 3),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         let old = arrays
@@ -2112,7 +2112,7 @@ mod tests {
             simple_config(1, 3),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         // Dispatch 2 drones.
@@ -2140,7 +2140,7 @@ mod tests {
             simple_config(1, 2), // 2 local, 0 global
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert!(arrays.has_any_drone(id));
@@ -2154,7 +2154,7 @@ mod tests {
             dual_mode_config(1, 0, 3), // 0 local, 3 global
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert!(arrays.has_any_drone(id));
@@ -2168,7 +2168,7 @@ mod tests {
             dual_mode_config(1, 2, 3),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert!(arrays.has_any_drone(id));
@@ -2182,7 +2182,7 @@ mod tests {
             simple_config(1, 0), // 0 local, 0 global
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert!(!arrays.has_any_drone(id));
@@ -2196,7 +2196,7 @@ mod tests {
             dual_mode_config(1, 1, 1),
             test_coords(),
             DroneNetworkId(0),
-            PowerConsumerId::new(0, 0),
+            PowerConsumerId::new(0),
         );
 
         assert!(arrays.has_any_drone(id));

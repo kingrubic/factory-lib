@@ -318,13 +318,11 @@ pub trait WakeableArrays: TombstonedArrays {
 use super::soa_macros::impl_generational_id;
 
 // Segment-local IDs (u16)
-// StorageId, ConnectionBufferId, RouterId, BeltId, and FactoryId are narrow
-// (u16-only) post-#77/#78/#79/#80/#81; they implement `DenseId` directly via
-// `define_simple_id!` in factory-types, and `StorageArrays` /
-// `ConnectionBufferArrays` / `RouterArrays` / `BeltSleepArrays` /
-// `FactoryArrays` use the narrow arm of `impl_tombstoned_arrays!` instead of
-// a `GenerationalId` impl.
-impl_generational_id!(factory_types::PowerConsumerId, u16);
+// StorageId, ConnectionBufferId, RouterId, BeltId, FactoryId, FluidTankId,
+// PassiveFluidSourceId, and PowerConsumerId are narrow (u16-only) post-#77…#82;
+// they implement `DenseId` directly via `define_simple_id!` in factory-types,
+// and their SoA containers use the narrow arm of `impl_tombstoned_arrays!`
+// instead of a `GenerationalId` impl.
 
 // Global power IDs (stay u32)
 impl_generational_id!(factory_types::EnergyBufferId, u32);
@@ -333,8 +331,6 @@ impl_generational_id!(factory_types::ActivePowerBufferId, u32);
 impl_generational_id!(factory_types::PassiveGeneratorId, u32);
 impl_generational_id!(factory_types::CyclicGeneratorId, u32);
 
-// Segment-local fluid IDs (already u16)
-impl_generational_id!(factory_types::FluidTankId, u16);
-impl_generational_id!(factory_types::PassiveFluidSourceId, u16);
+// Segment-local fluid IDs (still generational)
 impl_generational_id!(factory_types::FluidConsumerId, u16);
 impl_generational_id!(factory_types::FluidProducerId, u16);

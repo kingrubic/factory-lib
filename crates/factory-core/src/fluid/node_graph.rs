@@ -400,7 +400,7 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
         let (node, _) = graph.add_node(&mut nid);
-        let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
+        let tank = FluidEntityId::Tank(FluidTankId::new(0));
 
         graph.attach_entity(tank, node).unwrap();
 
@@ -432,7 +432,7 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
         let (node, _) = graph.add_node(&mut nid);
-        let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
+        let tank = FluidEntityId::Tank(FluidTankId::new(0));
 
         graph.attach_entity(tank, node).unwrap();
         graph.detach_entity(tank).unwrap();
@@ -447,7 +447,7 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
         let (node, _) = graph.add_node(&mut nid);
-        let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
+        let tank = FluidEntityId::Tank(FluidTankId::new(0));
 
         graph.attach_entity(tank, node).unwrap();
 
@@ -468,8 +468,8 @@ mod tests {
         let (node_a, _) = graph.add_node(&mut nid);
         let (node_b, _) = graph.add_node(&mut nid);
 
-        let tank_a = FluidEntityId::Tank(FluidTankId::new(0, 0));
-        let tank_b = FluidEntityId::Tank(FluidTankId::new(1, 0));
+        let tank_a = FluidEntityId::Tank(FluidTankId::new(0));
+        let tank_b = FluidEntityId::Tank(FluidTankId::new(1));
 
         graph.attach_entity(tank_a, node_a).unwrap();
         graph.attach_entity(tank_b, node_b).unwrap();

@@ -3,6 +3,21 @@
 //! Passive sources provide constant fluid production to networks and are
 //! attached to fluid nodes. This module provides the SoA storage for source
 //! data, used by World to track sources across all fluid networks.
+//!
+//! ## Slot lifecycle invariants
+//!
+//! `PassiveFluidSourceId` is a narrow `u16` slot index (post-#82); the per-slot
+//! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+//! only at wire ingress via `World::validate_passive_fluid_source_ref` +
+//! `ValidatedPassiveFluidSourceRef`. Internal `is_valid` checks are pure
+//! liveness.
+//!
+//! The hand-rolled `add` and the macro-emitted `remove`/`tombstone` are the
+//! only sanctioned slot-lifecycle mutators. All other methods treat slot state
+//! as read-only. Any new lifecycle-mutating method must touch `is_alive`,
+//! `free_list`, `generations`, and every data column a reused slot must not
+//! inherit from the prior occupant, in one function body. `WakeableArrays`
+//! is not impl'd here, so `wake_at_tick` is not in scope.
 
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
@@ -31,7 +46,7 @@ pub struct PassiveFluidSourceArrays {
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(PassiveFluidSourceArrays, PassiveFluidSourceId);
+impl_tombstoned_arrays!(PassiveFluidSourceArrays, PassiveFluidSourceId, narrow);
 
 impl PassiveFluidSourceArrays {
     /// Creates an empty source array.
@@ -46,13 +61,12 @@ impl PassiveFluidSourceArrays {
     pub fn add(&mut self, rate: FluidRate) -> PassiveFluidSourceId {
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
+            self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
             self.rate[idx] = rate;
             self.node[idx] = FluidNodeId::NONE;
             self.dead_count -= 1;
-            PassiveFluidSourceId::new(reuse_idx, generation)
+            PassiveFluidSourceId::new(reuse_idx)
         } else {
             let idx = self.rate.len();
             self.is_alive.resize(idx + 1);
@@ -60,7 +74,7 @@ impl PassiveFluidSourceArrays {
             self.generations.push(0);
             self.rate.push(rate);
             self.node.push(FluidNodeId::NONE);
-            PassiveFluidSourceId::new(idx as u16, 0)
+            PassiveFluidSourceId::new(idx as u16)
         }
     }
 
@@ -199,12 +213,21 @@ mod tests {
         sources.node[src.idx()] = node;
         sources.remove(src);
 
-        // Stale ID should not access new data
+        // After tombstone (not yet reused), access via the freed id is
+        // liveness-rejected.
+        assert_eq!(sources.rate(src), None);
+        assert_eq!(sources.node(src), None);
+
+        // Post-#82: narrow ids mean the freed id and the reused id
+        // compare equal, and internal `is_valid` is pure liveness. So
+        // the stale id transparently reads the reused slot's data.
+        // Wire-level ABA detection lives in
+        // `World::validate_passive_fluid_source_ref` via the sidecar.
         let src2 = sources.add(999);
         sources.node[src2.idx()] = node;
-        assert_eq!(sources.rate(src), None);
+        assert_eq!(src2.idx(), src.idx());
+        assert_eq!(sources.generation(src2.idx()), Some(1));
         assert_eq!(sources.rate(src2), Some(999));
-        assert_eq!(sources.node(src), None);
         assert_eq!(sources.node(src2), Some(node));
     }
 
@@ -220,8 +243,9 @@ mod tests {
 
         // Should reuse slot 0
         assert_eq!(src2.idx(), 0);
-        // But with a new generation
-        assert_ne!(src1.generation(), src2.generation());
+        // Sidecar bumps on reuse; narrow ids compare equal but the
+        // per-slot generation counter has advanced.
+        assert_eq!(sources.generation(src2.idx()), Some(1));
         assert_eq!(sources.rate(src2), Some(200));
         assert_eq!(sources.alive_count(), 1);
     }

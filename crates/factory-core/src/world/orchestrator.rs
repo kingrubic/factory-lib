@@ -20,9 +20,10 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, Coordinates,
     CyclicGeneratorId, DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId,
-    FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId,
-    PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId,
-    StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
+    FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
+    PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
+    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
+    TransportMode,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -921,6 +922,61 @@ impl World {
             });
         }
         Ok(ValidatedFactoryRef::new(r))
+    }
+
+    /// Validates a wire-borne `PowerConsumerRef` against the server's
+    /// current per-slot generation sidecar inside `StationPowerBuffers`
+    /// (#82).
+    ///
+    /// See `validate_factory_ref` for the general shape and error
+    /// semantics. Infrastructure for the wire-ABA defense umbrella; no
+    /// wire handler consumes the returned `ValidatedPowerConsumerRef`
+    /// yet — clients today address stations via `StationRef`/
+    /// `SegmentLocalStationId`, not via direct power-buffer slot
+    /// handles.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a power consumer mutation consumes the returned
+    // `ValidatedPowerConsumerRef`. Today only
+    // `power_consumer_sidecar_tests` calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_power_consumer_ref(
+        &self,
+        r: PowerConsumerRef,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedPowerConsumerRef,
+        super::ref_validation::StaleRefError<PowerConsumerRef>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedPowerConsumerRef};
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = segment.power_buffers();
+        let Some(current_generation) = arrays.generation(r.local.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedPowerConsumerRef::new(r))
     }
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
@@ -3297,5 +3353,171 @@ mod factory_sidecar_tests {
     #[test]
     fn size_of_factory_id_is_two_bytes() {
         assert_eq!(core::mem::size_of::<FactoryId>(), 2);
+    }
+}
+
+#[cfg(test)]
+mod power_consumer_sidecar_tests {
+    //! Tests for the `StationPowerBuffers` per-slot generation sidecar
+    //! and `World::validate_power_consumer_ref` (#82). `PowerConsumerId`
+    //! is a segment-local buffer-slot handle for stations; clients
+    //! don't hold `PowerConsumerRef` directly today, so this module
+    //! exercises the container via the segment API rather than a
+    //! mutation path. Includes a `live_mutation_does_not_bump_sidecar`
+    //! case (using `consume_amount` as the live mutator). No
+    //! `WakeableArrays` impl, so the `reused_slot_gets_fresh_wake_at_tick`
+    //! case from prior migrations is omitted.
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{
+        PowerConsumerId, PowerConsumerRef, PowerNetworkId, SegmentId, SegmentLocalStationId,
+    };
+
+    fn make_world_with_segment() -> (World, SegmentId) {
+        let mut world = World::new();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id)
+    }
+
+    fn alloc_consumer(world: &World, seg_id: SegmentId) -> PowerConsumerRef {
+        let seg_arc = world.segment(seg_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let id = seg.power_buffers_mut().add_station_consumer(
+            Some(PowerNetworkId(0)),
+            1_000,
+            100,
+            SegmentLocalStationId(0),
+        );
+        drop(seg);
+        PowerConsumerRef::new(seg_id, id)
+    }
+
+    fn remove_consumer(world: &World, r: PowerConsumerRef) {
+        let seg_arc = world.segment(r.segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        seg.power_buffers_mut().remove_consumer(r.local);
+    }
+
+    fn current_generation(world: &World, r: PowerConsumerRef) -> Option<u16> {
+        let seg_arc = world.segment(r.segment)?;
+        let seg = seg_arc.lock().unwrap();
+        seg.power_buffers().generation(r.local.idx())
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&world, seg_id);
+        assert_eq!(current_generation(&world, r), Some(0));
+    }
+
+    #[test]
+    fn slot_reuse_bumps_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = alloc_consumer(&world, seg_id);
+        remove_consumer(&world, r0);
+        let r1 = alloc_consumer(&world, seg_id);
+        assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
+        assert_eq!(current_generation(&world, r1), Some(1));
+    }
+
+    #[test]
+    fn repeated_reuse_bumps_monotonically() {
+        let (world, seg_id) = make_world_with_segment();
+        let mut last = alloc_consumer(&world, seg_id);
+        for expected in 1u16..=4 {
+            remove_consumer(&world, last);
+            last = alloc_consumer(&world, seg_id);
+            assert_eq!(current_generation(&world, last), Some(expected));
+        }
+    }
+
+    #[test]
+    fn live_mutation_does_not_bump_sidecar() {
+        // Per umbrella #72's bump policy, the sidecar is a pure ABA
+        // detector — it tracks slot identity, not entity state.
+        // Mutating a live consumer's data columns (add_energy /
+        // consume_amount) must not bump the sidecar; bumps happen only
+        // on free+reuse of a slot.
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&world, seg_id);
+        assert_eq!(current_generation(&world, r), Some(0));
+
+        {
+            let seg_arc = world.segment(seg_id).unwrap();
+            let mut seg = seg_arc.lock().unwrap();
+            let buffers = seg.power_buffers_mut();
+            buffers.add_energy(r.local, 500);
+            assert!(buffers.consume_amount(r.local, 200));
+        }
+
+        assert_eq!(
+            current_generation(&world, r),
+            Some(0),
+            "live mutation on a power consumer must not bump the sidecar",
+        );
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&world, seg_id);
+        let validated = world.validate_power_consumer_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_stale_generation_with_mismatch() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&world, seg_id);
+        remove_consumer(&world, r);
+        let r_new = alloc_consumer(&world, seg_id);
+        assert_eq!(r_new.local, r.local);
+        let err = world.validate_power_consumer_ref(r, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_tombstoned_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&world, seg_id);
+        remove_consumer(&world, r);
+        let err = world.validate_power_consumer_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _) = make_world_with_segment();
+        let bogus = PowerConsumerRef::new(SegmentId::new(999, 0), PowerConsumerId::new(0));
+        let err = world.validate_power_consumer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        let bogus = PowerConsumerRef::new(seg_id, PowerConsumerId::new(42));
+        let err = world.validate_power_consumer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn size_of_power_consumer_id_is_two_bytes() {
+        assert_eq!(core::mem::size_of::<PowerConsumerId>(), 2);
     }
 }

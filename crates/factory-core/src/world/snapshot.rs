@@ -201,7 +201,16 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `ExecutionStep::Node(GraphNode::Factory(_))` and every
 ///   `FactoryId`-bearing payload shrink from 4 B to 2 B (#81). Closes
 ///   the bespoke-SoA track of umbrella #72.
-pub const SAVE_VERSION: u32 = 10;
+/// - `11`: `FluidTankId`, `PassiveFluidSourceId`, and `PowerConsumerId`
+///   narrowed from `{u16 index, u16 generation}` to plain `u16`. The
+///   `generations: Vec<u16>` sidecars inside `FluidTankArrays`,
+///   `PassiveFluidSourceArrays`, and `StationPowerBuffers` are
+///   unchanged in shape but are now consulted only at wire ingress via
+///   `World::validate_fluid_tank_ref`,
+///   `World::validate_passive_fluid_source_ref`, and
+///   `World::validate_power_consumer_ref` respectively. Every archived
+///   payload bearing one of these ids shrinks from 4 B to 2 B (#82).
+pub const SAVE_VERSION: u32 = 11;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

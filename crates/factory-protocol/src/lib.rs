@@ -10,8 +10,8 @@
 pub mod mutation;
 
 use factory_types::{
-    BeltRef, ConnectionBufferRef, FactoryRef, FlightId, FluidNetworkRef, ItemType, RouterRef,
-    SegmentId, StationRef, StorageRef, Ticks,
+    BeltRef, ConnectionBufferRef, FactoryRef, FlightId, FluidNetworkRef, FluidTankRef, ItemType,
+    PassiveFluidSourceRef, PowerConsumerRef, RouterRef, SegmentId, StationRef, StorageRef, Ticks,
 };
 use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -230,6 +230,73 @@ pub struct WireBeltRef {
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireFactoryRef {
     pub r: FactoryRef,
+    pub generation: u16,
+}
+
+/// Wire-format fluid tank reference carrying the client's claimed
+/// per-slot generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_fluid_tank_ref`, which
+/// checks `generation` against the per-slot sidecar inside
+/// `FluidTankArrays` and returns an unforgeable `ValidatedFluidTankRef`
+/// on success or a `StaleRefError` on mismatch. See umbrella #72 and
+/// issue #82.
+///
+/// The sidecar is `u16` wide; ABA correctness requires that no client's
+/// view can be stale enough for the field to wrap past the server's
+/// value. This is enforced by the server's drift/resync threshold — see
+/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+///
+/// No wire handler consumes this type yet. It is defined so that the
+/// shape is nailed down for later protocol work.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireFluidTankRef {
+    pub r: FluidTankRef,
+    pub generation: u16,
+}
+
+/// Wire-format passive fluid source reference carrying the client's
+/// claimed per-slot generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_passive_fluid_source_ref`,
+/// which checks `generation` against the per-slot sidecar inside
+/// `PassiveFluidSourceArrays` and returns an unforgeable
+/// `ValidatedPassiveFluidSourceRef` on success or a `StaleRefError` on
+/// mismatch. See umbrella #72 and issue #82.
+///
+/// The sidecar is `u16` wide; ABA correctness requires that no client's
+/// view can be stale enough for the field to wrap past the server's
+/// value. This is enforced by the server's drift/resync threshold — see
+/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+///
+/// No wire handler consumes this type yet. It is defined so that the
+/// shape is nailed down for later protocol work.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WirePassiveFluidSourceRef {
+    pub r: PassiveFluidSourceRef,
+    pub generation: u16,
+}
+
+/// Wire-format power consumer reference carrying the client's claimed
+/// per-slot generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_power_consumer_ref`, which
+/// checks `generation` against the per-slot sidecar inside
+/// `StationPowerBuffers` and returns an unforgeable
+/// `ValidatedPowerConsumerRef` on success or a `StaleRefError` on
+/// mismatch. See umbrella #72 and issue #82.
+///
+/// The sidecar is `u16` wide; ABA correctness requires that no client's
+/// view can be stale enough for the field to wrap past the server's
+/// value. This is enforced by the server's drift/resync threshold — see
+/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+///
+/// No wire handler consumes this type yet. Clients today don't address
+/// power-buffer slots directly; this type exists for protocol shape
+/// consistency and to be ready when a direct slot mutation lands.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WirePowerConsumerRef {
+    pub r: PowerConsumerRef,
     pub generation: u16,
 }
 

@@ -2,6 +2,21 @@
 //!
 //! Stations accumulate energy based on network satisfaction and consume it per-trip.
 //! Factories use network satisfaction directly and do not use power buffers.
+//!
+//! ## Slot lifecycle invariants
+//!
+//! `PowerConsumerId` is a narrow `u16` slot index (post-#82); the per-slot
+//! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+//! only at wire ingress via `World::validate_power_consumer_ref` +
+//! `ValidatedPowerConsumerRef`. Internal `is_valid` checks are pure liveness.
+//!
+//! The hand-rolled `add_station_consumer` and the macro-emitted
+//! `remove`/`mark_removed` paths (via `remove_consumer`) are the only
+//! sanctioned slot-lifecycle mutators. All other methods treat slot state as
+//! read-only. Any new lifecycle-mutating method must touch `is_alive`,
+//! `free_list`, `generations`, and every data column a reused slot must not
+//! inherit from the prior occupant, in one function body. `WakeableArrays`
+//! is not impl'd here, so `wake_at_tick` is not in scope.
 
 use super::network::POWER_SCALE;
 use crate::utils::PackedBitmap;
@@ -66,7 +81,7 @@ pub struct StationPowerBuffers {
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(StationPowerBuffers, PowerConsumerId);
+impl_tombstoned_arrays!(StationPowerBuffers, PowerConsumerId, narrow);
 
 impl StationPowerBuffers {
     pub fn new() -> Self {
@@ -100,8 +115,7 @@ impl StationPowerBuffers {
 
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
+            self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
             self.energy_buffers[idx] = 0;
             self.energy_capacities[idx] = buffer_capacity;
@@ -112,7 +126,7 @@ impl StationPowerBuffers {
             self.charge_rates[idx] = charge_rate;
             self.is_charging_online.clear_bit(idx);
             self.dead_count -= 1;
-            PowerConsumerId::new(reuse_idx, generation)
+            PowerConsumerId::new(reuse_idx)
         } else {
             let idx = self.energy_buffers.len();
             self.energy_buffers.push(0);
@@ -126,7 +140,7 @@ impl StationPowerBuffers {
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
-            PowerConsumerId::new(idx as u16, 0)
+            PowerConsumerId::new(idx as u16)
         }
     }
 
@@ -523,9 +537,12 @@ mod tests {
             SegmentLocalStationId(1),
         );
 
-        // Should reuse slot 0 with a new generation.
+        // Should reuse slot 0; sidecar bumps on reuse. Narrow ids id1/id2
+        // compare equal (same u16 slot), but the per-slot generation
+        // counter has advanced — wire-level ABA protection consults
+        // `generation(idx)` via `World::validate_power_consumer_ref`.
         assert_eq!(id2.idx(), 0);
-        assert_ne!(id1.generation(), id2.generation());
+        assert_eq!(buffers.generation(id2.idx()), Some(1));
         assert_eq!(buffers.buffer_level(id2), 0);
         assert!(buffers.is_valid(id2));
     }
@@ -549,7 +566,14 @@ mod tests {
     }
 
     #[test]
-    fn stale_id_does_not_see_reused_slot() {
+    fn reused_slot_is_reinitialised() {
+        // Post-#82: narrow ids mean an old id numerically equals the reused
+        // id and internal `is_valid` is pure liveness, so the old id will
+        // transparently see the new slot. That is the intended shape —
+        // wire-level ABA detection lives in `World::validate_power_consumer_ref`
+        // via the sidecar. This test just asserts that `add_station_consumer`
+        // fully reinitialises the reused slot's data columns so charging
+        // state from the prior occupant does not leak into the new one.
         let mut buffers = StationPowerBuffers::new();
         let network = PowerNetwork::new();
 
@@ -578,11 +602,8 @@ mod tests {
             SegmentLocalStationId(1),
         );
 
-        // Old ID should not see the new slot's data.
-        assert_eq!(buffers.buffer_level(id1), 0);
-        assert_eq!(buffers.network_id(id1), None);
-
-        // New ID should work correctly.
+        assert_eq!(id2.idx(), id1.idx());
+        assert_eq!(buffers.generation(id2.idx()), Some(1));
         assert_eq!(buffers.buffer_level(id2), 0);
         assert!(buffers.is_valid(id2));
     }

@@ -647,6 +647,9 @@ define_ref_type!(StorageRef, StorageId);
 define_ref_type!(BeltRef, BeltId);
 define_ref_type!(RouterRef, RouterId);
 define_ref_type!(ConnectionBufferRef, ConnectionBufferId);
+define_ref_type!(FluidTankRef, FluidTankId);
+define_ref_type!(PassiveFluidSourceRef, PassiveFluidSourceId);
+define_ref_type!(PowerConsumerRef, PowerConsumerId);
 
 // =============================================================================
 // Node IDs (for segment topology)
@@ -693,7 +696,27 @@ define_simple_id!(SlotLimitConfigId, u32);
 
 define_simple_id!(PowerNetworkId, u32);
 define_simple_id!(PowerNodeId, u32);
-define_generational_id!(PowerConsumerId, u16, ord);
+define_simple_id!(PowerConsumerId, u16);
+
+impl PowerConsumerId {
+    /// Creates a new power consumer ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedPowerConsumerRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `StationPowerBuffers`. See #82.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
 define_generational_id!(EnergyBufferId, ord);
 define_generational_id!(PassiveConsumerId, ord);
 define_generational_id!(ActivePowerBufferId, ord);
@@ -845,8 +868,47 @@ define_simple_id!(FluidNetworkId, u16);
 define_simple_id!(FluidNodeId, u16);
 define_ref_type!(FluidNodeRef, FluidNodeId);
 define_ref_type!(FluidNetworkRef, FluidNetworkId);
-define_generational_id!(FluidTankId, u16, ord);
-define_generational_id!(PassiveFluidSourceId, u16, ord);
+define_simple_id!(FluidTankId, u16);
+
+impl FluidTankId {
+    /// Creates a new fluid tank ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedFluidTankRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `FluidTankArrays`. See #82.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+define_simple_id!(PassiveFluidSourceId, u16);
+
+impl PassiveFluidSourceId {
+    /// Creates a new passive fluid source ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedPassiveFluidSourceRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `PassiveFluidSourceArrays`. See #82.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
 
 // Segment-local fluid consumer buffer ID (indexes into FluidBufferArrays).
 define_generational_id!(FluidConsumerId, u16, ord);

@@ -15,7 +15,8 @@
 //! complete.
 
 use factory_types::{
-    BeltRef, ConnectionBufferRef, FactoryRef, FluidNetworkRef, RouterRef, StorageRef,
+    BeltRef, ConnectionBufferRef, FactoryRef, FluidNetworkRef, FluidTankRef, PassiveFluidSourceRef,
+    PowerConsumerRef, RouterRef, StorageRef,
 };
 
 /// Generic stale-ref error.
@@ -257,6 +258,120 @@ impl ValidatedFactoryRef {
     }
 
     pub(crate) fn raw(&self) -> FactoryRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `FluidTankRef` proving that a wire request's
+/// claimed generation has been checked against the server's per-slot
+/// sidecar inside `FluidTankArrays`. Construct via
+/// `World::validate_fluid_tank_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so
+/// `World::validate_fluid_tank_ref` can return it, and so wire handlers
+/// in `world` can consume it.
+//
+// No wire handler consumes `ValidatedFluidTankRef` yet — this is
+// infrastructure for #82 so the pattern shape is settled before the
+// protocol migration (#75) lands wire-reachable fluid tank mutations.
+// Suppress dead-code in non-test builds; the inline
+// `fluid_tank_sidecar_tests` module in `fluid_api.rs` exercises every
+// item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedFluidTankRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedFluidTankRef(FluidTankRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedFluidTankRef {
+    pub(super) fn new(r: FluidTankRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> FluidTankRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `PassiveFluidSourceRef` proving that a wire
+/// request's claimed generation has been checked against the server's
+/// per-slot sidecar inside `PassiveFluidSourceArrays`. Construct via
+/// `World::validate_passive_fluid_source_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so
+/// `World::validate_passive_fluid_source_ref` can return it, and so wire
+/// handlers in `world` can consume it.
+//
+// No wire handler consumes `ValidatedPassiveFluidSourceRef` yet — this
+// is infrastructure for #82 so the pattern shape is settled before the
+// protocol migration (#75) lands wire-reachable passive fluid source
+// mutations. Suppress dead-code in non-test builds; the inline
+// `passive_fluid_source_sidecar_tests` module in `fluid_api.rs`
+// exercises every item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedPassiveFluidSourceRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedPassiveFluidSourceRef(PassiveFluidSourceRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedPassiveFluidSourceRef {
+    pub(super) fn new(r: PassiveFluidSourceRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> PassiveFluidSourceRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `PowerConsumerRef` proving that a wire
+/// request's claimed generation has been checked against the server's
+/// per-slot sidecar inside `StationPowerBuffers`. Construct via
+/// `World::validate_power_consumer_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so
+/// `World::validate_power_consumer_ref` can return it, and so wire
+/// handlers in `world` can consume it.
+//
+// No wire handler consumes `ValidatedPowerConsumerRef` yet — this is
+// infrastructure for #82 so the pattern shape is settled before the
+// protocol migration (#75) lands wire-reachable power-buffer slot
+// mutations. Clients today don't hold handles to power-buffer slots
+// directly (stations are addressed via `SegmentLocalStationId`/
+// `StationId`), so this gate will likely persist longer than the fluid
+// ones. Suppress dead-code in non-test builds; the inline
+// `power_consumer_sidecar_tests` module in `orchestrator.rs` exercises
+// every item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedPowerConsumerRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedPowerConsumerRef(PowerConsumerRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedPowerConsumerRef {
+    pub(super) fn new(r: PowerConsumerRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> PowerConsumerRef {
         self.0
     }
 }

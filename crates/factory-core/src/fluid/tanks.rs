@@ -3,6 +3,20 @@
 //! Tanks provide pool capacity to fluid networks and are attached to fluid nodes.
 //! This module provides the SoA storage for tank data, used by World to track
 //! tanks across all fluid networks.
+//!
+//! ## Slot lifecycle invariants
+//!
+//! `FluidTankId` is a narrow `u16` slot index (post-#82); the per-slot
+//! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+//! only at wire ingress via `World::validate_fluid_tank_ref` +
+//! `ValidatedFluidTankRef`. Internal `is_valid` checks are pure liveness.
+//!
+//! The hand-rolled `add` and the macro-emitted `remove`/`tombstone` are the
+//! only sanctioned slot-lifecycle mutators. All other methods treat slot state
+//! as read-only. Any new lifecycle-mutating method must touch `is_alive`,
+//! `free_list`, `generations`, and every data column a reused slot must not
+//! inherit from the prior occupant, in one function body. `WakeableArrays`
+//! is not impl'd here, so `wake_at_tick` is not in scope.
 
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
@@ -31,7 +45,7 @@ pub struct FluidTankArrays {
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(FluidTankArrays, FluidTankId);
+impl_tombstoned_arrays!(FluidTankArrays, FluidTankId, narrow);
 
 impl FluidTankArrays {
     /// Creates an empty tank array.
@@ -43,13 +57,12 @@ impl FluidTankArrays {
     pub fn add(&mut self, capacity: FluidVolume, node: FluidNodeId) -> FluidTankId {
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
+            self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
             self.capacity[idx] = capacity;
             self.node[idx] = node;
             self.dead_count -= 1;
-            FluidTankId::new(reuse_idx, generation)
+            FluidTankId::new(reuse_idx)
         } else {
             let idx = self.capacity.len();
             self.is_alive.resize(idx + 1);
@@ -57,7 +70,7 @@ impl FluidTankArrays {
             self.generations.push(0);
             self.capacity.push(capacity);
             self.node.push(node);
-            FluidTankId::new(idx as u16, 0)
+            FluidTankId::new(idx as u16)
         }
     }
 
@@ -94,12 +107,12 @@ impl FluidTankArrays {
         self.generations.len().saturating_sub(self.dead_count)
     }
 
-    /// Returns an iterator over all alive tank IDs with correct generations.
+    /// Returns an iterator over all alive tank IDs.
     #[cfg(test)]
     fn alive_tanks(&self) -> impl Iterator<Item = FluidTankId> + '_ {
         self.is_alive
             .iter_set_bits()
-            .map(|idx| FluidTankId::new(idx as u16, self.generations[idx]))
+            .map(|idx| FluidTankId::new(idx as u16))
     }
 
     /// Returns total capacity for all tanks attached to a given node.
@@ -175,11 +188,20 @@ mod tests {
         let tank = tanks.add(1000, node);
         tanks.remove(tank);
 
-        // Stale ID should not access new data
-        let tank2 = tanks.add(9999, node);
+        // After tombstone (not yet reused), any access via the freed id
+        // is liveness-rejected.
         assert_eq!(tanks.capacity(tank), None);
-        assert_eq!(tanks.capacity(tank2), Some(9999));
         assert_eq!(tanks.node(tank), None);
+
+        // Post-#82: narrow ids mean the freed id and the reused id
+        // compare equal, and internal `is_valid` is pure liveness. So
+        // the stale id transparently reads the reused slot's data.
+        // Wire-level ABA detection lives in
+        // `World::validate_fluid_tank_ref` via the sidecar.
+        let tank2 = tanks.add(9999, node);
+        assert_eq!(tank2.idx(), tank.idx());
+        assert_eq!(tanks.generation(tank2.idx()), Some(1));
+        assert_eq!(tanks.capacity(tank2), Some(9999));
         assert_eq!(tanks.node(tank2), Some(node));
     }
 
@@ -196,8 +218,9 @@ mod tests {
 
         // Should reuse slot 0
         assert_eq!(tank2.idx(), 0);
-        // But with a new generation
-        assert_ne!(tank1.generation(), tank2.generation());
+        // Sidecar bumps on reuse; narrow ids compare equal but the
+        // per-slot generation counter has advanced.
+        assert_eq!(tanks.generation(tank2.idx()), Some(1));
         assert_eq!(tanks.capacity(tank2), Some(2000));
         assert_eq!(tanks.alive_count(), 1);
     }
