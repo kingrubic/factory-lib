@@ -165,3 +165,34 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 **`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `world/graph.rs`.)
 
 When adding new SoA types, place them alongside their primary entity type (e.g., `FooArrays` goes in the same file as `Foo`).
+
+## Container Choice: DenseMap vs BTreeMap vs SoA
+
+Three storage shapes show up repeatedly. The choice between them is driven by workload, not preference. This rubric captures what we've learned through the #72 umbrella migrations (#76–#83) and the B1 portion of #83.
+
+### Decision axes
+
+1. **Hot-path iteration?** If per-tick execution walks the full container, DenseMap (Vec-backed, cache-friendly) or a bespoke SoA wins. BTreeMap's pointer-chasing hurts.
+2. **Who allocates?** If the container owns allocation, DenseMap's `allocate()` gives you freelist reuse for free. If you're a reverse index keyed by ids minted somewhere else, you don't control reuse — either container works.
+3. **Slot reuse / ABA?** Only matters if keys get reused. Monotonic counter (BTreeMap or DenseMap-via-`insert`) = no reuse = no ABA. `DenseMap::allocate` freelist reuse = needs a per-slot generation sidecar (the #72 pattern).
+4. **SoA vs AoS?** SoA (parallel Vecs per field) fundamentally can't be a BTreeMap — you need Vec indexing for cache locality. If you want SoA, you're picking between a bespoke tombstoned SoA container and DenseMap, not BTreeMap.
+
+### Shapes we use
+
+**Bespoke tombstoned SoA** (`FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SegmentStationArrays`, the five world-level power arrays): per-tick iteration, u16 keys, `PackedBitmap` liveness, `Vec<u16> generations` sidecar for wire-ABA, per-type `remove`/`add` that touch all lifecycle fields atomically. This is the right pick when you iterate the whole container on the hot path and you want narrow ids for cache pressure.
+
+**DenseMap with freelist reuse** (`power_networks`, `drone_networks`, `fluid_networks`): per-tick iteration keyed by id, AoS values (often `Arc<RwLock<_>>`), u32 keys, allocation goes through a `FluidNetAlloc` / `PowerNetAlloc` / `DroneNetAlloc` wrapper that pops from the free list and bumps a World-owned `Vec<u16>` generation sidecar on reuse. Right when you want the Vec-backed iteration speed but the entity can't fit a flat SoA layout (networks own Arcs/locks/sub-graphs).
+
+**DenseMap without freelist reuse** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`, `network_config_ids`): reverse indexes keyed by ids minted elsewhere. These would work equally well as BTreeMap — they are mutation-path-only, never iterated on the hot path, and their keys (`PowerNodeId`, `DroneNetworkId`) are either monotonic or reused via an allocator that owns its own sidecar. DenseMap was chosen for O(1) lookup consistency with the rest of `World`, not for a hot-loop win. If BTreeMap ever reads cleaner in a specific site, swapping is a wash — not a regression.
+
+**BTreeMap** (`World.segments`, `PowerNodeGraph::nodes`, `FluidNodeGraph::nodes`, `network_to_nodes`, `entity_to_node`): deterministic iteration order (important for lockstep), mutation-path-only access, ids come from a monotonic counter (no reuse ⇒ no ABA), and the O(log n) lookup is fine at this container's scale. Also the right pick inside a macro like `define_node_graph!` that is shared between fluid and power and can't assume DenseMap's freelist reuse is desired.
+
+### ABA hazard: only where slot reuse happens
+
+A monotonic counter plus any container (BTreeMap or DenseMap-via-`insert`) has no reuse, and a stale id resolves to `None` at lookup time → wire validation returns `StaleRefError::NotFound`. No sidecar needed. The sidecar earns its keep only where slot reuse actually happens: `DenseMap::allocate`-driven reuse, and the merge-releases-absorbed-slot path in power networks. #72's "is Part B worth doing?" open question on purely monotonic ids is resolved by this rubric: only if/when reuse lands for that id type.
+
+### What not to do
+
+- Don't pick DenseMap for a mutation-path-only reverse index "for consistency." The hot-path argument doesn't apply there and you lose nothing by going to BTreeMap if it reads cleaner.
+- Don't pick BTreeMap for a hot-iterated container "because deterministic." DenseMap iteration is already deterministic (Vec index order); determinism is a BTreeMap property relative to HashMap, not relative to DenseMap.
+- Don't migrate node-id storage from BTreeMap to DenseMap unless you actually want per-node freelist reuse. For nodes, reuse saves no memory (nodes don't churn like merge-absorbed networks do) and costs a reverse-index ABA audit across every container keyed by the node id. #76 (fluid) and #83 Part B (power) both made this call.
