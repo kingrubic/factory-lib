@@ -45,7 +45,7 @@ pub struct FluidTankArrays {
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(FluidTankArrays, FluidTankId, narrow);
+impl_tombstoned_arrays!(FluidTankArrays, FluidTankId, narrow, u16);
 
 impl FluidTankArrays {
     /// Creates an empty tank array.

@@ -10,8 +10,10 @@
 pub mod mutation;
 
 use factory_types::{
-    BeltRef, ConnectionBufferRef, FactoryRef, FlightId, FluidNetworkRef, FluidTankRef, ItemType,
-    PassiveFluidSourceRef, PowerConsumerRef, RouterRef, SegmentId, StationRef, StorageRef, Ticks,
+    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId,
+    FactoryRef, FlightId, FluidNetworkRef, FluidTankRef, ItemType, PassiveConsumerId,
+    PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, RouterRef, SegmentId, StationRef,
+    StorageRef, Ticks,
 };
 use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -297,6 +299,53 @@ pub struct WirePassiveFluidSourceRef {
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WirePowerConsumerRef {
     pub r: PowerConsumerRef,
+    pub generation: u16,
+}
+
+// =============================================================================
+// World-level power wire refs (#83)
+// =============================================================================
+//
+// World-level power ids are bare ids (no `{ segment, local }` wrapper
+// needed — they live directly on `World`). The wire refs carry the id
+// plus the client's claimed per-slot generation. Server resolves via
+// `World::validate_*_ref`, which checks against the u16 sidecar inside
+// the corresponding SoA container in `world/power_api.rs`.
+//
+// No wire handler consumes these yet. TODO(#86).
+
+/// Wire-format energy buffer reference. See umbrella #72 and issue #83.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireEnergyBufferRef {
+    pub id: EnergyBufferId,
+    pub generation: u16,
+}
+
+/// Wire-format passive consumer reference. See umbrella #72 and issue #83.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WirePassiveConsumerRef {
+    pub id: PassiveConsumerId,
+    pub generation: u16,
+}
+
+/// Wire-format active power buffer reference. See umbrella #72 and issue #83.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireActivePowerBufferRef {
+    pub id: ActivePowerBufferId,
+    pub generation: u16,
+}
+
+/// Wire-format passive generator reference. See umbrella #72 and issue #83.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WirePassiveGeneratorRef {
+    pub id: PassiveGeneratorId,
+    pub generation: u16,
+}
+
+/// Wire-format cyclic generator reference. See umbrella #72 and issue #83.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireCyclicGeneratorRef {
+    pub id: CyclicGeneratorId,
     pub generation: u16,
 }
 

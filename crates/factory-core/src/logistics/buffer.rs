@@ -1997,7 +1997,8 @@ impl ConnectionBufferArrays {
 crate::utils::soa_macros::impl_tombstoned_arrays!(
     ConnectionBufferArrays,
     ConnectionBufferId,
-    narrow
+    narrow,
+    u16
 );
 
 #[cfg(test)]

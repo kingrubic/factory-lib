@@ -58,13 +58,14 @@ pub(crate) use impl_generational_id;
 /// impl_tombstoned_arrays!(EnergyBufferArrays, EnergyBufferId);
 /// ```
 macro_rules! impl_tombstoned_arrays {
-    // Legacy arm: generational id. Width comes from the `GenerationalId` impl,
-    // `compare_generation` compares against the id's generation counter, and
-    // `id_to_width` returns `id.raw_index()`.
+    // Legacy arm: generational id. Width and GenWidth both come from the
+    // `GenerationalId` impl, `compare_generation` compares against the id's
+    // generation counter, and `id_to_width` returns `id.raw_index()`.
     ($Type:ty, $IdType:ty) => {
         impl $crate::utils::soa_lifecycle::TombstonedArrays for $Type {
             type Id = $IdType;
             type Width = <$IdType as $crate::utils::soa_lifecycle::GenerationalId>::Width;
+            type GenWidth = <$IdType as $crate::utils::soa_lifecycle::GenerationalId>::Width;
 
             #[inline]
             fn is_alive(&self) -> &$crate::utils::PackedBitmap {
@@ -77,12 +78,12 @@ macro_rules! impl_tombstoned_arrays {
             }
 
             #[inline]
-            fn generations(&self) -> &[Self::Width] {
+            fn generations(&self) -> &[Self::GenWidth] {
                 &self.generations
             }
 
             #[inline]
-            fn generations_mut(&mut self) -> &mut Vec<Self::Width> {
+            fn generations_mut(&mut self) -> &mut Vec<Self::GenWidth> {
                 &mut self.generations
             }
 
@@ -107,7 +108,7 @@ macro_rules! impl_tombstoned_arrays {
             }
 
             #[inline]
-            fn compare_generation(id: Self::Id, stored: Self::Width) -> bool {
+            fn compare_generation(id: Self::Id, stored: Self::GenWidth) -> bool {
                 <$IdType as $crate::utils::soa_lifecycle::GenerationalId>::generation(&id) == stored
             }
 
@@ -118,13 +119,19 @@ macro_rules! impl_tombstoned_arrays {
         }
     };
 
-    // Narrow arm: `DenseId`-only id with `u16` storage. No generation check —
-    // `compare_generation` uses the trait default (always true). The target
-    // type must have `generations: Vec<u16>` and `free_list: Vec<u16>`.
-    ($Type:ty, $IdType:ty, narrow) => {
+    // Narrow arm: `DenseId`-only id with `$Width` index storage and a fixed
+    // `u16` generation sidecar. No generation check — `compare_generation`
+    // uses the trait default (always true). The target type must have
+    // `generations: Vec<u16>` and `free_list: Vec<$Width>`.
+    //
+    // `$Width` is typically `u16` for segment-local ids and `u32` for
+    // world-level ids (per the world-global convention). The sidecar width
+    // stays `u16` regardless, per #76's drift-threshold precondition.
+    ($Type:ty, $IdType:ty, narrow, $Width:ty) => {
         impl $crate::utils::soa_lifecycle::TombstonedArrays for $Type {
             type Id = $IdType;
-            type Width = u16;
+            type Width = $Width;
+            type GenWidth = u16;
 
             #[inline]
             fn is_alive(&self) -> &$crate::utils::PackedBitmap {
@@ -157,18 +164,18 @@ macro_rules! impl_tombstoned_arrays {
             }
 
             #[inline]
-            fn free_list(&self) -> &[u16] {
+            fn free_list(&self) -> &[$Width] {
                 &self.free_list
             }
 
             #[inline]
-            fn free_list_mut(&mut self) -> &mut Vec<u16> {
+            fn free_list_mut(&mut self) -> &mut Vec<$Width> {
                 &mut self.free_list
             }
 
             #[inline]
-            fn id_to_width(id: Self::Id) -> u16 {
-                <$IdType as factory_types::DenseId>::to_index(id) as u16
+            fn id_to_width(id: Self::Id) -> $Width {
+                <$IdType as factory_types::DenseId>::to_index(id) as $Width
             }
         }
 
@@ -187,4 +194,5 @@ macro_rules! impl_tombstoned_arrays {
 pub(crate) use impl_tombstoned_arrays;
 
 // The narrow arm of `impl_tombstoned_arrays!` is exercised end-to-end by
-// `StorageArrays` in `crate::logistics::storage_arrays` and its inline tests.
+// `StorageArrays` in `crate::logistics::storage_arrays` (u16 width) and by
+// the world-level power containers in `crate::world::power_api` (u32 width).

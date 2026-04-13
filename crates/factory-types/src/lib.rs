@@ -717,11 +717,94 @@ impl PowerConsumerId {
     }
 }
 
-define_generational_id!(EnergyBufferId, ord);
-define_generational_id!(PassiveConsumerId, ord);
-define_generational_id!(ActivePowerBufferId, ord);
-define_generational_id!(PassiveGeneratorId, ord);
-define_generational_id!(CyclicGeneratorId, ord);
+define_simple_id!(EnergyBufferId, u32);
+define_simple_id!(PassiveConsumerId, u32);
+define_simple_id!(ActivePowerBufferId, u32);
+define_simple_id!(PassiveGeneratorId, u32);
+define_simple_id!(CyclicGeneratorId, u32);
+
+impl EnergyBufferId {
+    /// Creates a new energy buffer ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedEnergyBufferRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `EnergyBufferArrays`. See #83.
+    #[inline]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl PassiveConsumerId {
+    /// Creates a new passive consumer ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. See
+    /// `factory-core::world::ref_validation::ValidatedPassiveConsumerRef`.
+    #[inline]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl ActivePowerBufferId {
+    /// Creates a new active power buffer ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. See
+    /// `factory-core::world::ref_validation::ValidatedActivePowerBufferRef`.
+    #[inline]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl PassiveGeneratorId {
+    /// Creates a new passive generator ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. See
+    /// `factory-core::world::ref_validation::ValidatedPassiveGeneratorRef`.
+    #[inline]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+impl CyclicGeneratorId {
+    /// Creates a new cyclic generator ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. See
+    /// `factory-core::world::ref_validation::ValidatedCyclicGeneratorRef`.
+    #[inline]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
 
 // =============================================================================
 // Power Role

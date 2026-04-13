@@ -53,7 +53,7 @@ pub struct StorageArrays {
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(StorageArrays, StorageId, narrow);
+impl_tombstoned_arrays!(StorageArrays, StorageId, narrow, u16);
 
 impl StorageArrays {
     /// Creates an empty container.

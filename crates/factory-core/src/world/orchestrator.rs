@@ -979,6 +979,215 @@ impl World {
         Ok(ValidatedPowerConsumerRef::new(r))
     }
 
+    /// Validates a wire-supplied `EnergyBufferId` against the per-slot
+    /// generation sidecar in `World.energy_buffer_arrays`.
+    ///
+    /// Returns `NotFound` when the slot is out of range or has been
+    /// tombstoned (freed without reuse). Returns `Mismatch` when the
+    /// slot is alive but the client's claimed generation does not match
+    /// the server's current sidecar value.
+    ///
+    /// Infrastructure for the wire-ABA defense umbrella (#83). No wire
+    /// handler consumes the returned `ValidatedEnergyBufferRef` yet.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for an energy buffer mutation consumes the returned
+    // `ValidatedEnergyBufferRef`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_energy_buffer_ref(
+        &self,
+        id: EnergyBufferId,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedEnergyBufferRef,
+        super::ref_validation::StaleRefError<EnergyBufferId>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedEnergyBufferRef};
+        let arrays = &self.energy_buffer_arrays;
+        let Some(current_generation) = arrays.generation(id.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(id) {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r: id,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedEnergyBufferRef::new(id))
+    }
+
+    /// Validates a wire-supplied `PassiveConsumerId` against the per-slot
+    /// generation sidecar in `World.passive_consumer_arrays`. See
+    /// `validate_energy_buffer_ref` for the shape and error semantics.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a passive consumer mutation consumes the returned
+    // `ValidatedPassiveConsumerRef`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_passive_consumer_ref(
+        &self,
+        id: PassiveConsumerId,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedPassiveConsumerRef,
+        super::ref_validation::StaleRefError<PassiveConsumerId>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedPassiveConsumerRef};
+        let arrays = &self.passive_consumer_arrays;
+        let Some(current_generation) = arrays.generation(id.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(id) {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r: id,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedPassiveConsumerRef::new(id))
+    }
+
+    /// Validates a wire-supplied `ActivePowerBufferId` against the
+    /// per-slot generation sidecar in `World.active_power_buffer_arrays`.
+    /// See `validate_energy_buffer_ref` for the shape and error
+    /// semantics.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for an active power buffer mutation consumes the returned
+    // `ValidatedActivePowerBufferRef`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_active_power_buffer_ref(
+        &self,
+        id: ActivePowerBufferId,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedActivePowerBufferRef,
+        super::ref_validation::StaleRefError<ActivePowerBufferId>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedActivePowerBufferRef};
+        let arrays = &self.active_power_buffer_arrays;
+        let Some(current_generation) = arrays.generation(id.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(id) {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r: id,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedActivePowerBufferRef::new(id))
+    }
+
+    /// Validates a wire-supplied `PassiveGeneratorId` against the
+    /// per-slot generation sidecar in `World.passive_generator_arrays`.
+    /// See `validate_energy_buffer_ref` for the shape and error
+    /// semantics.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a passive generator mutation consumes the returned
+    // `ValidatedPassiveGeneratorRef`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_passive_generator_ref(
+        &self,
+        id: PassiveGeneratorId,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedPassiveGeneratorRef,
+        super::ref_validation::StaleRefError<PassiveGeneratorId>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedPassiveGeneratorRef};
+        let arrays = &self.passive_generator_arrays;
+        let Some(current_generation) = arrays.generation(id.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(id) {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r: id,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedPassiveGeneratorRef::new(id))
+    }
+
+    /// Validates a wire-supplied `CyclicGeneratorId` against the per-slot
+    /// generation sidecar in `World.cyclic_generator_arrays`. See
+    /// `validate_energy_buffer_ref` for the shape and error semantics.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a cyclic generator mutation consumes the returned
+    // `ValidatedCyclicGeneratorRef`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_cyclic_generator_ref(
+        &self,
+        id: CyclicGeneratorId,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedCyclicGeneratorRef,
+        super::ref_validation::StaleRefError<CyclicGeneratorId>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedCyclicGeneratorRef};
+        let arrays = &self.cyclic_generator_arrays;
+        let Some(current_generation) = arrays.generation(id.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(id) {
+            return Err(StaleRefError::NotFound {
+                r: id,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r: id,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedCyclicGeneratorRef::new(id))
+    }
+
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
     ///
     /// Returns `None` if the segment or storage doesn't exist.
@@ -3519,5 +3728,212 @@ mod power_consumer_sidecar_tests {
     #[test]
     fn size_of_power_consumer_id_is_two_bytes() {
         assert_eq!(core::mem::size_of::<PowerConsumerId>(), 2);
+    }
+}
+
+#[cfg(test)]
+mod world_power_sidecar_tests {
+    //! Tests for the per-slot generation sidecars on the five world-level
+    //! power tombstoned SoA containers and their
+    //! `World::validate_*_ref` helpers (#83). These containers live on
+    //! `World` directly (not on a segment), so validation does not need
+    //! a segment lookup. Mirrors the shape of prior sidecar test
+    //! modules; the bump-on-reuse + Validated ref flow is covered for
+    //! each id in turn.
+    use super::*;
+    use crate::power::PowerCycle;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{
+        ActivePowerBufferId, CyclicGeneratorId, EnergyBufferId, PassiveConsumerId,
+        PassiveGeneratorId,
+    };
+
+    // -------------------------------------------------------------------
+    // EnergyBufferId
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn energy_buffer_fresh_allocate_starts_at_generation_zero() {
+        let mut world = World::new();
+        let id = world.add_energy_buffer(1_000);
+        assert_eq!(world.energy_buffer_arrays.generation(id.idx()), Some(0));
+        let validated = world.validate_energy_buffer_ref(id, 0).unwrap();
+        assert_eq!(validated.raw(), id);
+    }
+
+    #[test]
+    fn energy_buffer_slot_reuse_bumps_generation() {
+        let mut world = World::new();
+        let id0 = world.add_energy_buffer(1_000);
+        world.remove_energy_buffer(id0).unwrap();
+        let id1 = world.add_energy_buffer(2_000);
+        assert_eq!(id1.idx(), id0.idx(), "free list should reuse the slot");
+        assert_eq!(world.energy_buffer_arrays.generation(id1.idx()), Some(1));
+
+        let err = world.validate_energy_buffer_ref(id0, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(r, id0);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch"),
+        }
+        assert!(world.validate_energy_buffer_ref(id1, 1).is_ok());
+    }
+
+    #[test]
+    fn energy_buffer_validate_rejects_tombstoned_slot() {
+        let mut world = World::new();
+        let id = world.add_energy_buffer(1_000);
+        world.remove_energy_buffer(id).unwrap();
+        let err = world.validate_energy_buffer_ref(id, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn energy_buffer_validate_rejects_out_of_range_slot() {
+        let world = World::new();
+        let bogus = EnergyBufferId::new(42);
+        let err = world.validate_energy_buffer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    // -------------------------------------------------------------------
+    // PassiveConsumerId
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn passive_consumer_slot_reuse_bumps_generation() {
+        let mut world = World::new();
+        let id0 = world.add_passive_consumer(100);
+        world.remove_passive_consumer(id0).unwrap();
+        let id1 = world.add_passive_consumer(200);
+        assert_eq!(id1.idx(), id0.idx());
+        assert_eq!(world.passive_consumer_arrays.generation(id1.idx()), Some(1));
+        let err = world.validate_passive_consumer_ref(id0, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::Mismatch { .. }));
+        let validated = world.validate_passive_consumer_ref(id1, 1).unwrap();
+        assert_eq!(validated.raw(), id1);
+    }
+
+    #[test]
+    fn passive_consumer_validate_rejects_out_of_range_slot() {
+        let world = World::new();
+        let bogus = PassiveConsumerId::new(99);
+        let err = world.validate_passive_consumer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    // -------------------------------------------------------------------
+    // PassiveGeneratorId
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn passive_generator_slot_reuse_bumps_generation() {
+        let mut world = World::new();
+        let id0 = world.add_passive_generator(100);
+        world.remove_passive_generator(id0).unwrap();
+        let id1 = world.add_passive_generator(200);
+        assert_eq!(id1.idx(), id0.idx());
+        assert_eq!(
+            world.passive_generator_arrays.generation(id1.idx()),
+            Some(1)
+        );
+        assert!(matches!(
+            world.validate_passive_generator_ref(id0, 0).unwrap_err(),
+            StaleRefError::Mismatch { .. }
+        ));
+        let validated = world.validate_passive_generator_ref(id1, 1).unwrap();
+        assert_eq!(validated.raw(), id1);
+    }
+
+    #[test]
+    fn passive_generator_validate_rejects_out_of_range_slot() {
+        let world = World::new();
+        let bogus = PassiveGeneratorId::new(7);
+        let err = world.validate_passive_generator_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    // -------------------------------------------------------------------
+    // CyclicGeneratorId
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn cyclic_generator_slot_reuse_bumps_generation() {
+        let mut world = World::new();
+        let node = world.add_power_node();
+        let cycle = world.add_power_cycle(PowerCycle::solar(1_000, 100, 200, 800, 900, 1));
+        let id0 = world.add_cyclic_generator(node, cycle, 100).unwrap();
+        world.remove_cyclic_generator(id0).unwrap();
+        let id1 = world.add_cyclic_generator(node, cycle, 200).unwrap();
+        assert_eq!(id1.idx(), id0.idx());
+        assert_eq!(world.cyclic_generator_arrays.generation(id1.idx()), Some(1));
+        assert!(matches!(
+            world.validate_cyclic_generator_ref(id0, 0).unwrap_err(),
+            StaleRefError::Mismatch { .. }
+        ));
+        let validated = world.validate_cyclic_generator_ref(id1, 1).unwrap();
+        assert_eq!(validated.raw(), id1);
+    }
+
+    #[test]
+    fn cyclic_generator_validate_rejects_out_of_range_slot() {
+        let world = World::new();
+        let bogus = CyclicGeneratorId::new(3);
+        let err = world.validate_cyclic_generator_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    // -------------------------------------------------------------------
+    // ActivePowerBufferId
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn active_power_buffer_slot_reuse_bumps_generation() {
+        let mut world = World::new();
+        let id0 = world.add_active_power_buffer(1_000, 100);
+        world.remove_active_power_buffer(id0).unwrap();
+        let id1 = world.add_active_power_buffer(2_000, 200);
+        assert_eq!(id1.idx(), id0.idx());
+        assert_eq!(
+            world.active_power_buffer_arrays.generation(id1.idx()),
+            Some(1)
+        );
+        assert!(matches!(
+            world.validate_active_power_buffer_ref(id0, 0).unwrap_err(),
+            StaleRefError::Mismatch { .. }
+        ));
+        let validated = world.validate_active_power_buffer_ref(id1, 1).unwrap();
+        assert_eq!(validated.raw(), id1);
+    }
+
+    #[test]
+    fn active_power_buffer_validate_rejects_out_of_range_slot() {
+        let world = World::new();
+        let bogus = ActivePowerBufferId::new(5);
+        let err = world
+            .validate_active_power_buffer_ref(bogus, 0)
+            .unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    // -------------------------------------------------------------------
+    // Id size sanity checks
+    // -------------------------------------------------------------------
+
+    #[test]
+    fn world_power_id_sizes_are_four_bytes() {
+        // World-level power ids are u32-indexed (no generation field).
+        assert_eq!(core::mem::size_of::<EnergyBufferId>(), 4);
+        assert_eq!(core::mem::size_of::<PassiveConsumerId>(), 4);
+        assert_eq!(core::mem::size_of::<ActivePowerBufferId>(), 4);
+        assert_eq!(core::mem::size_of::<PassiveGeneratorId>(), 4);
+        assert_eq!(core::mem::size_of::<CyclicGeneratorId>(), 4);
     }
 }

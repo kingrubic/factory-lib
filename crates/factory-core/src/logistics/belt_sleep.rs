@@ -296,7 +296,7 @@ impl BeltSleepArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(BeltSleepArrays, BeltId, narrow);
+crate::utils::soa_macros::impl_tombstoned_arrays!(BeltSleepArrays, BeltId, narrow, u16);
 
 impl WakeableArrays for BeltSleepArrays {
     #[inline]

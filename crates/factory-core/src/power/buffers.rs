@@ -81,7 +81,7 @@ pub struct StationPowerBuffers {
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(StationPowerBuffers, PowerConsumerId, narrow);
+impl_tombstoned_arrays!(StationPowerBuffers, PowerConsumerId, narrow, u16);
 
 impl StationPowerBuffers {
     pub fn new() -> Self {

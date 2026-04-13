@@ -425,10 +425,7 @@ fn attach_nonexistent_buffer_returns_error() {
     let mut world = World::new_sequential();
     let node = world.add_power_node();
 
-    let bad_buf = EnergyBufferId {
-        index: 999,
-        generation: 0,
-    };
+    let bad_buf = EnergyBufferId::new(999);
     assert_eq!(
         world.attach_energy_buffer(bad_buf, node),
         Err(EnergyBufferError::BufferNotFound(bad_buf)),

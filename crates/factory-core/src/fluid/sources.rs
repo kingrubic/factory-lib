@@ -46,7 +46,7 @@ pub struct PassiveFluidSourceArrays {
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(PassiveFluidSourceArrays, PassiveFluidSourceId, narrow);
+impl_tombstoned_arrays!(PassiveFluidSourceArrays, PassiveFluidSourceId, narrow, u16);
 
 impl PassiveFluidSourceArrays {
     /// Creates an empty source array.

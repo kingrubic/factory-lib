@@ -38,7 +38,7 @@ impl EntityId for factory_types::BeltId {
 
 impl EntityId for factory_types::ActivePowerBufferId {
     fn idx(&self) -> usize {
-        self.index as usize
+        self.0 as usize
     }
 }
 

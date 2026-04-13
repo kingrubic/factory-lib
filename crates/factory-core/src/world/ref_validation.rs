@@ -15,8 +15,9 @@
 //! complete.
 
 use factory_types::{
-    BeltRef, ConnectionBufferRef, FactoryRef, FluidNetworkRef, FluidTankRef, PassiveFluidSourceRef,
-    PowerConsumerRef, RouterRef, StorageRef,
+    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId,
+    FactoryRef, FluidNetworkRef, FluidTankRef, PassiveConsumerId, PassiveFluidSourceRef,
+    PassiveGeneratorId, PowerConsumerRef, RouterRef, StorageRef,
 };
 
 /// Generic stale-ref error.
@@ -372,6 +373,107 @@ impl ValidatedPowerConsumerRef {
     }
 
     pub(crate) fn raw(&self) -> PowerConsumerRef {
+        self.0
+    }
+}
+
+// =============================================================================
+// World-level power tombstoned SoA Validated*Refs (#83)
+// =============================================================================
+//
+// These wrap bare world-level ids directly — there is no `EnergyBufferRef` /
+// `PassiveConsumerRef` etc. in factory-types because these entities live on
+// `World` rather than a segment, so there is no `{ segment, local }` pair to
+// carry. Construction goes through `World::validate_*_ref` helpers that check
+// the caller's claimed generation against the per-slot sidecar inside the
+// corresponding SoA container in `world/power_api.rs`.
+
+/// Unforgeable wrapper over `EnergyBufferId`. Construct via
+/// `World::validate_energy_buffer_ref`.
+// TODO(#86): remove the dead-code gate when a wire handler consumes this.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedEnergyBufferRef(EnergyBufferId);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedEnergyBufferRef {
+    pub(super) fn new(id: EnergyBufferId) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn raw(&self) -> EnergyBufferId {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `PassiveConsumerId`. Construct via
+/// `World::validate_passive_consumer_ref`.
+// TODO(#86): remove the dead-code gate when a wire handler consumes this.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedPassiveConsumerRef(PassiveConsumerId);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedPassiveConsumerRef {
+    pub(super) fn new(id: PassiveConsumerId) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn raw(&self) -> PassiveConsumerId {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `ActivePowerBufferId`. Construct via
+/// `World::validate_active_power_buffer_ref`.
+// TODO(#86): remove the dead-code gate when a wire handler consumes this.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedActivePowerBufferRef(ActivePowerBufferId);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedActivePowerBufferRef {
+    pub(super) fn new(id: ActivePowerBufferId) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn raw(&self) -> ActivePowerBufferId {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `PassiveGeneratorId`. Construct via
+/// `World::validate_passive_generator_ref`.
+// TODO(#86): remove the dead-code gate when a wire handler consumes this.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedPassiveGeneratorRef(PassiveGeneratorId);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedPassiveGeneratorRef {
+    pub(super) fn new(id: PassiveGeneratorId) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn raw(&self) -> PassiveGeneratorId {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `CyclicGeneratorId`. Construct via
+/// `World::validate_cyclic_generator_ref`.
+// TODO(#86): remove the dead-code gate when a wire handler consumes this.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedCyclicGeneratorRef(CyclicGeneratorId);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedCyclicGeneratorRef {
+    pub(super) fn new(id: CyclicGeneratorId) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn raw(&self) -> CyclicGeneratorId {
         self.0
     }
 }

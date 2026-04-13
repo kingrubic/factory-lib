@@ -210,7 +210,18 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `World::validate_passive_fluid_source_ref`, and
 ///   `World::validate_power_consumer_ref` respectively. Every archived
 ///   payload bearing one of these ids shrinks from 4 B to 2 B (#82).
-pub const SAVE_VERSION: u32 = 11;
+/// - `12`: `EnergyBufferId`, `PassiveConsumerId`, `ActivePowerBufferId`,
+///   `PassiveGeneratorId`, and `CyclicGeneratorId` narrowed from
+///   `{u32 index, u32 generation}` to plain `u32`. The sidecars inside
+///   `EnergyBufferArrays`, `PassiveConsumerArrays`,
+///   `ActivePowerBufferArrays`, `PassiveGeneratorArrays`, and
+///   `CyclicGeneratorArrays` shrink from `Vec<u32>` to `Vec<u16>` (per
+///   the drift-threshold precondition) and are consulted only at wire
+///   ingress via the corresponding `World::validate_*_ref` helpers.
+///   Each id shrinks from 8 B to 4 B, and each sidecar slot from 4 B to
+///   2 B (#83). Closes the bespoke-SoA track of umbrella #72 for
+///   world-level power.
+pub const SAVE_VERSION: u32 = 12;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

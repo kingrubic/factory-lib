@@ -1334,7 +1334,7 @@ impl RouterArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(RouterArrays, RouterId, narrow);
+crate::utils::soa_macros::impl_tombstoned_arrays!(RouterArrays, RouterId, narrow, u16);
 
 impl WakeableArrays for RouterArrays {
     #[inline]

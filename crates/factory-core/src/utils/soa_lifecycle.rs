@@ -101,14 +101,19 @@ pub trait TombstonedArrays {
     /// `DenseId` impl. Narrow `define_simple_id!` ids satisfy it directly.
     type Id: DenseId;
 
-    /// The integer width used for generation counters and free-list storage.
+    /// The integer width used for the free-list and slot index storage.
     ///
-    /// Segment-local containers use `u16`; world-level power containers use
-    /// `u32`. Post-migration narrow-id containers always use `u16`. This is an
-    /// associated type (rather than `<Self::Id as GenerationalId>::Width`) so
-    /// that narrow ids that don't implement `GenerationalId` can still supply a
-    /// width.
+    /// Segment-local containers use `u16`; world-level containers use `u32`.
+    /// Tracks the id's index width so `free_list_mut().push(id_to_width(id))`
+    /// is type-correct.
     type Width: Copy + Eq + std::fmt::Display + WidthToUsize;
+
+    /// The integer width used for the generation sidecar.
+    ///
+    /// Always `u16` for narrow-id containers (per #76's drift-threshold
+    /// precondition — wire format carries generations as u16). Legacy
+    /// generational containers mirror the id's `GenerationalId::Width`.
+    type GenWidth: Copy + Eq + std::fmt::Display + WidthToUsize;
 
     /// Returns the is_alive bitmap.
     fn is_alive(&self) -> &PackedBitmap;
@@ -117,10 +122,10 @@ pub trait TombstonedArrays {
     fn is_alive_mut(&mut self) -> &mut PackedBitmap;
 
     /// Returns the generation counters.
-    fn generations(&self) -> &[Self::Width];
+    fn generations(&self) -> &[Self::GenWidth];
 
     /// Returns mutable access to the generation counters.
-    fn generations_mut(&mut self) -> &mut Vec<Self::Width>;
+    fn generations_mut(&mut self) -> &mut Vec<Self::GenWidth>;
 
     /// Returns the dead count.
     fn dead_count(&self) -> usize;
@@ -140,7 +145,7 @@ pub trait TombstonedArrays {
     /// check). Legacy generational containers override this via the macro to
     /// compare against `id.generation()`.
     #[inline]
-    fn compare_generation(_id: Self::Id, _stored: Self::Width) -> bool {
+    fn compare_generation(_id: Self::Id, _stored: Self::GenWidth) -> bool {
         true
     }
 
@@ -288,10 +293,10 @@ pub trait WakeableArrays: TombstonedArrays {
 
     /// Returns disjoint borrows for single-pass drain_due iteration.
     ///
-    /// Implementors return `(&PackedBitmap, &[Width], &mut [Ticks])` giving
+    /// Implementors return `(&PackedBitmap, &[GenWidth], &mut [Ticks])` giving
     /// simultaneous read access to alive bitmap and generations, plus write
     /// access to wake_at_tick for clearing one-shot wakes.
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[Self::Width], &mut [Ticks]);
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[Self::GenWidth], &mut [Ticks]);
 
     /// Drains entities that are due to run at the current tick into a bitmap.
     ///
@@ -317,19 +322,13 @@ pub trait WakeableArrays: TombstonedArrays {
 
 use super::soa_macros::impl_generational_id;
 
-// Segment-local IDs (u16)
-// StorageId, ConnectionBufferId, RouterId, BeltId, FactoryId, FluidTankId,
-// PassiveFluidSourceId, and PowerConsumerId are narrow (u16-only) post-#77…#82;
-// they implement `DenseId` directly via `define_simple_id!` in factory-types,
-// and their SoA containers use the narrow arm of `impl_tombstoned_arrays!`
-// instead of a `GenerationalId` impl.
-
-// Global power IDs (stay u32)
-impl_generational_id!(factory_types::EnergyBufferId, u32);
-impl_generational_id!(factory_types::PassiveConsumerId, u32);
-impl_generational_id!(factory_types::ActivePowerBufferId, u32);
-impl_generational_id!(factory_types::PassiveGeneratorId, u32);
-impl_generational_id!(factory_types::CyclicGeneratorId, u32);
+// Narrow ids (post-#77…#83): StorageId, ConnectionBufferId, RouterId, BeltId,
+// FactoryId, FluidTankId, PassiveFluidSourceId, PowerConsumerId (all u16
+// segment-local) and EnergyBufferId, PassiveConsumerId, ActivePowerBufferId,
+// PassiveGeneratorId, CyclicGeneratorId (all u32 world-level) implement
+// `DenseId` directly via `define_simple_id!` in factory-types, and their SoA
+// containers use the narrow arm of `impl_tombstoned_arrays!` instead of a
+// `GenerationalId` impl.
 
 // Segment-local fluid IDs (still generational)
 impl_generational_id!(factory_types::FluidConsumerId, u16);
