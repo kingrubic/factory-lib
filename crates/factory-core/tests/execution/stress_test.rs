@@ -233,7 +233,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     }
 
     // Add edge from processor to storage
-    let storage_id = StorageId::new(0, 0);
+    let storage_id = StorageId::new(0);
     edges.push(GraphEdge::new(
         BeltId::new(NUM_PRODUCERS as u16, 0),
         GraphEndpoint::new(
@@ -408,7 +408,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     }
 
     // Add edge from processor to storage
-    let storage_id = StorageId::new(0, 0);
+    let storage_id = StorageId::new(0);
     edges.push(GraphEdge::new(
         BeltId::new(NUM_PRODUCERS as u16, 0),
         GraphEndpoint::new(

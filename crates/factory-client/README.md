@@ -85,7 +85,7 @@ let network_id = client.add_power_network(network)?;
 let outputs = client.tick();
 
 // Access world for queries
-let items = client.world().storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))?;
+let items = client.world().storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))?;
 let satisfaction = client.world().power_satisfaction(network_id)?;
 ```
 

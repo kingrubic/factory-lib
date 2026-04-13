@@ -67,7 +67,7 @@ fn simple_production_chain_roundtrip() {
     }
 
     let items_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(items_before > 0, "production should have produced items");
 
@@ -76,7 +76,7 @@ fn simple_production_chain_roundtrip() {
 
     // Verify restored state matches.
     let restored_items = restored
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert_eq!(
         items_before, restored_items,
@@ -91,10 +91,10 @@ fn simple_production_chain_roundtrip() {
     }
 
     let items_original = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let items_restored = restored
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert_eq!(
         items_original, items_restored,
@@ -140,7 +140,7 @@ fn multi_segment_roundtrip() {
 
     // Compare storage contents.
     for &(sid, storage_idx) in &[(seg1_id, 0), (seg2_id, 0)] {
-        let sref = StorageRef::new(sid, StorageId::new(storage_idx, 0));
+        let sref = StorageRef::new(sid, StorageId::new(storage_idx));
         let orig = world.storage_item_count(sref).unwrap();
         let rest = restored.storage_item_count(sref).unwrap();
         assert_eq!(
@@ -157,7 +157,7 @@ fn multi_segment_roundtrip() {
     }
 
     for &(sid, storage_idx) in &[(seg1_id, 0), (seg2_id, 0)] {
-        let sref = StorageRef::new(sid, StorageId::new(storage_idx, 0));
+        let sref = StorageRef::new(sid, StorageId::new(storage_idx));
         let orig = world.storage_item_count(sref).unwrap();
         let rest = restored.storage_item_count(sref).unwrap();
         assert_eq!(orig, rest, "post-restore divergence for segment {:?}", sid);
@@ -192,7 +192,7 @@ fn processor_chain_roundtrip() {
     }
 
     let items_b = world
-        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap();
     assert!(items_b > 0, "processor should have produced ITEM_B");
 
@@ -206,10 +206,10 @@ fn processor_chain_roundtrip() {
     }
 
     let orig = world
-        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap();
     let rest = restored
-        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap();
     assert_eq!(
         orig, rest,
@@ -333,10 +333,10 @@ fn long_run_deterministic_after_roundtrip() {
 
         if tick % 100 == 99 {
             let orig = world
-                .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
+                .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
                 .unwrap();
             let rest = restored
-                .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
+                .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
                 .unwrap();
             assert_eq!(orig, rest, "divergence at tick {}", tick + 1);
         }
@@ -364,7 +364,7 @@ fn emission_pending_survives_roundtrip() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
-    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+    let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run enough ticks for the storage to fill and the factory to be output-blocked
     // with a completed cycle (emission_pending set).
@@ -442,7 +442,7 @@ fn fluid_network_roundtrip() {
         world.run();
     }
 
-    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+    let sref = StorageRef::new(seg_id, StorageId::new(0));
     let items_before = world.storage_item_count(sref).unwrap();
     assert!(items_before > 0, "factory should have produced items");
 
@@ -565,7 +565,7 @@ fn fluid_brownout_roundtrip() {
         restored.run();
 
         if tick % 100 == 99 {
-            let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+            let sref = StorageRef::new(seg_id, StorageId::new(0));
             let orig = world.storage_item_count(sref).unwrap();
             let rest = restored.storage_item_count(sref).unwrap();
             assert_eq!(orig, rest, "fluid brownout divergence at tick {}", tick + 1);
@@ -597,8 +597,8 @@ fn router_round_robin_roundtrip() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
-    let sref0 = StorageRef::new(seg_id, StorageId::new(0, 0));
-    let sref1 = StorageRef::new(seg_id, StorageId::new(1, 0));
+    let sref0 = StorageRef::new(seg_id, StorageId::new(0));
+    let sref1 = StorageRef::new(seg_id, StorageId::new(1));
 
     // Run 200 ticks so router has distributed items unevenly
     // (round-robin index is non-zero).
@@ -727,7 +727,7 @@ fn cyclic_generator_roundtrip() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
-    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+    let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run to mid-cycle (tick 55 = in the "day" plateau).
     for _ in 0..55 {
@@ -837,7 +837,7 @@ fn passive_consumer_roundtrip() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
-    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+    let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     for _ in 0..200 {
         world.run();
@@ -878,7 +878,7 @@ fn storage_lifo_roundtrip() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
-    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+    let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Fill some items.
     for _ in 0..100 {
@@ -936,7 +936,7 @@ fn belt_sleep_wake_roundtrip() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
-    let sref = StorageRef::new(seg_id, StorageId::new(0, 0));
+    let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run to establish sleep/wake patterns.
     for _ in 0..150 {

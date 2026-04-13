@@ -241,7 +241,7 @@ fn build_linear_pipeline_segment(
         // Connect last factory (Layer 10) to storage
         let last_factory_idx = pipeline_start + NUM_LAYERS;
         let last_factory_id = FactoryId::new(last_factory_idx as u16, 0);
-        let storage_id = StorageId::new(pipeline_idx as u16, 0);
+        let storage_id = StorageId::new(pipeline_idx as u16);
         let last_output_buf = factory_output_buffers[last_factory_idx];
 
         edges.push(GraphEdge::new(
@@ -493,7 +493,7 @@ fn build_merging_segment(
     }
 
     // Connect final factory to storage
-    let storage_id = StorageId::new(0, 0);
+    let storage_id = StorageId::new(0);
     let final_output_buf = factory_output_buffers[final_factory_idx];
     edges.push(GraphEdge::new(
         BeltId::new(belt_idx, 0),

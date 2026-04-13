@@ -53,7 +53,7 @@ fn production_chain_produces_items() {
 
     // Verify storage has accumulated C items
     let storage_items = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     // With 5-tick cycles and 2 processors, after pipeline fill (~tick 15),
     // each processor completes ~1 cycle per 5 ticks → ~18 items over 100 ticks.

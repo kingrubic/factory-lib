@@ -1140,7 +1140,7 @@ fn router_reconnect_mid_flow_preserves_items() {
     use factory_types::{BeltId, StorageId};
 
     let belt_to_disconnect = BeltId::new(2, 0);
-    let storage_2_id = StorageId::new(2, 0);
+    let storage_2_id = StorageId::new(2);
 
     // Disconnect the front end (Storage 1 side)
     world

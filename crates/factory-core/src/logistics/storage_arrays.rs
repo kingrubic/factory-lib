@@ -1,0 +1,234 @@
+//! SoA-style tombstoned container for segment-local `Storage` entities.
+//!
+//! `StorageArrays` is the post-#77 home for `Segment.storages`. It wraps a
+//! `Vec<Storage>` with the standard tombstone/generation lifecycle fields
+//! emitted by `impl_tombstoned_arrays!` so that freed slots can be reused
+//! without shuffling indices (no swap-remove) and wire-level stale-ref
+//! detection has a per-slot generation sidecar to consult.
+//!
+//! # Lifecycle atomicity
+//!
+//! The `add`, `remove`, `mark_removed`, and `allocate` methods are the only
+//! sanctioned slot-lifecycle mutators. All other methods treat slot state as
+//! read-only. Any new lifecycle-mutating method **must** update `is_alive`,
+//! `free_list`, and `generations` in the same function body. The sidecar
+//! invariant that `World::validate_storage_ref` relies on is structural: the
+//! mint and bump points live here and cannot be bypassed by a disjoint
+//! borrow.
+//!
+//! # Why single-Vec instead of splitting `Storage` into parallel Vecs
+//!
+//! `Storage` carries an owned `Vec<Option<Stack>>` slot buffer plus a
+//! handful of small counters. Splitting those fields across parallel Vecs
+//! would not improve cache density — the hot path is the nested slot buffer
+//! itself, not the header. Issue #77 explicitly allows a single-Vec SoA
+//! when splitting is not worth it; the lifecycle machinery is identical.
+
+use crate::logistics::storage::Storage;
+use crate::utils::PackedBitmap;
+use crate::utils::soa_lifecycle::TombstonedArrays;
+use crate::utils::soa_macros::impl_tombstoned_arrays;
+use factory_types::StorageId;
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+/// Tombstoned SoA container for `Storage` entities.
+///
+/// See the module docs for the lifecycle atomicity rule: `add` / `remove` /
+/// `mark_removed` are the only sanctioned lifecycle mutators.
+#[derive(Debug, Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct StorageArrays {
+    /// Per-slot `Storage` values. Dead slots keep a placeholder entry so
+    /// positional indexing remains stable; callers must consult `is_alive`
+    /// before reading them as live state.
+    items: Vec<Storage>,
+    /// Bitmap tracking live (non-tombstoned) slots.
+    is_alive: PackedBitmap,
+    /// Per-slot generation counters. Bumped on slot reuse via `add`. Used
+    /// only by `World::validate_storage_ref` for wire-level ABA protection;
+    /// `is_valid` itself is pure liveness on the narrow-id path.
+    generations: Vec<u16>,
+    /// Free list of reusable slot indices.
+    free_list: Vec<u16>,
+    /// Number of dead (tombstoned) slots.
+    dead_count: usize,
+}
+
+impl_tombstoned_arrays!(StorageArrays, StorageId, narrow);
+
+impl StorageArrays {
+    /// Creates an empty container.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Adds a storage and returns its `StorageId`.
+    ///
+    /// Reuses a freed slot if one exists (bumping the per-slot generation)
+    /// or pushes a fresh slot at the tail (generation starts at 0).
+    pub fn add(&mut self, storage: Storage) -> StorageId {
+        if let Some(reuse_idx) = self.free_list.pop() {
+            let idx = reuse_idx as usize;
+            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.is_alive.set(idx);
+            self.items[idx] = storage;
+            self.dead_count -= 1;
+            StorageId::new(reuse_idx)
+        } else {
+            let idx = self.items.len();
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.items.push(storage);
+            StorageId::new(idx as u16)
+        }
+    }
+
+    /// Removes a storage by ID, tombstoning the slot.
+    ///
+    /// Returns `true` if the slot was live and has been tombstoned, `false`
+    /// if the ID was already dead or out of range. The storage value is
+    /// left in place so positional reads into `items()` stay stable; new
+    /// allocations into the slot overwrite it.
+    pub fn remove(&mut self, id: StorageId) -> bool {
+        self.mark_removed(id)
+    }
+
+    /// Returns the raw backing slice.
+    ///
+    /// Slots may be dead (tombstoned); callers that need to distinguish
+    /// live from dead slots should consult [`Self::is_valid`].
+    #[inline]
+    pub fn items(&self) -> &[Storage] {
+        &self.items
+    }
+
+    /// Mutable access to the raw backing slice.
+    ///
+    /// Lifecycle invariants (the `is_alive`/`generations`/`free_list`
+    /// atomicity rule) are the caller's responsibility — this is for
+    /// in-place mutation of an already-allocated live slot only. To add
+    /// or remove slots, use [`Self::add`] or [`Self::remove`].
+    #[inline]
+    pub fn items_mut(&mut self) -> &mut [Storage] {
+        &mut self.items
+    }
+
+    /// Returns a reference to the storage at `id`, or `None` if the slot is
+    /// dead or out of range.
+    #[inline]
+    pub fn get(&self, id: StorageId) -> Option<&Storage> {
+        if !self.is_valid(id) {
+            return None;
+        }
+        self.items.get(id.idx())
+    }
+
+    /// Returns a mutable reference to the storage at `id`, or `None` if
+    /// the slot is dead or out of range.
+    #[inline]
+    pub fn get_mut(&mut self, id: StorageId) -> Option<&mut Storage> {
+        if !self.is_valid(id) {
+            return None;
+        }
+        self.items.get_mut(id.idx())
+    }
+
+    /// Returns the raw slot count (live + dead).
+    ///
+    /// Prefer `alive_count()` for iteration bookkeeping; this is only for
+    /// positional indexing into parallel Vecs (e.g., `layer_storages`).
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Returns `true` if there are no slots at all (live or dead).
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Checks internal tombstone invariants (only compiled with the
+    /// `sanity-check` feature).
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        self.sanity_check_tombstone_invariants(self.items.len());
+    }
+}
+
+impl PartialEq for StorageArrays {
+    fn eq(&self, other: &Self) -> bool {
+        // Compare the backing data and tombstone bookkeeping. `generations`
+        // is part of the serialized state and must match bit-for-bit for
+        // round-trip tests.
+        self.items == other.items
+            && self.generations == other.generations
+            && self.free_list == other.free_list
+            && self.dead_count == other.dead_count
+            && self.is_alive == other.is_alive
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::logistics::storage::Storage;
+    use factory_types::SlotLimitConfigId;
+
+    fn mk() -> Storage {
+        Storage::new(4, SlotLimitConfigId(0))
+    }
+
+    #[test]
+    fn add_assigns_sequential_ids_then_reuses_slots() {
+        let mut arr = StorageArrays::new();
+        let a = arr.add(mk());
+        let b = arr.add(mk());
+        let c = arr.add(mk());
+        assert_eq!(a, StorageId::new(0));
+        assert_eq!(b, StorageId::new(1));
+        assert_eq!(c, StorageId::new(2));
+        assert_eq!(arr.alive_count(), 3);
+        assert_eq!(arr.generation(0), Some(0));
+
+        assert!(arr.remove(b));
+        assert_eq!(arr.alive_count(), 2);
+        assert_eq!(arr.dead_count(), 1);
+
+        let d = arr.add(mk());
+        assert_eq!(d, StorageId::new(1), "should reuse slot 1");
+        assert_eq!(
+            arr.generation(1),
+            Some(1),
+            "reused slot bumps generation sidecar"
+        );
+        assert_eq!(arr.alive_count(), 3);
+    }
+
+    #[test]
+    fn is_valid_is_pure_liveness_on_narrow_id() {
+        let mut arr = StorageArrays::new();
+        let a = arr.add(mk());
+        assert!(arr.is_valid(a));
+
+        arr.remove(a);
+        assert!(!arr.is_valid(a));
+
+        let b = arr.add(mk());
+        // Narrow id equality: the reused slot has the same bit pattern as
+        // the old one, and `is_valid` cannot tell them apart — that's what
+        // `ValidatedStorageRef` + the generation sidecar are for.
+        assert!(arr.is_valid(b));
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn remove_of_already_dead_slot_is_noop() {
+        let mut arr = StorageArrays::new();
+        let a = arr.add(mk());
+        assert!(arr.remove(a));
+        assert!(!arr.remove(a));
+        assert_eq!(arr.dead_count(), 1);
+        assert_eq!(arr.free_list(), &[0]);
+    }
+}

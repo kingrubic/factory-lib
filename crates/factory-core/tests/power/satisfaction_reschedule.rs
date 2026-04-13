@@ -92,7 +92,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
         ticks_run += 1;
 
         let items = world
-            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         if items > 0 {
             break;
@@ -186,7 +186,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         total_ticks += 1;
 
         let items = world
-            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         if items > 0 {
             break;

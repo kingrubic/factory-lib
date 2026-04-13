@@ -326,7 +326,7 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
 
             m.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                to: BeltEndpointRef::storage(StorageId::new(0)),
                 belt_length: 1280,
                 belt_speed: 128,
             });
@@ -360,7 +360,7 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
     }
 
     // Items should have moved to storage
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
     let storage_items = world.storage_item_count(storage_ref).unwrap();
     assert!(
         storage_items > 0,
@@ -456,7 +456,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // Pre-fill source storage with items
-    let source_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let source_ref = StorageRef::new(segment_id, StorageId::new(0));
     world
         .storage_push_stacks(
             source_ref,
@@ -481,7 +481,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
 
             // source storage → belt → station slot
             m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                from: BeltEndpointRef::storage(StorageId::new(0)),
                 to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
                 belt_length: 1280,
                 belt_speed: 128,
@@ -507,7 +507,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
         .mutate_segment(segment_id, |m| {
             m.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::station_slot(local_id, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(1, 0)),
+                to: BeltEndpointRef::storage(StorageId::new(1)),
                 belt_length: 1280,
                 belt_speed: 128,
             });
@@ -521,7 +521,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
     }
 
     // Destination storage should have items
-    let dest_ref = StorageRef::new(segment_id, StorageId::new(1, 0));
+    let dest_ref = StorageRef::new(segment_id, StorageId::new(1));
     let dest_items = world.storage_item_count(dest_ref).unwrap();
     assert!(
         dest_items > 0,
@@ -618,7 +618,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
             // station slot → belt → storage
             m.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                to: BeltEndpointRef::storage(StorageId::new(0)),
                 belt_length: 1280,
                 belt_speed: 128,
             });
@@ -631,7 +631,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
         world.run();
     }
 
-    let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0));
     let items_before = world.storage_item_count(storage_ref).unwrap();
 
     // Run enough ticks for drone to deliver and belt to carry items
@@ -701,7 +701,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
 
             // storage → belt → demand station slot
             m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                from: BeltEndpointRef::storage(StorageId::new(0)),
                 to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
                 belt_length: 1280,
                 belt_speed: 128,
@@ -711,7 +711,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
         .unwrap();
 
     // Pre-fill storage with items (belt source)
-    let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0));
     world
         .storage_push_stacks(
             storage_ref,

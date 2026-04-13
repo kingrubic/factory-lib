@@ -21,8 +21,10 @@ impl Segment {
             belt.sanity_check();
         }
 
-        // 2. All storages
-        for storage in &self.storages {
+        // 2. All storages (including tombstoned slots — `Storage::sanity_check`
+        //    is state-only and does not require liveness).
+        self.storages.sanity_check();
+        for storage in self.storages.items() {
             let config = slot_limit_registry.get(storage.slot_limit_config_id());
             storage.sanity_check(config);
         }

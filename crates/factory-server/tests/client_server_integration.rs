@@ -447,7 +447,7 @@ fn late_join_client_receives_snapshot_and_matches_server() {
     // Verify server has produced items
     let server_items = server
         .world()
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(server_items > 0, "server should have produced items");
 
@@ -456,7 +456,7 @@ fn late_join_client_receives_snapshot_and_matches_server() {
 
     // Client should have same item count as server
     let client_items = client_b
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert_eq!(
         client_items, server_items,
@@ -494,13 +494,13 @@ fn late_join_client_runs_in_sync_after_snapshot() {
     // All three should agree on storage contents
     let server_items = server
         .world()
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_a_items = client_a
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_b_items = client_b
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
 
     assert_eq!(client_a_items, server_items);
@@ -695,22 +695,22 @@ fn multiple_segments_snapshot_sync() {
     // Both segments should have items
     let s1_server = server
         .world()
-        .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
         .unwrap();
     let s2_server = server
         .world()
-        .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
         .unwrap();
 
     assert_eq!(
         client
-            .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
             .unwrap(),
         s1_server
     );
     assert_eq!(
         client
-            .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
             .unwrap(),
         s2_server
     );
@@ -724,22 +724,22 @@ fn multiple_segments_snapshot_sync() {
     // Still in sync
     let s1_after = server
         .world()
-        .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
         .unwrap();
     let s2_after = server
         .world()
-        .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
         .unwrap();
 
     assert_eq!(
         client
-            .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
             .unwrap(),
         s1_after
     );
     assert_eq!(
         client
-            .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
             .unwrap(),
         s2_after
     );
@@ -1082,7 +1082,7 @@ fn resync_state_correctness_after_recovery() {
 
     let server_items_before_drift = server
         .world()
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(server_items_before_drift > 0);
 
@@ -1116,10 +1116,10 @@ fn resync_state_correctness_after_recovery() {
     // Verify state matches
     let server_items = server
         .world()
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_items = client
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
 
     assert_eq!(

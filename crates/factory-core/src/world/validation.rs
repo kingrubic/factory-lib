@@ -760,9 +760,12 @@ impl FlowGraph {
             }
         }
 
-        // 2. Add all storages as nodes
-        for sid in 0..segment.storages().len() {
-            graph.add_node(GraphNode::Storage(StorageId::new(sid as u16, 0)));
+        // 2. Add all live storages as nodes
+        for sid in 0..segment.storage_arrays().len() {
+            let id = StorageId::new(sid as u16);
+            if segment.storage_arrays().is_valid(id) {
+                graph.add_node(GraphNode::Storage(id));
+            }
         }
 
         // 3. Add all routers as pseudo-nodes

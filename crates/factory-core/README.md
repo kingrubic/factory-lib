@@ -40,7 +40,7 @@ for _ in 0..100 {
 }
 
 // Query via World methods (preferred)
-let items = world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0))).unwrap();
+let items = world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0))).unwrap();
 let satisfaction = world.power_satisfaction(network).unwrap();  // 0-1024
 let factory_power = world.factory_satisfaction(FactoryRef::new(segment_id, FactoryId::new(0, 0))).unwrap();
 ```

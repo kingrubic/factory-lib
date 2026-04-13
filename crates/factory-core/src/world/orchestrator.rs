@@ -599,8 +599,8 @@ impl World {
         self.segment(storage.segment)?
             .lock()
             .ok()?
-            .storages()
-            .get(storage.local.idx())
+            .storage_arrays()
+            .get(storage.local)
             .map(|s| s.total_item_count())
     }
 
@@ -615,8 +615,8 @@ impl World {
         self.segment(storage.segment)?
             .lock()
             .ok()?
-            .storages()
-            .get(storage.local.idx())
+            .storage_arrays()
+            .get(storage.local)
             .map(|s| s.item_count(item_type))
     }
 
@@ -628,6 +628,73 @@ impl World {
             .lock()
             .ok()?
             .storage_info(storage.local)
+    }
+
+    /// Returns the current sidecar generation for a storage slot, or
+    /// `None` if the segment or slot doesn't exist. Public read accessor
+    /// for tests and for callers that need to stamp a wire ref.
+    pub fn storage_generation(&self, r: StorageRef) -> Option<u16> {
+        let seg_arc = self.segment(r.segment)?;
+        let segment = seg_arc.lock().ok()?;
+        segment.storage_arrays().generation(r.local.idx())
+    }
+
+    /// Validates a wire-borne `StorageRef` against the server's current
+    /// per-slot generation sidecar (#77).
+    ///
+    /// Returns a `ValidatedStorageRef` when the claimed generation matches
+    /// the server's current value for the slot. Returns
+    /// `StaleRefError::Mismatch` when the slot is still occupied but the
+    /// generation differs, and `StaleRefError::NotFound` when the segment
+    /// is missing, the slot is out of range, or the slot is currently
+    /// tombstoned (freed without reuse).
+    ///
+    /// This is infrastructure for the wire-ABA defense umbrella. No wire
+    /// handler consumes the returned `ValidatedStorageRef` yet — it
+    /// exists to settle the pattern shape end to end before the later
+    /// migrations inherit it.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a storage mutation consumes the returned `ValidatedStorageRef`.
+    // Today only `storage_sidecar_tests` calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_storage_ref(
+        &self,
+        r: StorageRef,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedStorageRef,
+        super::ref_validation::StaleRefError<StorageRef>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedStorageRef};
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = segment.storage_arrays();
+        let Some(current_generation) = arrays.generation(r.local.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedStorageRef::new(r))
     }
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
@@ -2064,5 +2131,165 @@ impl World {
 impl Default for World {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod storage_sidecar_tests {
+    //! Tests for the `StorageArrays` per-slot generation sidecar and
+    //! `World::validate_storage_ref` (#77). Mirrors the shape of
+    //! `fluid_api::sidecar_tests` from the #76 prototype.
+
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{SegmentId, StorageId, StorageRef};
+
+    fn storage_spec() -> crate::world::mutation::StorageSpec {
+        let (_, cfg) = crate::logistics::SlotLimitConfigRegistry::with_unlimited();
+        crate::world::mutation::StorageSpec::new(16, cfg)
+    }
+
+    fn make_world_with_segment() -> (World, SegmentId) {
+        let mut world = World::new();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id)
+    }
+
+    /// Adds a storage via a mutation batch and returns its `StorageRef`.
+    fn add_storage(world: &World, seg_id: SegmentId) -> StorageRef {
+        let seg_arc = world.segment(seg_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        let pending = mutation.add_storage(storage_spec());
+        let result = mutation.commit_default().unwrap();
+        let id = result.storage(pending).unwrap();
+        StorageRef::new(seg_id, id)
+    }
+
+    /// Removes a storage via a mutation batch.
+    fn remove_storage(world: &World, r: StorageRef) {
+        let seg_arc = world.segment(r.segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.remove_storage(r.local);
+        mutation.commit_default().unwrap();
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = add_storage(&world, seg_id);
+        assert_eq!(world.storage_generation(r), Some(0));
+    }
+
+    #[test]
+    fn slot_reuse_bumps_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = add_storage(&world, seg_id);
+        assert_eq!(world.storage_generation(r0), Some(0));
+        remove_storage(&world, r0);
+        let r1 = add_storage(&world, seg_id);
+        assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
+        assert_eq!(world.storage_generation(r1), Some(1));
+    }
+
+    #[test]
+    fn repeated_reuse_bumps_monotonically() {
+        let (world, seg_id) = make_world_with_segment();
+        let mut last = add_storage(&world, seg_id);
+        for expected in 1u16..=4 {
+            remove_storage(&world, last);
+            last = add_storage(&world, seg_id);
+            assert_eq!(world.storage_generation(last), Some(expected));
+        }
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = add_storage(&world, seg_id);
+        let validated = world.validate_storage_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_stale_generation_with_mismatch() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = add_storage(&world, seg_id);
+        remove_storage(&world, r);
+        let r_new = add_storage(&world, seg_id);
+        assert_eq!(r_new.local, r.local);
+        // Old ref (generation 0) is stale: server is now at 1.
+        let err = world.validate_storage_ref(r, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_tombstoned_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = add_storage(&world, seg_id);
+        remove_storage(&world, r);
+        // Slot is freed and not yet reused — NotFound.
+        let err = world.validate_storage_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _) = make_world_with_segment();
+        let bogus = StorageRef::new(SegmentId::new(999, 0), StorageId::new(0));
+        let err = world.validate_storage_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        // Segment exists but the slot index has never been allocated.
+        let bogus = StorageRef::new(seg_id, StorageId::new(42));
+        let err = world.validate_storage_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
+        // Exercises the #77 save-format bump: `Segment.storages` is now a
+        // `StorageArrays` with per-slot generations in its archived shape.
+        // A slot that has been freed and reused must come back from the
+        // round trip with generation 1, not 0.
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = add_storage(&world, seg_id);
+        remove_storage(&world, r0);
+        let r1 = add_storage(&world, seg_id);
+        assert_eq!(world.storage_generation(r1), Some(1));
+
+        let bytes = world.to_save_bytes().unwrap();
+        let restored = World::from_save_bytes(&bytes).unwrap();
+        assert_eq!(
+            restored.storage_generation(r1),
+            Some(1),
+            "sidecar must survive rkyv round-trip",
+        );
+        // The restored world should accept the current gen and reject
+        // the pre-bump one.
+        assert!(restored.validate_storage_ref(r1, 1).is_ok());
+        assert!(matches!(
+            restored.validate_storage_ref(r1, 0).unwrap_err(),
+            StaleRefError::Mismatch { .. },
+        ));
     }
 }

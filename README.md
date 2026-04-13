@@ -36,7 +36,7 @@ for _ in 0..100 {
     client.tick();
 }
 
-let items = client.storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0))).unwrap();
+let items = client.storage_item_count(StorageRef::new(segment_id, StorageId::new(0))).unwrap();
 ```
 
 ## API Layers

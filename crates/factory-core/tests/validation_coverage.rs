@@ -195,7 +195,7 @@ fn test_flow_graph_add_node_duplicate() {
 fn test_flow_graph_add_edge() {
     let mut graph = FlowGraph::new();
     let from = GraphNode::Factory(FactoryId::new(0, 0));
-    let to = GraphNode::Storage(StorageId::new(0, 0));
+    let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
         belt: BeltId::new(0, 0),
@@ -235,8 +235,8 @@ fn test_flow_graph_set_consumption() {
 fn test_flow_graph_outgoing_edges() {
     let mut graph = FlowGraph::new();
     let from = GraphNode::Factory(FactoryId::new(0, 0));
-    let to1 = GraphNode::Storage(StorageId::new(0, 0));
-    let to2 = GraphNode::Storage(StorageId::new(1, 0));
+    let to1 = GraphNode::Storage(StorageId::new(0));
+    let to2 = GraphNode::Storage(StorageId::new(1));
 
     graph.add_edge(FlowEdge {
         belt: BeltId::new(0, 0),
@@ -261,7 +261,7 @@ fn test_flow_graph_incoming_edges() {
     let mut graph = FlowGraph::new();
     let from1 = GraphNode::Factory(FactoryId::new(0, 0));
     let from2 = GraphNode::Factory(FactoryId::new(1, 0));
-    let to = GraphNode::Storage(StorageId::new(0, 0));
+    let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
         belt: BeltId::new(0, 0),
@@ -285,7 +285,7 @@ fn test_flow_graph_incoming_edges() {
 fn test_flow_graph_nodes_with_inputs() {
     let mut graph = FlowGraph::new();
     let from = GraphNode::Factory(FactoryId::new(0, 0));
-    let to = GraphNode::Storage(StorageId::new(0, 0));
+    let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
         belt: BeltId::new(0, 0),
@@ -303,7 +303,7 @@ fn test_flow_graph_nodes_with_inputs() {
 fn test_flow_graph_nodes_with_outputs() {
     let mut graph = FlowGraph::new();
     let from = GraphNode::Factory(FactoryId::new(0, 0));
-    let to = GraphNode::Storage(StorageId::new(0, 0));
+    let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
         belt: BeltId::new(0, 0),
@@ -322,7 +322,7 @@ fn test_flow_graph_source_nodes() {
     let mut graph = FlowGraph::new();
     let factory1 = GraphNode::Factory(FactoryId::new(0, 0));
     let factory2 = GraphNode::Factory(FactoryId::new(1, 0));
-    let storage = GraphNode::Storage(StorageId::new(0, 0));
+    let storage = GraphNode::Storage(StorageId::new(0));
 
     graph.add_node(factory1);
     graph.add_node(factory2);
@@ -346,8 +346,8 @@ fn test_flow_graph_source_nodes() {
 fn test_flow_graph_dest_nodes() {
     let mut graph = FlowGraph::new();
     let factory = GraphNode::Factory(FactoryId::new(0, 0));
-    let storage1 = GraphNode::Storage(StorageId::new(0, 0));
-    let storage2 = GraphNode::Storage(StorageId::new(1, 0));
+    let storage1 = GraphNode::Storage(StorageId::new(0));
+    let storage2 = GraphNode::Storage(StorageId::new(1));
 
     graph.add_node(factory);
     graph.add_node(storage1);
@@ -466,7 +466,7 @@ fn test_flow_graph_compute_cycle_sccs_empty_graph() {
 fn test_validate_belt_throughput_insufficient() {
     let mut graph = FlowGraph::new();
     let factory = GraphNode::Factory(FactoryId::new(0, 0));
-    let storage = GraphNode::Storage(StorageId::new(0, 0));
+    let storage = GraphNode::Storage(StorageId::new(0));
 
     graph.add_node(factory);
     graph.add_node(storage);
@@ -505,7 +505,7 @@ fn test_validate_router_throughput_bottleneck() {
     let mut graph = FlowGraph::new();
     let factory = GraphNode::Factory(FactoryId::new(0, 0));
     let router = GraphNode::Router(RouterId::new(0, 0));
-    let storage = GraphNode::Storage(StorageId::new(0, 0));
+    let storage = GraphNode::Storage(StorageId::new(0));
 
     graph.add_node(factory);
     graph.add_node(router);
@@ -592,7 +592,7 @@ fn test_validate_production_balance_deficit() {
 fn test_validate_throughput_all_checks() {
     let mut graph = FlowGraph::new();
     let factory = GraphNode::Factory(FactoryId::new(0, 0));
-    let storage = GraphNode::Storage(StorageId::new(0, 0));
+    let storage = GraphNode::Storage(StorageId::new(0));
 
     graph.add_node(factory);
     graph.add_node(storage);

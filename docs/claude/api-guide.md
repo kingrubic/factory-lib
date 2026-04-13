@@ -313,7 +313,7 @@ fn production_chain() {
         world.run();
     }
 
-    assert!(world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0))).unwrap() > 0);
+    assert!(world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0))).unwrap() > 0);
 }
 ```
 

@@ -59,7 +59,7 @@ impl Segment {
         }
         // Storages don't use tombstoning
         for i in 0..self.storages.len() {
-            let step = ExecutionStep::Node(GraphNode::Storage(StorageId::new(i as u16, 0)));
+            let step = ExecutionStep::Node(GraphNode::Storage(StorageId::new(i as u16)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }

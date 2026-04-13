@@ -172,7 +172,11 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   per-slot generation sidecar for wire-ABA validation (#76). Bumps on
 ///   slot reuse via `FluidNetAlloc::allocate`, does not bump on remove or
 ///   merge. Consumed by `World::validate_fluid_network_ref`.
-pub const SAVE_VERSION: u32 = 5;
+/// - `6`: `Segment.storages` narrowed from `Vec<Storage>` to
+///   `StorageArrays` (tombstoned SoA container with per-slot
+///   generation sidecar). `StorageId` narrowed from `{u16, u16}` to a
+///   plain `u16`. Archived shape of `Segment` changes (#77).
+pub const SAVE_VERSION: u32 = 6;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

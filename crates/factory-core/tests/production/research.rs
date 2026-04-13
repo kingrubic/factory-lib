@@ -340,8 +340,7 @@ fn research_cap_blocks_production() {
     );
 
     // Storage should have limited items (factory blocked after cap)
-    let storage_ref =
-        factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(0, 0));
+    let storage_ref = factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(0));
     let items = world.storage_item_count(storage_ref).unwrap();
     // With cap at 20 (2 cycles of 10), factory should have produced ~2 cycles worth
     assert!(
@@ -482,8 +481,7 @@ fn research_cap_zero_blocks_immediately() {
         "Cap of 0 should prevent any research accumulation"
     );
 
-    let storage_ref =
-        factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(0, 0));
+    let storage_ref = factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(0));
     let items = world.storage_item_count(storage_ref).unwrap();
     assert_eq!(items, 0, "Factory should never produce with cap=0");
 }
@@ -542,8 +540,7 @@ fn uncapped_types_unaffected() {
     );
 
     // No-research factory should produce items normally
-    let storage_ref =
-        factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(2, 0));
+    let storage_ref = factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(2));
     let items = world.storage_item_count(storage_ref).unwrap();
     assert!(
         items > 0,

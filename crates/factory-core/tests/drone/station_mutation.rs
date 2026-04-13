@@ -550,7 +550,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
 
             m.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                to: BeltEndpointRef::storage(StorageId::new(0)),
                 belt_length: 1280,
                 belt_speed: 128,
             });
@@ -572,7 +572,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
         world.run();
     }
 
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
     let storage_items = world.storage_item_count(storage_ref).unwrap();
     assert!(
         storage_items > 0,
@@ -614,7 +614,7 @@ fn manual_add_items_wakes_downstream_belt() {
 
             m.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                to: BeltEndpointRef::storage(StorageId::new(0)),
                 belt_length: 1280,
                 belt_speed: 128,
             });
@@ -633,7 +633,7 @@ fn manual_add_items_wakes_downstream_belt() {
         world.run();
     }
 
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
     let items_before = world.storage_item_count(storage_ref).unwrap();
     assert_eq!(items_before, 0, "No items should be in storage yet");
 

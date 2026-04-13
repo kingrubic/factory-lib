@@ -12,7 +12,7 @@
 //! shape are settled for later migrations (StorageId, ConnectionBufferId,
 //! RouterId, BeltId, FactoryId, …) to inherit.
 
-use factory_types::FluidNetworkRef;
+use factory_types::{FluidNetworkRef, StorageRef};
 
 /// Generic stale-ref error.
 ///
@@ -70,6 +70,41 @@ impl ValidatedFluidNetworkRef {
     }
 
     pub(crate) fn raw(&self) -> FluidNetworkRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `StorageRef` proving that a wire request's
+/// claimed generation has been checked against the server's per-slot
+/// sidecar inside `StorageArrays`. Construct via
+/// `World::validate_storage_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so `World::validate_storage_ref`
+/// can return it, and so wire handlers in `world` can consume it. If a
+/// concrete caller outside `world` needs it later, promote to `pub` then.
+//
+// No wire handler consumes `ValidatedStorageRef` yet — this is infrastructure
+// for #77 so the pattern shape is settled before the remaining umbrella
+// migrations inherit it. Suppress dead-code in non-test builds; the inline
+// `storage_sidecar_tests` module in `mutation.rs` exercises every item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedStorageRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedStorageRef(StorageRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedStorageRef {
+    pub(super) fn new(r: StorageRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> StorageRef {
         self.0
     }
 }

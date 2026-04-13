@@ -1495,7 +1495,7 @@ impl<'a> SegmentMutation<'a> {
         stack: Stack,
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let storage = self.segment.storages.get_mut(storage_id)?;
         let config = registry.get(storage.slot_limit_config_id());
         let was_empty = storage.is_empty();
         let was_full = storage.is_full();
@@ -1517,7 +1517,7 @@ impl<'a> SegmentMutation<'a> {
         storage_id: StorageId,
         index: usize,
     ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let storage = self.segment.storages.get_mut(storage_id)?;
         let was_full = storage.is_full();
         let result = storage.take_slot(index);
         if was_full && !storage.is_full() {
@@ -1528,7 +1528,7 @@ impl<'a> SegmentMutation<'a> {
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
     pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
-        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let storage = self.segment.storages.get_mut(storage_id)?;
         storage.set_mode(mode);
         Some(())
     }
@@ -1539,7 +1539,7 @@ impl<'a> SegmentMutation<'a> {
         storage_id: StorageId,
         config_id: SlotLimitConfigId,
     ) -> Option<()> {
-        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let storage = self.segment.storages.get_mut(storage_id)?;
         storage.set_slot_limit_config_id(config_id);
         Some(())
     }
@@ -1554,7 +1554,7 @@ impl<'a> SegmentMutation<'a> {
         to: usize,
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let storage = self.segment.storages.get_mut(storage_id)?;
         let config = registry.get(storage.slot_limit_config_id());
         let was_full = storage.is_full();
         let result = storage.move_stack(from, to, config);
@@ -1573,7 +1573,7 @@ impl<'a> SegmentMutation<'a> {
         to: usize,
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let storage = self.segment.storages.get_mut(storage_id)?;
         let config = registry.get(storage.slot_limit_config_id());
         Some(storage.split_stack(from, count, to, config))
     }
@@ -1585,7 +1585,7 @@ impl<'a> SegmentMutation<'a> {
         stacks: &[Stack],
         registry: &SlotLimitConfigRegistry,
     ) -> Option<Vec<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let storage = self.segment.storages.get_mut(storage_id)?;
         let config = registry.get(storage.slot_limit_config_id());
         let was_empty = storage.is_empty();
         let result = storage.push_stacks(stacks, config);
@@ -1602,7 +1602,7 @@ impl<'a> SegmentMutation<'a> {
         max_stacks: u32,
         stack_size: u16,
     ) -> Option<Vec<MultiStack>> {
-        let storage = self.segment.storages.get_mut(storage_id.idx())?;
+        let storage = self.segment.storages.get_mut(storage_id)?;
         let was_full = storage.is_full();
         let result = storage.pull(max_stacks, stack_size);
         if was_full && !storage.is_full() {
@@ -3121,8 +3121,8 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             result.removed_factories.push(id);
         }
         RemovalOp::Storage(id, cascade) => {
-            if id.idx() >= segment.storages().len() {
-                return; // Invalid
+            if !segment.storage_arrays().is_valid(id) {
+                return; // Invalid or already tombstoned
             }
 
             let storage_node = GraphNode::Storage(id);
@@ -3176,16 +3176,20 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
             }
 
-            // Collect items from storage before removal
-            if let Some(storage) = segment.storages().get(id.idx()) {
+            // Collect items from storage before tombstoning
+            if let Some(storage) = segment.storage_arrays().get(id) {
                 let items: Vec<Stack> = storage.slots().iter().flatten().cloned().collect();
                 if !items.is_empty() {
                     result.item_loss.storage_items.push((id, items));
                 }
             }
 
+            // Tombstone the slot. This bumps the per-slot generation sidecar
+            // on the next `StorageArrays::add` into this slot, which is what
+            // `World::validate_storage_ref` consults for wire-level stale-ref
+            // rejection. See #77.
+            segment.storages.remove(id);
             result.removed_storages.push(id);
-            // TODO: Add storage tombstone tracking (currently storages aren't tombstoned)
         }
         RemovalOp::Router(id, cascade) => {
             if !segment.router_arrays().is_valid(id) {
@@ -3884,8 +3888,7 @@ fn resolve_buffered_node_ref(
             }
         }
         BufferedNodeRef::ExistingStorage(id) => {
-            // Check bounds
-            if id.idx() < segment.storages().len() {
+            if segment.storage_arrays().is_valid(id) {
                 Ok(NodeId::Storage(id))
             } else {
                 Err(MutationError::StorageNotFound(id))
@@ -4267,7 +4270,7 @@ mod tests {
     #[test]
     fn test_buffered_node_ref_from_impls() {
         let factory_id = FactoryId::new(0, 0);
-        let storage_id = StorageId::new(1, 0);
+        let storage_id = StorageId::new(1);
         let pending_factory = PendingFactoryId(2);
         let pending_storage = PendingStorageId(3);
 
@@ -4304,7 +4307,7 @@ mod tests {
     #[test]
     fn test_connection_target_convenience() {
         let factory_id = FactoryId::new(0, 0);
-        let storage_id = StorageId::new(0, 0);
+        let storage_id = StorageId::new(0);
         let router_id = RouterId::new(0, 0);
 
         assert!(matches!(
@@ -5209,7 +5212,7 @@ mod tests {
             world.run();
         }
         let count_before = world
-            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         assert_eq!(
             count_before, 0,
@@ -5233,7 +5236,7 @@ mod tests {
             world.run();
         }
         let count_after = world
-            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         assert!(
             count_after > 0,

@@ -496,7 +496,7 @@ mod tests {
     fn id_mappings_roundtrip() {
         let mappings = IdMappings {
             factories: vec![(0, FactoryId::new(10, 1)), (1, FactoryId::new(11, 1))],
-            storages: vec![(0, StorageId::new(5, 0))],
+            storages: vec![(0, StorageId::new(5))],
             routers: vec![],
             belts: vec![(0, BeltId::new(20, 0)), (1, BeltId::new(21, 0))],
         };

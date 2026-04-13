@@ -20,7 +20,7 @@ use factory_types::{
 /// Returns the total item count in a specific storage of a segment.
 fn storage_items(world: &World, segment_id: SegmentId, storage_idx: u16) -> u32 {
     world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(storage_idx, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(storage_idx)))
         .unwrap()
 }
 

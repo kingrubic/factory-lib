@@ -60,10 +60,10 @@ fn parallel_segments_produce_identical_results_per_tick() {
 
         // Get storage item counts for both segments
         let storage_0 = world
-            .storage_item_count(StorageRef::new(seg_0_id, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(seg_0_id, StorageId::new(0)))
             .unwrap();
         let storage_1 = world
-            .storage_item_count(StorageRef::new(seg_1_id, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(seg_1_id, StorageId::new(0)))
             .unwrap();
 
         assert_eq!(
@@ -82,7 +82,7 @@ fn parallel_segments_produce_identical_results_per_tick() {
 
     // Verify final state has production
     let final_storage = world
-        .storage_item_count(StorageRef::new(seg_0_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_0_id, StorageId::new(0)))
         .unwrap();
     assert!(
         final_storage > 0,
@@ -117,10 +117,10 @@ fn parallel_execution_matches_sequential() {
     run_checked_multi(&mut world_seq, &[seg_0_id_seq, seg_1_id_seq], 100);
 
     let seq_storage_0 = world_seq
-        .storage_item_count(StorageRef::new(seg_0_id_seq, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_0_id_seq, StorageId::new(0)))
         .unwrap();
     let seq_storage_1 = world_seq
-        .storage_item_count(StorageRef::new(seg_1_id_seq, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_1_id_seq, StorageId::new(0)))
         .unwrap();
 
     // Parallel run
@@ -145,10 +145,10 @@ fn parallel_execution_matches_sequential() {
     run_checked_multi(&mut world_par, &[seg_0_id_par, seg_1_id_par], 100);
 
     let par_storage_0 = world_par
-        .storage_item_count(StorageRef::new(seg_0_id_par, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_0_id_par, StorageId::new(0)))
         .unwrap();
     let par_storage_1 = world_par
-        .storage_item_count(StorageRef::new(seg_1_id_par, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_1_id_par, StorageId::new(0)))
         .unwrap();
 
     // Compare results

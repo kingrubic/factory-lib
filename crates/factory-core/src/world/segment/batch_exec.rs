@@ -548,7 +548,7 @@ impl Segment {
                     from_buf,
                     to_buf,
                     &mut self.connection_buffers,
-                    &mut self.storages,
+                    self.storages.items_mut(),
                     stack_size_config,
                     slot_limit_registry,
                 );

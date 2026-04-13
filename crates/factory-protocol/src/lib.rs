@@ -9,7 +9,9 @@
 
 pub mod mutation;
 
-use factory_types::{FlightId, FluidNetworkRef, ItemType, SegmentId, StationRef, Ticks};
+use factory_types::{
+    FlightId, FluidNetworkRef, ItemType, SegmentId, StationRef, StorageRef, Ticks,
+};
 use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -121,6 +123,27 @@ pub struct ClientTickAck {
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireFluidNetworkRef {
     pub r: FluidNetworkRef,
+    pub generation: u16,
+}
+
+/// Wire-format storage reference carrying the client's claimed per-slot
+/// generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_storage_ref`, which checks
+/// `generation` against the per-slot sidecar inside `StorageArrays` and
+/// returns an unforgeable `ValidatedStorageRef` on success or a
+/// `StaleRefError` on mismatch. See umbrella #72 and issue #77.
+///
+/// The sidecar is `u16` wide; ABA correctness requires that no client's
+/// view can be stale enough for the field to wrap past the server's
+/// value. This is enforced by the server's drift/resync threshold — see
+/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+///
+/// No wire handler consumes this type yet. It is defined so that the
+/// shape is nailed down for later protocol work.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireStorageRef {
+    pub r: StorageRef,
     pub generation: u16,
 }
 

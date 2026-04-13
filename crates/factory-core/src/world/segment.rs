@@ -8,7 +8,7 @@ use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::{BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays};
 use crate::logistics::{
     Belt, BeltClassificationResult, BeltRunResult, BeltSleepArrays, RouterArrays, RouterInfo,
-    SlotLimitConfigRegistry, StackSizeConfig, Storage,
+    SlotLimitConfigRegistry, StackSizeConfig, Storage, StorageArrays,
 };
 use crate::power::{PowerNetwork, StationPowerBuffers};
 use crate::production::FactoryArrays;
@@ -122,7 +122,12 @@ pub struct Segment {
     /// Belts in this segment. Belts are AoS since it's a factorio-style implementation.
     pub(super) belts: Vec<Belt>,
     /// Storages in this segment.
-    pub(super) storages: Vec<Storage>,
+    ///
+    /// Post-#77: `StorageArrays` is a tombstoned SoA container with a
+    /// per-slot generation sidecar. See [`crate::logistics::storage_arrays`]
+    /// for the lifecycle atomicity contract; use `storages.add` / `.remove`
+    /// / `.items_mut` rather than poking the field directly.
+    pub(super) storages: StorageArrays,
     /// SoA router execution state (parallel arrays for hot-path performance).
     pub(super) router_arrays: RouterArrays,
     /// Segment-local power buffers for all power consumers.
@@ -491,10 +496,15 @@ impl Segment {
             belt_sleep_arrays.add(0);
         }
 
+        let mut storage_arrays = StorageArrays::new();
+        for s in storages {
+            storage_arrays.add(s);
+        }
+
         let mut segment = Self {
             id: segment,
             belts,
-            storages,
+            storages: storage_arrays,
             router_arrays,
             power_buffers,
             fluid_buffers: FluidBufferArrays::new(),
@@ -742,9 +752,15 @@ impl Segment {
         self.belt_sleep_arrays.alive_count()
     }
 
-    /// Returns the number of storages in this segment.
+    /// Returns the number of storage slots in this segment, including
+    /// tombstoned ones. Use `alive_storage_count` for live-only counts.
     pub fn storage_count(&self) -> usize {
         self.storages.len()
+    }
+
+    /// Returns the number of alive (non-tombstoned) storages.
+    pub fn alive_storage_count(&self) -> usize {
+        self.storages.alive_count()
     }
 
     /// Returns the number of alive (non-tombstoned) routers.
@@ -1310,7 +1326,7 @@ impl Segment {
                     for output in outputs {
                         // Deposit items directly to storage using push()
                         // push() returns overflow count (items that didn't fit)
-                        let storage = &mut self.storages[output.storage.idx()];
+                        let storage = &mut self.storages.items_mut()[output.storage.idx()];
                         let config = slot_limit_registry.get(storage.slot_limit_config_id());
                         let overflow = storage.push(output.item_type, output.quantity, config);
                         if overflow > 0 {
@@ -1416,7 +1432,7 @@ impl Segment {
     /// clears them, and wakes the appropriate neighboring belts for the next tick.
     /// Used by both batch and scalar execution paths.
     pub(super) fn wake_storage_neighbors(&mut self, storage_id: StorageId, current_tick: Ticks) {
-        let storage = &mut self.storages[storage_id.idx()];
+        let storage = &mut self.storages.items_mut()[storage_id.idx()];
         let wake_downstream = storage.became_non_empty();
         let wake_upstream = storage.became_non_full();
         storage.clear_transition_flags();
@@ -2033,7 +2049,7 @@ mod buffer_endpoint_tests {
             BufferFilter::RejectAll,
         );
 
-        let storage_id = StorageId::new(0, 0);
+        let storage_id = StorageId::new(0);
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let to_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge::new(
@@ -2069,7 +2085,7 @@ mod buffer_endpoint_tests {
         let to_id =
             buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
 
-        let storage_id = StorageId::new(0, 0);
+        let storage_id = StorageId::new(0);
         let from_node = GraphNode::Storage(storage_id);
         let to_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::new(
@@ -2099,8 +2115,8 @@ mod buffer_endpoint_tests {
         // Test storage to storage (via split_at_mut internally)
         let buffers = ConnectionBufferArrays::new();
 
-        let from_storage_id = StorageId::new(0, 0);
-        let to_storage_id = StorageId::new(1, 0);
+        let from_storage_id = StorageId::new(0);
+        let to_storage_id = StorageId::new(1);
         let from_node = GraphNode::Storage(from_storage_id);
         let to_node = GraphNode::Storage(to_storage_id);
         let edge = GraphEdge::new(
@@ -2293,7 +2309,7 @@ mod buffer_endpoint_tests {
     #[test]
     fn dangling_source_with_storage_resolves_storage_only() {
         let buffers = ConnectionBufferArrays::new();
-        let storage_id = StorageId::new(0, 0);
+        let storage_id = StorageId::new(0);
 
         let from_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge::dangling_from_source(

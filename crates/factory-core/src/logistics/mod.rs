@@ -8,6 +8,7 @@ pub mod config;
 pub mod router;
 pub mod stack;
 pub mod storage;
+pub mod storage_arrays;
 
 // Re-export the main types for easier access
 pub use belt::{Belt, BeltItemPosition};
@@ -28,6 +29,7 @@ pub use router::{
 };
 pub use stack::{MultiStack, Stack};
 pub use storage::{ObservedStorageState, Storage, StorageMode};
+pub use storage_arrays::StorageArrays;
 
 /// Re-exports of internal types for cross-crate testing.
 ///

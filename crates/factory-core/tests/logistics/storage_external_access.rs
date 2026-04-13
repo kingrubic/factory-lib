@@ -23,7 +23,7 @@ fn storage_info_returns_raw_slots() {
         .storage(100, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push items to populate
     world
@@ -53,13 +53,13 @@ fn storage_info_nonexistent_returns_none() {
 
     assert!(
         world
-            .storage_info(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .storage_info(StorageRef::new(segment_id, StorageId::new(0)))
             .is_some()
     );
 
     assert!(
         world
-            .storage_info(StorageRef::new(segment_id, StorageId::new(99, 0)))
+            .storage_info(StorageRef::new(segment_id, StorageId::new(99)))
             .is_none()
     );
 }
@@ -73,7 +73,7 @@ fn storage_info_includes_cursor_positions() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Empty storage: no drain, fill at 0
     let info = world.storage_info(storage_ref).unwrap();
@@ -103,7 +103,7 @@ fn storage_set_slot_swap_different_type() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Pre-populate slot 0
     world
@@ -127,7 +127,7 @@ fn storage_set_slot_merge_same_type() {
         .storage(10, cfg64)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 40)])
@@ -151,7 +151,7 @@ fn storage_set_slot_places_at_exact_index() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Set on empty storage at index 5 → places at index 5
     let result = world
@@ -177,7 +177,7 @@ fn storage_take_slot_removes_stack() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(
@@ -203,7 +203,7 @@ fn storage_take_slot_empty_returns_none() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     let taken = world.storage_take_slot(storage_ref, 0).unwrap();
     assert_eq!(taken, None);
@@ -221,7 +221,7 @@ fn storage_push_stacks_all_fit() {
         .storage(100, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     let overflow = world
         .storage_push_stacks(
@@ -241,7 +241,7 @@ fn storage_push_stacks_with_overflow() {
         .storage(2, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     let overflow = world
         .storage_push_stacks(
@@ -269,7 +269,7 @@ fn storage_pull_extracts_items() {
         .storage_with_items(cfg, ITEM_A, 50)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     let pulled = world.storage_pull(storage_ref, 2, 10).unwrap();
     assert_eq!(pulled.len(), 2);
@@ -291,7 +291,7 @@ fn storage_move_stack_to_empty_slot() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 20)])
@@ -314,7 +314,7 @@ fn storage_move_stack_swap_different_type() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(
@@ -339,7 +339,7 @@ fn storage_move_stack_merge_same_type() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(
@@ -369,7 +369,7 @@ fn storage_split_stack_to_empty_slot() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 20)])
@@ -392,7 +392,7 @@ fn storage_split_stack_rejects_different_type_target() {
         .storage(10, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(
@@ -429,7 +429,7 @@ fn push_into_empty_storage_wakes_downstream_belt() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Let the system settle (belt + factory should be sleeping)
     run_checked(&mut world, segment_id, 10);
@@ -466,7 +466,7 @@ fn pull_from_full_storage_wakes_upstream_belt() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Run until storage is full
     run_checked(&mut world, segment_id, 200);
@@ -502,7 +502,7 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Run until source has produced items (they merge into slot 0)
     run_checked(&mut world, segment_id, 100);
@@ -569,7 +569,7 @@ fn pull_fifo_returns_items_in_insertion_order() {
         .storage(100, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push three different item types in order: A, B, C
     world
@@ -613,7 +613,7 @@ fn pull_lifo_returns_items_in_reverse_insertion_order() {
         .storage(100, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push three different item types in order: A, B, C
     world
@@ -662,7 +662,7 @@ fn pull_lifo_partial_stacks_from_back() {
         .storage(100, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(
@@ -705,7 +705,7 @@ fn pull_lifo_multiple_stacks_drains_from_back() {
         .storage(100, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     world
         .storage_push_stacks(
@@ -762,7 +762,7 @@ fn set_storage_mode_nonexistent_returns_none() {
     assert!(
         world
             .set_storage_mode(
-                StorageRef::new(segment_id, StorageId::new(0, 0)),
+                StorageRef::new(segment_id, StorageId::new(0)),
                 StorageMode::Lifo,
             )
             .is_ok()
@@ -772,7 +772,7 @@ fn set_storage_mode_nonexistent_returns_none() {
     assert!(
         world
             .set_storage_mode(
-                StorageRef::new(segment_id, StorageId::new(99, 0)),
+                StorageRef::new(segment_id, StorageId::new(99)),
                 StorageMode::Lifo,
             )
             .is_err()
@@ -788,7 +788,7 @@ fn switching_mode_mid_use_changes_extraction_direction() {
         .storage(100, cfg)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push A, B, C
     world

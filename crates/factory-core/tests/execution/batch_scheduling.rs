@@ -115,11 +115,11 @@ fn create_linear_chain() -> Segment {
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphNode::Storage(StorageId::new(0)),
                     GraphConnectionKind::Input,
                     0,
                 ),
-                BufferRef::Storage(StorageId::new(0, 0)),
+                BufferRef::Storage(StorageId::new(0)),
             ),
         ),
     ];
@@ -199,11 +199,11 @@ fn create_parallel_chains() -> Segment {
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphNode::Storage(StorageId::new(0)),
                     GraphConnectionKind::Input,
                     0,
                 ),
-                BufferRef::Storage(StorageId::new(0, 0)),
+                BufferRef::Storage(StorageId::new(0)),
             ),
         ),
         GraphEdge::new(
@@ -218,11 +218,11 @@ fn create_parallel_chains() -> Segment {
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Storage(StorageId::new(1, 0)),
+                    GraphNode::Storage(StorageId::new(1)),
                     GraphConnectionKind::Input,
                     0,
                 ),
-                BufferRef::Storage(StorageId::new(1, 0)),
+                BufferRef::Storage(StorageId::new(1)),
             ),
         ),
     ];
@@ -303,11 +303,11 @@ fn create_independent_belts() -> Segment {
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphNode::Storage(StorageId::new(0)),
                     GraphConnectionKind::Input,
                     0,
                 ),
-                BufferRef::Storage(StorageId::new(0, 0)),
+                BufferRef::Storage(StorageId::new(0)),
             ),
         ),
         GraphEdge::new(
@@ -322,11 +322,11 @@ fn create_independent_belts() -> Segment {
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Storage(StorageId::new(1, 0)),
+                    GraphNode::Storage(StorageId::new(1)),
                     GraphConnectionKind::Input,
                     0,
                 ),
-                BufferRef::Storage(StorageId::new(1, 0)),
+                BufferRef::Storage(StorageId::new(1)),
             ),
         ),
     ];

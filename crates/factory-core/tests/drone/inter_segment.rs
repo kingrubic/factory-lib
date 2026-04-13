@@ -260,11 +260,11 @@ fn build_producer_segment_with_supplier(
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Storage(StorageId::new(0, 0)),
+                    GraphNode::Storage(StorageId::new(0)),
                     GraphConnectionKind::Input,
                     0,
                 ),
-                BufferRef::Storage(StorageId::new(0, 0)),
+                BufferRef::Storage(StorageId::new(0)),
             ),
         ),
     ];

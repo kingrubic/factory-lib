@@ -55,7 +55,7 @@ fn measure_throughput(stack_size: u16) -> u32 {
     }
 
     world
-        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap()
 }
 
@@ -79,7 +79,7 @@ fn measure_throughput_global_default(stack_size: u16) -> u32 {
     }
 
     world
-        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap()
 }
 
@@ -108,7 +108,7 @@ fn measure_throughput_per_item_override(stack_size: u16) -> u32 {
     }
 
     world
-        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap()
 }
 

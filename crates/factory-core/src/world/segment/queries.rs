@@ -6,7 +6,7 @@
 
 use crate::logistics::buffer::{BufferRef, BufferSlotInfo, ConnectionBufferId};
 use crate::logistics::config::SlotLimitConfig;
-use crate::logistics::{ObservedStorageState, SlotLimitConfigRegistry, Storage};
+use crate::logistics::{ObservedStorageState, SlotLimitConfigRegistry, Storage, StorageArrays};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
     BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryConfig,
@@ -23,7 +23,17 @@ impl Segment {
     // =========================================================================
 
     /// Returns a reference to the storages in this segment.
+    ///
+    /// The returned slice is the raw backing `Vec<Storage>` inside
+    /// `StorageArrays`. It may include tombstoned slots; callers that care
+    /// about liveness should go through [`Self::storage_info`] or
+    /// [`Self::storage_arrays`].
     pub fn storages(&self) -> &[Storage] {
+        self.storages.items()
+    }
+
+    /// Returns a reference to the segment's `StorageArrays` container.
+    pub fn storage_arrays(&self) -> &StorageArrays {
         &self.storages
     }
 
@@ -32,25 +42,23 @@ impl Segment {
     /// Returns the StorageId for the newly added storage.
     /// This marks the execution order as dirty.
     pub(in crate::world) fn add_storage(&mut self, storage: Storage) -> StorageId {
-        let id = StorageId::new(self.storages.len() as u16, 0);
-        self.storages.push(storage);
+        let id = self.storages.add(storage);
         self.order_dirty = true;
         id
     }
 
     /// Returns observed storage state including raw slot contents.
     ///
-    /// Returns `None` if the storage ID is out of range.
+    /// Returns `None` if the storage ID is invalid (out of range or
+    /// tombstoned).
     pub fn storage_info(&self, storage_id: StorageId) -> Option<ObservedStorageState> {
-        self.storages
-            .get(storage_id.idx())
-            .map(|s| s.observe(storage_id))
+        self.storages.get(storage_id).map(|s| s.observe(storage_id))
     }
 
     /// Returns the slot limit config ID for a storage.
     pub fn storage_slot_limit_config_id(&self, storage_id: StorageId) -> Option<SlotLimitConfigId> {
         self.storages
-            .get(storage_id.idx())
+            .get(storage_id)
             .map(|s| s.slot_limit_config_id())
     }
 

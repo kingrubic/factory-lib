@@ -287,7 +287,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
 
             m.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                to: BeltEndpointRef::storage(StorageId::new(0)),
                 belt_length: 1280,
                 belt_speed: 128,
             });
@@ -337,7 +337,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
     }
 
     // Belt should have drained items
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
     let storage_items = world.storage_item_count(storage_ref).unwrap();
     assert!(
         storage_items > 0,
@@ -745,7 +745,7 @@ fn full_to_not_full_resumes_demand() {
 
             m.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                to: BeltEndpointRef::storage(StorageId::new(0)),
                 belt_length: 1280,
                 belt_speed: 128,
             });
@@ -793,7 +793,7 @@ fn full_to_not_full_resumes_demand() {
     }
 
     // Items should have moved to storage via belt
-    let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0));
     let storage_items = world.storage_item_count(storage_ref).unwrap();
     assert!(
         storage_items > 0,
@@ -876,7 +876,7 @@ fn high_throughput_sustained_flow() {
             let station = m.add_station(demand_station_spec(ITEM_A, 50, 1, 4, Some(power_net_c)));
             m.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0, 0)),
+                to: BeltEndpointRef::storage(StorageId::new(0)),
                 belt_length: 1280,
                 belt_speed: 128,
             });
@@ -898,7 +898,7 @@ fn high_throughput_sustained_flow() {
     }
 
     // After 400 ticks, items should have flowed through the pipeline
-    let storage_ref = StorageRef::new(seg_c_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(seg_c_id, StorageId::new(0));
     let storage_items = world.storage_item_count(storage_ref).unwrap();
 
     // Also check supply stations to verify they were producing

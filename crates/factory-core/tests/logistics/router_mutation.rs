@@ -954,7 +954,7 @@ fn reassign_rr_output_to_priority_changes_routing_order() {
         let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
         let mut mutation = segment.begin_mutation();
         mutation.storage_push_stacks(
-            factory_types::StorageId::new(0, 0),
+            factory_types::StorageId::new(0),
             &[
                 Stack::new(ITEM_A, 1),
                 Stack::new(ITEM_B, 1),
@@ -974,7 +974,7 @@ fn reassign_rr_output_to_priority_changes_routing_order() {
             e.to.as_ref().is_some_and(|ep| {
                 ep.node()
                     == factory_core::world::graph::GraphNode::Storage(
-                        factory_types::StorageId::new(2, 0),
+                        factory_types::StorageId::new(2),
                     )
             })
         })
@@ -1139,7 +1139,7 @@ fn reassign_with_insert_index_controls_priority_order() {
             e.to.as_ref().is_some_and(|ep| {
                 ep.node()
                     == factory_core::world::graph::GraphNode::Storage(
-                        factory_types::StorageId::new(3, 0),
+                        factory_types::StorageId::new(3),
                     )
             })
         })

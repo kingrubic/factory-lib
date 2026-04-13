@@ -53,10 +53,10 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     run_checked(&mut world, segment_id, 30);
 
     let items_a_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let items_b_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert!(items_a_before > 0, "Factory A should have produced items");
     assert!(items_b_before > 0, "Factory B should have produced items");
@@ -85,10 +85,10 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     run_checked(&mut world, segment_id, 50);
 
     let items_a_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let items_b_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
 
     assert!(
@@ -228,7 +228,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
     run_checked(&mut world, segment_id, 200);
 
     let items = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert_eq!(items, 0, "Factory should never complete without power");
 }
@@ -265,7 +265,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     run_checked(&mut world, segment_id, 30);
 
     let items_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(items_before > 0, "Factory should be producing");
 
@@ -281,7 +281,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     run_checked(&mut world, segment_id, 30);
 
     let items_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(
         items_after > items_before,
@@ -354,7 +354,7 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
         ticks_run += 1;
 
         let items = world
-            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+            .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         if items > 0 {
             break;
@@ -408,10 +408,10 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
     run_checked(&mut world, segment_id, 30);
 
     let items_a_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let items_b_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert!(items_a_before > 0, "Factory A should produce at 100%");
     assert_eq!(items_b_before, 0, "Factory B should be stalled at 0%");
@@ -429,7 +429,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 
     // Factory B should now have produced items (woke from 0 → 50%)
     let items_b_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert!(
         items_b_after > 0,
@@ -438,7 +438,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 
     // Factory A should still produce (slower, but still active)
     let items_a_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(
         items_a_after > items_a_before,
@@ -481,10 +481,10 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
     run_checked(&mut world, segment_id, 30);
 
     let items_a_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let items_b_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert!(items_a_before > 0);
     assert!(items_b_before > 0);
@@ -504,10 +504,10 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
     run_checked(&mut world, segment_id, 30);
 
     let items_a_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let items_b_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert!(
         items_a_after > items_a_before,
@@ -549,7 +549,7 @@ fn remove_node_detaches_mid_cycle_factory() {
     run_checked(&mut world, segment_id, 30);
 
     let items_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(items_before > 0, "Factory should have produced items");
 
@@ -562,7 +562,7 @@ fn remove_node_detaches_mid_cycle_factory() {
     run_checked(&mut world, segment_id, 50);
 
     let items_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
 
     // The factory stalls because removing the node also removed its generator.
@@ -611,10 +611,10 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     run_checked(&mut world, segment_id, 30);
 
     let items_a_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let items_c_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert!(items_a_before > 0, "Factory A should be producing");
     assert!(items_c_before > 0, "Factory C should be producing");
@@ -647,10 +647,10 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     assert_eq!(sat_c, 0, "C side should have 0% (no generator)");
 
     let items_a_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let items_c_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert!(
         items_a_after > items_a_before,
@@ -693,7 +693,7 @@ fn remove_node_surviving_network_inherits_generator() {
     run_checked(&mut world, segment_id, 30);
 
     let items_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(items_before > 0, "Factory should be producing");
 
@@ -712,7 +712,7 @@ fn remove_node_surviving_network_inherits_generator() {
 
     // Factory continues producing
     let items_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(
         items_after > items_before,
@@ -759,10 +759,10 @@ fn split_affects_factories_across_segments() {
     run_checked_multi(&mut world, &[seg1_id, seg2_id], 30);
 
     let items_s1_before = world
-        .storage_item_count(StorageRef::new(seg1_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg1_id, StorageId::new(0)))
         .unwrap();
     let items_s2_before = world
-        .storage_item_count(StorageRef::new(seg2_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg2_id, StorageId::new(0)))
         .unwrap();
     assert!(items_s1_before > 0, "Segment 1 factory should produce");
     assert!(items_s2_before > 0, "Segment 2 factory should produce");
@@ -774,10 +774,10 @@ fn split_affects_factories_across_segments() {
     run_checked_multi(&mut world, &[seg1_id, seg2_id], 50);
 
     let items_s1_after = world
-        .storage_item_count(StorageRef::new(seg1_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg1_id, StorageId::new(0)))
         .unwrap();
     let items_s2_after = world
-        .storage_item_count(StorageRef::new(seg2_id, StorageId::new(0, 0)))
+        .storage_item_count(StorageRef::new(seg2_id, StorageId::new(0)))
         .unwrap();
 
     assert!(
@@ -859,7 +859,7 @@ fn fuel_generator_merge_provides_power_to_consumer() {
 
     // Consumer should have produced nothing (0% satisfaction)
     let items_before = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert_eq!(
         items_before, 0,
@@ -888,7 +888,7 @@ fn fuel_generator_merge_provides_power_to_consumer() {
     );
 
     let items_after = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
     assert!(
         items_after >= 5,
@@ -966,7 +966,7 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
 
     // Record items, run more ticks, verify no new production
     let items_snapshot = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
 
     for _ in 0..50 {
@@ -975,7 +975,7 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
     }
 
     let items_final = world
-        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1, 0)))
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(1)))
         .unwrap();
 
     assert_eq!(

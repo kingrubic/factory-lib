@@ -533,7 +533,26 @@ define_generational_id!(BeltId, u16, ord);
 
 define_generational_id!(RouterId, u16, ord);
 
-define_generational_id!(StorageId, u16);
+define_simple_id!(StorageId, u16);
+
+impl StorageId {
+    /// Creates a new storage ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedStorageRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `StorageArrays`. See #77.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
 
 // =============================================================================
 // Production IDs (Segment-Local)

@@ -1619,7 +1619,7 @@ mod tests {
     #[test]
     fn observe_returns_full_slot_array() {
         let storage = Storage::with_contents(5, TEST_CFG, vec![s(1, 20), s(2, 30)]);
-        let state = storage.observe(StorageId::new(0, 0));
+        let state = storage.observe(StorageId::new(0));
         assert_eq!(state.capacity, 5);
         assert_eq!(state.slots.len(), 5);
         assert_eq!(state.slots[0], Some(s(1, 20)));
@@ -1634,7 +1634,7 @@ mod tests {
     #[test]
     fn observe_empty_storage() {
         let storage = Storage::new(5, TEST_CFG);
-        let state = storage.observe(StorageId::new(0, 0));
+        let state = storage.observe(StorageId::new(0));
         assert_eq!(state.capacity, 5);
         assert_eq!(state.occupied_count, 0);
         assert!(state.slots.iter().all(|s| s.is_none()));

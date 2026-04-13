@@ -309,7 +309,7 @@ fn test_storage_not_found_error() {
 
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
-    let nonexistent_storage = StorageId::new(999, 0);
+    let nonexistent_storage = StorageId::new(999);
 
     mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::pending_factory(factory, 0),
@@ -361,7 +361,7 @@ fn test_factory_not_found_error() {
 
 #[test]
 fn test_error_display_storage_not_found() {
-    let error = MutationError::StorageNotFound(StorageId::new(5, 0));
+    let error = MutationError::StorageNotFound(StorageId::new(5));
     let display = format!("{}", error);
     assert!(display.contains("Storage not found"));
 }
@@ -1502,7 +1502,7 @@ fn remove_factory_cascade_then_continue_execution() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_ref = StorageRef::new(segment_id, StorageId::new(0, 0));
+    let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Run to establish steady state
     let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
@@ -1561,7 +1561,7 @@ fn remove_storage_cascade_then_continue_execution() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
+    let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
     // Run to establish flow
     let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
@@ -1575,7 +1575,7 @@ fn remove_storage_cascade_then_continue_execution() {
     // Remove storage A (cascade removes its belt)
     world
         .mutate_segment(segment_id, |mutation| {
-            mutation.remove_storage(StorageId::new(0, 0));
+            mutation.remove_storage(StorageId::new(0));
         })
         .unwrap()
         .unwrap();
@@ -1622,8 +1622,8 @@ fn remove_router_cascade_then_continue_execution() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_a = StorageRef::new(segment_id, StorageId::new(0, 0));
-    let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
+    let storage_a = StorageRef::new(segment_id, StorageId::new(0));
+    let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
     // Run to establish flow
     let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
@@ -1907,8 +1907,8 @@ fn remove_one_router_output_branch_other_continues() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage_a = StorageRef::new(segment_id, StorageId::new(0, 0));
-    let storage_b = StorageRef::new(segment_id, StorageId::new(1, 0));
+    let storage_a = StorageRef::new(segment_id, StorageId::new(0));
+    let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
     // Run to establish flow
     let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);

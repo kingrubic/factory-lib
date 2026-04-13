@@ -39,7 +39,7 @@ fn extend_belt_mid_simulation_preserves_flow() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0, 0));
+    let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0));
     let belt_id = BeltId::new(0, 0);
 
     // Run 50 ticks — items flow to storage
@@ -115,7 +115,7 @@ fn shrink_belt_mid_simulation_resumes_flow() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0, 0));
+    let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0));
     let belt_id = BeltId::new(0, 0);
 
     // Run 50 ticks — items flow to storage
@@ -226,7 +226,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
     let items_before_removal = world
         .storage_item_count(StorageRef::new(
             segment_id,
-            factory_types::StorageId::new(0, 0),
+            factory_types::StorageId::new(0),
         ))
         .unwrap();
     assert!(
@@ -258,7 +258,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
     let items_before = world
         .storage_item_count(StorageRef::new(
             segment_id,
-            factory_types::StorageId::new(0, 0),
+            factory_types::StorageId::new(0),
         ))
         .unwrap();
     for _ in 0..50 {
@@ -267,7 +267,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
     let items_after = world
         .storage_item_count(StorageRef::new(
             segment_id,
-            factory_types::StorageId::new(0, 0),
+            factory_types::StorageId::new(0),
         ))
         .unwrap();
     assert!(
