@@ -101,7 +101,7 @@ fn power_node_attach_entity() {
 
     let node = world.add_power_node();
     let seg = SegmentId::new(0, 0);
-    let factory_ref = FactoryRef::new(seg, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(seg, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
     world.attach_to_power_node(entity, node).unwrap();
@@ -120,7 +120,7 @@ fn power_node_detach_entity() {
 
     let node = world.add_power_node();
     let seg = SegmentId::new(0, 0);
-    let factory_ref = FactoryRef::new(seg, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(seg, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
     world.attach_to_power_node(entity, node).unwrap();
@@ -136,7 +136,7 @@ fn power_node_remove_detaches_entities() {
 
     let node = world.add_power_node();
     let seg = SegmentId::new(0, 0);
-    let factory_ref = FactoryRef::new(seg, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(seg, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
     world.attach_to_power_node(entity, node).unwrap();
@@ -201,7 +201,7 @@ fn power_node_entity_follows_network_merge() {
     let node_b = world.add_power_node();
 
     let seg = SegmentId::new(0, 0);
-    let factory_ref = FactoryRef::new(seg, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(seg, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
     // Attach entity to node A
@@ -243,14 +243,8 @@ fn network_merge_syncs_factory_configs() {
     {
         let seg = world.segment(segment_id).unwrap();
         let seg_lock = seg.lock().unwrap();
-        let config1 = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(0, 0))
-            .unwrap();
-        let config2 = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(1, 0))
-            .unwrap();
+        let config1 = seg_lock.factory_arrays().config(FactoryId::new(0)).unwrap();
+        let config2 = seg_lock.factory_arrays().config(FactoryId::new(1)).unwrap();
         assert_eq!(config1.network_id, Some(network_a));
         assert_eq!(config2.network_id, Some(network_b));
     }
@@ -263,14 +257,8 @@ fn network_merge_syncs_factory_configs() {
     {
         let seg = world.segment(segment_id).unwrap();
         let seg_lock = seg.lock().unwrap();
-        let config1 = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(0, 0))
-            .unwrap();
-        let config2 = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(1, 0))
-            .unwrap();
+        let config1 = seg_lock.factory_arrays().config(FactoryId::new(0)).unwrap();
+        let config2 = seg_lock.factory_arrays().config(FactoryId::new(1)).unwrap();
         assert_eq!(config1.network_id, Some(merged_network));
         assert_eq!(config2.network_id, Some(merged_network));
     }
@@ -298,8 +286,8 @@ fn network_split_syncs_factory_configs() {
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
 
-    let factory_1 = FactoryId::new(0, 0);
-    let factory_2 = FactoryId::new(1, 0);
+    let factory_1 = FactoryId::new(0);
+    let factory_2 = FactoryId::new(1);
 
     // Factories are automatically attached to their power nodes during add_segment
     // (via power_node_id in the factory config).
@@ -338,7 +326,7 @@ fn attach_detach_syncs_factory_config() {
     fb.power_role = PowerRole::consumer(100);
     let segment = SegmentBuilder::new().factory(fb).build();
     let segment_id = world.add_segment(segment).unwrap();
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
     // Verify initial unpowered state
@@ -401,10 +389,7 @@ fn generator_auto_attaches_during_segment_insertion() {
     // Verify generator was attached to network
     let seg = world.segment(SegmentId::new(0, 0)).unwrap();
     let seg_lock = seg.lock().unwrap();
-    let config = seg_lock
-        .factory_arrays()
-        .config(FactoryId::new(0, 0))
-        .unwrap();
+    let config = seg_lock.factory_arrays().config(FactoryId::new(0)).unwrap();
     assert_eq!(config.network_id, Some(network_id));
     assert!(config.power_role.is_producer());
     assert_eq!(config.power_role.power(), 1000);
@@ -437,10 +422,7 @@ fn generator_follows_network_merge() {
     {
         let seg = world.segment(SegmentId::new(0, 0)).unwrap();
         let seg_lock = seg.lock().unwrap();
-        let config = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(0, 0))
-            .unwrap();
+        let config = seg_lock.factory_arrays().config(FactoryId::new(0)).unwrap();
         assert_eq!(config.network_id, Some(network_a));
     }
 
@@ -451,10 +433,7 @@ fn generator_follows_network_merge() {
     {
         let seg = world.segment(SegmentId::new(0, 0)).unwrap();
         let seg_lock = seg.lock().unwrap();
-        let config = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(0, 0))
-            .unwrap();
+        let config = seg_lock.factory_arrays().config(FactoryId::new(0)).unwrap();
         assert_eq!(config.network_id, Some(result.connection.resulting_network));
     }
 }
@@ -490,14 +469,8 @@ fn generator_follows_network_split() {
     {
         let seg = world.segment(SegmentId::new(0, 0)).unwrap();
         let seg_lock = seg.lock().unwrap();
-        let config0 = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(0, 0))
-            .unwrap();
-        let config1 = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(1, 0))
-            .unwrap();
+        let config0 = seg_lock.factory_arrays().config(FactoryId::new(0)).unwrap();
+        let config1 = seg_lock.factory_arrays().config(FactoryId::new(1)).unwrap();
         assert_eq!(config0.network_id, Some(network_before));
         assert_eq!(config1.network_id, Some(network_before));
     }
@@ -510,14 +483,8 @@ fn generator_follows_network_split() {
     {
         let seg = world.segment(SegmentId::new(0, 0)).unwrap();
         let seg_lock = seg.lock().unwrap();
-        let config0 = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(0, 0))
-            .unwrap();
-        let config1 = seg_lock
-            .factory_arrays()
-            .config(FactoryId::new(1, 0))
-            .unwrap();
+        let config0 = seg_lock.factory_arrays().config(FactoryId::new(0)).unwrap();
+        let config1 = seg_lock.factory_arrays().config(FactoryId::new(1)).unwrap();
 
         // They should be on different networks now
         assert_ne!(config0.network_id, config1.network_id);
@@ -550,7 +517,7 @@ fn reject_power_independent_factory_attachment() {
         .build();
     let segment_id = world.add_segment(segment).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
     // Should reject attachment since factory doesn't participate in power

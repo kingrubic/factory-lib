@@ -651,8 +651,7 @@ fn world_with_fluid_input_factory() -> (
     let (fluid_node, fluid_net) = world.add_fluid_node(segment_id).unwrap();
     world.add_tank(fluid_node, 100_000).unwrap();
 
-    let factory_ref =
-        factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0, 0));
+    let factory_ref = factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0));
 
     // Attach the factory port to the node graph
     world
@@ -854,8 +853,7 @@ fn nway_split_updates_buffer_network_ids() {
 
     let merged_net = world.network_for_fluid_node(node_a).unwrap();
 
-    let factory_ref =
-        factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0, 0));
+    let factory_ref = factory_types::FactoryRef::new(segment_id, factory_types::FactoryId::new(0));
 
     world.connect_fluid_input(factory_ref, 0, node_a).unwrap();
 
@@ -993,7 +991,7 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
         .add_fluid_to_pool(world.network_for_fluid_node(node_b).unwrap(), 5_000)
         .unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world.connect_fluid_input(factory_ref, 0, node_a).unwrap();
 
     // Run a few ticks to establish steady state
@@ -1058,8 +1056,8 @@ fn world_with_producer_and_consumer() -> (World, FactoryRef, FactoryRef, factory
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let producer = FactoryRef::new(segment_id, FactoryId::new(0, 0));
-    let consumer = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let producer = FactoryRef::new(segment_id, FactoryId::new(0));
+    let consumer = FactoryRef::new(segment_id, FactoryId::new(1));
 
     (world, producer, consumer, segment_id)
 }
@@ -1115,8 +1113,8 @@ fn factory_to_factory_input_to_input() {
         .build_with_world(&world);
 
     let seg2_id = world.add_segment(segment2).unwrap();
-    let factory_a = FactoryRef::new(seg2_id, FactoryId::new(0, 0));
-    let factory_b = FactoryRef::new(seg2_id, FactoryId::new(1, 0));
+    let factory_a = FactoryRef::new(seg2_id, FactoryId::new(0));
+    let factory_b = FactoryRef::new(seg2_id, FactoryId::new(1));
 
     let port_a = FactoryFluidPort::Input(factory_a, 0);
     let port_b = FactoryFluidPort::Input(factory_b, 0);
@@ -1156,8 +1154,8 @@ fn factory_to_factory_output_to_output() {
             .build_with_world(&world);
 
         let seg_id = world.add_segment(segment).unwrap();
-        let fa = FactoryRef::new(seg_id, FactoryId::new(0, 0));
-        let fb = FactoryRef::new(seg_id, FactoryId::new(1, 0));
+        let fa = FactoryRef::new(seg_id, FactoryId::new(0));
+        let fb = FactoryRef::new(seg_id, FactoryId::new(1));
         (world, fa, fb, seg_id)
     };
 
@@ -1199,8 +1197,8 @@ fn factory_to_factory_type_mismatch_rolls_back() {
         .build_with_world(&world);
 
     let seg_id = world.add_segment(segment).unwrap();
-    let producer = FactoryRef::new(seg_id, FactoryId::new(0, 0));
-    let consumer = FactoryRef::new(seg_id, FactoryId::new(1, 0));
+    let producer = FactoryRef::new(seg_id, FactoryId::new(0));
+    let consumer = FactoryRef::new(seg_id, FactoryId::new(1));
 
     // Pre-type the networks by first connecting each to typed junctions,
     // then disconnecting. But simpler: use factory_to_factory directly.
@@ -1350,8 +1348,8 @@ fn factory_to_factory_cross_segment_rejected() {
         .build_with_world(&world);
     let seg2_id = world.add_segment(seg2).unwrap();
 
-    let producer = FactoryRef::new(seg1_id, FactoryId::new(0, 0));
-    let consumer = FactoryRef::new(seg2_id, FactoryId::new(0, 0));
+    let producer = FactoryRef::new(seg1_id, FactoryId::new(0));
+    let consumer = FactoryRef::new(seg2_id, FactoryId::new(0));
 
     let net_count_before = world.fluid_network_count();
 

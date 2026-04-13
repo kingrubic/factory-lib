@@ -141,7 +141,7 @@ fn belt_sleeps_on_filter_rejection() {
         .build();
 
     // Clear sink recipe (also sets buffers to reject-all)
-    let sink_id = FactoryId::new(1, 0);
+    let sink_id = FactoryId::new(1);
     {
         let mut mutation = segment.begin_mutation();
         mutation.clear_factory_recipe(sink_id);
@@ -386,7 +386,7 @@ fn filter_mutation_wakes_blocked_belt() {
         .build();
 
     // Clear sink recipe (also sets buffers to reject-all)
-    let sink_id = FactoryId::new(1, 0);
+    let sink_id = FactoryId::new(1);
     {
         let mut mutation = segment.begin_mutation();
         mutation.clear_factory_recipe(sink_id);
@@ -474,7 +474,7 @@ fn recipe_change_wakes_blocked_belt() {
         .build();
 
     // Clear sink recipe (also sets buffers to reject-all)
-    let sink_id = FactoryId::new(1, 0);
+    let sink_id = FactoryId::new(1);
     {
         let mut mutation = segment.begin_mutation();
         mutation.clear_factory_recipe(sink_id);
@@ -552,7 +552,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
         .build_with_registry(&registry);
 
     // Clear sink recipe (also sets buffers to reject-all) so items can't exit belt.
-    let sink_id = FactoryId::new(1, 0);
+    let sink_id = FactoryId::new(1);
     {
         let mut mutation = segment.begin_mutation();
         mutation.clear_factory_recipe(sink_id);
@@ -702,7 +702,7 @@ fn factory_consumes_wakes_upstream_belt() {
             // Belt from source storage to factory input 0
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0, 0), 0)),
+                to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
                 belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });
@@ -869,7 +869,7 @@ fn belt_sleeps_on_full_factory_buffer() {
 
             mutation.add_edge(PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0, 0), 0)),
+                to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
                 belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });

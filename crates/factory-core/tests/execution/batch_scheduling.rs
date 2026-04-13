@@ -87,7 +87,7 @@ fn create_linear_chain() -> Segment {
             BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphNode::Factory(FactoryId::new(0)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -95,7 +95,7 @@ fn create_linear_chain() -> Segment {
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphNode::Factory(FactoryId::new(1)),
                     GraphConnectionKind::Input,
                     0,
                 ),
@@ -107,7 +107,7 @@ fn create_linear_chain() -> Segment {
             BeltId::new(1),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphNode::Factory(FactoryId::new(1)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -191,7 +191,7 @@ fn create_parallel_chains() -> Segment {
             BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphNode::Factory(FactoryId::new(0)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -210,7 +210,7 @@ fn create_parallel_chains() -> Segment {
             BeltId::new(1),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphNode::Factory(FactoryId::new(1)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -295,7 +295,7 @@ fn create_independent_belts() -> Segment {
             BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphNode::Factory(FactoryId::new(0)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -314,7 +314,7 @@ fn create_independent_belts() -> Segment {
             BeltId::new(1),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphNode::Factory(FactoryId::new(1)),
                     GraphConnectionKind::Output,
                     0,
                 ),

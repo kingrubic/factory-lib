@@ -63,7 +63,7 @@ fn fluid_consumer_consumes_each_cycle_start() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -119,7 +119,7 @@ fn fluid_only_factory_reports_transitions() {
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -184,7 +184,7 @@ fn producer_overflow_returns_to_buffer() {
     world.add_tank_capacity(fluid_net, 100).unwrap();
     world.add_fluid_to_pool(fluid_net, 100).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -239,7 +239,7 @@ fn detached_fluid_output_does_not_lose_production() {
     let fluid_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(fluid_net, 10_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -309,8 +309,8 @@ fn remove_online_fluid_factory_decrements_rates() {
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
 
-    let f0 = FactoryRef::new(segment_id, FactoryId::new(0, 0));
-    let f1 = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let f0 = FactoryRef::new(segment_id, FactoryId::new(0));
+    let f1 = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_input_to_network(f0, 0, fluid_net)
         .unwrap();
@@ -333,7 +333,7 @@ fn remove_online_fluid_factory_decrements_rates() {
     // Remove factory 0.
     world
         .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0, 0));
+            mutation.remove_factory(FactoryId::new(0));
         })
         .unwrap()
         .unwrap();
@@ -380,7 +380,7 @@ fn compiled_mode_rejects_fluid_factories() {
     let fluid_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -459,7 +459,7 @@ fn mid_sim_factory_add_no_backfill() {
         .unwrap();
     world.add_fluid_to_pool(fluid_net, 10_000).unwrap();
 
-    let factory_ref = FactoryRef::new(fluid_segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(fluid_segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -533,7 +533,7 @@ fn processor_with_fluid_input_gates_on_both() {
     world.add_tank_capacity(water_net, 100_000).unwrap();
     world.add_fluid_to_pool(water_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
@@ -627,8 +627,8 @@ fn refinery_chain_fluid_and_item_pipeline() {
     let heavy_oil_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(heavy_oil_net, 100_000).unwrap();
 
-    let refinery_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
-    let plasticizer_ref = FactoryRef::new(segment_id, FactoryId::new(2, 0));
+    let refinery_ref = FactoryRef::new(segment_id, FactoryId::new(1));
+    let plasticizer_ref = FactoryRef::new(segment_id, FactoryId::new(2));
     world
         .attach_fluid_input_to_network(refinery_ref, 0, water_net)
         .unwrap();
@@ -718,7 +718,7 @@ fn fluid_consumer_threshold_fires_on_fill() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -771,7 +771,7 @@ fn fluid_producer_threshold_fires_after_drain() {
     let fluid_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -839,8 +839,8 @@ fn targeted_wake_produces_in_refinery_chain() {
     let heavy_oil_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(heavy_oil_net, 100_000).unwrap();
 
-    let refinery_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
-    let plasticizer_ref = FactoryRef::new(segment_id, FactoryId::new(2, 0));
+    let refinery_ref = FactoryRef::new(segment_id, FactoryId::new(1));
+    let plasticizer_ref = FactoryRef::new(segment_id, FactoryId::new(2));
     world
         .attach_fluid_input_to_network(refinery_ref, 0, water_net)
         .unwrap();
@@ -897,7 +897,7 @@ fn threshold_cleared_on_cycle_start() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -912,7 +912,7 @@ fn threshold_cleared_on_cycle_start() {
     // After 200 ticks, factory should be mid-cycle or have produced.
     let seg = world.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
-    let fid = FactoryId::new(0, 0);
+    let fid = FactoryId::new(0);
 
     let remaining = seg.factory_arrays().remaining_ticks_in_cycle(fid);
     if remaining > 0 {
@@ -961,7 +961,7 @@ fn setup_fluid_consumer_world() -> (World, SegmentId, factory_types::FluidNetwor
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -994,7 +994,7 @@ fn setup_fluid_producer_world() -> (World, SegmentId, factory_types::FluidNetwor
     let fluid_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -1034,7 +1034,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -1049,9 +1049,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
     let level_before = {
         let seg = world.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
-        let cid = seg
-            .factory_arrays()
-            .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+        let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
         seg.fluid_buffers().consumer_level(cid)
     };
 
@@ -1063,9 +1061,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
     // Verify level is preserved after detach
     let seg = world.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
-    let cid = seg
-        .factory_arrays()
-        .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+    let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
     assert_eq!(seg.fluid_buffers().consumer_level(cid), level_before);
 
     // Verify network_id is cleared
@@ -1083,9 +1079,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
 
     let seg = world.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
-    let cid = seg
-        .factory_arrays()
-        .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+    let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
     let level_after_run = seg.fluid_buffers().consumer_level(cid);
     assert!(
         level_after_run <= level_before,
@@ -1096,7 +1090,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
 #[test]
 fn fluid_attach_consumer_to_new_network_resumes_production() {
     let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory has produced some items
     for _ in 0..50 {
@@ -1186,13 +1180,13 @@ fn fluid_attach_type_mismatch_returns_error() {
     let steam_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(steam_net, 100_000).unwrap();
 
-    let steam_factory_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let steam_factory_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_output_to_network(steam_factory_ref, 0, steam_net)
         .unwrap();
 
     // Now try to attach the WATER consumer to the STEAM-typed network
-    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     let result = world.attach_fluid_input_to_network(consumer_ref, 0, steam_net);
     assert!(
         matches!(
@@ -1209,7 +1203,7 @@ fn fluid_attach_type_mismatch_returns_error() {
 #[test]
 fn fluid_detach_reports_offline_to_network() {
     let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory is mid-cycle (online)
     for _ in 0..30 {
@@ -1239,7 +1233,7 @@ fn fluid_detach_reports_offline_to_network() {
 #[test]
 fn fluid_double_detach_returns_error() {
     let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // First detach succeeds
     world.detach_fluid_input(factory_ref, 0).unwrap();
@@ -1255,7 +1249,7 @@ fn fluid_double_detach_returns_error() {
 #[test]
 fn fluid_attach_while_attached_returns_error() {
     let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Try to attach when already attached
     let result = world.attach_fluid_input_to_network(factory_ref, 0, fluid_net);
@@ -1268,7 +1262,7 @@ fn fluid_attach_while_attached_returns_error() {
 #[test]
 fn fluid_port_index_out_of_range_returns_error() {
     let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Factory has 1 fluid input (index 0). Index 1 should fail.
     let result = world.detach_fluid_input(factory_ref, 1);
@@ -1287,7 +1281,7 @@ fn fluid_port_index_out_of_range_returns_error() {
 #[test]
 fn fluid_detach_producer_retains_level() {
     let (mut world, segment_id, fluid_net) = setup_fluid_producer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory has produced some fluid
     for _ in 0..30 {
@@ -1298,9 +1292,7 @@ fn fluid_detach_producer_retains_level() {
     let level_before = {
         let seg = world.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
-        let pid = seg
-            .factory_arrays()
-            .fluid_producer_ids(FactoryId::new(0, 0))[0];
+        let pid = seg.factory_arrays().fluid_producer_ids(FactoryId::new(0))[0];
         seg.fluid_buffers().producer_level(pid)
     };
 
@@ -1312,9 +1304,7 @@ fn fluid_detach_producer_retains_level() {
     // Verify producer buffer retains level and is disconnected
     let seg = world.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
-    let pid = seg
-        .factory_arrays()
-        .fluid_producer_ids(FactoryId::new(0, 0))[0];
+    let pid = seg.factory_arrays().fluid_producer_ids(FactoryId::new(0))[0];
     assert_eq!(seg.fluid_buffers().producer_level(pid), level_before);
     assert!(seg.fluid_buffers().producer_network_id(pid).is_none());
 }
@@ -1322,7 +1312,7 @@ fn fluid_detach_producer_retains_level() {
 #[test]
 fn fluid_detach_clears_consumer_threshold() {
     let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run briefly — factory may set a threshold while waiting for fluid fill
     for _ in 0..5 {
@@ -1335,9 +1325,7 @@ fn fluid_detach_clears_consumer_threshold() {
     // Threshold must be cleared after detach
     let seg = world.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
-    let cid = seg
-        .factory_arrays()
-        .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+    let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
     assert!(
         !seg.fluid_buffers().consumer_has_wake_threshold(cid),
         "Consumer threshold should be cleared after detach"
@@ -1347,7 +1335,7 @@ fn fluid_detach_clears_consumer_threshold() {
 #[test]
 fn fluid_network_not_found_returns_error() {
     let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Detach first
     world.detach_fluid_input(factory_ref, 0).unwrap();
@@ -1365,7 +1353,7 @@ fn fluid_network_not_found_returns_error() {
 #[test]
 fn fluid_attach_prevents_backfill_on_new_network() {
     let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run for a long time to accumulate fluid_delivered counter
     for _ in 0..500 {
@@ -1402,9 +1390,7 @@ fn fluid_attach_prevents_backfill_on_new_network() {
     // phantom backfill from the cumulative delivery counter.
     let seg = world.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
-    let cid = seg
-        .factory_arrays()
-        .fluid_consumer_ids(FactoryId::new(0, 0))[0];
+    let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
     let level = seg.fluid_buffers().consumer_level(cid);
     let capacity = seg.fluid_buffers().consumer_capacity(cid);
     // The key invariant: level should not exceed buffer capacity (no unbounded backfill)
@@ -1462,7 +1448,7 @@ fn factory_fluid_buffer_info_returns_correct_state() {
     let steam_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(steam_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
@@ -1513,8 +1499,7 @@ fn factory_fluid_buffer_info_returns_none_for_invalid() {
     let segment_id = world.add_segment(segment).unwrap();
 
     // No factory at index 99
-    let result =
-        world.factory_fluid_buffer_info(FactoryRef::new(segment_id, FactoryId::new(99, 0)));
+    let result = world.factory_fluid_buffer_info(FactoryRef::new(segment_id, FactoryId::new(99)));
     assert!(result.is_none());
 }
 
@@ -1536,7 +1521,7 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
     assert!(info.consumers.is_empty());
@@ -1591,7 +1576,7 @@ fn recipe_change_swaps_fluid_type() {
     world.add_tank_capacity(steam_net, 100_000).unwrap();
     world.add_fluid_to_pool(steam_net, 50_000).unwrap();
 
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
@@ -1699,7 +1684,7 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     // Set a recipe that includes a fluid consumer via set_factory_recipe_with_buffers.
     // This resizes buffers AND sets the recipe (with fluid_inputs populated).
@@ -1792,12 +1777,12 @@ fn producer_and_consumer_share_fluid_network() {
     let fluid_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
 
-    let producer_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let producer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
         .unwrap();
 
-    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
@@ -1883,7 +1868,7 @@ fn long_simulation_no_fluid_drift() {
     world.add_tank_capacity(fluid_net, 1_000_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 500_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -2006,12 +1991,12 @@ fn parallel_execution_with_fluid() {
         world.add_tank_capacity(fluid_net, 100_000).unwrap();
         world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-        let f1 = FactoryRef::new(seg_id, FactoryId::new(0, 0));
+        let f1 = FactoryRef::new(seg_id, FactoryId::new(0));
         world
             .attach_fluid_input_to_network(f1, 0, fluid_net)
             .unwrap();
 
-        let f2 = FactoryRef::new(seg_id, FactoryId::new(1, 0));
+        let f2 = FactoryRef::new(seg_id, FactoryId::new(1));
         world
             .attach_fluid_input_to_network(f2, 0, fluid_net)
             .unwrap();
@@ -2112,7 +2097,7 @@ fn factory_removal_with_active_fluid_threshold() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 100).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -2125,7 +2110,7 @@ fn factory_removal_with_active_fluid_threshold() {
     // Remove the factory while it likely has an active threshold.
     world
         .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0, 0));
+            mutation.remove_factory(FactoryId::new(0));
         })
         .unwrap()
         .unwrap();
@@ -2170,7 +2155,7 @@ fn zero_capacity_producer_buffer_blocks_output() {
     let fluid_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -2190,7 +2175,7 @@ fn zero_capacity_producer_buffer_blocks_output() {
     // The producer buffer should have 0 level (capacity is 0).
     let seg = world.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
     let producer_ids = seg.factory_arrays().fluid_producer_ids(factory_id);
     if !producer_ids.is_empty() {
         let pid = producer_ids[0];
@@ -2249,7 +2234,7 @@ fn fluid_brownout_reduces_factory_throughput() {
             .add_passive_production_to_network(fluid_net, 10)
             .unwrap();
 
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
         world
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
@@ -2291,7 +2276,7 @@ fn fluid_brownout_reduces_factory_throughput() {
             .add_passive_production_to_network(fluid_net, 5)
             .unwrap();
 
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
         world
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
@@ -2370,8 +2355,8 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
     let fluid_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(fluid_net, 500).unwrap();
 
-    let producer_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
-    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let producer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
+    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
         .unwrap();
@@ -2446,7 +2431,7 @@ fn dual_item_and_fluid_output_blocking_recovery() {
     let fluid_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -2516,7 +2501,7 @@ fn factory_with_two_fluid_outputs() {
     let light_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(light_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
         .unwrap();
@@ -2592,7 +2577,7 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
     let light_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(light_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
         .unwrap();
@@ -2659,7 +2644,7 @@ fn adding_passive_source_recovers_from_brownout() {
     // Seed a tiny bit of fluid so the factory can start one cycle.
     world.add_fluid_to_pool(fluid_net, 500).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -2773,14 +2758,14 @@ fn fluid_stress_many_factories_shared_network() {
 
     // Attach producers (factory indices 0..NUM_FACTORIES) to fluid output
     for i in 0..NUM_FACTORIES {
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16));
         world
             .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
             .unwrap();
     }
     // Attach consumers (factory indices NUM_FACTORIES..NUM_FACTORIES*2) to fluid input
     for i in NUM_FACTORIES..(NUM_FACTORIES * 2) {
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16));
         world
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
@@ -2850,7 +2835,7 @@ fn untyped_network_gets_type_on_first_attach() {
     let stats = world.fluid_network_stats(fluid_net).unwrap();
     assert_eq!(stats.fluid_type, None);
 
-    let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -2895,13 +2880,13 @@ fn type_mismatch_after_first_attach() {
         .unwrap();
 
     // First attach: WATER consumer sets the type
-    let water_factory_ref = FactoryRef::new(seg_id, FactoryId::new(0, 0));
+    let water_factory_ref = FactoryRef::new(seg_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(water_factory_ref, 0, fluid_net)
         .unwrap();
 
     // Second attach: STEAM consumer on the same network (should fail)
-    let steam_factory = FactoryRef::new(seg_id, FactoryId::new(1, 0));
+    let steam_factory = FactoryRef::new(seg_id, FactoryId::new(1));
 
     let result = world.attach_fluid_input_to_network(steam_factory, 0, fluid_net);
     assert!(
@@ -2920,7 +2905,7 @@ fn type_mismatch_after_first_attach() {
 #[test]
 fn flush_returns_pool_contents() {
     let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run a few ticks to establish the network
     for _ in 0..10 {
@@ -2982,7 +2967,7 @@ fn flush_resets_type_allows_retyping() {
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     // Attach WATER consumer
-    let water_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let water_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(water_ref, 0, fluid_net)
         .unwrap();
@@ -2995,7 +2980,7 @@ fn flush_resets_type_allows_retyping() {
     assert_eq!(result.fluid_type, Some(WATER));
 
     // Now attach a STEAM producer to the same (now untyped) network
-    let steam_factory_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let steam_factory_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_output_to_network(steam_factory_ref, 0, fluid_net)
         .unwrap();
@@ -3053,7 +3038,7 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
     world.add_tank_capacity(fluid_net, 10_000_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 5_000_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -3161,12 +3146,12 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
 
-    let producer_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let producer_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
         .unwrap();
@@ -3246,12 +3231,12 @@ fn passive_priority_factory_produces_when_deficit_exists() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
 
-    let producer_ref = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let producer_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
         .unwrap();
@@ -3326,7 +3311,7 @@ fn passive_stalled_query_api() {
     // Add consumption that exceeds passive → no longer stalled.
     // Passive = 100 mB/tick, so we need consumption > 100 mB/tick.
     // With vpc=500, tpc=1 → rate = 500 mB/tick (> 100 passive).
-    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
@@ -3380,7 +3365,7 @@ fn mixed_input_factory_blocked_without_fluid() {
     let (fluid_node, _fluid_net) = world.add_fluid_node(segment_id).unwrap();
     world.add_tank(fluid_node, 10_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .connect_fluid_input(factory_ref, 0, fluid_node)
         .unwrap();
@@ -3456,7 +3441,7 @@ fn coal_generator_with_passive_water_steady_state() {
     // Intentionally no add_tank_capacity or add_fluid_to_pool.
 
     // Attach generator's fluid input to water network
-    let generator_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let generator_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(generator_ref, 0, water_net)
         .unwrap();
@@ -3573,8 +3558,8 @@ fn active_water_extractor_with_power_bootstrap_removal() {
     world.add_tank_capacity(water_net, 5_000).unwrap();
 
     // Attach fluid ports
-    let generator_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
-    let extractor_ref = FactoryRef::new(segment_id, FactoryId::new(2, 0));
+    let generator_ref = FactoryRef::new(segment_id, FactoryId::new(0));
+    let extractor_ref = FactoryRef::new(segment_id, FactoryId::new(2));
     world
         .attach_fluid_input_to_network(generator_ref, 0, water_net)
         .unwrap();
@@ -3717,7 +3702,7 @@ fn surplus_fills_buffer_above_consumption_rate() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -3775,7 +3760,7 @@ fn conservation_with_factory_production() {
     world.add_tank_capacity(fluid_net, 10_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 5_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -3852,7 +3837,7 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
     world.add_tank_capacity(steam_net, 100_000).unwrap();
     world.add_fluid_to_pool(steam_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
@@ -3933,7 +3918,7 @@ fn dual_fluid_input_blocks_when_one_starved() {
     world.add_tank_capacity(steam_net, 100_000).unwrap();
     // Intentionally no production and no pool fluid.
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
@@ -3994,7 +3979,7 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
     let steam_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(steam_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
@@ -4091,7 +4076,7 @@ fn factory_with_dual_inputs_and_dual_outputs() {
     let light_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(light_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
@@ -4175,7 +4160,7 @@ fn dual_io_blocks_when_one_output_full() {
     let light_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(light_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
@@ -4245,7 +4230,7 @@ fn dual_io_resumes_when_input_supplied() {
     let heavy_net = world.add_fluid_network(segment_id).unwrap();
     world.add_tank_capacity(heavy_net, 100_000).unwrap();
 
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
@@ -4339,7 +4324,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             .add_passive_production_to_network(steam_net, 10)
             .unwrap();
 
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
         world
             .attach_fluid_input_to_network(factory_ref, 0, water_net)
             .unwrap();
@@ -4390,7 +4375,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             .add_passive_production_to_network(steam_net, 10)
             .unwrap();
 
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
         world
             .attach_fluid_input_to_network(factory_ref, 0, water_net)
             .unwrap();

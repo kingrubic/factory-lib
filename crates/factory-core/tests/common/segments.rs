@@ -143,7 +143,7 @@ pub fn build_drone_supplier_segment(
         BeltId::new(0),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(0, 0)),
+                GraphNode::Factory(FactoryId::new(0)),
                 GraphConnectionKind::Output,
                 0,
             ),

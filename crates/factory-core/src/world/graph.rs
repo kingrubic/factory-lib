@@ -366,18 +366,15 @@ mod tests {
 
     #[test]
     fn graph_node_from_node_id() {
-        let factory_node = NodeId::Factory(FactoryId::new(0, 0));
+        let factory_node = NodeId::Factory(FactoryId::new(0));
         let graph_node: GraphNode = factory_node.into();
-        assert_eq!(graph_node, GraphNode::Factory(FactoryId::new(0, 0)));
+        assert_eq!(graph_node, GraphNode::Factory(FactoryId::new(0)));
     }
 
     #[test]
     fn graph_node_to_node_id() {
-        let graph_node = GraphNode::Factory(FactoryId::new(0, 0));
-        assert_eq!(
-            graph_node.to_node_id(),
-            NodeId::Factory(FactoryId::new(0, 0))
-        );
+        let graph_node = GraphNode::Factory(FactoryId::new(0));
+        assert_eq!(graph_node.to_node_id(), NodeId::Factory(FactoryId::new(0)));
 
         let router_node = GraphNode::Router(RouterId::new(0));
         assert_eq!(router_node.to_node_id(), NodeId::Router(RouterId::new(0)));
@@ -386,12 +383,12 @@ mod tests {
     #[test]
     fn graph_edge_wake_targets() {
         let from = dummy_endpoint(
-            GraphNode::Factory(FactoryId::new(0, 0)),
+            GraphNode::Factory(FactoryId::new(0)),
             GraphConnectionKind::Output,
             0,
         );
         let to = dummy_endpoint(
-            GraphNode::Factory(FactoryId::new(1, 0)),
+            GraphNode::Factory(FactoryId::new(1)),
             GraphConnectionKind::Input,
             1,
         );
@@ -400,12 +397,12 @@ mod tests {
         // wake_on_front_item should be the destination
         assert_eq!(
             edge.wake_on_front_item(),
-            Some(GraphNode::Factory(FactoryId::new(1, 0)))
+            Some(GraphNode::Factory(FactoryId::new(1)))
         );
         // wake_on_back_space should be the source
         assert_eq!(
             edge.wake_on_back_space(),
-            Some(GraphNode::Factory(FactoryId::new(0, 0)))
+            Some(GraphNode::Factory(FactoryId::new(0)))
         );
     }
 
@@ -434,7 +431,7 @@ mod tests {
     #[test]
     fn dangling_from_source_has_correct_fields() {
         let from = dummy_endpoint(
-            GraphNode::Factory(FactoryId::new(0, 0)),
+            GraphNode::Factory(FactoryId::new(0)),
             GraphConnectionKind::Output,
             0,
         );
@@ -451,7 +448,7 @@ mod tests {
     #[test]
     fn dangling_to_sink_has_correct_fields() {
         let to = dummy_endpoint(
-            GraphNode::Factory(FactoryId::new(1, 0)),
+            GraphNode::Factory(FactoryId::new(1)),
             GraphConnectionKind::Input,
             1,
         );
@@ -482,12 +479,12 @@ mod tests {
     #[test]
     fn disconnect_source_clears_fields() {
         let from = dummy_endpoint(
-            GraphNode::Factory(FactoryId::new(0, 0)),
+            GraphNode::Factory(FactoryId::new(0)),
             GraphConnectionKind::Output,
             0,
         );
         let to = dummy_endpoint(
-            GraphNode::Factory(FactoryId::new(1, 0)),
+            GraphNode::Factory(FactoryId::new(1)),
             GraphConnectionKind::Input,
             1,
         );
@@ -505,12 +502,12 @@ mod tests {
     #[test]
     fn disconnect_sink_clears_fields() {
         let from = dummy_endpoint(
-            GraphNode::Factory(FactoryId::new(0, 0)),
+            GraphNode::Factory(FactoryId::new(0)),
             GraphConnectionKind::Output,
             0,
         );
         let to = dummy_endpoint(
-            GraphNode::Factory(FactoryId::new(1, 0)),
+            GraphNode::Factory(FactoryId::new(1)),
             GraphConnectionKind::Input,
             1,
         );

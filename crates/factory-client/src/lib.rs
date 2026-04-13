@@ -2423,7 +2423,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
 
         // Observe the factory and run one tick to populate network satisfactions
@@ -2467,7 +2467,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
 
         // Observe the factory and run one tick to populate network satisfactions
@@ -2516,7 +2516,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
 
         // Attach consumer to power — stats should now show consumption
@@ -2629,7 +2629,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
 
         // Observe and tick to populate cache with 0 satisfaction
         client
@@ -2673,7 +2673,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
 
         // Attach factory to node B (on the merged powered network)
@@ -2731,7 +2731,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
 
         // Observe and run several ticks so factory is mid-cycle
         client
@@ -2804,7 +2804,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
 
         // Observe and run — factory at 50% satisfaction
         client
@@ -2881,7 +2881,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
 
         // Observe and run until factory is mid-cycle at 50%
         client
@@ -2942,7 +2942,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
 
         // Observe and run at 100%
         client
@@ -3009,8 +3009,8 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let factory_a = FactoryId::new(0, 0);
-        let factory_b = FactoryId::new(1, 0);
+        let factory_a = FactoryId::new(0);
+        let factory_b = FactoryId::new(1);
 
         // Observe both and run
         client
@@ -3093,7 +3093,7 @@ mod tests {
         let segment_id = SegmentId::new(0, 0);
         client.insert_segment(segment_id, segment).unwrap();
 
-        let consumer_factory_id = FactoryId::new(1, 0);
+        let consumer_factory_id = FactoryId::new(1);
 
         // Observe and run — generator starts consuming fuel on its isolated network
         client
@@ -3174,7 +3174,7 @@ mod tests {
             .unwrap();
         client.add_tank(producer_node, 100_000).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
         client
             .connect_fluid_input(factory_ref, 0, consumer_node)
@@ -3247,7 +3247,7 @@ mod tests {
         let (fluid_node, _fluid_net) = client.add_fluid_node(segment_id).unwrap();
         client.add_tank(fluid_node, 10_000).unwrap();
 
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let factory_ref = FactoryRef::new(segment_id, factory_id);
         client
             .connect_fluid_input(factory_ref, 0, fluid_node)

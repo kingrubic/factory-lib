@@ -66,8 +66,8 @@ fn single_source_factory_can_compile() {
     let state = segment
         .compiled_state()
         .expect("Should have compiled state");
-    assert!(state.is_source(FactoryId::new(0, 0)));
-    assert!(state.is_executed(FactoryId::new(0, 0)));
+    assert!(state.is_source(FactoryId::new(0)));
+    assert!(state.is_executed(FactoryId::new(0)));
 }
 
 /// Tests that compilation fails when factories are on multiple power networks.
@@ -397,7 +397,7 @@ fn factory_classification() {
 
     // Verify factories are classified
     assert!(
-        state.is_executed(FactoryId::new(0, 0)),
+        state.is_executed(FactoryId::new(0)),
         "Generator/source should be executed"
     );
 
@@ -591,7 +591,7 @@ fn decompile_reason_display() {
     );
 
     let reason4 = DecompileReason::SourceInputDepleted {
-        factory: FactoryId::new(0, 0),
+        factory: FactoryId::new(0),
         item_type: 42,
     };
     assert!(
@@ -601,7 +601,7 @@ fn decompile_reason_display() {
     );
 
     let reason5 = DecompileReason::ExitOutputBlocked {
-        factory: FactoryId::new(0, 0),
+        factory: FactoryId::new(0),
         item_type: 42,
     };
     assert!(

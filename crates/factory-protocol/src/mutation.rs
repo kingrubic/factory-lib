@@ -359,14 +359,13 @@ mod tests {
     #[test]
     fn mutation_op_remove_factory_roundtrip() {
         let op = MutationOp::RemoveFactory {
-            id: FactoryId::new(3, 2),
+            id: FactoryId::new(3),
             cascade: true,
         };
         let rt = roundtrip!(op, MutationOp);
         match rt {
             MutationOp::RemoveFactory { id, cascade } => {
-                assert_eq!(id.index, 3);
-                assert_eq!(id.generation, 2);
+                assert_eq!(id.idx(), 3);
                 assert!(cascade);
             }
             _ => panic!("expected RemoveFactory"),
@@ -376,7 +375,7 @@ mod tests {
     #[test]
     fn mutation_op_set_recipe_roundtrip() {
         let op = MutationOp::SetFactoryRecipe {
-            factory_id: FactoryId::new(0, 0),
+            factory_id: FactoryId::new(0),
             recipe: Recipe {
                 input_requirements: vec![ItemBatch {
                     item_type: 1,
@@ -445,7 +444,7 @@ mod tests {
             request_id: 99,
             segment_id: SegmentId::new(0, 0),
             operations: vec![MutationOp::ClearFactoryRecipe {
-                factory_id: FactoryId::new(0, 0),
+                factory_id: FactoryId::new(0),
             }],
             operation_metadata: vec![None],
             accepted_at_tick: 100,
@@ -493,7 +492,7 @@ mod tests {
     #[test]
     fn id_mappings_roundtrip() {
         let mappings = IdMappings {
-            factories: vec![(0, FactoryId::new(10, 1)), (1, FactoryId::new(11, 1))],
+            factories: vec![(0, FactoryId::new(10)), (1, FactoryId::new(11))],
             storages: vec![(0, StorageId::new(5))],
             routers: vec![],
             belts: vec![(0, BeltId::new(20)), (1, BeltId::new(21))],

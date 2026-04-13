@@ -41,7 +41,7 @@ fn world_runs_segment_without_power() {
     // Check connection buffer for factory output
     let segment_lock = world.segment(segment).unwrap();
     let segment = segment_lock.lock().unwrap();
-    let fid = FactoryId::new(0, 0);
+    let fid = FactoryId::new(0);
     let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
     assert_eq!(
         segment
@@ -78,7 +78,7 @@ fn world_runs_segment_with_power() {
     {
         let segment_lock = world.segment(segment).unwrap();
         let segment = segment_lock.lock().unwrap();
-        let fid = FactoryId::new(0, 0);
+        let fid = FactoryId::new(0);
         let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
         assert_eq!(
             segment
@@ -122,7 +122,7 @@ fn factory_stalls_without_power() {
     {
         let segment_lock = world.segment(segment).unwrap();
         let segment = segment_lock.lock().unwrap();
-        let fid = FactoryId::new(0, 0);
+        let fid = FactoryId::new(0);
         let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
         assert_eq!(
             segment
@@ -145,7 +145,7 @@ fn factory_wakes_when_power_becomes_available() {
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
         .build_with_world(&world);
 
-    let fid = FactoryId::new(0, 0);
+    let fid = FactoryId::new(0);
     let segment = world.add_segment(segment).unwrap();
 
     // Run for 1 tick - no power, factory should stall (satisfaction = 0)
@@ -342,7 +342,7 @@ fn remove_segment_unregisters_power_consumers() {
     {
         let segment_lock = world.segment(segment).unwrap();
         let segment = segment_lock.lock().unwrap();
-        let fid = FactoryId::new(0, 0);
+        let fid = FactoryId::new(0);
         let output_buffer_id = segment.factory_arrays().output_buffer_ids(fid)[0];
         assert_eq!(
             segment

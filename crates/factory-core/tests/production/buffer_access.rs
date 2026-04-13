@@ -28,7 +28,7 @@ fn setup_processor() -> (World, factory_types::SegmentId, FactoryRef) {
         )
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
-    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     (world, segment_id, factory_ref)
 }
 
@@ -266,7 +266,7 @@ fn pull_from_output_wakes_factory_to_resume() {
 #[test]
 fn push_with_wrong_factory_ref_returns_err() {
     let (world, segment_id, _) = setup_processor();
-    let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99, 0));
+    let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99));
 
     let result = world.factory_buffer_push(
         bogus_factory,
@@ -279,7 +279,7 @@ fn push_with_wrong_factory_ref_returns_err() {
 #[test]
 fn pull_with_wrong_factory_ref_returns_err() {
     let (world, segment_id, _) = setup_processor();
-    let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99, 0));
+    let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99));
 
     let result = world.factory_buffer_pull(bogus_factory, FactoryBufferPort::Input(0), 1);
     assert!(result.is_err());
@@ -322,7 +322,7 @@ fn remove_handfed_factory_returns_unconsumed_items() {
     // Don't run any ticks — factory hasn't started a cycle, all items are unconsumed
     let result = world
         .mutate_segment(segment_id, |m| {
-            m.remove_factory(FactoryId::new(0, 0));
+            m.remove_factory(FactoryId::new(0));
         })
         .unwrap()
         .unwrap();
@@ -331,7 +331,7 @@ fn remove_handfed_factory_returns_unconsumed_items() {
     assert!(result.item_loss.has_losses());
     assert_eq!(result.item_loss.factory_buffers.len(), 1);
     let (lost_id, lost_stacks) = &result.item_loss.factory_buffers[0];
-    assert_eq!(*lost_id, FactoryId::new(0, 0));
+    assert_eq!(*lost_id, FactoryId::new(0));
     let total: u16 = lost_stacks.iter().map(|s| s.item_count).sum();
     assert_eq!(total, 6, "all hand-fed items should be returned");
 }
@@ -365,7 +365,7 @@ fn remove_handfed_factory_mid_production_returns_remaining_items() {
     // Destroy the factory
     let result = world
         .mutate_segment(segment_id, |m| {
-            m.remove_factory(FactoryId::new(0, 0));
+            m.remove_factory(FactoryId::new(0));
         })
         .unwrap()
         .unwrap();

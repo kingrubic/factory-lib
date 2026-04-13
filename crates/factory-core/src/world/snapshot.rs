@@ -194,7 +194,14 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   at wire ingress via `World::validate_belt_ref`. Archived
 ///   `ExecutionStep::Belt`, `GraphEdge.belt`, and other `BeltId`-bearing
 ///   payloads shrink from 4 B to 2 B (#80).
-pub const SAVE_VERSION: u32 = 9;
+/// - `10`: `FactoryId` narrowed from `{u16 index, u16 generation}` to a
+///   plain `u16`. The `generations: Vec<u16>` sidecar inside
+///   `FactoryArrays` is unchanged in shape but is now consulted only at
+///   wire ingress via `World::validate_factory_ref`. Archived
+///   `ExecutionStep::Node(GraphNode::Factory(_))` and every
+///   `FactoryId`-bearing payload shrink from 4 B to 2 B (#81). Closes
+///   the bespoke-SoA track of umbrella #72.
+pub const SAVE_VERSION: u32 = 10;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

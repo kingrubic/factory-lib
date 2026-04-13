@@ -282,7 +282,7 @@ mod tests {
         let mut nid = CounterAlloc(0);
         let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
-        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
+        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0)));
 
         graph.attach_entity(entity, node).unwrap();
 
@@ -300,7 +300,7 @@ mod tests {
         let mut nid = CounterAlloc(0);
         let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
-        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
+        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0)));
 
         graph.attach_entity(entity, node).unwrap();
         graph.detach_entity(entity).unwrap();
@@ -315,7 +315,7 @@ mod tests {
         let mut nid = CounterAlloc(0);
         let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
-        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
+        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0)));
 
         graph.attach_entity(entity, node).unwrap();
         graph.remove_node(node, &mut nid).unwrap();

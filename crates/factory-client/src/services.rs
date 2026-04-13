@@ -9,8 +9,6 @@
 
 use std::collections::HashMap;
 
-use factory_core::utils::TombstonedArrays;
-use factory_core::utils::soa_lifecycle::GenerationalId;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
 use factory_types::{ActivePowerBufferId, FactoryId, SegmentId, Ticks};
@@ -139,10 +137,8 @@ impl ClientServices {
         };
 
         // Iterate executed factory indices from segment bitmap
-        let fa = segment.factory_arrays();
         for idx in segment.executed_factories_bitmap().iter_set_bits() {
-            let generation = fa.generations().get(idx).copied().unwrap_or(0);
-            let id = FactoryId::from_parts(idx as u16, generation);
+            let id = FactoryId::new(idx as u16);
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
                 entry.sync(id, segment, tick);
@@ -332,7 +328,6 @@ impl ClientServices {
         belt_cache.sync_executed_bitmap(segment, tick);
 
         // Sync factories (only observed ones)
-        let fa = segment.factory_arrays();
         let executed_bitmap = segment.executed_factories_bitmap();
         let satisfaction_bitmap = segment.satisfaction_changed_bitmap();
 
@@ -340,8 +335,7 @@ impl ClientServices {
         if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
             // Sync executed factories
             for idx in executed_bitmap.iter_set_bits() {
-                let generation = fa.generations().get(idx).copied().unwrap_or(0);
-                let id = FactoryId::from_parts(idx as u16, generation);
+                let id = FactoryId::new(idx as u16);
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
                     entry.sync(id, segment, tick);
@@ -361,8 +355,7 @@ impl ClientServices {
                 if executed_bitmap.get(idx) {
                     continue; // Already synced above — O(1) bit check replaces HashSet lookup
                 }
-                let generation = fa.generations().get(idx).copied().unwrap_or(0);
-                let id = FactoryId::from_parts(idx as u16, generation);
+                let id = FactoryId::new(idx as u16);
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
                     // Use satisfaction-only sync to avoid overwriting interpolation
@@ -500,7 +493,7 @@ mod tests {
     fn set_observed_factories_creates_cache() {
         let mut services = ClientServices::new();
         let segment_id = SegmentId::new(0, 0);
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
 
         services.set_observed_factories(segment_id, &[factory_id]);
 
@@ -512,7 +505,7 @@ mod tests {
     fn observe_unobserve_factory() {
         let mut services = ClientServices::new();
         let segment_id = SegmentId::new(0, 0);
-        let factory_id = FactoryId::new(1, 0);
+        let factory_id = FactoryId::new(1);
 
         services.observe_factory(segment_id, factory_id);
         assert!(

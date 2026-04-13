@@ -175,7 +175,7 @@ impl FactoryCacheEntry {
 impl Default for FactoryCacheEntry {
     fn default() -> Self {
         Self {
-            factory_id: FactoryId::new(0, 0),
+            factory_id: FactoryId::new(0),
             sync_tick: 0,
             remaining_at_sync: 0,
             ticks_per_cycle: 0,
@@ -191,7 +191,7 @@ mod tests {
     use super::*;
 
     fn make_factory_id(idx: u16) -> FactoryId {
-        FactoryId::new(idx, 0)
+        FactoryId::new(idx)
     }
 
     #[test]

@@ -9,11 +9,14 @@
 //!
 //! For this prototype only `ValidatedFluidNetworkRef`,
 //! `ValidatedStorageRef`, `ValidatedConnectionBufferRef`,
-//! `ValidatedRouterRef`, and `ValidatedBeltRef` exist, and no wire
-//! handler consumes them yet — the types are here so the pattern and
-//! shape are settled for later migrations (FactoryId, …) to inherit.
+//! `ValidatedRouterRef`, `ValidatedBeltRef`, and `ValidatedFactoryRef`
+//! exist, and no wire handler consumes them yet — the types are here so
+//! the pattern and shape are settled once the bespoke-SoA track is
+//! complete.
 
-use factory_types::{BeltRef, ConnectionBufferRef, FluidNetworkRef, RouterRef, StorageRef};
+use factory_types::{
+    BeltRef, ConnectionBufferRef, FactoryRef, FluidNetworkRef, RouterRef, StorageRef,
+};
 
 /// Generic stale-ref error.
 ///
@@ -217,6 +220,43 @@ impl ValidatedBeltRef {
     }
 
     pub(crate) fn raw(&self) -> BeltRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `FactoryRef` proving that a wire request's
+/// claimed generation has been checked against the server's per-slot
+/// sidecar inside `FactoryArrays`. Construct via
+/// `World::validate_factory_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so
+/// `World::validate_factory_ref` can return it, and so wire handlers in
+/// `world` can consume it. If a concrete caller outside `world` needs
+/// it later, promote to `pub` then.
+//
+// No wire handler consumes `ValidatedFactoryRef` yet — this is
+// infrastructure for #81 so the pattern shape is settled before wire
+// mutation handlers adopt it. Suppress dead-code in non-test builds;
+// the inline `factory_sidecar_tests` module in `orchestrator.rs`
+// exercises every item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedFactoryRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedFactoryRef(FactoryRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedFactoryRef {
+    pub(super) fn new(r: FactoryRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> FactoryRef {
         self.0
     }
 }

@@ -123,10 +123,7 @@ fn add_station_with_belt_to_pending_slot() {
 
             // Connect factory output 0 → station slot 0 via belt
             m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
-                    FactoryId::new(0, 0),
-                    0,
-                )),
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
                 to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
                 belt_length: 1280,
                 belt_speed: 128,
@@ -493,10 +490,7 @@ fn belt_to_station_slot_transfers_items() {
             });
 
             m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
-                    FactoryId::new(0, 0),
-                    0,
-                )),
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
                 to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
                 belt_length: 1280,
                 belt_speed: 128,

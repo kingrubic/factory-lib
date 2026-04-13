@@ -449,7 +449,7 @@ fn power_role_preserved_through_recipe_lifecycle() {
 #[test]
 fn buffer_info_returns_none_for_invalid_factory() {
     let fixture = TestFixture::new();
-    let bad_id = FactoryId::new(99, 0);
+    let bad_id = FactoryId::new(99);
     assert!(
         fixture
             .arrays

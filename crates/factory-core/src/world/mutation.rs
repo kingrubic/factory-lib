@@ -4269,7 +4269,7 @@ mod tests {
 
     #[test]
     fn test_buffered_node_ref_from_impls() {
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let storage_id = StorageId::new(1);
         let pending_factory = PendingFactoryId(2);
         let pending_storage = PendingStorageId(3);
@@ -4306,7 +4306,7 @@ mod tests {
 
     #[test]
     fn test_connection_target_convenience() {
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let storage_id = StorageId::new(0);
         let router_id = RouterId::new(0);
 
@@ -4351,7 +4351,7 @@ mod tests {
         let mut result = CommitResult::default();
 
         let pending = PendingFactoryId(0);
-        let actual = FactoryId::new(5, 0);
+        let actual = FactoryId::new(5);
         result.factory_id_map.insert(pending, actual);
 
         assert_eq!(result.factory(pending), Some(actual));
@@ -4378,11 +4378,11 @@ mod tests {
 
     #[test]
     fn test_mutation_error_display() {
-        let error = MutationError::FactoryNotFound(FactoryId::new(0, 0));
+        let error = MutationError::FactoryNotFound(FactoryId::new(0));
         assert!(error.to_string().contains("Factory not found"));
 
         let error = MutationError::DuplicateConnection {
-            target: ConnectionTarget::factory(FactoryId::new(0, 0), 1),
+            target: ConnectionTarget::factory(FactoryId::new(0), 1),
         };
         assert!(error.to_string().contains("Duplicate connection"));
     }
@@ -4507,7 +4507,7 @@ mod tests {
 
         // Now remove the factory with cascade
         {
-            let factory_id = FactoryId::new(0, 0);
+            let factory_id = FactoryId::new(0);
             let mut mutation = segment.begin_mutation();
             mutation.remove_factory(factory_id);
             let result = mutation.commit_default().unwrap();
@@ -4551,10 +4551,10 @@ mod tests {
             (result.factory(f1).unwrap(), result.factory(f2).unwrap())
         };
 
-        assert_eq!(factory1.index, 0);
-        assert_eq!(factory1.generation, 0);
-        assert_eq!(factory2.index, 1);
-        assert_eq!(factory2.generation, 0);
+        assert_eq!(factory1.idx(), 0);
+        assert_eq!(factory2.idx(), 1);
+        assert_eq!(segment.factory_arrays().generation(0), Some(0));
+        assert_eq!(segment.factory_arrays().generation(1), Some(0));
 
         // Remove the first factory
         {
@@ -4563,10 +4563,12 @@ mod tests {
             mutation.commit_default().unwrap();
         }
 
+        // Post-#81: `is_valid` is pure liveness. The removed slot is no
+        // longer alive; the sidecar records the pre-reuse generation.
         assert!(!segment.factory_arrays().is_valid(factory1));
         assert!(segment.factory_arrays().is_valid(factory2));
 
-        // Add a new factory - should reuse slot 0 with incremented generation
+        // Add a new factory - should reuse slot 0 with incremented sidecar.
         let factory3 = {
             let mut mutation = segment.begin_mutation();
             let f3 = mutation.add_factory(FactorySpec::simple(
@@ -4581,13 +4583,17 @@ mod tests {
             result.factory(f3).unwrap()
         };
 
-        // Should reuse slot 0 with generation 1
-        assert_eq!(factory3.index, 0);
-        assert_eq!(factory3.generation, 1);
+        // Slot 0 is reused with the sidecar bumped to 1.
+        assert_eq!(factory3.idx(), 0);
+        assert_eq!(segment.factory_arrays().generation(0), Some(1));
         assert!(segment.factory_arrays().is_valid(factory3));
 
-        // Old factory1 ID should still be invalid (wrong generation)
-        assert!(!segment.factory_arrays().is_valid(factory1));
+        // Post-#81: `factory1` and `factory3` are equal as narrow ids —
+        // the slot is alive again, so internal `is_valid` returns true.
+        // Wire-level ABA protection against reuse lives in
+        // `World::validate_factory_ref` (checks the sidecar generation).
+        assert_eq!(factory1, factory3);
+        assert!(segment.factory_arrays().is_valid(factory1));
     }
 
     #[test]

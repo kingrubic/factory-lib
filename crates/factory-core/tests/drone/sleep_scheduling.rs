@@ -831,10 +831,7 @@ fn high_throughput_sustained_flow() {
         .mutate_segment(seg_a_id, |m| {
             let station = m.add_station(supply_station_spec(ITEM_A, 100, 4, Some(power_net_a)));
             m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
-                    FactoryId::new(0, 0),
-                    0,
-                )),
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
                 to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
                 belt_length: 1280,
                 belt_speed: 128,
@@ -853,10 +850,7 @@ fn high_throughput_sustained_flow() {
         .mutate_segment(seg_b_id, |m| {
             let station = m.add_station(supply_station_spec(ITEM_A, 100, 4, Some(power_net_b)));
             m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
-                    FactoryId::new(0, 0),
-                    0,
-                )),
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
                 to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
                 belt_length: 1280,
                 belt_speed: 128,

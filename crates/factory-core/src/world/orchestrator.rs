@@ -315,7 +315,7 @@ impl World {
         let mut to_attach = Vec::new();
         for i in 0..segment.factory_arrays().len() {
             // Use generation 0 since factories are created with generation 0
-            let factory_id = FactoryId::new(i as u16, 0);
+            let factory_id = FactoryId::new(i as u16);
             if let Some(config) = segment.factory_arrays().config(factory_id) {
                 // If factory uses power_node_id, collect for attachment
                 // Only attach if factory participates in power (consumes or produces)
@@ -343,13 +343,13 @@ impl World {
             // Verify power node exists
             let Some(network_id) = self.power_node_graph.network_for_node(*node_id) else {
                 return Err(AddSegmentError::PowerNodeNotFound {
-                    factory_id: FactoryId::new(*idx as u16, 0),
+                    factory_id: FactoryId::new(*idx as u16),
                     power_node_id: *node_id,
                 });
             };
 
             // Set network_id for power network participation (consumption or production)
-            let factory_id = FactoryId::new(*idx as u16, 0);
+            let factory_id = FactoryId::new(*idx as u16);
             segment.set_factory_network(factory_id, Some(network_id));
 
             // Register theoretical consumption/production capacity in the network
@@ -372,7 +372,7 @@ impl World {
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
         for (idx, node_id) in to_attach {
-            let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u16, 0));
+            let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u16));
             // attach_entity just registers the entity-to-node mapping, no sync needed
             // since we already set network_id above
             let _ = self
@@ -865,6 +865,62 @@ impl World {
             });
         }
         Ok(ValidatedBeltRef::new(r))
+    }
+
+    /// Validates a wire-supplied `FactoryRef` against the per-slot
+    /// generation sidecar in the segment's `FactoryArrays`.
+    ///
+    /// Returns `NotFound` when the segment is missing, the slot is out of
+    /// range, or the slot has been tombstoned (freed without reuse).
+    /// Returns `Mismatch` when the slot is alive but the client's claimed
+    /// generation does not match the server's current sidecar value.
+    ///
+    /// This is infrastructure for the wire-ABA defense umbrella (#81). No
+    /// wire handler consumes the returned `ValidatedFactoryRef` yet — it
+    /// exists to settle the pattern shape end to end, completing the
+    /// bespoke-SoA track of the umbrella.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a factory mutation consumes the returned `ValidatedFactoryRef`.
+    // Today only `factory_sidecar_tests` calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_factory_ref(
+        &self,
+        r: FactoryRef,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedFactoryRef,
+        super::ref_validation::StaleRefError<FactoryRef>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedFactoryRef};
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = segment.factory_arrays();
+        let Some(current_generation) = arrays.generation(r.local.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedFactoryRef::new(r))
     }
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
@@ -1641,7 +1697,7 @@ impl World {
             let segment_arc = self.segments.get(&segment).unwrap();
             let segment = segment_arc.lock().expect("segment lock poisoned");
             for i in 0..segment.factory_arrays().len() {
-                let factory_id = FactoryId::new(i as u16, 0);
+                let factory_id = FactoryId::new(i as u16);
                 if let Some(config) = segment.factory_arrays().config(factory_id)
                     && let Some(network_id) = config.network_id
                     && let Some(network_arc) = self.power_networks.get(network_id)
@@ -2982,5 +3038,264 @@ mod belt_sidecar_tests {
     #[test]
     fn size_of_belt_id_is_two_bytes() {
         assert_eq!(core::mem::size_of::<BeltId>(), 2);
+    }
+}
+
+#[cfg(test)]
+mod factory_sidecar_tests {
+    //! Tests for the `FactoryArrays` per-slot generation sidecar and
+    //! `World::validate_factory_ref` (#81). Mirrors the shape of
+    //! `belt_sidecar_tests` from #80. Adds the "live mutation does not
+    //! bump the sidecar" assertion called out in the issue body, plus
+    //! the atomicity-with-`wake_at_tick` invariant for reused slots.
+    use super::*;
+    use crate::logistics::SlotLimitConfigRegistry;
+    use crate::utils::WakeableArrays;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::mutation::FactorySpec;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{FactoryId, FactoryRef, ItemBatch, SegmentId, TICK_NEVER};
+
+    fn make_world_with_segment() -> (World, SegmentId, factory_types::SlotLimitConfigId) {
+        let mut world = World::new();
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id, cfg)
+    }
+
+    fn alloc_factory(
+        world: &World,
+        seg_id: SegmentId,
+        cfg: factory_types::SlotLimitConfigId,
+    ) -> FactoryRef {
+        let seg_arc = world.segment(seg_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        let pending = mutation.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![],
+            10,
+            1,
+            0,
+            cfg,
+        ));
+        let result = mutation.commit_default().unwrap();
+        let id = result.factory(pending).unwrap();
+        FactoryRef::new(seg_id, id)
+    }
+
+    fn remove_factory(world: &World, r: FactoryRef) {
+        let seg_arc = world.segment(r.segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.remove_factory(r.local);
+        mutation.commit_default().unwrap();
+    }
+
+    fn current_generation(world: &World, r: FactoryRef) -> Option<u16> {
+        let seg_arc = world.segment(r.segment)?;
+        let seg = seg_arc.lock().unwrap();
+        seg.factory_arrays().generation(r.local.idx())
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&world, seg_id, cfg);
+        assert_eq!(current_generation(&world, r), Some(0));
+    }
+
+    #[test]
+    fn slot_reuse_bumps_generation() {
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let r0 = alloc_factory(&world, seg_id, cfg);
+        assert_eq!(current_generation(&world, r0), Some(0));
+        remove_factory(&world, r0);
+        let r1 = alloc_factory(&world, seg_id, cfg);
+        assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
+        assert_eq!(current_generation(&world, r1), Some(1));
+    }
+
+    #[test]
+    fn repeated_reuse_bumps_monotonically() {
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let mut last = alloc_factory(&world, seg_id, cfg);
+        for expected in 1u16..=4 {
+            remove_factory(&world, last);
+            last = alloc_factory(&world, seg_id, cfg);
+            assert_eq!(current_generation(&world, last), Some(expected));
+        }
+    }
+
+    #[test]
+    fn live_mutation_does_not_bump_sidecar() {
+        // Per umbrella #72 and #76's bump policy, the sidecar is a pure
+        // ABA detector — it tracks slot identity, not entity state.
+        // Structural changes to a live factory (recipe change, pause,
+        // resume, power-state updates) must not bump the sidecar;
+        // bumps happen only on free+reuse of a slot.
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&world, seg_id, cfg);
+        assert_eq!(current_generation(&world, r), Some(0));
+
+        // Change the recipe on the live factory via the mutation API.
+        {
+            let seg_arc = world.segment(seg_id).unwrap();
+            let mut seg = seg_arc.lock().unwrap();
+            let mut mutation = seg.begin_mutation();
+            mutation.set_factory_recipe(
+                r.local,
+                crate::production::Recipe {
+                    input_requirements: vec![ItemBatch {
+                        item_type: 2,
+                        quantity: 3,
+                    }],
+                    output_products: vec![],
+                    fluid_inputs: vec![],
+                    fluid_outputs: vec![],
+                    research_contributions: vec![],
+                },
+                20,
+            );
+            mutation.commit_default().unwrap();
+        }
+
+        assert_eq!(
+            current_generation(&world, r),
+            Some(0),
+            "recipe change on a live factory must not bump the sidecar",
+        );
+    }
+
+    #[test]
+    fn reused_slot_gets_fresh_wake_at_tick() {
+        // Atomicity-with-wake invariant: when a slot is tombstoned its
+        // `wake_at_tick` is reset; when reallocated, `add` re-seeds it
+        // from `current_tick + 1`. A new factory occupying a reused
+        // slot must never inherit the prior occupant's wake schedule.
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let r0 = alloc_factory(&world, seg_id, cfg);
+        // Schedule r0 far in the future. `wake` has only-if-earlier
+        // semantics, so clear the fresh post-add wake first.
+        {
+            let seg_arc = world.segment(seg_id).unwrap();
+            let mut seg = seg_arc.lock().unwrap();
+            seg.factory_arrays.clear_scheduled_wake(r0.local);
+            seg.factory_arrays.wake(r0.local, 1_000_000);
+            assert_eq!(seg.factory_arrays.get_wake_at_tick(r0.local), 1_000_000);
+        }
+        remove_factory(&world, r0);
+        // After removal, the slot's wake is cleared.
+        {
+            let seg_arc = world.segment(seg_id).unwrap();
+            let seg = seg_arc.lock().unwrap();
+            assert_eq!(
+                seg.factory_arrays.get_wake_at_tick(r0.local),
+                TICK_NEVER,
+                "tombstoned slot must reset wake_at_tick",
+            );
+        }
+        let r1 = alloc_factory(&world, seg_id, cfg);
+        assert_eq!(r1.local, r0.local);
+        // The reused slot has a fresh wake from `add`, not the stale
+        // 1_000_000 schedule from r0.
+        let seg_arc = world.segment(seg_id).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        let wake = seg.factory_arrays.get_wake_at_tick(r1.local);
+        assert!(
+            wake < 1_000_000,
+            "reused slot must not inherit stale wake_at_tick (got {wake})",
+        );
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&world, seg_id, cfg);
+        let validated = world.validate_factory_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_stale_generation_with_mismatch() {
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&world, seg_id, cfg);
+        remove_factory(&world, r);
+        let r_new = alloc_factory(&world, seg_id, cfg);
+        assert_eq!(r_new.local, r.local);
+        let err = world.validate_factory_ref(r, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_tombstoned_slot_with_not_found() {
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&world, seg_id, cfg);
+        remove_factory(&world, r);
+        let err = world.validate_factory_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _, _) = make_world_with_segment();
+        let bogus = FactoryRef::new(SegmentId::new(999, 0), FactoryId::new(0));
+        let err = world.validate_factory_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_with_not_found() {
+        let (world, seg_id, _) = make_world_with_segment();
+        let bogus = FactoryRef::new(seg_id, FactoryId::new(42));
+        let err = world.validate_factory_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
+        // Exercises the #81 save-format bump: `FactoryId` is now a
+        // narrow `u16`, so `ExecutionStep::Node(GraphNode::Factory(_))`
+        // and every `FactoryId`-bearing payload shrink. A slot that has
+        // been freed and reused must come back with generation 1.
+        let (world, seg_id, cfg) = make_world_with_segment();
+        let r0 = alloc_factory(&world, seg_id, cfg);
+        remove_factory(&world, r0);
+        let r1 = alloc_factory(&world, seg_id, cfg);
+        assert_eq!(current_generation(&world, r1), Some(1));
+
+        let bytes = world.to_save_bytes().unwrap();
+        let restored = World::from_save_bytes(&bytes).unwrap();
+        assert_eq!(
+            current_generation(&restored, r1),
+            Some(1),
+            "sidecar must survive rkyv round-trip",
+        );
+        assert!(restored.validate_factory_ref(r1, 1).is_ok());
+        assert!(matches!(
+            restored.validate_factory_ref(r1, 0).unwrap_err(),
+            StaleRefError::Mismatch { .. },
+        ));
+    }
+
+    #[test]
+    fn size_of_factory_id_is_two_bytes() {
+        assert_eq!(core::mem::size_of::<FactoryId>(), 2);
     }
 }

@@ -179,7 +179,7 @@ fn build_linear_pipeline_segment(
 
     // Set factory buffer IDs
     for (factory_idx, &output_buf) in factory_output_buffers.iter().enumerate() {
-        let fid = FactoryId::new(factory_idx as u16, 0);
+        let fid = FactoryId::new(factory_idx as u16);
         factory_arrays.set_output_buffer_ids(fid, &[output_buf]);
         if let Some(input_buf) = factory_input_buffers[factory_idx] {
             factory_arrays.set_input_buffer_ids(fid, &[input_buf]);
@@ -210,8 +210,8 @@ fn build_linear_pipeline_segment(
         for layer in 0..NUM_LAYERS {
             let src_factory_idx = pipeline_start + layer;
             let dst_factory_idx = pipeline_start + layer + 1;
-            let src_factory_id = FactoryId::new(src_factory_idx as u16, 0);
-            let dst_factory_id = FactoryId::new(dst_factory_idx as u16, 0);
+            let src_factory_id = FactoryId::new(src_factory_idx as u16);
+            let dst_factory_id = FactoryId::new(dst_factory_idx as u16);
 
             let src_output_buf = factory_output_buffers[src_factory_idx];
             let dst_input_buf = factory_input_buffers[dst_factory_idx].unwrap();
@@ -240,7 +240,7 @@ fn build_linear_pipeline_segment(
 
         // Connect last factory (Layer 10) to storage
         let last_factory_idx = pipeline_start + NUM_LAYERS;
-        let last_factory_id = FactoryId::new(last_factory_idx as u16, 0);
+        let last_factory_id = FactoryId::new(last_factory_idx as u16);
         let storage_id = StorageId::new(pipeline_idx as u16);
         let last_output_buf = factory_output_buffers[last_factory_idx];
 
@@ -407,7 +407,7 @@ fn build_merging_segment(
 
     // Set factory buffer IDs
     for (factory_idx, input_bufs) in factory_input_buffers.iter().enumerate() {
-        let fid = FactoryId::new(factory_idx as u16, 0);
+        let fid = FactoryId::new(factory_idx as u16);
         factory_arrays.set_input_buffer_ids(fid, input_bufs);
         factory_arrays.set_output_buffer_ids(fid, &[factory_output_buffers[factory_idx]]);
     }
@@ -431,8 +431,8 @@ fn build_merging_segment(
         let reduction_idx = reduction_start_idx + (i / REDUCTION_GROUP_SIZE);
         let input_idx = i % REDUCTION_GROUP_SIZE;
 
-        let merger_id = FactoryId::new(merger_idx as u16, 0);
-        let reduction_id = FactoryId::new(reduction_idx as u16, 0);
+        let merger_id = FactoryId::new(merger_idx as u16);
+        let reduction_id = FactoryId::new(reduction_idx as u16);
 
         let src_output_buf = factory_output_buffers[merger_idx];
         let dst_input_buf = factory_input_buffers[reduction_idx][input_idx];
@@ -461,11 +461,11 @@ fn build_merging_segment(
 
     // Connect reduction layer to final factory
     let final_factory_idx = reduction_start_idx + NUM_REDUCTION_FACTORIES;
-    let final_factory_id = FactoryId::new(final_factory_idx as u16, 0);
+    let final_factory_id = FactoryId::new(final_factory_idx as u16);
     for (i, reduction_idx) in
         (reduction_start_idx..reduction_start_idx + NUM_REDUCTION_FACTORIES).enumerate()
     {
-        let reduction_id = FactoryId::new(reduction_idx as u16, 0);
+        let reduction_id = FactoryId::new(reduction_idx as u16);
 
         let src_output_buf = factory_output_buffers[reduction_idx];
         let dst_input_buf = factory_input_buffers[final_factory_idx][i];
@@ -604,7 +604,7 @@ fn stress_test_dense_world() {
         let mut output_items = 0u32;
 
         for i in 0..num_factories {
-            let fid = FactoryId::new(i as u16, 0);
+            let fid = FactoryId::new(i as u16);
 
             // Count output buffer items
             for &buf_id in segment.factory_arrays().output_buffer_ids(fid) {

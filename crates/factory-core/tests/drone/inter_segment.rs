@@ -212,7 +212,7 @@ fn build_producer_segment_with_supplier(
             BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(0, 0)),
+                    GraphNode::Factory(FactoryId::new(0)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -220,7 +220,7 @@ fn build_producer_segment_with_supplier(
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(2, 0)),
+                    GraphNode::Factory(FactoryId::new(2)),
                     GraphConnectionKind::Input,
                     0,
                 ),
@@ -232,7 +232,7 @@ fn build_producer_segment_with_supplier(
             BeltId::new(1),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(1, 0)),
+                    GraphNode::Factory(FactoryId::new(1)),
                     GraphConnectionKind::Output,
                     0,
                 ),
@@ -240,7 +240,7 @@ fn build_producer_segment_with_supplier(
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(2, 0)),
+                    GraphNode::Factory(FactoryId::new(2)),
                     GraphConnectionKind::Input,
                     1,
                 ),
@@ -252,7 +252,7 @@ fn build_producer_segment_with_supplier(
             BeltId::new(2),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(2, 0)),
+                    GraphNode::Factory(FactoryId::new(2)),
                     GraphConnectionKind::Output,
                     0,
                 ),

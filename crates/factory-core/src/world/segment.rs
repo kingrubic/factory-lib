@@ -1706,7 +1706,7 @@ impl Segment {
     /// Returns the bitmap of factories that executed this tick.
     ///
     /// Populated by `run()`. Use `iter_set_bits()` to iterate executed indices.
-    /// Reconstruct generational IDs via `factory_arrays().generations()[idx]`.
+    /// Construct narrow IDs via `FactoryId::new(idx as u16)`.
     pub fn executed_factories_bitmap(&self) -> &PackedBitmap {
         &self.sync_executed_factories
     }
@@ -2019,8 +2019,8 @@ mod buffer_endpoint_tests {
         let to_id =
             buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
 
-        let from_node = GraphNode::Factory(FactoryId::new(0, 0));
-        let to_node = GraphNode::Factory(FactoryId::new(1, 0));
+        let from_node = GraphNode::Factory(FactoryId::new(0));
+        let to_node = GraphNode::Factory(FactoryId::new(1));
         let edge = GraphEdge::new(
             BeltId::new(0),
             GraphEndpoint::new(
@@ -2059,7 +2059,7 @@ mod buffer_endpoint_tests {
         );
 
         let storage_id = StorageId::new(0);
-        let from_node = GraphNode::Factory(FactoryId::new(0, 0));
+        let from_node = GraphNode::Factory(FactoryId::new(0));
         let to_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge::new(
             BeltId::new(0),
@@ -2096,7 +2096,7 @@ mod buffer_endpoint_tests {
 
         let storage_id = StorageId::new(0);
         let from_node = GraphNode::Storage(storage_id);
-        let to_node = GraphNode::Factory(FactoryId::new(0, 0));
+        let to_node = GraphNode::Factory(FactoryId::new(0));
         let edge = GraphEdge::new(
             BeltId::new(0),
             GraphEndpoint::new(
@@ -2197,8 +2197,8 @@ mod buffer_endpoint_tests {
         let mut buffers = ConnectionBufferArrays::new();
         let invalid_id = ConnectionBufferId::new(999); // Non-existent
 
-        let from_node = GraphNode::Factory(FactoryId::new(0, 0));
-        let to_node = GraphNode::Factory(FactoryId::new(1, 0));
+        let from_node = GraphNode::Factory(FactoryId::new(0));
+        let to_node = GraphNode::Factory(FactoryId::new(1));
         let edge = GraphEdge::new(
             BeltId::new(0),
             GraphEndpoint::new(
@@ -2243,7 +2243,7 @@ mod buffer_endpoint_tests {
             BufferFilter::RejectAll,
         );
 
-        let from_node = GraphNode::Factory(FactoryId::new(0, 0));
+        let from_node = GraphNode::Factory(FactoryId::new(0));
         let edge = GraphEdge::dangling_from_source(
             BeltId::new(0),
             GraphEndpoint::new(
@@ -2272,7 +2272,7 @@ mod buffer_endpoint_tests {
         let to_id =
             buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
 
-        let to_node = GraphNode::Factory(FactoryId::new(0, 0));
+        let to_node = GraphNode::Factory(FactoryId::new(0));
         let edge = GraphEdge::dangling_to_sink(
             BeltId::new(0),
             GraphEndpoint::new(
@@ -2361,7 +2361,7 @@ mod dangling_wake_tests {
     /// Returns the segment and a matching registry containing the buffer config.
     fn segment_with_dangling_belt(dangling_end: &str) -> (Segment, SlotLimitConfigRegistry) {
         let belt_id = BeltId::new(0);
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
 
         // Create a belt with an item
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 4, 128); // length=512, speed=128

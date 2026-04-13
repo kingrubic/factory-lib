@@ -336,7 +336,7 @@ fn test_factory_not_found_error() {
 
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-    let nonexistent_factory = FactoryId::new(999, 0);
+    let nonexistent_factory = FactoryId::new(999);
 
     mutation.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::factory(nonexistent_factory, 0),
@@ -397,7 +397,7 @@ fn test_error_display_dangling_edge() {
 #[test]
 fn test_error_display_node_has_connections() {
     let error = MutationError::NodeHasConnections {
-        node: BufferedNodeRef::ExistingFactory(FactoryId::new(1, 0)),
+        node: BufferedNodeRef::ExistingFactory(FactoryId::new(1)),
     };
     let display = format!("{}", error);
     assert!(display.contains("connections"));
@@ -562,7 +562,7 @@ fn test_compaction_result_has_remaps() {
 
     result
         .factory_remap
-        .insert(FactoryId::new(0, 0), FactoryId::new(1, 0));
+        .insert(FactoryId::new(0), FactoryId::new(1));
     assert!(result.has_remaps());
 }
 
@@ -1516,7 +1516,7 @@ fn remove_factory_cascade_then_continue_execution() {
     // Remove factory 0 (cascade removes its belt too)
     world
         .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0, 0));
+            mutation.remove_factory(FactoryId::new(0));
         })
         .unwrap()
         .unwrap();
@@ -2430,14 +2430,19 @@ fn test_factory_create_remove_create_reuses_slots() {
         result.factory(pending).unwrap()
     };
 
-    // Same index but different generation
+    // Same slot index; the sidecar has been bumped on reuse (post-#81).
     assert_eq!(
-        factory_id_2.index, factory_id_1.index,
+        factory_id_2.idx(),
+        factory_id_1.idx(),
         "second factory should reuse the same slot index"
     );
+    let sidecar = segment
+        .factory_arrays()
+        .generation(factory_id_1.idx())
+        .expect("slot in range");
     assert_ne!(
-        factory_id_2.generation, factory_id_1.generation,
-        "second factory should have a different generation"
+        sidecar, 0,
+        "sidecar should be bumped after remove+reuse of the slot"
     );
 
     // Array should not have grown
@@ -2447,8 +2452,11 @@ fn test_factory_create_remove_create_reuses_slots() {
         "array should not grow when reusing slots"
     );
 
-    // Old ID is invalid, new ID is valid
-    assert!(!segment.factory_arrays().is_valid(factory_id_1));
+    // Post-#81: factory_id_1 and factory_id_2 are equal as narrow ids.
+    // Internal `is_valid` is pure liveness, so the reused slot is valid.
+    // Wire-level ABA protection against reuse lives in
+    // `World::validate_factory_ref`, which consults the sidecar.
+    assert_eq!(factory_id_1, factory_id_2);
     assert!(segment.factory_arrays().is_valid(factory_id_2));
 }
 
@@ -2613,7 +2621,7 @@ mod best_effort {
         });
         // Bad belt — references a non-existent existing factory
         mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::factory(FactoryId::new(999, 0), 0),
+            from: BeltEndpointRef::factory(FactoryId::new(999), 0),
             to: BeltEndpointRef::Dangling,
             belt_length: 500,
             belt_speed: 5,

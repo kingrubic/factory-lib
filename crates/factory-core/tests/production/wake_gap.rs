@@ -124,7 +124,7 @@ fn factory_resumes_after_mutation_attaches_belt() {
             let storage = mutation.add_storage(StorageSpec::new(1000, cfg));
 
             mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::factory(FactoryId::new(0, 0), 0),
+                from: BeltEndpointRef::factory(FactoryId::new(0), 0),
                 to: BeltEndpointRef::pending_storage(storage),
                 belt_length: ITEM_SIZE as BeltDistance * 16,
                 belt_speed: ITEM_SIZE as BeltSpeed,
@@ -564,7 +564,7 @@ fn late_belt_connection_drains_gradually_not_burst() {
             let storage = mutation.add_storage(StorageSpec::new(1000, cfg));
 
             mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::factory(FactoryId::new(0, 0), 0),
+                from: BeltEndpointRef::factory(FactoryId::new(0), 0),
                 to: BeltEndpointRef::pending_storage(storage),
                 belt_length: ITEM_SIZE as BeltDistance * 16,
                 belt_speed: ITEM_SIZE as BeltSpeed,

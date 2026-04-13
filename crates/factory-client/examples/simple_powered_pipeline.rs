@@ -173,7 +173,7 @@ fn print_stats(
     let mut in_cycle = 0u32;
     let mut waiting = 0u32;
     for i in 0..FACTORY_COUNT {
-        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i, 0));
+        let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i));
         if let Some(status) = client.factory_status(factory_ref) {
             match status {
                 FactoryStatus::InCycle => in_cycle += 1,

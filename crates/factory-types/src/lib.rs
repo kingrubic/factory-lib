@@ -617,7 +617,26 @@ impl ConnectionBufferId {
 // Production IDs (Segment-Local)
 // =============================================================================
 
-define_generational_id!(FactoryId, u16, ord);
+define_simple_id!(FactoryId, u16);
+
+impl FactoryId {
+    /// Creates a new factory ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedFactoryRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `FactoryArrays`. See #81.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
 
 // =============================================================================
 // Cross-Segment Reference Types

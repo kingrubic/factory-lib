@@ -205,10 +205,10 @@ mod tests {
     fn test_compiled_state_factory_classification() {
         let state = CompiledSegmentState {
             power_network_id: Some(PowerNetworkId(0)),
-            source_factories: vec![FactoryId::new(0, 0)],
-            exit_factories: vec![FactoryId::new(2, 0)],
-            executed_factories: vec![FactoryId::new(0, 0), FactoryId::new(2, 0)],
-            intermediate_factories: vec![FactoryId::new(1, 0)],
+            source_factories: vec![FactoryId::new(0)],
+            exit_factories: vec![FactoryId::new(2)],
+            executed_factories: vec![FactoryId::new(0), FactoryId::new(2)],
+            intermediate_factories: vec![FactoryId::new(1)],
             compilation_tick: 100,
             factory_phases: HashMap::new(),
             router_state: HashMap::new(),
@@ -217,24 +217,24 @@ mod tests {
             external_inputs: HashMap::new(),
         };
 
-        assert!(state.is_source(FactoryId::new(0, 0)));
-        assert!(!state.is_source(FactoryId::new(1, 0)));
+        assert!(state.is_source(FactoryId::new(0)));
+        assert!(!state.is_source(FactoryId::new(1)));
 
-        assert!(state.is_exit(FactoryId::new(2, 0)));
-        assert!(!state.is_exit(FactoryId::new(0, 0)));
+        assert!(state.is_exit(FactoryId::new(2)));
+        assert!(!state.is_exit(FactoryId::new(0)));
 
-        assert!(state.is_executed(FactoryId::new(0, 0)));
-        assert!(state.is_executed(FactoryId::new(2, 0)));
-        assert!(!state.is_executed(FactoryId::new(1, 0)));
+        assert!(state.is_executed(FactoryId::new(0)));
+        assert!(state.is_executed(FactoryId::new(2)));
+        assert!(!state.is_executed(FactoryId::new(1)));
 
-        assert!(state.is_intermediate(FactoryId::new(1, 0)));
-        assert!(!state.is_intermediate(FactoryId::new(0, 0)));
+        assert!(state.is_intermediate(FactoryId::new(1)));
+        assert!(!state.is_intermediate(FactoryId::new(0)));
     }
 
     #[test]
     fn test_decompile_reason_display() {
         let reason = DecompileReason::SourceInputDepleted {
-            factory: FactoryId::new(0, 0),
+            factory: FactoryId::new(0),
             item_type: 42,
         };
         assert!(reason.to_string().contains("depleted"));

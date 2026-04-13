@@ -244,10 +244,7 @@ fn supply_station_fills_via_belt_then_drone_fires() {
             let station = m.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
 
             m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::factory(
-                    FactoryId::new(0, 0),
-                    0,
-                )),
+                from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
                 to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
                 belt_length: 1280,
                 belt_speed: 128,

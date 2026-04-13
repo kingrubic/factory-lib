@@ -67,7 +67,7 @@ fn extend_belt_mid_simulation_preserves_flow() {
             mutation.connect_dangling_end(
                 belt_id,
                 BeltEnd::Back,
-                ConnectionTarget::factory(FactoryId::new(0, 0), 0),
+                ConnectionTarget::factory(FactoryId::new(0), 0),
             );
         })
         .unwrap()
@@ -201,8 +201,8 @@ fn remove_factory_cleans_up_power_and_fluid() {
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
 
-    let f0 = FactoryRef::new(segment_id, FactoryId::new(0, 0));
-    let f1 = FactoryRef::new(segment_id, FactoryId::new(1, 0));
+    let f0 = FactoryRef::new(segment_id, FactoryId::new(0));
+    let f1 = FactoryRef::new(segment_id, FactoryId::new(1));
     world
         .attach_fluid_input_to_network(f0, 0, fluid_net)
         .unwrap();
@@ -237,7 +237,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
     // Remove factory 0
     world
         .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0, 0));
+            mutation.remove_factory(FactoryId::new(0));
         })
         .unwrap()
         .unwrap();
@@ -317,7 +317,7 @@ fn remove_fuel_generator_reports_offline() {
     // Remove the fuel generator
     world
         .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0, 0));
+            mutation.remove_factory(FactoryId::new(0));
         })
         .unwrap()
         .unwrap();

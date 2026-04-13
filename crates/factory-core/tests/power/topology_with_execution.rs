@@ -139,7 +139,7 @@ fn split_transfers_online_consumption_correctly() {
         assert!(
             seg_lock
                 .factory_arrays()
-                .state(FactoryId::new(0, 0))
+                .state(FactoryId::new(0))
                 .unwrap()
                 .is_online,
             "Factory 0 should be online"
@@ -147,7 +147,7 @@ fn split_transfers_online_consumption_correctly() {
         assert!(
             seg_lock
                 .factory_arrays()
-                .state(FactoryId::new(1, 0))
+                .state(FactoryId::new(1))
                 .unwrap()
                 .is_online,
             "Factory 1 should be online"
@@ -217,7 +217,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
         let seg_lock = seg.lock().unwrap();
         let remaining = seg_lock
             .factory_arrays()
-            .remaining_ticks_in_cycle(FactoryId::new(0, 0));
+            .remaining_ticks_in_cycle(FactoryId::new(0));
         assert!(remaining > 0, "Factory should be mid-cycle");
     }
 
@@ -1038,7 +1038,7 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
     );
 
     // Detach the running generator
-    let gen_ref = FactoryRef::new(segment_id, FactoryId::new(0, 0));
+    let gen_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     world
         .detach_from_power(PoweredEntityId::Factory(gen_ref))
         .expect("detach should succeed");

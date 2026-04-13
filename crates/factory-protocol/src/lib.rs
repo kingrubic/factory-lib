@@ -10,8 +10,8 @@
 pub mod mutation;
 
 use factory_types::{
-    BeltRef, ConnectionBufferRef, FlightId, FluidNetworkRef, ItemType, RouterRef, SegmentId,
-    StationRef, StorageRef, Ticks,
+    BeltRef, ConnectionBufferRef, FactoryRef, FlightId, FluidNetworkRef, ItemType, RouterRef,
+    SegmentId, StationRef, StorageRef, Ticks,
 };
 use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -209,6 +209,27 @@ pub struct WireRouterRef {
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireBeltRef {
     pub r: BeltRef,
+    pub generation: u16,
+}
+
+/// Wire-format factory reference carrying the client's claimed per-slot
+/// generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_factory_ref`, which checks
+/// `generation` against the per-slot sidecar inside `FactoryArrays` and
+/// returns an unforgeable `ValidatedFactoryRef` on success or a
+/// `StaleRefError` on mismatch. See umbrella #72 and issue #81.
+///
+/// The sidecar is `u16` wide; ABA correctness requires that no client's
+/// view can be stale enough for the field to wrap past the server's
+/// value. This is enforced by the server's drift/resync threshold — see
+/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+///
+/// No wire handler consumes this type yet. It is defined so that the
+/// shape is nailed down for later protocol work.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireFactoryRef {
+    pub r: FactoryRef,
     pub generation: u16,
 }
 

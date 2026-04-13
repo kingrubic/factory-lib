@@ -906,7 +906,7 @@ fn factory_status_source_in_cycle() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     // Observe this factory so it gets synced
     client
@@ -963,7 +963,7 @@ fn factory_status_waiting_for_inputs() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     // Observe this factory
     client
@@ -1007,7 +1007,7 @@ fn factory_status_outputs_full() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     // Observe this factory
     client
@@ -1059,7 +1059,7 @@ fn factory_status_transitions_to_outputs_full() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     // Observe this factory
     client
@@ -1126,7 +1126,7 @@ fn factory_status_sink_waiting_for_inputs() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     // Observe this factory
     client
@@ -1180,7 +1180,7 @@ fn factory_status_processor_transitions() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let processor_id = FactoryId::new(1, 0);
+    let processor_id = FactoryId::new(1);
 
     // Observe the processor
     client
@@ -1262,7 +1262,7 @@ fn factory_status_no_power_when_network_empty() {
         .build_with_world(client.world());
 
     let segment_id = client.add_segment(segment).unwrap();
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     client
         .services_mut()
@@ -1309,7 +1309,7 @@ fn factory_status_producer_has_full_satisfaction() {
         .build_with_world(client.world());
 
     let segment_id = client.add_segment(segment).unwrap();
-    let producer_id = FactoryId::new(0, 0);
+    let producer_id = FactoryId::new(0);
 
     client
         .services_mut()
@@ -1384,7 +1384,7 @@ fn factory_status_transitions_no_power_to_in_cycle() {
         .build_with_world(client.world());
 
     let segment_id = client.add_segment(segment).unwrap();
-    let consumer_id = FactoryId::new(1, 0);
+    let consumer_id = FactoryId::new(1);
 
     client
         .services_mut()
@@ -1447,7 +1447,7 @@ fn factory_status_unpowered_has_full_satisfaction() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
     client
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
@@ -3144,16 +3144,21 @@ fn factory_slot_reuse_buffer_correctness() {
         "old item type should be rejected by new factory"
     );
 
-    // Operations on the stale factory A ref should fail (generation mismatch)
+    // Post-#81: `FactoryId` is narrow, so `factory_a == factory_b` when
+    // the slot was reused. Internal operations treat the stale ref as a
+    // live ref for the new occupant, so the push itself succeeds — but
+    // the new factory's filter still rejects the old item type, which
+    // is the actual correctness property this test was written to
+    // guard. Wire-level ABA protection (rejecting stale refs outright)
+    // lives in `World::validate_factory_ref` and is exercised by
+    // `factory_sidecar_tests` in factory-core.
     if factory_a.idx() == factory_b.idx() {
-        let result = client.factory_buffer_push(
-            factory_a_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(1, 1),
-        );
-        assert!(
-            result.is_err(),
-            "push to stale factory ref should return Err due to generation mismatch"
+        let leftover = client
+            .factory_buffer_push(factory_a_ref, FactoryBufferPort::Input(0), Stack::new(1, 1))
+            .unwrap();
+        assert_eq!(
+            leftover, 1,
+            "old item type should be rejected by the reused slot's new filter"
         );
     }
 }

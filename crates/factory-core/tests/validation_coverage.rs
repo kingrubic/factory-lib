@@ -177,7 +177,7 @@ fn test_flow_graph_new() {
 #[test]
 fn test_flow_graph_add_node() {
     let mut graph = FlowGraph::new();
-    let node = GraphNode::Factory(FactoryId::new(0, 0));
+    let node = GraphNode::Factory(FactoryId::new(0));
     graph.add_node(node);
     assert_eq!(graph.nodes().len(), 1);
 }
@@ -185,7 +185,7 @@ fn test_flow_graph_add_node() {
 #[test]
 fn test_flow_graph_add_node_duplicate() {
     let mut graph = FlowGraph::new();
-    let node = GraphNode::Factory(FactoryId::new(0, 0));
+    let node = GraphNode::Factory(FactoryId::new(0));
     graph.add_node(node);
     graph.add_node(node); // Add again
     assert_eq!(graph.nodes().len(), 1); // Should still be 1 (deduplicated)
@@ -194,7 +194,7 @@ fn test_flow_graph_add_node_duplicate() {
 #[test]
 fn test_flow_graph_add_edge() {
     let mut graph = FlowGraph::new();
-    let from = GraphNode::Factory(FactoryId::new(0, 0));
+    let from = GraphNode::Factory(FactoryId::new(0));
     let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
@@ -210,7 +210,7 @@ fn test_flow_graph_add_edge() {
 #[test]
 fn test_flow_graph_set_production() {
     let mut graph = FlowGraph::new();
-    let node = GraphNode::Factory(FactoryId::new(0, 0));
+    let node = GraphNode::Factory(FactoryId::new(0));
     graph.add_node(node);
 
     graph.set_production(node, 1, ThroughputRate::new(10, 5));
@@ -222,7 +222,7 @@ fn test_flow_graph_set_production() {
 #[test]
 fn test_flow_graph_set_consumption() {
     let mut graph = FlowGraph::new();
-    let node = GraphNode::Factory(FactoryId::new(0, 0));
+    let node = GraphNode::Factory(FactoryId::new(0));
     graph.add_node(node);
 
     graph.set_consumption(node, 2, ThroughputRate::new(5, 10));
@@ -234,7 +234,7 @@ fn test_flow_graph_set_consumption() {
 #[test]
 fn test_flow_graph_outgoing_edges() {
     let mut graph = FlowGraph::new();
-    let from = GraphNode::Factory(FactoryId::new(0, 0));
+    let from = GraphNode::Factory(FactoryId::new(0));
     let to1 = GraphNode::Storage(StorageId::new(0));
     let to2 = GraphNode::Storage(StorageId::new(1));
 
@@ -259,8 +259,8 @@ fn test_flow_graph_outgoing_edges() {
 #[test]
 fn test_flow_graph_incoming_edges() {
     let mut graph = FlowGraph::new();
-    let from1 = GraphNode::Factory(FactoryId::new(0, 0));
-    let from2 = GraphNode::Factory(FactoryId::new(1, 0));
+    let from1 = GraphNode::Factory(FactoryId::new(0));
+    let from2 = GraphNode::Factory(FactoryId::new(1));
     let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
@@ -284,7 +284,7 @@ fn test_flow_graph_incoming_edges() {
 #[test]
 fn test_flow_graph_nodes_with_inputs() {
     let mut graph = FlowGraph::new();
-    let from = GraphNode::Factory(FactoryId::new(0, 0));
+    let from = GraphNode::Factory(FactoryId::new(0));
     let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
@@ -302,7 +302,7 @@ fn test_flow_graph_nodes_with_inputs() {
 #[test]
 fn test_flow_graph_nodes_with_outputs() {
     let mut graph = FlowGraph::new();
-    let from = GraphNode::Factory(FactoryId::new(0, 0));
+    let from = GraphNode::Factory(FactoryId::new(0));
     let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
@@ -320,8 +320,8 @@ fn test_flow_graph_nodes_with_outputs() {
 #[test]
 fn test_flow_graph_source_nodes() {
     let mut graph = FlowGraph::new();
-    let factory1 = GraphNode::Factory(FactoryId::new(0, 0));
-    let factory2 = GraphNode::Factory(FactoryId::new(1, 0));
+    let factory1 = GraphNode::Factory(FactoryId::new(0));
+    let factory2 = GraphNode::Factory(FactoryId::new(1));
     let storage = GraphNode::Storage(StorageId::new(0));
 
     graph.add_node(factory1);
@@ -345,7 +345,7 @@ fn test_flow_graph_source_nodes() {
 #[test]
 fn test_flow_graph_dest_nodes() {
     let mut graph = FlowGraph::new();
-    let factory = GraphNode::Factory(FactoryId::new(0, 0));
+    let factory = GraphNode::Factory(FactoryId::new(0));
     let storage1 = GraphNode::Storage(StorageId::new(0));
     let storage2 = GraphNode::Storage(StorageId::new(1));
 
@@ -370,7 +370,7 @@ fn test_flow_graph_dest_nodes() {
 fn test_flow_graph_source_nodes_excludes_routers() {
     let mut graph = FlowGraph::new();
     let router = GraphNode::Router(RouterId::new(0));
-    let factory = GraphNode::Factory(FactoryId::new(0, 0));
+    let factory = GraphNode::Factory(FactoryId::new(0));
 
     graph.add_node(router);
     graph.add_node(factory);
@@ -384,8 +384,8 @@ fn test_flow_graph_source_nodes_excludes_routers() {
 #[test]
 fn test_flow_graph_compute_cycle_sccs_no_cycles() {
     let mut graph = FlowGraph::new();
-    let factory1 = GraphNode::Factory(FactoryId::new(0, 0));
-    let factory2 = GraphNode::Factory(FactoryId::new(1, 0));
+    let factory1 = GraphNode::Factory(FactoryId::new(0));
+    let factory2 = GraphNode::Factory(FactoryId::new(1));
 
     graph.add_node(factory1);
     graph.add_node(factory2);
@@ -405,8 +405,8 @@ fn test_flow_graph_compute_cycle_sccs_no_cycles() {
 #[test]
 fn test_flow_graph_compute_cycle_sccs_with_cycle() {
     let mut graph = FlowGraph::new();
-    let factory1 = GraphNode::Factory(FactoryId::new(0, 0));
-    let factory2 = GraphNode::Factory(FactoryId::new(1, 0));
+    let factory1 = GraphNode::Factory(FactoryId::new(0));
+    let factory2 = GraphNode::Factory(FactoryId::new(1));
 
     graph.add_node(factory1);
     graph.add_node(factory2);
@@ -434,7 +434,7 @@ fn test_flow_graph_compute_cycle_sccs_with_cycle() {
 #[test]
 fn test_flow_graph_compute_cycle_sccs_self_loop() {
     let mut graph = FlowGraph::new();
-    let factory = GraphNode::Factory(FactoryId::new(0, 0));
+    let factory = GraphNode::Factory(FactoryId::new(0));
 
     graph.add_node(factory);
 
@@ -465,7 +465,7 @@ fn test_flow_graph_compute_cycle_sccs_empty_graph() {
 #[test]
 fn test_validate_belt_throughput_insufficient() {
     let mut graph = FlowGraph::new();
-    let factory = GraphNode::Factory(FactoryId::new(0, 0));
+    let factory = GraphNode::Factory(FactoryId::new(0));
     let storage = GraphNode::Storage(StorageId::new(0));
 
     graph.add_node(factory);
@@ -503,7 +503,7 @@ fn test_validate_belt_throughput_insufficient() {
 #[test]
 fn test_validate_router_throughput_bottleneck() {
     let mut graph = FlowGraph::new();
-    let factory = GraphNode::Factory(FactoryId::new(0, 0));
+    let factory = GraphNode::Factory(FactoryId::new(0));
     let router = GraphNode::Router(RouterId::new(0));
     let storage = GraphNode::Storage(StorageId::new(0));
 
@@ -550,8 +550,8 @@ fn test_validate_router_throughput_bottleneck() {
 #[test]
 fn test_validate_production_balance_deficit() {
     let mut graph = FlowGraph::new();
-    let factory1 = GraphNode::Factory(FactoryId::new(0, 0));
-    let factory2 = GraphNode::Factory(FactoryId::new(1, 0));
+    let factory1 = GraphNode::Factory(FactoryId::new(0));
+    let factory2 = GraphNode::Factory(FactoryId::new(1));
 
     graph.add_node(factory1);
     graph.add_node(factory2);
@@ -591,7 +591,7 @@ fn test_validate_production_balance_deficit() {
 #[test]
 fn test_validate_throughput_all_checks() {
     let mut graph = FlowGraph::new();
-    let factory = GraphNode::Factory(FactoryId::new(0, 0));
+    let factory = GraphNode::Factory(FactoryId::new(0));
     let storage = GraphNode::Storage(StorageId::new(0));
 
     graph.add_node(factory);

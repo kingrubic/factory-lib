@@ -177,7 +177,7 @@ fn partial_power_bootstraps_to_full_power() {
     // Verify fuel generator is online
     let segment_arc = world.segment(segment_id).unwrap();
     let guard = segment_arc.lock().unwrap();
-    let gen_id = FactoryId::new(1, 0);
+    let gen_id = FactoryId::new(1);
     assert!(
         guard.factory_arrays().state(gen_id).unwrap().is_online,
         "Fuel generator should be online"
@@ -243,7 +243,7 @@ fn fuel_generator_adds_capacity() {
 
         let segment_arc = world.segment(segment_id).unwrap();
         let guard = segment_arc.lock().unwrap();
-        let gen_id = FactoryId::new(0, 0);
+        let gen_id = FactoryId::new(0);
         let is_online = guard.factory_arrays().state(gen_id).unwrap().is_online;
         drop(guard);
 
@@ -337,7 +337,7 @@ fn fuel_generator_increases_capacity_headroom() {
 
         let segment_arc = world.segment(segment_id).unwrap();
         let guard = segment_arc.lock().unwrap();
-        let gen_id = FactoryId::new(0, 0);
+        let gen_id = FactoryId::new(0);
         if guard.factory_arrays().state(gen_id).unwrap().is_online {
             saw_generator_online = true;
             break;

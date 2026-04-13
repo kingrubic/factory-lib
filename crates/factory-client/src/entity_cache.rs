@@ -198,7 +198,7 @@ mod tests {
     use factory_types::FactoryId;
 
     fn make_id(idx: u16) -> FactoryId {
-        FactoryId::new(idx, 0)
+        FactoryId::new(idx)
     }
 
     #[derive(Debug, Clone, Default, PartialEq)]

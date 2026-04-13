@@ -46,14 +46,11 @@ impl Segment {
 
         // Add all live components as vertices (skip tombstoned slots)
         let factory_alive = self.factory_arrays.is_alive();
-        let factory_gens = self.factory_arrays.generations();
         for i in 0..self.factory_arrays.len() {
             if !factory_alive.get(i) {
                 continue;
             }
-            let generation = factory_gens.get(i).copied().unwrap_or(0);
-            let step =
-                ExecutionStep::Node(GraphNode::Factory(FactoryId::new(i as u16, generation)));
+            let step = ExecutionStep::Node(GraphNode::Factory(FactoryId::new(i as u16)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }

@@ -1691,7 +1691,7 @@ mod tests {
         let mut buffers = FluidBufferArrays::new();
         let p0 = buffers.add_producer(500, 0, WATER);
         buffers.attach_producer(p0, FluidNetworkId(0));
-        let factory = FactoryId::new(7, 0);
+        let factory = FactoryId::new(7);
         buffers.register_producer_owner(p0, factory);
         buffers.deposit_to_producer(p0, 400);
         // Need 200 space to wake. Currently space = 100.
@@ -1730,7 +1730,7 @@ mod tests {
         let mut buffers = FluidBufferArrays::new();
         let p0 = buffers.add_producer(500, 0, WATER);
         buffers.attach_producer(p0, FluidNetworkId(0));
-        let factory = FactoryId::new(7, 0);
+        let factory = FactoryId::new(7);
         buffers.register_producer_owner(p0, factory);
         buffers.deposit_to_producer(p0, 400);
         // Need 200 space to wake. Currently space = 100.
@@ -1855,7 +1855,7 @@ mod tests {
         buffers.attach_producer(id, FluidNetworkId(0));
         assert!(buffers.producer_owner(id).is_none());
 
-        let factory = FactoryId::new(42, 0);
+        let factory = FactoryId::new(42);
         buffers.register_producer_owner(id, factory);
         assert_eq!(buffers.producer_owner(id), Some(factory));
     }
@@ -1876,7 +1876,7 @@ mod tests {
         let mut buffers = FluidBufferArrays::new();
         let id = buffers.add_producer(500, 0, WATER);
         buffers.attach_producer(id, FluidNetworkId(0));
-        let factory = FactoryId::new(1, 0);
+        let factory = FactoryId::new(1);
         buffers.register_producer_owner(id, factory);
         buffers.set_producer_wake_threshold(id, 100);
 
@@ -1891,7 +1891,7 @@ mod tests {
         let mut buffers = FluidBufferArrays::new();
         let id = buffers.add_producer(500, 0, WATER);
         buffers.attach_producer(id, FluidNetworkId(0));
-        let factory = FactoryId::new(1, 0);
+        let factory = FactoryId::new(1);
         buffers.register_producer_owner(id, factory);
         buffers.set_producer_wake_threshold(id, 100);
 

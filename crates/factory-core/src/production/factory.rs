@@ -809,6 +809,27 @@ pub enum FactoryStatus {
 
 /// SoA layout for factory hot-path execution data.
 /// Indexed by FactoryId (dense indices within segment).
+///
+/// ## Slot lifecycle invariants
+///
+/// `FactoryId` is a narrow `u16` slot index (post-#81); the per-slot
+/// `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+/// only at wire ingress via `World::validate_factory_ref` +
+/// `ValidatedFactoryRef`. Internal `is_valid` checks are pure liveness
+/// (`is_alive.get(idx)`).
+///
+/// The `add`, `remove`, and `tombstone` methods are the only sanctioned
+/// slot-lifecycle mutators. All other methods treat slot state as read-only.
+/// Any new lifecycle-mutating method must update `is_alive`, `free_list`,
+/// `generations`, and `wake_at_tick` in the same function body — a stale
+/// `wake_at_tick` entry from a prior occupant would otherwise wake the new
+/// occupant on the wrong schedule, breaking determinism.
+///
+/// All cache structures that embed `FactoryId` (execution_order,
+/// batch_schedule, factory_completing_scratch, factory_to_{upstream,
+/// downstream}_belts) are rebuilt on `Segment::order_dirty`. New scratch
+/// fields that hold `FactoryId` must either be rebuilt on `order_dirty` or
+/// documented here as an exception.
 #[derive(Debug, Default, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FactoryArrays {
     // === TOMBSTONE TRACKING ===
@@ -964,11 +985,11 @@ impl FactoryArrays {
             self.fluid_consumer_ids.clear_entity(idx);
             self.fluid_producer_ids.clear_entity(idx);
             self.dead_count -= 1;
-            FactoryId::new(reuse_idx, generation)
+            FactoryId::new(reuse_idx)
         } else {
             // Append new slot
             let idx = self.wake_at_tick.len();
-            let id = FactoryId::new(idx as u16, 0);
+            let id = FactoryId::new(idx as u16);
 
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
@@ -1011,7 +1032,7 @@ impl FactoryArrays {
         self.fluid_consumer_ids.clear_entity(idx);
         self.fluid_producer_ids.clear_entity(idx);
         self.dead_count += 1;
-        self.free_list.push(id.index);
+        self.free_list.push(id.0);
         true
     }
 
@@ -1199,14 +1220,14 @@ impl FactoryArrays {
         self.alive_factory_ids()
     }
 
-    /// Returns an iterator over all alive factory IDs with correct generations.
+    /// Returns an iterator over all alive factory IDs.
     ///
     /// Uses `PackedBitmap::iter_set_bits()` for efficient iteration, skipping
     /// dead slots without touching their cache lines.
     pub fn alive_factory_ids(&self) -> impl Iterator<Item = FactoryId> + '_ {
         self.is_alive
             .iter_set_bits()
-            .map(move |idx| FactoryId::new(idx as u16, self.generations[idx]))
+            .map(move |idx| FactoryId::new(idx as u16))
     }
 
     // === Observation API (for rendering) ===
@@ -1437,12 +1458,11 @@ impl FactoryArrays {
     /// that inspect which factories woke. Production code should use
     /// `drain_due_into` with a pre-allocated bitmap instead.
     pub fn drain_due(&mut self, current_tick: Ticks) -> Vec<FactoryId> {
-        use crate::utils::soa_lifecycle::GenerationalId;
         let mut bitmap = PackedBitmap::new(self.wake_at_tick.len());
         self.drain_due_into(current_tick, &mut bitmap);
         bitmap
             .iter_set_bits()
-            .map(|idx| FactoryId::from_parts(idx as u16, self.generations[idx]))
+            .map(|idx| FactoryId::new(idx as u16))
             .collect()
     }
 
@@ -3122,7 +3142,7 @@ impl FactoryArrays {
                 // Track only completed factories - classification handles mid_cycle naturally
                 for &idx in &factory_indices {
                     if self.remaining_ticks_in_cycle[idx] == 0 {
-                        let fid = FactoryId::new(idx as u16, self.generations[idx]);
+                        let fid = FactoryId::new(idx as u16);
                         result.completed.push(fid);
                     }
                 }
@@ -3504,7 +3524,7 @@ impl FactoryArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(FactoryArrays, FactoryId);
+crate::utils::soa_macros::impl_tombstoned_arrays!(FactoryArrays, FactoryId, narrow);
 
 impl WakeableArrays for FactoryArrays {
     #[inline]
@@ -4170,7 +4190,7 @@ pub(crate) mod tests {
 
         // Verify mutable access works
         arrays.remaining_ticks_slice_mut()[0] = 42;
-        assert_eq!(arrays.remaining_ticks_in_cycle(FactoryId::new(0, 0)), 42);
+        assert_eq!(arrays.remaining_ticks_in_cycle(FactoryId::new(0)), 42);
 
         // wake() keeps earlier wake, so clear first then wake
         arrays.clear_scheduled_wake(fid1);
@@ -4185,7 +4205,7 @@ pub(crate) mod tests {
     #[test]
     fn state_returns_none_for_invalid_id() {
         let arrays = FactoryArrays::new();
-        let invalid_id = FactoryId::new(999, 0);
+        let invalid_id = FactoryId::new(999);
         assert!(arrays.state(invalid_id).is_none());
         assert!(arrays.progress(invalid_id).is_none());
     }

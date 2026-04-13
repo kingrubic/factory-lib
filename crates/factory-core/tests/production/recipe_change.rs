@@ -315,7 +315,7 @@ fn invalid_factory_returns_error() {
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
-    let invalid_id = FactoryId::new(999, 0);
+    let invalid_id = FactoryId::new(999);
     let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
 
     // resize_buffers with invalid ID

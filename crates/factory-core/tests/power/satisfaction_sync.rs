@@ -35,7 +35,7 @@ fn satisfaction_increase_populates_changed_factories() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     // Run a few ticks so factory is mid-cycle at 50%
     let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
@@ -87,7 +87,7 @@ fn satisfaction_decrease_populates_changed_factories() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let factory_id = FactoryId::new(0, 0);
+    let factory_id = FactoryId::new(0);
 
     // Run a few ticks so factory is mid-cycle at 100%
     let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
@@ -184,8 +184,8 @@ fn multi_network_mixed_changes_populates_both() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let factory_a = FactoryId::new(0, 0);
-    let factory_b = FactoryId::new(1, 0);
+    let factory_a = FactoryId::new(0);
+    let factory_b = FactoryId::new(1);
 
     // Run a few ticks to stabilise
     let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
@@ -244,8 +244,8 @@ fn non_consumer_factories_excluded_from_changed() {
         .build_with_world(&world);
 
     let segment_id = world.add_segment(segment).unwrap();
-    let consumer_id = FactoryId::new(0, 0);
-    let unpowered_id = FactoryId::new(1, 0);
+    let consumer_id = FactoryId::new(0);
+    let unpowered_id = FactoryId::new(1);
 
     // Stabilise
     let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);

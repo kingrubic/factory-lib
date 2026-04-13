@@ -418,7 +418,7 @@ mod tests {
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
         let (node, _) = graph.add_node(&mut nid);
-        let factory_id = FactoryId::new(0, 0);
+        let factory_id = FactoryId::new(0);
         let entity = FluidEntityId::FactoryInput(factory_id, 0);
 
         graph.attach_entity(entity, node).unwrap();

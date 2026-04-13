@@ -432,7 +432,7 @@ fn fluid_network_roundtrip() {
     world.add_tank_capacity(fluid_net, 100_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-    let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
@@ -546,7 +546,7 @@ fn fluid_brownout_roundtrip() {
     world.add_tank_capacity(fluid_net, 10_000).unwrap();
     world.add_fluid_to_pool(fluid_net, 5_000).unwrap();
 
-    let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0, 0));
+    let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0));
     world
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();

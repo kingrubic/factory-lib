@@ -464,7 +464,7 @@ fn factory_satisfaction_uses_network_id_from_builder() {
         .connect_factory_to_storage(0, 0)
         .build_with_world(&world);
 
-    let factory_id = factory_types::FactoryId::new(0, 0);
+    let factory_id = factory_types::FactoryId::new(0);
 
     // Verify network_id was resolved from power_node_id
     let config = segment.factory_arrays().config(factory_id).unwrap();
