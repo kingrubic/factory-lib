@@ -788,6 +788,17 @@ impl Segment {
         self.fluid_networks.insert(id, network);
     }
 
+    /// Allocates a fluid network at the lowest available slot (reusing
+    /// previously-freed IDs before extending the backing storage). Keeps
+    /// [`Self::next_fluid_network_id`] — the counter the fluid node graph
+    /// uses internally — past the returned id so graph-allocated IDs can't
+    /// collide with ones we hand out here.
+    pub(crate) fn allocate_fluid_network(&mut self, network: FluidNetwork) -> FluidNetworkId {
+        let id = self.fluid_networks.allocate(network);
+        self.next_fluid_network_id = self.next_fluid_network_id.max(id.0 + 1);
+        id
+    }
+
     /// Removes a fluid network from this segment.
     pub(crate) fn remove_fluid_network(&mut self, id: FluidNetworkId) -> Option<FluidNetwork> {
         self.fluid_networks.remove(id)

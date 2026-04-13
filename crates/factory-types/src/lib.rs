@@ -653,6 +653,8 @@ impl PowerRole {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     Serialize,
     Deserialize,
@@ -660,7 +662,7 @@ impl PowerRole {
     RkyvDeserialize,
     RkyvSerialize,
 )]
-#[rkyv(derive(Hash, PartialEq, Eq))]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
 pub enum PoweredEntityId {
     Factory(FactoryRef),
 }
@@ -724,6 +726,8 @@ pub struct FluidRequirement {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
     Serialize,
     Deserialize,
@@ -731,7 +735,7 @@ pub struct FluidRequirement {
     RkyvDeserialize,
     RkyvSerialize,
 )]
-#[rkyv(derive(Hash, PartialEq, Eq))]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
 pub enum FluidEntityId {
     /// Factory fluid input port (consumer buffer).
     FactoryInput(FactoryId, u8),

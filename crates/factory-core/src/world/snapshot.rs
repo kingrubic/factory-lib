@@ -161,7 +161,11 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `HashMap` to `BTreeMap` (rkyv-skipped, layout change is transparent).
 ///   `SegmentDroneState.pending_requests` and `SupplierCache.entries` are
 ///   now serialized instead of skipped.
-pub const SAVE_VERSION: u32 = 2;
+/// - `3`: `DenseMap` gained a `free_list: BTreeSet<usize>` field for slot
+///   reuse via [`DenseMap::allocate`](crate::utils::DenseMap::allocate).
+///   Serialized instead of rebuilt-on-load so the archived form mirrors
+///   in-memory state exactly.
+pub const SAVE_VERSION: u32 = 3;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

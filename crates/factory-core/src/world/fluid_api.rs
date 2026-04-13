@@ -515,11 +515,9 @@ impl World {
             .get(&segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        let id = FluidNetworkId(segment.next_fluid_network_id);
-        segment.next_fluid_network_id += 1;
         let mut network = FluidNetwork::new();
         network.set_segment_id(Some(segment_id));
-        segment.insert_fluid_network(id, network);
+        let id = segment.allocate_fluid_network(network);
         Ok(FluidNetworkRef::new(segment_id, id))
     }
 

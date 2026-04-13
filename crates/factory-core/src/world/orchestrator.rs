@@ -1906,6 +1906,28 @@ impl World {
         }
     }
 
+    /// Returns a 64-bit hash of the canonical world state.
+    ///
+    /// Phase 1 implementation: serializes a [`WorldSnapshot`] via rkyv and
+    /// hashes the resulting bytes with xxh3. Correct by construction —
+    /// anything excluded from `WorldSnapshot` (e.g. `#[rkyv(with = Skip)]`
+    /// fields and state rebuilt by `rebuild_derived_state`) is correctly
+    /// excluded from the hash.
+    ///
+    /// Intended for determinism tests and lockstep desync detection. This
+    /// is the *canonical-but-slow* implementation: it allocates the full
+    /// serialized buffer on every call. A future Phase 2 will replace the
+    /// body with an incremental cached hash without changing this signature.
+    /// See gh #67.
+    ///
+    /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
+    pub fn state_hash(&self) -> u64 {
+        let snapshot = self.snapshot();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
+            .expect("WorldSnapshot rkyv serialization is infallible for valid worlds");
+        xxhash_rust::xxh3::xxh3_64(&bytes)
+    }
+
     /// Reconstructs a `World` from a deserialized snapshot.
     ///
     /// Wraps segments in `Arc<Mutex<_>>`, networks in `Arc<RwLock<_>>` /

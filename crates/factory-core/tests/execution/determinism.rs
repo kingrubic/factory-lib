@@ -352,6 +352,97 @@ fn segment_determinism_router_distribution() {
 }
 
 // =========================================================================
+// World-level state_hash Determinism Tests (gh #67)
+// =========================================================================
+
+/// Builds a `World` populated with a complex segment driven by the shared
+/// power network, suitable for `state_hash` determinism comparisons.
+fn build_world_for_hash_test(thread_count: usize) -> World {
+    let mut world = World::new_with_threads(thread_count);
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    let power_node_id = world.add_power_node();
+    let generator = world.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
+    world
+        .attach_passive_generator(generator, power_node_id)
+        .expect("should add passive generator");
+
+    let seg = build_complex_segment(SegmentId::new(0, 0), power_node_id, cfg, &world);
+    world.add_segment(seg).expect("should add segment");
+
+    world
+}
+
+fn run_state_hash_determinism(thread_count: usize) {
+    let mut world_a = build_world_for_hash_test(thread_count);
+    let mut world_b = build_world_for_hash_test(thread_count);
+
+    // Initial hashes must match before any ticks run.
+    assert_eq!(
+        world_a.state_hash(),
+        world_b.state_hash(),
+        "initial state_hash differs (threads={thread_count})"
+    );
+
+    let tick_count = 500;
+    for tick in 0..tick_count {
+        world_a.run();
+        world_b.run();
+
+        let hash_a = world_a.state_hash();
+        let hash_b = world_b.state_hash();
+        assert_eq!(
+            hash_a, hash_b,
+            "state_hash diverged at tick {tick} (threads={thread_count}): \
+             {hash_a:016x} vs {hash_b:016x}"
+        );
+    }
+}
+
+/// Phase 1 of gh #67: two `World`s constructed identically and ticked in
+/// lockstep must produce the same `state_hash()` every tick.
+#[test]
+fn world_state_hash_determinism_sequential() {
+    run_state_hash_determinism(1);
+}
+
+/// Parallel variant: verifies that the parallel segment/network phases do
+/// not introduce nondeterministic state ordering that would be visible in
+/// the canonical `WorldSnapshot` (and therefore in `state_hash`).
+#[test]
+fn world_state_hash_determinism_parallel() {
+    run_state_hash_determinism(4);
+}
+
+/// Sanity check: `state_hash` must be stable across repeated calls on the
+/// same unchanged `World`.
+#[test]
+fn world_state_hash_stable_on_same_world() {
+    let world = build_world_for_hash_test(1);
+    let h1 = world.state_hash();
+    let h2 = world.state_hash();
+    assert_eq!(h1, h2, "state_hash not stable across calls");
+}
+
+/// Sanity check: mutating one `World` after they match must cause their
+/// hashes to diverge, proving `state_hash` actually observes state.
+#[test]
+fn world_state_hash_detects_mutation() {
+    let mut world_a = build_world_for_hash_test(1);
+    let world_b = build_world_for_hash_test(1);
+
+    assert_eq!(world_a.state_hash(), world_b.state_hash());
+
+    // Tick only world_a — its state must now differ from world_b.
+    world_a.run();
+    assert_ne!(
+        world_a.state_hash(),
+        world_b.state_hash(),
+        "state_hash failed to observe a single-tick divergence"
+    );
+}
+
+// =========================================================================
 // Power Satisfaction Tests
 // =========================================================================
 

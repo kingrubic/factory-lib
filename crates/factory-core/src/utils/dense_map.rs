@@ -1,5 +1,6 @@
 use factory_types::DenseId;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeSet;
 use std::marker::PhantomData;
 use std::ops::Index;
 
@@ -11,10 +12,41 @@ use std::ops::Index;
 ///
 /// The sentinel value (`K::NONE`, typically `inner::MAX`) must never be
 /// inserted — it would require allocating a Vec of `usize::MAX` length.
+///
+/// # Slot reuse
+///
+/// [`allocate`](DenseMap::allocate) returns the lowest freed index, falling
+/// back to extending `entries`. Combined with [`remove`](DenseMap::remove),
+/// this keeps the backing `Vec` bounded under add/remove churn. Min-first
+/// placement concentrates live slots at low indices so
+/// [`compact_tail`](DenseMap::compact_tail) can reliably reclaim memory.
+///
+/// Callers that must place a value at an externally-assigned key (client
+/// sync, deserialization) should keep using [`insert`](DenseMap::insert); it
+/// scrubs the key out of the free list so a later `allocate` can't double-issue.
+///
+/// # ABA is not protected
+///
+/// `DenseMap` recycles freed slots via [`allocate`](DenseMap::allocate). It
+/// does **not** track generations, so a key that was removed and then reused
+/// resolves to the new value with no runtime detection of the stale
+/// reference. Callers must guarantee by construction that no cached keys
+/// exist at the moment of reuse; if you can't make that guarantee, use a
+/// generational SoA container instead (see
+/// [`crate::utils::soa_lifecycle`]).
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DenseMap<K: DenseId, V> {
     entries: Vec<Option<V>>,
     len: usize,
+    /// Indices of freed slots eligible for reuse by [`allocate`].
+    ///
+    /// `BTreeSet` because min-first iteration packs allocations toward low
+    /// indices (so `compact_tail` is effective), and arbitrary removal
+    /// (needed by the `insert` scrub path) is O(log n).
+    ///
+    /// Invariant: every index is `< entries.len()` and points at a `None`
+    /// slot.
+    free_list: BTreeSet<usize>,
     #[rkyv(with = rkyv::with::Skip)]
     _marker: PhantomData<K>,
 }
@@ -42,6 +74,7 @@ impl<K: DenseId, V> DenseMap<K, V> {
         Self {
             entries: Vec::new(),
             len: 0,
+            free_list: BTreeSet::new(),
             _marker: PhantomData,
         }
     }
@@ -69,6 +102,47 @@ impl<K: DenseId, V> DenseMap<K, V> {
             *slot = None;
         }
         self.len = 0;
+        self.free_list.clear();
+    }
+
+    /// Inserts `value` at the lowest available index, preferring previously
+    /// freed slots over extending `entries`. Returns the assigned key.
+    ///
+    /// Pair this with [`remove`](Self::remove) to get bounded memory under
+    /// add/remove churn. Callers that need to place a value at an
+    /// externally-assigned key (client sync, deserialization) should use
+    /// [`insert`](Self::insert) instead.
+    pub fn allocate(&mut self, value: V) -> K {
+        let idx = if let Some(first) = self.free_list.pop_first() {
+            debug_assert!(
+                self.entries[first].is_none(),
+                "DenseMap free list pointed at an occupied slot {first}"
+            );
+            first
+        } else {
+            let i = self.entries.len();
+            self.entries.push(None);
+            i
+        };
+        self.entries[idx] = Some(value);
+        self.len += 1;
+        K::from_index(idx)
+    }
+
+    /// Truncates trailing `None` slots from the backing storage, reclaiming
+    /// memory. Does not renumber or relocate any existing keys.
+    ///
+    /// Under min-first [`allocate`](Self::allocate), churn naturally migrates
+    /// live slots toward low indices, so this reliably reclaims tail memory
+    /// in long-running worlds. Caller-driven — the right moment depends on
+    /// workload (tick boundary, save time, level teardown, …).
+    pub fn compact_tail(&mut self) {
+        while matches!(self.entries.last(), Some(None)) {
+            self.entries.pop();
+        }
+        let new_len = self.entries.len();
+        self.free_list.retain(|&i| i < new_len);
+        self.entries.shrink_to_fit();
     }
 
     #[inline]
@@ -86,11 +160,23 @@ impl<K: DenseId, V> DenseMap<K, V> {
         self.entries.get(id.to_index()).is_some_and(|e| e.is_some())
     }
 
-    /// Inserts a value, growing the Vec if needed. Returns the previous value.
+    /// Inserts a value at an externally-assigned key, growing the Vec if
+    /// needed. Returns the previous value.
+    ///
+    /// Intermediate slots created when growing past `entries.len()` are
+    /// pushed onto the free list so a later [`allocate`](Self::allocate) can
+    /// reclaim them. If `id` was in the free list (because the slot was
+    /// previously freed), it's removed — preventing `allocate` from
+    /// double-issuing the same key.
     pub fn insert(&mut self, id: K, value: V) -> Option<V> {
         let idx = id.to_index();
         if idx >= self.entries.len() {
+            for hole in self.entries.len()..idx {
+                self.free_list.insert(hole);
+            }
             self.entries.resize_with(idx + 1, || None);
+        } else {
+            self.free_list.remove(&idx);
         }
         let old = self.entries[idx].replace(value);
         if old.is_none() {
@@ -100,16 +186,23 @@ impl<K: DenseId, V> DenseMap<K, V> {
     }
 
     pub fn remove(&mut self, id: K) -> Option<V> {
-        let slot = self.entries.get_mut(id.to_index())?;
+        let idx = id.to_index();
+        let slot = self.entries.get_mut(idx)?;
         let old = slot.take()?;
         self.len -= 1;
+        self.free_list.insert(idx);
         Some(old)
     }
 
     pub fn entry(&mut self, id: K) -> Entry<'_, V> {
         let idx = id.to_index();
         if idx >= self.entries.len() {
+            for hole in self.entries.len()..idx {
+                self.free_list.insert(hole);
+            }
             self.entries.resize_with(idx + 1, || None);
+        } else {
+            self.free_list.remove(&idx);
         }
         if self.entries[idx].is_some() {
             Entry::Occupied(OccupiedEntry {
@@ -130,6 +223,7 @@ impl<K: DenseId, V> DenseMap<K, V> {
             {
                 *slot = None;
                 self.len -= 1;
+                self.free_list.insert(i);
             }
         }
     }
@@ -167,10 +261,16 @@ impl<K: DenseId, V> DenseMap<K, V> {
     /// The map is empty after this call.
     pub fn drain(&mut self) -> impl Iterator<Item = (K, V)> + '_ {
         self.len = 0;
+        let free_list = &mut self.free_list;
         self.entries
             .iter_mut()
             .enumerate()
-            .filter_map(|(i, slot)| slot.take().map(|v| (K::from_index(i), v)))
+            .filter_map(move |(i, slot)| {
+                slot.take().map(|v| {
+                    free_list.insert(i);
+                    (K::from_index(i), v)
+                })
+            })
     }
 }
 
@@ -397,6 +497,121 @@ mod tests {
         let drained: Vec<_> = map.drain().collect();
         assert_eq!(drained.len(), 2);
         assert!(map.is_empty());
+    }
+
+    #[test]
+    fn allocate_sequential_from_empty() {
+        let mut map: DenseMap<PowerNetworkId, u32> = DenseMap::new();
+        assert_eq!(map.allocate(10), PowerNetworkId(0));
+        assert_eq!(map.allocate(11), PowerNetworkId(1));
+        assert_eq!(map.allocate(12), PowerNetworkId(2));
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.capacity(), 3);
+    }
+
+    #[test]
+    fn allocate_reuses_freed_slot_min_first() {
+        let mut map: DenseMap<PowerNetworkId, u32> = DenseMap::new();
+        let a = map.allocate(100);
+        let b = map.allocate(101);
+        let c = map.allocate(102);
+        assert_eq!((a.0, b.0, c.0), (0, 1, 2));
+
+        assert_eq!(map.remove(b), Some(101));
+        assert_eq!(map.allocate(200), PowerNetworkId(1));
+
+        assert_eq!(map.remove(a), Some(100));
+        assert_eq!(map.remove(c), Some(102));
+        assert_eq!(map.allocate(300), PowerNetworkId(0));
+        assert_eq!(map.allocate(301), PowerNetworkId(2));
+    }
+
+    #[test]
+    fn churn_bounds_entries_capacity() {
+        let mut map: DenseMap<PowerNetworkId, u32> = DenseMap::new();
+        let mut ids = Vec::with_capacity(1000);
+        for i in 0..1000 {
+            ids.push(map.allocate(i));
+        }
+        assert_eq!(map.capacity(), 1000);
+        for id in ids.drain(..) {
+            map.remove(id);
+        }
+        for i in 0..1000 {
+            map.allocate(i + 10_000);
+        }
+        assert_eq!(map.capacity(), 1000);
+        assert_eq!(map.len(), 1000);
+    }
+
+    #[test]
+    fn insert_past_end_gap_fills_free_list() {
+        let mut map: DenseMap<PowerNetworkId, &str> = DenseMap::new();
+        map.insert(PowerNetworkId(5), "e");
+        // Slots 0..=4 should now be reachable via allocate in order.
+        let first = map.allocate("0");
+        let second = map.allocate("1");
+        let third = map.allocate("2");
+        let fourth = map.allocate("3");
+        let fifth = map.allocate("4");
+        assert_eq!(
+            (first.0, second.0, third.0, fourth.0, fifth.0),
+            (0, 1, 2, 3, 4)
+        );
+        // Next allocate extends past the last inserted slot.
+        assert_eq!(map.allocate("6").0, 6);
+    }
+
+    #[test]
+    fn insert_scrubs_free_list() {
+        let mut map: DenseMap<PowerNetworkId, u32> = DenseMap::new();
+        map.allocate(0);
+        map.allocate(1);
+        map.allocate(2);
+        map.remove(PowerNetworkId(1));
+        // Re-insert at id 1 directly; a subsequent allocate must NOT return 1.
+        map.insert(PowerNetworkId(1), 99);
+        let next = map.allocate(500);
+        assert_ne!(next, PowerNetworkId(1));
+        assert_eq!(next, PowerNetworkId(3));
+    }
+
+    #[test]
+    fn compact_tail_drops_trailing_none() {
+        let mut map: DenseMap<PowerNetworkId, u32> = DenseMap::new();
+        for i in 0..10 {
+            map.allocate(i);
+        }
+        assert_eq!(map.capacity(), 10);
+        for i in 5..10 {
+            map.remove(PowerNetworkId(i));
+        }
+        map.compact_tail();
+        assert_eq!(map.capacity(), 5);
+        assert_eq!(map.len(), 5);
+        // Next allocate extends to index 5, not 10.
+        assert_eq!(map.allocate(999), PowerNetworkId(5));
+    }
+
+    #[test]
+    fn rkyv_roundtrip_preserves_allocation_sequence() {
+        let mut map: DenseMap<PowerNetworkId, u64> = DenseMap::new();
+        map.allocate(10);
+        map.allocate(20);
+        map.allocate(30);
+        map.allocate(40);
+        map.remove(PowerNetworkId(1));
+        map.remove(PowerNetworkId(2));
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&map).unwrap();
+        let mut restored: DenseMap<PowerNetworkId, u64> =
+            rkyv::from_bytes::<DenseMap<PowerNetworkId, u64>, rkyv::rancor::Error>(&bytes).unwrap();
+
+        assert_eq!(restored, map);
+        let next_on_orig = map.allocate(100);
+        let next_on_restored = restored.allocate(100);
+        assert_eq!(next_on_orig, next_on_restored);
+        assert_eq!(next_on_orig, PowerNetworkId(1));
     }
 
     #[test]

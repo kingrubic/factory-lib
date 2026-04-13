@@ -88,8 +88,8 @@ impl PowerNodeGraph {
             node_id,
             PowerNode {
                 network: network_id,
-                connections: HashSet::new(),
-                attached_entities: HashSet::new(),
+                connections: BTreeSet::new(),
+                attached_entities: BTreeSet::new(),
             },
         );
         self.network_to_nodes

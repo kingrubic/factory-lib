@@ -17,6 +17,7 @@ rkyv = { workspace = true }
 tracing = { workspace = true }
 fixedbitset = "0.5"
 flate2 = "1"
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

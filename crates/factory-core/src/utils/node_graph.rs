@@ -33,7 +33,7 @@ macro_rules! define_node_graph {
         error_entity_already_attached: $err_entity_already_attached:ident,
     ) => {
         use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-        use std::collections::{HashMap, HashSet, VecDeque};
+        use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
         /// Result of connecting two nodes.
         #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,32 +68,36 @@ macro_rules! define_node_graph {
             /// Which network this node currently belongs to.
             network: $NetworkId,
             /// Adjacent nodes in the graph.
-            connections: HashSet<$NodeId>,
+            connections: BTreeSet<$NodeId>,
             /// Entities attached to this node.
-            attached_entities: HashSet<$EntityId>,
+            attached_entities: BTreeSet<$EntityId>,
         }
 
         /// Node graph managing topology and network assignments.
+        ///
+        /// Uses `BTreeMap`/`BTreeSet` (not hash-based containers) so that the
+        /// archived form is bytewise deterministic across independently-built
+        /// instances — required by [`World::state_hash`] (gh #67).
         #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
         pub struct $GraphName {
             /// Storage for all nodes.
-            nodes: HashMap<$NodeId, $NodeName>,
+            nodes: BTreeMap<$NodeId, $NodeName>,
             /// Next node ID to assign.
             next_node_id: usize,
             /// Reverse mapping: entity -> node.
-            entity_to_node: HashMap<$EntityId, $NodeId>,
+            entity_to_node: BTreeMap<$EntityId, $NodeId>,
             /// Reverse index: network -> set of nodes in that network.
-            network_to_nodes: HashMap<$NetworkId, HashSet<$NodeId>>,
+            network_to_nodes: BTreeMap<$NetworkId, BTreeSet<$NodeId>>,
         }
 
         impl $GraphName {
             /// Create a new empty node graph.
             pub fn new() -> Self {
                 Self {
-                    nodes: HashMap::new(),
+                    nodes: BTreeMap::new(),
                     next_node_id: 0,
-                    entity_to_node: HashMap::new(),
-                    network_to_nodes: HashMap::new(),
+                    entity_to_node: BTreeMap::new(),
+                    network_to_nodes: BTreeMap::new(),
                 }
             }
 
@@ -212,7 +216,7 @@ macro_rules! define_node_graph {
                     })
                 } else {
                     // Split occurred - recompute networks for both components
-                    let mut visited = HashSet::new();
+                    let mut visited = BTreeSet::new();
                     visited.insert(a);
                     let _component_a = self.find_connected_component(a, &mut visited);
 
@@ -230,7 +234,7 @@ macro_rules! define_node_graph {
                             set_a.remove(&node_id);
                         }
                     }
-                    let mut set_b = HashSet::with_capacity(component_b.len());
+                    let mut set_b = BTreeSet::new();
                     for node_id in component_b {
                         if let Some(node) = self.nodes.get_mut(&node_id) {
                             node.network = network_b;
@@ -312,7 +316,7 @@ macro_rules! define_node_graph {
             }
 
             /// Get all unique networks currently in use.
-            pub fn all_networks(&self) -> HashSet<$NetworkId> {
+            pub fn all_networks(&self) -> BTreeSet<$NetworkId> {
                 self.network_to_nodes.keys().copied().collect()
             }
 
@@ -324,7 +328,7 @@ macro_rules! define_node_graph {
                     return true;
                 }
 
-                let mut visited = HashSet::new();
+                let mut visited = BTreeSet::new();
                 let mut queue = VecDeque::new();
                 queue.push_back(start);
                 visited.insert(start);
@@ -350,9 +354,9 @@ macro_rules! define_node_graph {
             fn find_connected_component(
                 &self,
                 start: $NodeId,
-                visited: &mut HashSet<$NodeId>,
-            ) -> HashSet<$NodeId> {
-                let mut component = HashSet::new();
+                visited: &mut BTreeSet<$NodeId>,
+            ) -> BTreeSet<$NodeId> {
+                let mut component = BTreeSet::new();
                 let mut queue = VecDeque::new();
                 queue.push_back(start);
                 component.insert(start);
@@ -379,10 +383,10 @@ macro_rules! define_node_graph {
             fn recompute_networks_for_components_returning_ids(
                 &mut self,
                 old_network: $NetworkId,
-                seed_nodes: &HashSet<$NodeId>,
+                seed_nodes: &BTreeSet<$NodeId>,
                 next_network_id: &mut $CounterType,
             ) -> Vec<$NetworkId> {
-                let mut visited = HashSet::new();
+                let mut visited = BTreeSet::new();
                 let mut components = Vec::new();
 
                 for &seed in seed_nodes {
