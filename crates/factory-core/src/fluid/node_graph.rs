@@ -13,6 +13,44 @@
 
 use factory_types::{FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidType, SegmentId};
 
+use crate::fluid::FluidNetwork;
+use crate::utils::DenseMap;
+use crate::utils::node_graph::NetworkIdAllocator;
+
+/// Slot-reusing allocator backing fluid-graph network IDs with `DenseMap::allocate`.
+///
+/// Every mint on the fluid side (graph add_node, disconnect split, remove_node
+/// split) flows through this — the resulting `FluidNetwork` is materialized in
+/// `fluid_networks` at the same instant the graph learns the ID. Freed slots
+/// are reused, so a build/destroy loop does not climb the `u16` counter.
+///
+/// Holds an optional `segment_id` to stamp on the new network (matches the
+/// `set_segment_id(Some(segment_id))` that every non-test caller does).
+pub struct FluidNetAlloc<'a> {
+    pub networks: &'a mut DenseMap<FluidNetworkId, FluidNetwork>,
+    pub segment_id: Option<SegmentId>,
+}
+
+impl<'a> FluidNetAlloc<'a> {
+    pub fn new(
+        networks: &'a mut DenseMap<FluidNetworkId, FluidNetwork>,
+        segment_id: SegmentId,
+    ) -> Self {
+        Self {
+            networks,
+            segment_id: Some(segment_id),
+        }
+    }
+}
+
+impl NetworkIdAllocator<FluidNetworkId> for FluidNetAlloc<'_> {
+    fn allocate(&mut self) -> FluidNetworkId {
+        let mut network = FluidNetwork::new();
+        network.set_segment_id(self.segment_id);
+        self.networks.allocate(network)
+    }
+}
+
 /// Error types for fluid node operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FluidNodeError {
@@ -121,7 +159,6 @@ crate::utils::node_graph::define_node_graph! {
     internal_node: FluidNode,
     node_id: FluidNodeId,
     network_id: FluidNetworkId,
-    counter_type: u16,
     entity_id: FluidEntityId,
     error_type: FluidNodeError,
     connection_result: FluidConnectionResult,
@@ -137,14 +174,16 @@ impl FluidNodeGraph {
     /// Add a new fluid node. Returns the node ID.
     /// The node is created in its own singleton network.
     ///
-    /// `next_network_id` is the segment-local counter for allocating unique
-    /// network IDs within this segment.
-    pub fn add_node(&mut self, next_network_id: &mut u16) -> (FluidNodeId, FluidNetworkId) {
+    /// `alloc` mints the new network's ID (and materializes the backing
+    /// `FluidNetwork` storage, in the `FluidNetAlloc` case).
+    pub fn add_node<A: NetworkIdAllocator<FluidNetworkId>>(
+        &mut self,
+        alloc: &mut A,
+    ) -> (FluidNodeId, FluidNetworkId) {
         let node_id = FluidNodeId(self.next_node_id as u16);
         self.next_node_id += 1;
 
-        let network_id = FluidNetworkId(*next_network_id);
-        *next_network_id += 1;
+        let network_id = alloc.allocate();
 
         self.nodes.insert(
             node_id,
@@ -171,15 +210,14 @@ impl FluidNodeGraph {
     /// surviving connected components (empty if the node was a singleton).
     ///
     /// **Note**: Unlike `disconnect_nodes` (which preserves one existing network
-    /// ID), removal assigns fresh IDs to *all* resulting components. The caller
-    /// must create new `FluidNetwork` objects for every resulting ID and remove
-    /// the old one.
-    ///
-    /// `next_network_id` is the segment-local counter for allocating new network IDs.
-    pub fn remove_node(
+    /// ID), removal assigns fresh IDs to *all* resulting components via `alloc`.
+    /// When `alloc` is `FluidNetAlloc`, each new `FluidNetwork` is materialized
+    /// in `fluid_networks` at mint time — callers must NOT re-insert them, but
+    /// are still responsible for removing the now-orphaned `old_network`.
+    pub fn remove_node<A: NetworkIdAllocator<FluidNetworkId>>(
         &mut self,
         node_id: FluidNodeId,
-        next_network_id: &mut u16,
+        alloc: &mut A,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         let node = self
             .nodes
@@ -215,7 +253,7 @@ impl FluidNodeGraph {
             self.recompute_networks_for_components_returning_ids(
                 old_network,
                 &node.connections,
-                next_network_id,
+                alloc,
             )
         } else {
             Vec::new()
@@ -258,10 +296,21 @@ mod tests {
     use super::*;
     use factory_types::{FactoryId, FluidTankId};
 
+    /// Tiny counter-based allocator for graph-only unit tests. Production code
+    /// uses [`FluidNetAlloc`] (DenseMap-backed).
+    struct CounterAlloc(u16);
+    impl NetworkIdAllocator<FluidNetworkId> for CounterAlloc {
+        fn allocate(&mut self) -> FluidNetworkId {
+            let id = FluidNetworkId(self.0);
+            self.0 += 1;
+            id
+        }
+    }
+
     #[test]
     fn test_add_node_creates_singleton_network() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node_a, net_a) = graph.add_node(&mut nid);
         let (node_b, net_b) = graph.add_node(&mut nid);
 
@@ -275,7 +324,7 @@ mod tests {
     #[test]
     fn test_connect_nodes_merges_networks() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node_a, net_a) = graph.add_node(&mut nid);
         let (node_b, net_b) = graph.add_node(&mut nid);
         assert_ne!(net_a, net_b);
@@ -295,7 +344,7 @@ mod tests {
     #[test]
     fn test_disconnect_without_split() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node_a, _) = graph.add_node(&mut nid);
         let (node_b, _) = graph.add_node(&mut nid);
         let (node_c, _) = graph.add_node(&mut nid);
@@ -318,7 +367,7 @@ mod tests {
     #[test]
     fn test_disconnect_with_split() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node_a, _) = graph.add_node(&mut nid);
         let (node_b, _) = graph.add_node(&mut nid);
 
@@ -333,7 +382,7 @@ mod tests {
     #[test]
     fn test_attach_tank_entity() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
@@ -351,7 +400,7 @@ mod tests {
     #[test]
     fn test_attach_factory_port_entity() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node, _) = graph.add_node(&mut nid);
         let factory_id = FactoryId::new(0, 0);
         let entity = FluidEntityId::FactoryInput(factory_id, 0);
@@ -365,7 +414,7 @@ mod tests {
     #[test]
     fn test_detach_entity() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
@@ -380,7 +429,7 @@ mod tests {
     #[test]
     fn test_remove_node_requires_detach() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node, _) = graph.add_node(&mut nid);
         let tank = FluidEntityId::Tank(FluidTankId::new(0, 0));
 
@@ -399,7 +448,7 @@ mod tests {
     #[test]
     fn test_entities_in_network() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
         let (node_a, _) = graph.add_node(&mut nid);
         let (node_b, _) = graph.add_node(&mut nid);
 
@@ -423,7 +472,7 @@ mod tests {
     #[test]
     fn test_merge_keeps_larger_network() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
 
         // Build a 3-node network
         let (a1, _) = graph.add_node(&mut nid);
@@ -450,7 +499,7 @@ mod tests {
     #[test]
     fn test_reverse_index_after_remove_bridge() {
         let mut graph = FluidNodeGraph::new();
-        let mut nid = 0u16;
+        let mut nid = CounterAlloc(0);
 
         // A - B - C  (B is a bridge)
         let (a, _) = graph.add_node(&mut nid);

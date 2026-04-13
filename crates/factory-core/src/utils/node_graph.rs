@@ -5,6 +5,20 @@
 //! the common types and methods, leaving domain-specific logic (add_node,
 //! remove_node, extra methods) to each caller.
 
+/// Strategy for minting fresh network IDs inside the graph.
+///
+/// The graph doesn't own the network storage — it asks an allocator whenever a
+/// split or fresh singleton needs an ID. Each domain (fluid, power) provides
+/// its own impl: fluid's wraps a `DenseMap::allocate` call so freed slots are
+/// reused; power's currently bumps a `u32` counter stored on `World`.
+///
+/// Using a trait (rather than `&mut FnMut`) keeps the graph monomorphized and
+/// gives a single, greppable mint point per domain — by construction there is
+/// no way for a split path to skip the allocator and bump a raw counter.
+pub trait NetworkIdAllocator<Id> {
+    fn allocate(&mut self) -> Id;
+}
+
 /// Generates a node graph type with standard graph operations.
 ///
 /// The generated graph manages:
@@ -21,7 +35,6 @@ macro_rules! define_node_graph {
         internal_node: $NodeName:ident,
         node_id: $NodeId:ty,
         network_id: $NetworkId:ident,
-        counter_type: $CounterType:ty,
         entity_id: $EntityId:ty,
         error_type: $ErrorType:ty,
         connection_result: $ConnectionResult:ident,
@@ -175,12 +188,14 @@ macro_rules! define_node_graph {
 
             /// Disconnect two nodes. May cause network to split.
             ///
-            /// `next_network_id` is the World-level counter for allocating new network IDs.
-            pub fn disconnect_nodes(
+            /// `alloc` mints an ID for the new component if a split occurs.
+            pub fn disconnect_nodes<
+                A: $crate::utils::node_graph::NetworkIdAllocator<$NetworkId>,
+            >(
                 &mut self,
                 a: $NodeId,
                 b: $NodeId,
-                next_network_id: &mut $CounterType,
+                alloc: &mut A,
             ) -> Result<$DisconnectionResult, $ErrorType> {
                 if !self.nodes.contains_key(&a) {
                     return Err(<$ErrorType>::$err_node_not_found(a));
@@ -225,8 +240,7 @@ macro_rules! define_node_graph {
 
                     // Assign new network IDs
                     let network_a = self.nodes.get(&a).unwrap().network; // Keep original for component A
-                    let network_b = $NetworkId(*next_network_id); // New network for component B
-                    *next_network_id += 1;
+                    let network_b = alloc.allocate(); // New network for component B
 
                     // Update component B nodes and reverse index
                     if let Some(set_a) = self.network_to_nodes.get_mut(&network_a) {
@@ -380,11 +394,13 @@ macro_rules! define_node_graph {
             /// `old_network` is the network the seed nodes belonged to before this
             /// recomputation — its reverse-index entry is removed and replaced by
             /// per-component entries.
-            fn recompute_networks_for_components_returning_ids(
+            fn recompute_networks_for_components_returning_ids<
+                A: $crate::utils::node_graph::NetworkIdAllocator<$NetworkId>,
+            >(
                 &mut self,
                 old_network: $NetworkId,
                 seed_nodes: &BTreeSet<$NodeId>,
-                next_network_id: &mut $CounterType,
+                alloc: &mut A,
             ) -> Vec<$NetworkId> {
                 let mut visited = BTreeSet::new();
                 let mut components = Vec::new();
@@ -402,8 +418,7 @@ macro_rules! define_node_graph {
                 // Assign network IDs to each component and build new reverse index entries
                 let mut new_ids = Vec::with_capacity(components.len());
                 for component in components {
-                    let network_id = $NetworkId(*next_network_id);
-                    *next_network_id += 1;
+                    let network_id = alloc.allocate();
 
                     for &node_id in &component {
                         if let Some(node) = self.nodes.get_mut(&node_id) {

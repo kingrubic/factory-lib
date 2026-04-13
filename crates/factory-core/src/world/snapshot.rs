@@ -165,7 +165,10 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   reuse via [`DenseMap::allocate`](crate::utils::DenseMap::allocate).
 ///   Serialized instead of rebuilt-on-load so the archived form mirrors
 ///   in-memory state exactly.
-pub const SAVE_VERSION: u32 = 3;
+/// - `4`: `Segment.next_fluid_network_id` field removed. Fluid network IDs
+///   are now minted through `FluidNetAlloc` (backed by `DenseMap::allocate`),
+///   so the segment-local counter is gone from the archived layout.
+pub const SAVE_VERSION: u32 = 4;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

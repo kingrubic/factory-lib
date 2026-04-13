@@ -9,6 +9,33 @@
 
 use factory_types::{PowerNetworkId, PowerNodeId, PoweredEntityId};
 
+use crate::utils::node_graph::NetworkIdAllocator;
+
+/// Counter-bumping allocator for `PowerNetworkId`.
+///
+/// Power networks currently live behind `Arc<RwLock<_>>` in a `BTreeMap` on
+/// `World`, so there is no `DenseMap` to allocate into — the world keeps a
+/// monotonic `u32` counter and this allocator bumps it. Migrating power
+/// storage to `DenseMap::allocate` (and thereby reusing freed slots) is a
+/// separate future issue; when it lands only this impl changes.
+pub struct PowerNetAlloc<'a> {
+    pub next: &'a mut u32,
+}
+
+impl<'a> PowerNetAlloc<'a> {
+    pub fn new(next: &'a mut u32) -> Self {
+        Self { next }
+    }
+}
+
+impl NetworkIdAllocator<PowerNetworkId> for PowerNetAlloc<'_> {
+    fn allocate(&mut self) -> PowerNetworkId {
+        let id = PowerNetworkId(*self.next);
+        *self.next += 1;
+        id
+    }
+}
+
 /// Error types for power node operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PowerNodeError {
@@ -59,7 +86,6 @@ crate::utils::node_graph::define_node_graph! {
     internal_node: PowerNode,
     node_id: PowerNodeId,
     network_id: PowerNetworkId,
-    counter_type: u32,
     entity_id: PoweredEntityId,
     error_type: PowerNodeError,
     connection_result: ConnectionResult,
@@ -75,14 +101,15 @@ impl PowerNodeGraph {
     /// Add a new power node. Returns the node ID.
     /// The node is created in its own singleton network.
     ///
-    /// `next_network_id` is the World-level counter shared across all network
-    /// allocation paths, preventing ID collisions.
-    pub fn add_node(&mut self, next_network_id: &mut u32) -> PowerNodeId {
+    /// `alloc` mints the singleton network's ID.
+    pub fn add_node<A: NetworkIdAllocator<PowerNetworkId>>(
+        &mut self,
+        alloc: &mut A,
+    ) -> PowerNodeId {
         let node_id = PowerNodeId(self.next_node_id as u32);
         self.next_node_id += 1;
 
-        let network_id = PowerNetworkId(*next_network_id);
-        *next_network_id += 1;
+        let network_id = alloc.allocate();
 
         self.nodes.insert(
             node_id,
@@ -106,11 +133,11 @@ impl PowerNodeGraph {
     /// Returns the old network and the list of new network IDs assigned to
     /// surviving connected components (empty if the node was a singleton).
     ///
-    /// `next_network_id` is the World-level counter for allocating new network IDs.
-    pub fn remove_node(
+    /// `alloc` mints new network IDs for each surviving component.
+    pub fn remove_node<A: NetworkIdAllocator<PowerNetworkId>>(
         &mut self,
         node_id: PowerNodeId,
-        next_network_id: &mut u32,
+        alloc: &mut A,
     ) -> Result<NodeRemovalResult, PowerNodeError> {
         let node = self
             .nodes
@@ -145,7 +172,7 @@ impl PowerNodeGraph {
             self.recompute_networks_for_components_returning_ids(
                 old_network,
                 &node.connections,
-                next_network_id,
+                alloc,
             )
         } else {
             Vec::new()
@@ -163,10 +190,21 @@ mod tests {
     use super::*;
     use factory_types::{FactoryId, FactoryRef, SegmentId};
 
+    /// Owning counter allocator for graph-only unit tests. Production code
+    /// uses [`PowerNetAlloc`], which borrows `World::next_power_network_id`.
+    struct CounterAlloc(u32);
+    impl NetworkIdAllocator<PowerNetworkId> for CounterAlloc {
+        fn allocate(&mut self) -> PowerNetworkId {
+            let id = PowerNetworkId(self.0);
+            self.0 += 1;
+            id
+        }
+    }
+
     #[test]
     fn test_add_node_creates_singleton_network() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
         let node_a = graph.add_node(&mut nid);
         let node_b = graph.add_node(&mut nid);
 
@@ -180,7 +218,7 @@ mod tests {
     #[test]
     fn test_connect_nodes_merges_networks() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
         let node_a = graph.add_node(&mut nid);
         let node_b = graph.add_node(&mut nid);
 
@@ -203,7 +241,7 @@ mod tests {
     #[test]
     fn test_disconnect_without_split() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
         let node_a = graph.add_node(&mut nid);
         let node_b = graph.add_node(&mut nid);
         let node_c = graph.add_node(&mut nid);
@@ -226,7 +264,7 @@ mod tests {
     #[test]
     fn test_disconnect_with_split() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
         let node_a = graph.add_node(&mut nid);
         let node_b = graph.add_node(&mut nid);
 
@@ -241,7 +279,7 @@ mod tests {
     #[test]
     fn test_attach_entity() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
         let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
         let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
@@ -259,7 +297,7 @@ mod tests {
     #[test]
     fn test_detach_entity() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
         let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
         let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
@@ -274,7 +312,7 @@ mod tests {
     #[test]
     fn test_remove_node_detaches_entities() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
         let node = graph.add_node(&mut nid);
         let seg = SegmentId::new(0, 0);
         let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0, 0)));
@@ -288,7 +326,7 @@ mod tests {
     #[test]
     fn test_merge_keeps_larger_network() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
 
         // Build a 3-node network
         let a1 = graph.add_node(&mut nid);
@@ -315,7 +353,7 @@ mod tests {
     #[test]
     fn test_reverse_index_after_remove_bridge() {
         let mut graph = PowerNodeGraph::new();
-        let mut nid = 0u32;
+        let mut nid = CounterAlloc(0);
 
         // A - B - C  (B is a bridge)
         let a = graph.add_node(&mut nid);

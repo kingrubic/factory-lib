@@ -652,9 +652,8 @@ impl World {
     /// Add a new power node. Returns the node ID.
     /// The node is created in its own singleton network.
     pub fn add_power_node(&mut self) -> PowerNodeId {
-        let node_id = self
-            .power_node_graph
-            .add_node(&mut self.next_power_network_id);
+        let mut alloc = crate::power::PowerNetAlloc::new(&mut self.next_power_network_id);
+        let node_id = self.power_node_graph.add_node(&mut alloc);
         let network_id = self
             .power_node_graph
             .network_for_node(node_id)
@@ -773,9 +772,8 @@ impl World {
             self.cyclic_generator_arrays.node[idx] = PowerNodeId::NONE;
         }
 
-        let removal = self
-            .power_node_graph
-            .remove_node(node_id, &mut self.next_power_network_id)?;
+        let mut alloc = crate::power::PowerNetAlloc::new(&mut self.next_power_network_id);
+        let removal = self.power_node_graph.remove_node(node_id, &mut alloc)?;
 
         // Handle network splits: recompute_networks_for_components assigns NEW IDs
         // to ALL surviving components, so the old network ID is now orphaned.
@@ -1101,9 +1099,8 @@ impl World {
         a: PowerNodeId,
         b: PowerNodeId,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
-        let result =
-            self.power_node_graph
-                .disconnect_nodes(a, b, &mut self.next_power_network_id)?;
+        let mut alloc = crate::power::PowerNetAlloc::new(&mut self.next_power_network_id);
+        let result = self.power_node_graph.disconnect_nodes(a, b, &mut alloc)?;
 
         let mut affected_factories = Vec::new();
 

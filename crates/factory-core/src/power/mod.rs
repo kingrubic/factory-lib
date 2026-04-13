@@ -21,7 +21,8 @@ pub use buffers::{PowerConsumerType, StationPowerBuffers};
 pub use cycle::{PowerCycle, PowerCycleId};
 pub use network::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 pub use node_graph::{
-    ConnectionResult, DisconnectionResult, NodeRemovalResult, PowerNodeError, PowerNodeGraph,
+    ConnectionResult, DisconnectionResult, NodeRemovalResult, PowerNetAlloc, PowerNodeError,
+    PowerNodeGraph,
 };
 
 use factory_types::{

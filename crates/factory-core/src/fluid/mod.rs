@@ -19,7 +19,7 @@ pub mod tanks;
 pub use buffers::{FactoryFluidBufferInfo, FluidBufferArrays, FluidBufferSlotInfo};
 pub use network::{FLUID_SCALE, FluidNetwork, FluidNetworkStats, FluidRegime};
 pub use node_graph::{
-    FluidConnectionResult, FluidDisconnectionResult, FluidNodeError, FluidNodeGraph,
+    FluidConnectionResult, FluidDisconnectionResult, FluidNetAlloc, FluidNodeError, FluidNodeGraph,
     FluidNodeRemovalResult,
 };
 // FluidConnectionMutationResult and FluidDisconnectionMutationResult are defined

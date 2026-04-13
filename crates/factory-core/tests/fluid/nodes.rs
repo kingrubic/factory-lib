@@ -1371,3 +1371,74 @@ fn factory_to_factory_cross_segment_rejected() {
         "No fluid networks should leak after cross-segment rejection"
     );
 }
+
+// =========================================================================
+// Slot-reuse regression (gh #85)
+// =========================================================================
+//
+// Before #85 the fluid node graph bumped a monotonic `u16` counter on every
+// add/disconnect/remove path, so a build/destroy loop leaked fluid network
+// IDs even though the DenseMap slots were repeatedly freed. After #85 every
+// mint flows through `FluidNetAlloc`, which calls `DenseMap::allocate` —
+// freed slots are reused, and the maximum minted ID stays bounded by the
+// peak live-network count (not by the total number of allocations).
+
+#[test]
+fn fluid_network_ids_reuse_freed_slots_across_add_remove_churn() {
+    let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
+
+    let mut max_id: u16 = 0;
+    for _ in 0..1000 {
+        let (node, net) = world.add_fluid_node(seg_id).unwrap();
+        max_id = max_id.max(net.local.0);
+        world.remove_fluid_node(node).unwrap();
+    }
+
+    // With slot reuse, the only live network at any time is the singleton
+    // we just added — `DenseMap::allocate` should return slot 0 every time.
+    assert_eq!(
+        max_id, 0,
+        "add/remove loop should reuse freed fluid network slots, got max id {max_id}",
+    );
+    assert_eq!(world.fluid_network_count(), 0);
+}
+
+#[test]
+fn fluid_network_ids_reuse_freed_slots_across_disconnect_split_churn() {
+    let mut world = World::new();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
+
+    let mut max_id: u16 = 0;
+    for _ in 0..500 {
+        // Build a 2-node connected network, split it (allocator mints a new id
+        // for the detached component), then remove both nodes. At the end of
+        // each iteration the segment owns zero fluid networks, so every slot
+        // is free.
+        let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+        let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
+        max_id = max_id.max(net_a.local.0).max(net_b.local.0);
+
+        world.connect_fluid_nodes(node_a, node_b).unwrap();
+        let disc = world.disconnect_fluid_nodes(node_a, node_b).unwrap();
+        assert!(disc.disconnection.did_split());
+        max_id = max_id
+            .max(disc.disconnection.network_a.0)
+            .max(disc.disconnection.network_b.0);
+
+        world.remove_fluid_node(node_a).unwrap();
+        world.remove_fluid_node(node_b).unwrap();
+    }
+
+    // Peak live networks per iteration is 2, so minted IDs should never
+    // exceed slot index 1. Without slot reuse this would climb past 1000.
+    assert!(
+        max_id <= 1,
+        "disconnect-split loop should reuse freed fluid network slots, got max id {max_id}",
+    );
+    assert_eq!(world.fluid_network_count(), 0);
+}

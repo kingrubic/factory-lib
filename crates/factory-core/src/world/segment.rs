@@ -129,8 +129,6 @@ pub struct Segment {
     pub(super) fluid_sources: PassiveFluidSourceArrays,
     /// Fluid node graph (topology + entity attachments) for this segment.
     pub(super) fluid_node_graph: FluidNodeGraph,
-    /// Counter for generating unique fluid network IDs within this segment.
-    pub(super) next_fluid_network_id: u16,
     /// SoA factory execution state (parallel arrays for hot-path performance).
     pub(super) factory_arrays: FactoryArrays,
     /// Unified connection buffer arrays for all belt endpoints.
@@ -475,7 +473,6 @@ impl Segment {
             fluid_tanks: FluidTankArrays::new(),
             fluid_sources: PassiveFluidSourceArrays::new(),
             fluid_node_graph: FluidNodeGraph::new(),
-            next_fluid_network_id: 0,
             factory_arrays,
             connection_buffers,
             belt_sleep_arrays,
@@ -789,14 +786,9 @@ impl Segment {
     }
 
     /// Allocates a fluid network at the lowest available slot (reusing
-    /// previously-freed IDs before extending the backing storage). Keeps
-    /// [`Self::next_fluid_network_id`] — the counter the fluid node graph
-    /// uses internally — past the returned id so graph-allocated IDs can't
-    /// collide with ones we hand out here.
+    /// previously-freed IDs before extending the backing storage).
     pub(crate) fn allocate_fluid_network(&mut self, network: FluidNetwork) -> FluidNetworkId {
-        let id = self.fluid_networks.allocate(network);
-        self.next_fluid_network_id = self.next_fluid_network_id.max(id.0 + 1);
-        id
+        self.fluid_networks.allocate(network)
     }
 
     /// Removes a fluid network from this segment.
@@ -839,35 +831,53 @@ impl Segment {
         &mut self.fluid_node_graph
     }
 
-    /// Adds a fluid node to the segment's graph, using the segment's counter.
+    /// Adds a fluid node to the segment's graph. The new singleton network is
+    /// materialized in `fluid_networks` by the allocator at the same instant.
     ///
-    /// Splits the borrow between `fluid_node_graph` and `next_fluid_network_id`.
+    /// Uses a disjoint field borrow so `FluidNetAlloc` can hold a mutable
+    /// reference to `fluid_networks` while the graph mutates.
     pub(super) fn fluid_graph_add_node(&mut self) -> (factory_types::FluidNodeId, FluidNetworkId) {
-        self.fluid_node_graph
-            .add_node(&mut self.next_fluid_network_id)
+        let segment_id = self.id;
+        let Self {
+            fluid_node_graph,
+            fluid_networks,
+            ..
+        } = self;
+        let mut alloc = crate::fluid::FluidNetAlloc::new(fluid_networks, segment_id);
+        fluid_node_graph.add_node(&mut alloc)
     }
 
-    /// Removes a fluid node from the segment's graph, using the segment's counter.
-    ///
-    /// Splits the borrow between `fluid_node_graph` and `next_fluid_network_id`.
+    /// Removes a fluid node from the segment's graph, minting fresh networks
+    /// for any surviving components via the allocator.
     pub(super) fn fluid_graph_remove_node(
         &mut self,
         node_id: factory_types::FluidNodeId,
     ) -> Result<crate::fluid::FluidNodeRemovalResult, crate::fluid::FluidNodeError> {
-        self.fluid_node_graph
-            .remove_node(node_id, &mut self.next_fluid_network_id)
+        let segment_id = self.id;
+        let Self {
+            fluid_node_graph,
+            fluid_networks,
+            ..
+        } = self;
+        let mut alloc = crate::fluid::FluidNetAlloc::new(fluid_networks, segment_id);
+        fluid_node_graph.remove_node(node_id, &mut alloc)
     }
 
-    /// Disconnects two fluid nodes in the segment's graph, using the segment's counter.
-    ///
-    /// Splits the borrow between `fluid_node_graph` and `next_fluid_network_id`.
+    /// Disconnects two fluid nodes. On a split the allocator mints (and
+    /// materializes) the new network for the detached component.
     pub(super) fn fluid_graph_disconnect_nodes(
         &mut self,
         a: factory_types::FluidNodeId,
         b: factory_types::FluidNodeId,
     ) -> Result<crate::fluid::FluidDisconnectionResult, crate::fluid::FluidNodeError> {
-        self.fluid_node_graph
-            .disconnect_nodes(a, b, &mut self.next_fluid_network_id)
+        let segment_id = self.id;
+        let Self {
+            fluid_node_graph,
+            fluid_networks,
+            ..
+        } = self;
+        let mut alloc = crate::fluid::FluidNetAlloc::new(fluid_networks, segment_id);
+        fluid_node_graph.disconnect_nodes(a, b, &mut alloc)
     }
 
     // =========================================================================

@@ -5,7 +5,8 @@
 //! the deterministic fluid flow phase.
 //!
 //! Fluid networks and their node graph live on segments. Each segment owns
-//! its own `FluidNodeGraph` and `next_fluid_network_id` counter.
+//! its own `FluidNodeGraph`; network IDs are minted through `FluidNetAlloc`
+//! (backed by `DenseMap::allocate`) so freed slots are reused.
 
 use crate::fluid::{
     FluidAttachResult, FluidConnectionMutationResult, FluidDetachResult,
@@ -536,7 +537,6 @@ impl World {
         if segment.fluid_network(id).is_some() {
             return Err(InsertError { id });
         }
-        segment.next_fluid_network_id = segment.next_fluid_network_id.max(id.0 + 1);
         segment.insert_fluid_network(id, network);
         Ok(())
     }
@@ -625,12 +625,10 @@ impl World {
             .get(&segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        // `FluidNetAlloc` materializes the `FluidNetwork` in `fluid_networks`
+        // at the same instant the graph mints the ID, so no post-insert is
+        // needed here.
         let (node_id, network_id) = segment.fluid_graph_add_node();
-
-        // Create the FluidNetwork object on the segment
-        let mut network = FluidNetwork::new();
-        network.set_segment_id(Some(segment_id));
-        segment.insert_fluid_network(network_id, network);
 
         Ok((
             FluidNodeRef::new(segment_id, node_id),
@@ -662,13 +660,10 @@ impl World {
         if result.resulting_networks.is_empty() {
             segment.remove_fluid_network(result.old_network);
         } else {
-            // All resulting networks got new IDs from the graph — create
-            // FluidNetwork objects for each and distribute pool proportionally.
-            for &network_id in &result.resulting_networks {
-                let mut network = FluidNetwork::new();
-                network.set_segment_id(Some(segment_id));
-                segment.insert_fluid_network(network_id, network);
-            }
+            // All resulting networks got new IDs from the graph, and the
+            // allocator already materialized empty `FluidNetwork` objects for
+            // each. We still need to remove the old (now-empty) network and
+            // sync buffer/entity state onto the new networks below.
 
             // For each new network: sync buffer network IDs, transfer online rates,
             // and move membership from old network to new network.
@@ -913,10 +908,8 @@ impl World {
         let mut affected_factories_set = HashSet::new();
 
         if result.did_split() {
-            // Create the new network object on the same segment (ID already allocated by graph)
-            let mut network = FluidNetwork::new();
-            network.set_segment_id(Some(segment_id));
-            segment.insert_fluid_network(result.network_b, network);
+            // The allocator already materialized `network_b` inside the
+            // graph-disconnect call — no post-insert is required here.
 
             // Get entities on the split-off side (network_b)
             let entities_b = segment
