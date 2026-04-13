@@ -188,7 +188,13 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   wire ingress via `World::validate_router_ref`. Archived
 ///   `GraphNode::Router` and `ConnectionTarget::Router` payloads shrink
 ///   from 4 B to 2 B (#79).
-pub const SAVE_VERSION: u32 = 8;
+/// - `9`: `BeltId` narrowed from `{u16 index, u16 generation}` to a
+///   plain `u16`. The `generations: Vec<u16>` sidecar inside
+///   `BeltSleepArrays` is unchanged in shape but is now consulted only
+///   at wire ingress via `World::validate_belt_ref`. Archived
+///   `ExecutionStep::Belt`, `GraphEdge.belt`, and other `BeltId`-bearing
+///   payloads shrink from 4 B to 2 B (#80).
+pub const SAVE_VERSION: u32 = 9;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

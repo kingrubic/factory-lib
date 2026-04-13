@@ -18,11 +18,11 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, ConnectionBufferRef, Coordinates, CyclicGeneratorId,
-    DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
-    PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
-    Ticks, TransportCostConfigId, TransportMode,
+    ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, Coordinates,
+    CyclicGeneratorId, DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId,
+    FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId,
+    PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId,
+    StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId, TransportMode,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -809,6 +809,62 @@ impl World {
             });
         }
         Ok(ValidatedRouterRef::new(r))
+    }
+
+    /// Validates a wire-supplied `BeltRef` against the per-slot
+    /// generation sidecar in the segment's `BeltSleepArrays`.
+    ///
+    /// Returns `NotFound` when the segment is missing, the slot is out of
+    /// range, or the slot has been tombstoned (freed without reuse).
+    /// Returns `Mismatch` when the slot is alive but the client's claimed
+    /// generation does not match the server's current sidecar value.
+    ///
+    /// This is infrastructure for the wire-ABA defense umbrella (#80). No
+    /// wire handler consumes the returned `ValidatedBeltRef` yet — it
+    /// exists to settle the pattern shape end to end before the later
+    /// migrations inherit it.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a belt mutation consumes the returned `ValidatedBeltRef`.
+    // Today only `belt_sidecar_tests` calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_belt_ref(
+        &self,
+        r: BeltRef,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedBeltRef,
+        super::ref_validation::StaleRefError<BeltRef>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedBeltRef};
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = segment.belt_sleep_arrays();
+        let Some(current_generation) = arrays.generation(r.local.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedBeltRef::new(r))
     }
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
@@ -2719,5 +2775,212 @@ mod router_sidecar_tests {
     #[test]
     fn size_of_router_id_is_two_bytes() {
         assert_eq!(core::mem::size_of::<RouterId>(), 2);
+    }
+}
+
+#[cfg(test)]
+mod belt_sidecar_tests {
+    //! Tests for the `BeltSleepArrays` per-slot generation sidecar and
+    //! `World::validate_belt_ref` (#80). Mirrors the shape of
+    //! `router_sidecar_tests` from #79. Additional coverage for the
+    //! atomicity-with-`wake_at_tick` invariant: a reused slot must not
+    //! inherit the prior occupant's wake schedule.
+    use super::*;
+    use crate::logistics::Belt;
+    use crate::utils::WakeableArrays;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{
+        BeltDistance, BeltId, BeltRef, BeltSpeed, ITEM_SIZE, SegmentId, TICK_NEVER,
+    };
+
+    fn make_world_with_segment() -> (World, SegmentId) {
+        let mut world = World::new();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id)
+    }
+
+    fn tiny_belt() -> Belt {
+        Belt::new(
+            (5 * ITEM_SIZE as u32) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+        )
+    }
+
+    fn alloc_belt(world: &World, seg_id: SegmentId) -> BeltRef {
+        let seg_arc = world.segment(seg_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let id = seg.add_belt(tiny_belt());
+        BeltRef::new(seg_id, id)
+    }
+
+    fn remove_belt(world: &World, r: BeltRef) {
+        let seg_arc = world.segment(r.segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        assert!(seg.belt_sleep_arrays.remove(r.local));
+    }
+
+    fn current_generation(world: &World, r: BeltRef) -> Option<u16> {
+        let seg_arc = world.segment(r.segment)?;
+        let seg = seg_arc.lock().unwrap();
+        seg.belt_sleep_arrays().generation(r.local.idx())
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_belt(&world, seg_id);
+        assert_eq!(current_generation(&world, r), Some(0));
+    }
+
+    #[test]
+    fn slot_reuse_bumps_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = alloc_belt(&world, seg_id);
+        assert_eq!(current_generation(&world, r0), Some(0));
+        remove_belt(&world, r0);
+        let r1 = alloc_belt(&world, seg_id);
+        assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
+        assert_eq!(current_generation(&world, r1), Some(1));
+    }
+
+    #[test]
+    fn repeated_reuse_bumps_monotonically() {
+        let (world, seg_id) = make_world_with_segment();
+        let mut last = alloc_belt(&world, seg_id);
+        for expected in 1u16..=4 {
+            remove_belt(&world, last);
+            last = alloc_belt(&world, seg_id);
+            assert_eq!(current_generation(&world, last), Some(expected));
+        }
+    }
+
+    #[test]
+    fn reused_slot_gets_fresh_wake_at_tick() {
+        // Atomicity-with-wake invariant: when a slot is tombstoned, its
+        // `wake_at_tick` is reset; when reallocated, `add` re-seeds it
+        // from `current_tick + 1`. A new belt occupying a reused slot
+        // must never inherit the prior occupant's wake schedule.
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = alloc_belt(&world, seg_id);
+        // Schedule r0 far in the future. `wake` has only-if-earlier
+        // semantics, so clear the fresh post-add wake first.
+        {
+            let seg_arc = world.segment(seg_id).unwrap();
+            let mut seg = seg_arc.lock().unwrap();
+            seg.belt_sleep_arrays.clear_scheduled_wake(r0.local);
+            seg.belt_sleep_arrays.wake(r0.local, 1_000_000);
+            assert_eq!(seg.belt_sleep_arrays.get_wake_at_tick(r0.local), 1_000_000);
+        }
+        remove_belt(&world, r0);
+        // After removal, the slot's wake is cleared.
+        {
+            let seg_arc = world.segment(seg_id).unwrap();
+            let seg = seg_arc.lock().unwrap();
+            assert_eq!(
+                seg.belt_sleep_arrays.get_wake_at_tick(r0.local),
+                TICK_NEVER,
+                "tombstoned slot must reset wake_at_tick",
+            );
+        }
+        let r1 = alloc_belt(&world, seg_id);
+        assert_eq!(r1.local, r0.local);
+        // The reused slot has a fresh wake from `add` (current_tick + 1),
+        // not the stale 1_000_000 schedule from r0.
+        let seg_arc = world.segment(seg_id).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        let wake = seg.belt_sleep_arrays.get_wake_at_tick(r1.local);
+        assert!(
+            wake < 1_000_000,
+            "reused slot must not inherit stale wake_at_tick (got {wake})",
+        );
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_belt(&world, seg_id);
+        let validated = world.validate_belt_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_stale_generation_with_mismatch() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_belt(&world, seg_id);
+        remove_belt(&world, r);
+        let r_new = alloc_belt(&world, seg_id);
+        assert_eq!(r_new.local, r.local);
+        let err = world.validate_belt_ref(r, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_tombstoned_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_belt(&world, seg_id);
+        remove_belt(&world, r);
+        let err = world.validate_belt_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _) = make_world_with_segment();
+        let bogus = BeltRef::new(SegmentId::new(999, 0), BeltId::new(0));
+        let err = world.validate_belt_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        let bogus = BeltRef::new(seg_id, BeltId::new(42));
+        let err = world.validate_belt_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
+        // Exercises the #80 save-format bump: `BeltId` is now a narrow
+        // `u16`, so `ExecutionStep::Belt`, `GraphEdge.belt`, and other
+        // `BeltId`-bearing payloads shrink. A slot that has been freed
+        // and reused must come back with generation 1.
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = alloc_belt(&world, seg_id);
+        remove_belt(&world, r0);
+        let r1 = alloc_belt(&world, seg_id);
+        assert_eq!(current_generation(&world, r1), Some(1));
+
+        let bytes = world.to_save_bytes().unwrap();
+        let restored = World::from_save_bytes(&bytes).unwrap();
+        assert_eq!(
+            current_generation(&restored, r1),
+            Some(1),
+            "sidecar must survive rkyv round-trip",
+        );
+        assert!(restored.validate_belt_ref(r1, 1).is_ok());
+        assert!(matches!(
+            restored.validate_belt_ref(r1, 0).unwrap_err(),
+            StaleRefError::Mismatch { .. },
+        ));
+    }
+
+    #[test]
+    fn size_of_belt_id_is_two_bytes() {
+        assert_eq!(core::mem::size_of::<BeltId>(), 2);
     }
 }

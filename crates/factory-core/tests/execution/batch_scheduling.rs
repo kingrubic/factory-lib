@@ -84,7 +84,7 @@ fn create_linear_chain() -> Segment {
     let edges = vec![
         // Factory0 output -> Belt0 -> Factory1 input
         GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(0, 0)),
@@ -104,7 +104,7 @@ fn create_linear_chain() -> Segment {
         ),
         // Factory1 output -> Belt1 -> Storage0 input
         GraphEdge::new(
-            BeltId::new(1, 0),
+            BeltId::new(1),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(1, 0)),
@@ -188,7 +188,7 @@ fn create_parallel_chains() -> Segment {
 
     let edges = vec![
         GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(0, 0)),
@@ -207,7 +207,7 @@ fn create_parallel_chains() -> Segment {
             ),
         ),
         GraphEdge::new(
-            BeltId::new(1, 0),
+            BeltId::new(1),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(1, 0)),
@@ -292,7 +292,7 @@ fn create_independent_belts() -> Segment {
 
     let edges = vec![
         GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(0, 0)),
@@ -311,7 +311,7 @@ fn create_independent_belts() -> Segment {
             ),
         ),
         GraphEdge::new(
-            BeltId::new(1, 0),
+            BeltId::new(1),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(1, 0)),

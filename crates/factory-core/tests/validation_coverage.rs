@@ -198,7 +198,7 @@ fn test_flow_graph_add_edge() {
     let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from,
         to,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -239,14 +239,14 @@ fn test_flow_graph_outgoing_edges() {
     let to2 = GraphNode::Storage(StorageId::new(1));
 
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from,
         to: to1,
         throughput_capacity: ThroughputRate::items_per_tick(5),
     });
 
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(1, 0),
+        belt: BeltId::new(1),
         from,
         to: to2,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -264,14 +264,14 @@ fn test_flow_graph_incoming_edges() {
     let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: from1,
         to,
         throughput_capacity: ThroughputRate::items_per_tick(5),
     });
 
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(1, 0),
+        belt: BeltId::new(1),
         from: from2,
         to,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -288,7 +288,7 @@ fn test_flow_graph_nodes_with_inputs() {
     let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from,
         to,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -306,7 +306,7 @@ fn test_flow_graph_nodes_with_outputs() {
     let to = GraphNode::Storage(StorageId::new(0));
 
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from,
         to,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -330,7 +330,7 @@ fn test_flow_graph_source_nodes() {
 
     // storage -> factory1 (factory1 has an input, so not a source)
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: storage,
         to: factory1,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -355,7 +355,7 @@ fn test_flow_graph_dest_nodes() {
 
     // factory -> storage1 (storage1 is a dest)
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: factory,
         to: storage1,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -392,7 +392,7 @@ fn test_flow_graph_compute_cycle_sccs_no_cycles() {
 
     // Linear chain (no cycle)
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: factory1,
         to: factory2,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -413,14 +413,14 @@ fn test_flow_graph_compute_cycle_sccs_with_cycle() {
 
     // Create a cycle: factory1 -> factory2 -> factory1
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: factory1,
         to: factory2,
         throughput_capacity: ThroughputRate::items_per_tick(5),
     });
 
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(1, 0),
+        belt: BeltId::new(1),
         from: factory2,
         to: factory1,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -440,7 +440,7 @@ fn test_flow_graph_compute_cycle_sccs_self_loop() {
 
     // Self-loop
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: factory,
         to: factory,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -475,7 +475,7 @@ fn test_validate_belt_throughput_insufficient() {
     graph.set_production(factory, 1, ThroughputRate::items_per_tick(10));
 
     // Belt can only handle 5 items/tick
-    let belt_id = BeltId::new(0, 0);
+    let belt_id = BeltId::new(0);
     graph.add_edge(FlowEdge {
         belt: belt_id,
         from: factory,
@@ -516,7 +516,7 @@ fn test_validate_router_throughput_bottleneck() {
 
     // Input belt to router: 10 items/tick
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: factory,
         to: router,
         throughput_capacity: ThroughputRate::items_per_tick(10),
@@ -524,7 +524,7 @@ fn test_validate_router_throughput_bottleneck() {
 
     // Output belt from router: only 5 items/tick (bottleneck!)
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(1, 0),
+        belt: BeltId::new(1),
         from: router,
         to: storage,
         throughput_capacity: ThroughputRate::items_per_tick(5),
@@ -564,7 +564,7 @@ fn test_validate_production_balance_deficit() {
 
     // Connect them
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: factory1,
         to: factory2,
         throughput_capacity: ThroughputRate::items_per_tick(10),
@@ -602,7 +602,7 @@ fn test_validate_throughput_all_checks() {
 
     // Belt can only handle 5 items/tick (error)
     graph.add_edge(FlowEdge {
-        belt: BeltId::new(0, 0),
+        belt: BeltId::new(0),
         from: factory,
         to: storage,
         throughput_capacity: ThroughputRate::items_per_tick(5),

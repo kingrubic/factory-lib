@@ -270,9 +270,7 @@ mod tests {
                 MutationOp::AddStorage {
                     spec: StorageSpec::new(1000, SlotLimitConfigId::NONE),
                 },
-                MutationOp::RemoveBelt {
-                    id: BeltId::new(5, 1),
-                },
+                MutationOp::RemoveBelt { id: BeltId::new(5) },
             ],
             operation_metadata: vec![None, Some(vec![1, 2, 3])],
             commit_mode: CommitMode::BestEffort,
@@ -414,7 +412,7 @@ mod tests {
     #[test]
     fn mutation_op_connect_belt_to_router_roundtrip() {
         let op = MutationOp::ConnectBeltToRouter {
-            belt_id: BeltId::new(1, 0),
+            belt_id: BeltId::new(1),
             belt_end: BeltEnd::Front,
             router_id: RouterId::new(2),
             port_slot: RouterPortSlot::new(RouterPortKind::RoundRobin, 3),
@@ -427,7 +425,7 @@ mod tests {
                 router_id,
                 port_slot,
             } => {
-                assert_eq!(belt_id.index, 1);
+                assert_eq!(belt_id.idx(), 1);
                 assert_eq!(belt_end, BeltEnd::Front);
                 assert_eq!(router_id.idx(), 2);
                 assert_eq!(port_slot.kind, RouterPortKind::RoundRobin);
@@ -498,7 +496,7 @@ mod tests {
             factories: vec![(0, FactoryId::new(10, 1)), (1, FactoryId::new(11, 1))],
             storages: vec![(0, StorageId::new(5))],
             routers: vec![],
-            belts: vec![(0, BeltId::new(20, 0)), (1, BeltId::new(21, 0))],
+            belts: vec![(0, BeltId::new(20)), (1, BeltId::new(21))],
         };
         let rt = roundtrip!(mappings, IdMappings);
         assert_eq!(rt.factories.len(), 2);

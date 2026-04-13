@@ -40,7 +40,7 @@ fn extend_belt_mid_simulation_preserves_flow() {
 
     let segment_id = world.add_segment(segment).unwrap();
     let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0));
-    let belt_id = BeltId::new(0, 0);
+    let belt_id = BeltId::new(0);
 
     // Run 50 ticks — items flow to storage
     run_checked(&mut world, segment_id, 50);
@@ -116,7 +116,7 @@ fn shrink_belt_mid_simulation_resumes_flow() {
 
     let segment_id = world.add_segment(segment).unwrap();
     let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0));
-    let belt_id = BeltId::new(0, 0);
+    let belt_id = BeltId::new(0);
 
     // Run 50 ticks — items flow to storage
     run_checked(&mut world, segment_id, 50);

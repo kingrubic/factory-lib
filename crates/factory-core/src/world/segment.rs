@@ -790,8 +790,7 @@ impl Segment {
     /// Use this for rendering or querying all active belts in a segment.
     pub fn alive_belts(&self) -> impl Iterator<Item = (BeltId, &Belt)> + '_ {
         self.belts.iter().enumerate().filter_map(|(i, belt)| {
-            let generation = self.belt_sleep_arrays.generation(i);
-            let id = BeltId::new(i as u16, generation);
+            let id = BeltId::new(i as u16);
             if self.belt_sleep_arrays.is_valid(id) {
                 Some((id, belt))
             } else {
@@ -1104,7 +1103,7 @@ impl Segment {
         // Wake all belts for next tick
         for belt_idx in 0..self.belts.len() {
             self.belt_sleep_arrays
-                .wake(BeltId::new(belt_idx as u16, 0), self.current_tick + 1);
+                .wake(BeltId::new(belt_idx as u16), self.current_tick + 1);
         }
 
         // Mark execution order as potentially dirty since we're resuming interpreted mode
@@ -2023,7 +2022,7 @@ mod buffer_endpoint_tests {
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let to_node = GraphNode::Factory(FactoryId::new(1, 0));
         let edge = GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
                 BufferRef::Buffer(from_id),
@@ -2063,7 +2062,7 @@ mod buffer_endpoint_tests {
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let to_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
                 BufferRef::Buffer(from_id),
@@ -2099,7 +2098,7 @@ mod buffer_endpoint_tests {
         let from_node = GraphNode::Storage(storage_id);
         let to_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
                 BufferRef::Storage(storage_id),
@@ -2130,7 +2129,7 @@ mod buffer_endpoint_tests {
         let from_node = GraphNode::Storage(from_storage_id);
         let to_node = GraphNode::Storage(to_storage_id);
         let edge = GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
                 BufferRef::Storage(from_storage_id),
@@ -2165,7 +2164,7 @@ mod buffer_endpoint_tests {
         let from_node = GraphNode::Router(RouterId::new(0));
         let to_node = GraphNode::Router(RouterId::new(1));
         let edge = GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(from_node, GraphConnectionKind::RouterPriorityOutput, 0),
                 BufferRef::Buffer(from_id),
@@ -2201,7 +2200,7 @@ mod buffer_endpoint_tests {
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let to_node = GraphNode::Factory(FactoryId::new(1, 0));
         let edge = GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
                 BufferRef::Buffer(invalid_id),
@@ -2246,7 +2245,7 @@ mod buffer_endpoint_tests {
 
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::dangling_from_source(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
                 BufferRef::Buffer(from_id),
@@ -2275,7 +2274,7 @@ mod buffer_endpoint_tests {
 
         let to_node = GraphNode::Factory(FactoryId::new(0, 0));
         let edge = GraphEdge::dangling_to_sink(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(to_node, GraphConnectionKind::Input, 0),
                 BufferRef::Buffer(to_id),
@@ -2298,7 +2297,7 @@ mod buffer_endpoint_tests {
     #[test]
     fn disconnected_edge_resolves_nothing() {
         let mut buffers = ConnectionBufferArrays::new();
-        let edge = GraphEdge::disconnected(BeltId::new(0, 0));
+        let edge = GraphEdge::disconnected(BeltId::new(0));
 
         let mut storages: Vec<Storage> = vec![];
         let config = StackSizeConfig::default();
@@ -2323,7 +2322,7 @@ mod buffer_endpoint_tests {
 
         let from_node = GraphNode::Storage(storage_id);
         let edge = GraphEdge::dangling_from_source(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(from_node, GraphConnectionKind::Output, 0),
                 BufferRef::Storage(storage_id),
@@ -2361,7 +2360,7 @@ mod dangling_wake_tests {
     /// The belt has an item on it at the back (not yet at front).
     /// Returns the segment and a matching registry containing the buffer config.
     fn segment_with_dangling_belt(dangling_end: &str) -> (Segment, SlotLimitConfigRegistry) {
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
         let factory_id = FactoryId::new(0, 0);
 
         // Create a belt with an item
@@ -2457,7 +2456,7 @@ mod dangling_wake_tests {
 
         // Belt has an output (factory input buffer) so item may have been transferred.
         // The key assertion is that no panic occurred from wake propagation on None source.
-        let belt_id = factory_types::BeltId::new(0, 0);
+        let belt_id = factory_types::BeltId::new(0);
         assert!(
             segment.belt_sleep_arrays().last_computed_tick(belt_id) > 0,
             "belt should have been executed at least once"

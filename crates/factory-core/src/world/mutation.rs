@@ -4365,7 +4365,7 @@ mod tests {
         assert_eq!(report.total_item_count(), 0);
 
         report.belt_items.push((
-            BeltId::new(0, 0),
+            BeltId::new(0),
             vec![MultiStack {
                 item_type: 1,
                 item_count: 10,
@@ -4516,7 +4516,7 @@ mod tests {
             assert!(!segment.factory_arrays().is_valid(factory_id));
 
             // Belt should also be marked as dead (cascade)
-            let belt_id = BeltId::new(0, 0);
+            let belt_id = BeltId::new(0);
             assert!(!segment.belt_sleep_arrays().is_valid(belt_id));
 
             // No item loss expected (empty belt and factory)

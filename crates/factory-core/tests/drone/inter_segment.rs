@@ -209,7 +209,7 @@ fn build_producer_segment_with_supplier(
     let edges = vec![
         // Source 1 → Processor input 0
         GraphEdge::new(
-            BeltId::new(0, 0),
+            BeltId::new(0),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(0, 0)),
@@ -229,7 +229,7 @@ fn build_producer_segment_with_supplier(
         ),
         // Source 2 → Processor input 1
         GraphEdge::new(
-            BeltId::new(1, 0),
+            BeltId::new(1),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(1, 0)),
@@ -249,7 +249,7 @@ fn build_producer_segment_with_supplier(
         ),
         // Processor → Storage
         GraphEdge::new(
-            BeltId::new(2, 0),
+            BeltId::new(2),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(2, 0)),

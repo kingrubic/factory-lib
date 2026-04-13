@@ -140,7 +140,7 @@ pub fn build_drone_supplier_segment(
     factory_arrays.set_output_buffer_ids(factory_0, &[src_out]);
 
     let edges = vec![GraphEdge::new(
-        BeltId::new(0, 0),
+        BeltId::new(0),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
                 GraphNode::Factory(FactoryId::new(0, 0)),

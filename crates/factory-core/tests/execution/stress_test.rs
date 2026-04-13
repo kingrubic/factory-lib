@@ -212,7 +212,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     let mut edges: Vec<GraphEdge> = Vec::new();
     for producer_idx in 0..NUM_PRODUCERS {
         edges.push(GraphEdge::new(
-            BeltId::new(producer_idx as u16, 0),
+            BeltId::new(producer_idx as u16),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(producer_idx as u16, 0)),
@@ -235,7 +235,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     // Add edge from processor to storage
     let storage_id = StorageId::new(0);
     edges.push(GraphEdge::new(
-        BeltId::new(NUM_PRODUCERS as u16, 0),
+        BeltId::new(NUM_PRODUCERS as u16),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
                 GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16, 0)),
@@ -387,7 +387,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     let mut edges: Vec<GraphEdge> = Vec::new();
     for producer_idx in 0..NUM_PRODUCERS {
         edges.push(GraphEdge::new(
-            BeltId::new(producer_idx as u16, 0),
+            BeltId::new(producer_idx as u16),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(FactoryId::new(producer_idx as u16, 0)),
@@ -410,7 +410,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     // Add edge from processor to storage
     let storage_id = StorageId::new(0);
     edges.push(GraphEdge::new(
-        BeltId::new(NUM_PRODUCERS as u16, 0),
+        BeltId::new(NUM_PRODUCERS as u16),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
                 GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16, 0)),

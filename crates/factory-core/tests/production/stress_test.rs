@@ -217,7 +217,7 @@ fn build_linear_pipeline_segment(
             let dst_input_buf = factory_input_buffers[dst_factory_idx].unwrap();
 
             edges.push(GraphEdge::new(
-                BeltId::new(belt_idx, 0),
+                BeltId::new(belt_idx),
                 GraphEndpoint::new(
                     GraphConnectionHandle::new(
                         GraphNode::Factory(src_factory_id),
@@ -245,7 +245,7 @@ fn build_linear_pipeline_segment(
         let last_output_buf = factory_output_buffers[last_factory_idx];
 
         edges.push(GraphEdge::new(
-            BeltId::new(belt_idx, 0),
+            BeltId::new(belt_idx),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(last_factory_id),
@@ -438,7 +438,7 @@ fn build_merging_segment(
         let dst_input_buf = factory_input_buffers[reduction_idx][input_idx];
 
         edges.push(GraphEdge::new(
-            BeltId::new(belt_idx, 0),
+            BeltId::new(belt_idx),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(merger_id),
@@ -471,7 +471,7 @@ fn build_merging_segment(
         let dst_input_buf = factory_input_buffers[final_factory_idx][i];
 
         edges.push(GraphEdge::new(
-            BeltId::new(belt_idx, 0),
+            BeltId::new(belt_idx),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
                     GraphNode::Factory(reduction_id),
@@ -496,7 +496,7 @@ fn build_merging_segment(
     let storage_id = StorageId::new(0);
     let final_output_buf = factory_output_buffers[final_factory_idx];
     edges.push(GraphEdge::new(
-        BeltId::new(belt_idx, 0),
+        BeltId::new(belt_idx),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
                 GraphNode::Factory(final_factory_id),

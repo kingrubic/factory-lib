@@ -388,7 +388,7 @@ fn test_error_display_invalid_edge_endpoint() {
 #[test]
 fn test_error_display_dangling_edge() {
     let error = MutationError::DanglingEdge {
-        belt: factory_types::BeltId::new(2, 0),
+        belt: factory_types::BeltId::new(2),
     };
     let display = format!("{}", error);
     assert!(display.contains("both endpoints dead"));
@@ -427,7 +427,7 @@ fn test_commit_result_belt_lookup() {
     let mut result = factory_core::world::mutation::CommitResult::default();
 
     let pending = factory_core::world::mutation::PendingBeltId(0);
-    let actual = factory_types::BeltId::new(7, 0);
+    let actual = factory_types::BeltId::new(7);
     result.belt_id_map.insert(pending, actual);
 
     assert_eq!(result.belt(pending), Some(actual));
@@ -1926,7 +1926,7 @@ fn remove_one_router_output_branch_other_continues() {
     // Remove belt to storage A (belt index 1 in the segment)
     world
         .mutate_segment(segment_id, |mutation| {
-            mutation.remove_belt(BeltId::new(1, 0));
+            mutation.remove_belt(BeltId::new(1));
         })
         .unwrap()
         .unwrap();

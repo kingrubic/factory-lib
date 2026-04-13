@@ -1433,7 +1433,7 @@ fn reassign_returns_error_for_invalid_belt() {
     };
 
     // Use a belt ID that doesn't exist
-    let bad_belt = BeltId::new(99, 0);
+    let bad_belt = BeltId::new(99);
     let mut mutation = segment.begin_mutation();
     mutation.reassign_router_port_kind(
         router_id,
@@ -1515,7 +1515,7 @@ fn best_effort_reports_reassignment_failure() {
     }
 
     // Queue a reassignment with a bad belt ID via best-effort
-    let bad_belt = BeltId::new(99, 0);
+    let bad_belt = BeltId::new(99);
     let router_id = RouterId::new(0);
     let mut mutation = segment.begin_mutation();
     mutation.reassign_router_port_kind(

@@ -11,7 +11,7 @@ use crate::logistics::belt_endpoints::{
     BeltAdvanceResult, BeltBatchClassification, BeltClassificationResult,
 };
 use crate::utils::PackedBitmap;
-use crate::utils::soa_lifecycle::{GenerationalId, TombstonedArrays, WakeableArrays};
+use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{BeltId, TICK_NEVER, Ticks};
 
 // =============================================================================
@@ -20,6 +20,20 @@ use factory_types::{BeltId, TICK_NEVER, Ticks};
 
 /// SoA storage for belt sleep/wake state.
 /// Indexed by BeltId.0 (dense indices within segment).
+///
+/// ## Slot lifecycle invariants
+///
+/// `BeltId` is a narrow `u16` slot index (post-#80); the per-slot
+/// `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+/// only at wire ingress via `World::validate_belt_ref` + `ValidatedBeltRef`.
+/// Internal `is_valid` checks are pure liveness.
+///
+/// The `add` and `remove` methods are the only sanctioned slot-lifecycle
+/// mutators. All other methods treat slot state as read-only. Any new
+/// lifecycle-mutating method must update `is_alive`, `free_list`,
+/// `generations`, and `wake_at_tick` in the same function body — stale
+/// `wake_at_tick` entries from a prior occupant would otherwise wake the
+/// new occupant on the wrong schedule, breaking determinism.
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct BeltSleepArrays {
     // === TOMBSTONE TRACKING ===
@@ -71,13 +85,12 @@ impl BeltSleepArrays {
         let wake_tick = current_tick + 1;
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
+            self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
             self.wake_at_tick[idx] = wake_tick;
             self.last_computed_tick[idx] = current_tick;
             self.dead_count -= 1;
-            BeltId::from_parts(reuse_idx, generation)
+            BeltId::new(reuse_idx)
         } else {
             let idx = self.wake_at_tick.len();
             self.is_alive.resize(idx + 1);
@@ -85,7 +98,7 @@ impl BeltSleepArrays {
             self.generations.push(0);
             self.wake_at_tick.push(wake_tick);
             self.last_computed_tick.push(current_tick);
-            BeltId::from_parts(idx as u16, 0)
+            BeltId::new(idx as u16)
         }
     }
 
@@ -106,12 +119,12 @@ impl BeltSleepArrays {
     /// instead of `TICK_NEVER` so that event wakes arriving between drain_due
     /// and the belt's post-execution reschedule don't trigger lct resets.
     pub fn drain_due(&mut self, current_tick: Ticks) -> Vec<BeltId> {
-        let (alive, generations, wake_ticks) = self.drain_due_parts();
+        let (alive, _generations, wake_ticks) = self.drain_due_parts();
         let mut result = Vec::new();
         for idx in alive.iter_set_bits() {
             if wake_ticks[idx] <= current_tick {
                 wake_ticks[idx] = Self::DRAIN_CLEARED;
-                result.push(BeltId::from_parts(idx as u16, generations[idx]));
+                result.push(BeltId::new(idx as u16));
             }
         }
         result
@@ -176,16 +189,8 @@ impl BeltSleepArrays {
         self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
         self.dead_count += 1;
-        self.free_list.push(id.index);
+        self.free_list.push(id.0);
         true
-    }
-
-    /// Returns the generation for a belt slot by index.
-    ///
-    /// Used for constructing valid BeltIds when iterating.
-    #[inline]
-    pub fn generation(&self, idx: usize) -> u16 {
-        self.generations.get(idx).copied().unwrap_or(0)
     }
 
     /// Returns the last computed tick for a belt.
@@ -291,7 +296,7 @@ impl BeltSleepArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(BeltSleepArrays, BeltId);
+crate::utils::soa_macros::impl_tombstoned_arrays!(BeltSleepArrays, BeltId, narrow);
 
 impl WakeableArrays for BeltSleepArrays {
     #[inline]
@@ -355,7 +360,7 @@ mod tests {
         arrays.add(0); // Belt 1 - wake_at_tick = 1
         arrays.add(0); // Belt 2 - wake_at_tick = 1
 
-        let belt_ids = vec![BeltId::new(0, 0), BeltId::new(1, 0), BeltId::new(2, 0)];
+        let belt_ids = vec![BeltId::new(0), BeltId::new(1), BeltId::new(2)];
         // Use current_tick = 1 so belts are due (wake_at_tick <= current_tick)
         let mut result = BeltClassificationResult::default();
         arrays.classify_batch(
@@ -368,11 +373,11 @@ mod tests {
         );
 
         assert_eq!(result.empty_no_input.len(), 1);
-        assert_eq!(result.empty_no_input[0], BeltId::new(0, 0));
+        assert_eq!(result.empty_no_input[0], BeltId::new(0));
         assert_eq!(result.empty_with_input.len(), 1);
-        assert_eq!(result.empty_with_input[0], BeltId::new(1, 0));
+        assert_eq!(result.empty_with_input[0], BeltId::new(1));
         assert_eq!(result.can_advance.len(), 1);
-        assert_eq!(result.can_advance[0], BeltId::new(2, 0));
+        assert_eq!(result.can_advance[0], BeltId::new(2));
     }
 
     #[test]
@@ -382,9 +387,9 @@ mod tests {
         let belts = vec![belt_with_slots(10, ITEM_SIZE as BeltSpeed)];
         let mut arrays = BeltSleepArrays::new();
         arrays.add(0);
-        arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Belt is sleeping
+        arrays.clear_scheduled_wake(BeltId::new(0)); // Belt is sleeping
 
-        let belt_ids = vec![BeltId::new(0, 0)];
+        let belt_ids = vec![BeltId::new(0)];
         // Even though belt has no wake scheduled, it will be classified
         // (caller is responsible for pre-filtering via drain_due_belts)
         let mut result = BeltClassificationResult::default();
@@ -399,7 +404,7 @@ mod tests {
 
         // Belt is empty with no input, so classified as empty_no_input
         assert_eq!(result.empty_no_input.len(), 1);
-        assert_eq!(result.empty_no_input[0], BeltId::new(0, 0));
+        assert_eq!(result.empty_no_input[0], BeltId::new(0));
         assert!(result.sleeping.is_empty());
     }
 
@@ -410,26 +415,26 @@ mod tests {
         let mut arrays = BeltSleepArrays::new();
         arrays.add(0); // Belt 0: wake_at_tick = 1
         arrays.add(0); // Belt 1: wake_at_tick = 1
-        arrays.clear_scheduled_wake(BeltId::new(0, 0)); // Clear belt 0's wake
-        arrays.wake(BeltId::new(0, 0), 10); // Schedule belt 0 for tick 10
+        arrays.clear_scheduled_wake(BeltId::new(0)); // Clear belt 0's wake
+        arrays.wake(BeltId::new(0), 10); // Schedule belt 0 for tick 10
 
         // At tick 5, only belt 1 is due (belt 0 is at tick 10)
         let due = arrays.drain_due(5);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0], BeltId::new(1, 0));
+        assert_eq!(due[0], BeltId::new(1));
 
         // Belt 1's wake is now cleared (one-shot), reschedule it for tick 15
-        arrays.wake(BeltId::new(1, 0), 15);
+        arrays.wake(BeltId::new(1), 15);
 
         // At tick 10, belt 0 is due
         let due = arrays.drain_due(10);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0], BeltId::new(0, 0));
+        assert_eq!(due[0], BeltId::new(0));
 
         // At tick 15, belt 1 is due
         let due = arrays.drain_due(15);
         assert_eq!(due.len(), 1);
-        assert_eq!(due[0], BeltId::new(1, 0));
+        assert_eq!(due[0], BeltId::new(1));
     }
 
     #[test]
@@ -440,7 +445,7 @@ mod tests {
 
         let results = vec![
             (
-                BeltId::new(0, 0),
+                BeltId::new(0),
                 BeltAdvanceResult {
                     wake_at_tick: 15, // Now absolute tick
                     item_newly_at_front: false,
@@ -448,7 +453,7 @@ mod tests {
                 },
             ),
             (
-                BeltId::new(1, 0),
+                BeltId::new(1),
                 BeltAdvanceResult {
                     wake_at_tick: TICK_NEVER,
                     item_newly_at_front: true,
@@ -459,11 +464,11 @@ mod tests {
 
         arrays.apply_advance_results(&results, 10);
 
-        assert_eq!(arrays.get_wake_at_tick(BeltId::new(0, 0)), 15);
-        assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 10);
+        assert_eq!(arrays.get_wake_at_tick(BeltId::new(0)), 15);
+        assert_eq!(arrays.last_computed_tick(BeltId::new(0)), 10);
 
-        assert_eq!(arrays.get_wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
-        assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 10);
+        assert_eq!(arrays.get_wake_at_tick(BeltId::new(1)), TICK_NEVER);
+        assert_eq!(arrays.last_computed_tick(BeltId::new(1)), 10);
     }
 
     #[test]
@@ -484,7 +489,7 @@ mod tests {
         let mut arrays = BeltSleepArrays::new();
         arrays.add(0);
 
-        let belt_ids = vec![BeltId::new(0, 0)];
+        let belt_ids = vec![BeltId::new(0)];
         let mut result = BeltClassificationResult::default();
         arrays.classify_batch(
             &belt_ids,
@@ -523,7 +528,7 @@ mod tests {
         let mut arrays = BeltSleepArrays::new();
         arrays.add(0);
 
-        let belt_ids = vec![BeltId::new(0, 0)];
+        let belt_ids = vec![BeltId::new(0)];
         let mut result = BeltClassificationResult::default();
         arrays.classify_batch(
             &belt_ids,
@@ -547,14 +552,14 @@ mod tests {
         let mut arrays = BeltSleepArrays::new();
         arrays.add(0);
         arrays.add(0);
-        arrays.wake(BeltId::new(0, 0), 100);
-        arrays.wake(BeltId::new(1, 0), 200);
+        arrays.wake(BeltId::new(0), 100);
+        arrays.wake(BeltId::new(1), 200);
 
-        arrays.set_sleeping_batch(&[BeltId::new(0, 0), BeltId::new(1, 0)], 50);
+        arrays.set_sleeping_batch(&[BeltId::new(0), BeltId::new(1)], 50);
 
-        assert_eq!(arrays.get_wake_at_tick(BeltId::new(0, 0)), TICK_NEVER);
-        assert_eq!(arrays.get_wake_at_tick(BeltId::new(1, 0)), TICK_NEVER);
-        assert_eq!(arrays.last_computed_tick(BeltId::new(0, 0)), 50);
-        assert_eq!(arrays.last_computed_tick(BeltId::new(1, 0)), 50);
+        assert_eq!(arrays.get_wake_at_tick(BeltId::new(0)), TICK_NEVER);
+        assert_eq!(arrays.get_wake_at_tick(BeltId::new(1)), TICK_NEVER);
+        assert_eq!(arrays.last_computed_tick(BeltId::new(0)), 50);
+        assert_eq!(arrays.last_computed_tick(BeltId::new(1)), 50);
     }
 }

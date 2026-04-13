@@ -8,12 +8,12 @@
 //! sidecar value.
 //!
 //! For this prototype only `ValidatedFluidNetworkRef`,
-//! `ValidatedStorageRef`, `ValidatedConnectionBufferRef`, and
-//! `ValidatedRouterRef` exist, and no wire handler consumes them yet — the
-//! types are here so the pattern and shape are settled for later migrations
-//! (BeltId, FactoryId, …) to inherit.
+//! `ValidatedStorageRef`, `ValidatedConnectionBufferRef`,
+//! `ValidatedRouterRef`, and `ValidatedBeltRef` exist, and no wire
+//! handler consumes them yet — the types are here so the pattern and
+//! shape are settled for later migrations (FactoryId, …) to inherit.
 
-use factory_types::{ConnectionBufferRef, FluidNetworkRef, RouterRef, StorageRef};
+use factory_types::{BeltRef, ConnectionBufferRef, FluidNetworkRef, RouterRef, StorageRef};
 
 /// Generic stale-ref error.
 ///
@@ -180,6 +180,43 @@ impl ValidatedRouterRef {
     }
 
     pub(crate) fn raw(&self) -> RouterRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `BeltRef` proving that a wire request's
+/// claimed generation has been checked against the server's per-slot
+/// sidecar inside `BeltSleepArrays`. Construct via
+/// `World::validate_belt_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so
+/// `World::validate_belt_ref` can return it, and so wire handlers in
+/// `world` can consume it. If a concrete caller outside `world` needs
+/// it later, promote to `pub` then.
+//
+// No wire handler consumes `ValidatedBeltRef` yet — this is
+// infrastructure for #80 so the pattern shape is settled before the
+// remaining umbrella migrations inherit it. Suppress dead-code in
+// non-test builds; the inline `belt_sidecar_tests` module in
+// `orchestrator.rs` exercises every item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedBeltRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedBeltRef(BeltRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedBeltRef {
+    pub(super) fn new(r: BeltRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> BeltRef {
         self.0
     }
 }

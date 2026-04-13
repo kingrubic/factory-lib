@@ -410,7 +410,7 @@ impl fmt::Display for BeltCacheEntry {
 impl Default for BeltCacheEntry {
     fn default() -> Self {
         Self {
-            belt_id: BeltId::new(0, 0),
+            belt_id: BeltId::new(0),
             sync_tick: 0,
             speed: 0,
             length: 0,
@@ -483,19 +483,16 @@ impl LocalBeltCache {
 
     /// Syncs belts that were executed this tick, reading from a segment's bitmap.
     ///
-    /// Iterates the segment's `executed_belts_bitmap()` to find executed belt indices,
-    /// reconstructs generational IDs, and syncs each belt's cache entry.
+    /// Iterates the segment's `executed_belts_bitmap()` to find executed belt indices
+    /// and syncs each belt's cache entry.
     pub fn sync_executed_bitmap(
         &mut self,
         segment: &factory_core::world::segment::Segment,
         tick: Ticks,
     ) {
-        use factory_core::utils::soa_lifecycle::{GenerationalId, TombstonedArrays};
         let belts = segment.belts();
-        let belt_sleep = segment.belt_sleep_arrays();
         for idx in segment.executed_belts_bitmap().iter_set_bits() {
-            let generation = belt_sleep.generations().get(idx).copied().unwrap_or(0);
-            let belt_id = BeltId::from_parts(idx as u16, generation);
+            let belt_id = BeltId::new(idx as u16);
             if let Some(belt) = belts.get(idx) {
                 self.sync(belt_id, belt, tick);
             }
@@ -543,7 +540,7 @@ mod tests {
     #[test]
     fn sync_captures_positions() {
         let belt = make_test_belt();
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -558,7 +555,7 @@ mod tests {
     #[test]
     fn distances_applies_offset() {
         let belt = make_test_belt();
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -584,7 +581,7 @@ mod tests {
     #[test]
     fn distances_supports_fractional_ticks() {
         let belt = make_test_belt();
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -601,7 +598,7 @@ mod tests {
     #[test]
     fn soa_arrays_are_consistent() {
         let belt = make_test_belt();
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -624,20 +621,20 @@ mod tests {
         let belt1 = make_test_belt();
         let belt2 = make_test_belt();
         let belts = vec![belt1, belt2];
-        let executed = vec![BeltId::new(0, 0), BeltId::new(1, 0)];
+        let executed = vec![BeltId::new(0), BeltId::new(1)];
 
         let mut cache = LocalBeltCache::new();
         cache.sync_executed(&executed, &belts, 50);
 
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(BeltId::new(0, 0)).is_some());
-        assert!(cache.get(BeltId::new(1, 0)).is_some());
+        assert!(cache.get(BeltId::new(0)).is_some());
+        assert!(cache.get(BeltId::new(1)).is_some());
     }
 
     #[test]
     fn distances_caches_computation() {
         let belt = make_test_belt();
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -674,7 +671,7 @@ mod tests {
             ITEM_SIZE as BeltDistance * 2, // empty_space_back = 2 slots
             vec![(MultiStack::with_multiplicity(1, 1, 3), None)], // multiplicity = 3
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -697,7 +694,7 @@ mod tests {
     #[test]
     fn display_matches_belt_display() {
         let belt = make_test_belt();
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -723,7 +720,7 @@ mod tests {
             ITEM_SIZE as BeltDistance * 2, // empty_space_back = 2 slots
             vec![(MultiStack::with_multiplicity(0, 1, 3), None)], // type 0, multiplicity = 3
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -752,7 +749,7 @@ mod tests {
                 (MultiStack::new(1, 1), None),    // Item behind it
             ],
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -791,7 +788,7 @@ mod tests {
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
         // Item is at back, not front - belt is not stalled
 
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -832,7 +829,7 @@ mod tests {
                 (MultiStack::with_multiplicity(1, 1, 5), None), // 5 items packed together
             ],
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -887,7 +884,7 @@ mod tests {
                 (MultiStack::with_multiplicity(1, 1, 2), None), // 2 items packed at back
             ],
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -943,7 +940,7 @@ mod tests {
                 (MultiStack::new(1, 1), None),    // at 6*IS
             ],
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -999,7 +996,7 @@ mod tests {
                 (MultiStack::new(1, 1), None),                                // at 7*IS
             ],
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -1035,7 +1032,7 @@ mod tests {
                 (MultiStack::new(1, 1), None),                            // at 6*IS
             ],
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -1072,7 +1069,7 @@ mod tests {
                 (MultiStack::new(1, 1), None),                                // at 4*IS
             ],
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -1099,7 +1096,7 @@ mod tests {
             0,
             vec![(MultiStack::with_multiplicity(1, 1, 5), None)],
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -1128,7 +1125,7 @@ mod tests {
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
@@ -1163,7 +1160,7 @@ mod tests {
             0,                             // empty_space_back = 0 (invalid: should be -128!)
             vec![(MultiStack::with_multiplicity(1, 1, 4), None)], // multiplicity = 4
         );
-        let belt_id = BeltId::new(0, 0);
+        let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
@@ -1181,7 +1178,7 @@ mod tests {
         // Belt has direct_access_gen=1, run_gen=0
         // Cache has sentinel gens (u64::MAX) → path 1 triggers
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
         entry.sync(&belt, 100);
 
         assert_eq!(entry.num_stacks(), 1);
@@ -1198,7 +1195,7 @@ mod tests {
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
 
         // First sync: full rescan (path 1 via sentinel)
         entry.sync(&belt, 100);
@@ -1226,7 +1223,7 @@ mod tests {
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
 
         // Initial full sync
         entry.sync(&belt, 100);
@@ -1257,7 +1254,7 @@ mod tests {
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
         // Item is at the back, empty_space_front > 0
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
         entry.sync(&belt, 100);
         assert!(!entry.is_stalled());
 
@@ -1287,7 +1284,7 @@ mod tests {
             vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
         entry.sync(&belt, 100);
         assert_eq!(entry.num_stacks(), 3);
 
@@ -1319,7 +1316,7 @@ mod tests {
 
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
         // First sync: empty belt
         entry.sync(&belt, 100);
         assert_eq!(entry.num_stacks(), 0);
@@ -1365,7 +1362,7 @@ mod tests {
 
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
 
         // First full sync at tick 100
         entry.sync(&belt, 100);
@@ -1420,7 +1417,7 @@ mod tests {
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
         entry.sync(&belt, 100);
 
         // Run belt once (establishes run_gen in cache)
@@ -1449,7 +1446,7 @@ mod tests {
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed);
         belt.add_item(factory_core::logistics::Stack::new(1, 1));
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
         entry.sync(&belt, 100);
         assert_eq!(entry.num_stacks(), 1);
 
@@ -1483,7 +1480,7 @@ mod tests {
             vec![(MultiStack::with_multiplicity(1, 1, 10), None)],
         );
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
         entry.sync(&belt, 100);
         assert_eq!(entry.num_stacks(), 10);
 
@@ -1528,7 +1525,7 @@ mod tests {
             vec![(MultiStack::with_multiplicity(1, 1, 3), None)],
         );
 
-        let mut entry = BeltCacheEntry::new(BeltId::new(0, 0));
+        let mut entry = BeltCacheEntry::new(BeltId::new(0));
         entry.sync(&belt, 100);
 
         // Drain 1 item from front

@@ -529,7 +529,26 @@ impl SegmentId {
 // Logistics IDs (Segment-Local - require SegmentId for cross-segment use)
 // =============================================================================
 
-define_generational_id!(BeltId, u16, ord);
+define_simple_id!(BeltId, u16);
+
+impl BeltId {
+    /// Creates a new belt ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedBeltRef`, which
+    /// compares a claimed generation against the per-slot sidecar inside
+    /// `BeltSleepArrays`. See #80.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
 
 define_simple_id!(RouterId, u16);
 

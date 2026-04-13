@@ -395,7 +395,7 @@ mod tests {
             GraphConnectionKind::Input,
             1,
         );
-        let edge = GraphEdge::new(BeltId::new(0, 0), from, to);
+        let edge = GraphEdge::new(BeltId::new(0), from, to);
 
         // wake_on_front_item should be the destination
         assert_eq!(
@@ -421,7 +421,7 @@ mod tests {
             GraphConnectionKind::RouterPriorityInput,
             1,
         );
-        let edge = GraphEdge::new(BeltId::new(0, 0), from, to);
+        let edge = GraphEdge::new(BeltId::new(0), from, to);
 
         assert!(edge.is_router_to_router());
         assert!(edge.involves_router());
@@ -438,7 +438,7 @@ mod tests {
             GraphConnectionKind::Output,
             0,
         );
-        let edge = GraphEdge::dangling_from_source(BeltId::new(0, 0), from);
+        let edge = GraphEdge::dangling_from_source(BeltId::new(0), from);
 
         assert!(edge.has_source());
         assert!(!edge.has_sink());
@@ -455,7 +455,7 @@ mod tests {
             GraphConnectionKind::Input,
             1,
         );
-        let edge = GraphEdge::dangling_to_sink(BeltId::new(0, 0), to);
+        let edge = GraphEdge::dangling_to_sink(BeltId::new(0), to);
 
         assert!(!edge.has_source());
         assert!(edge.has_sink());
@@ -467,7 +467,7 @@ mod tests {
 
     #[test]
     fn disconnected_edge_has_no_connections() {
-        let edge = GraphEdge::disconnected(BeltId::new(0, 0));
+        let edge = GraphEdge::disconnected(BeltId::new(0));
 
         assert!(!edge.has_source());
         assert!(!edge.has_sink());
@@ -491,7 +491,7 @@ mod tests {
             GraphConnectionKind::Input,
             1,
         );
-        let mut edge = GraphEdge::new(BeltId::new(0, 0), from, to);
+        let mut edge = GraphEdge::new(BeltId::new(0), from, to);
 
         assert!(edge.has_source());
         edge.disconnect_source();
@@ -514,7 +514,7 @@ mod tests {
             GraphConnectionKind::Input,
             1,
         );
-        let mut edge = GraphEdge::new(BeltId::new(0, 0), from, to);
+        let mut edge = GraphEdge::new(BeltId::new(0), from, to);
 
         assert!(edge.has_sink());
         edge.disconnect_sink();
@@ -528,7 +528,7 @@ mod tests {
     #[test]
     fn involves_router_with_dangling_ends() {
         // Disconnected edge doesn't involve router
-        let edge = GraphEdge::disconnected(BeltId::new(0, 0));
+        let edge = GraphEdge::disconnected(BeltId::new(0));
         assert!(!edge.involves_router());
 
         // Edge with router source only
@@ -537,7 +537,7 @@ mod tests {
             GraphConnectionKind::RouterPriorityOutput,
             0,
         );
-        let edge = GraphEdge::dangling_from_source(BeltId::new(0, 0), from);
+        let edge = GraphEdge::dangling_from_source(BeltId::new(0), from);
         assert!(edge.involves_router());
 
         // Edge with router sink only
@@ -546,7 +546,7 @@ mod tests {
             GraphConnectionKind::RouterPriorityInput,
             0,
         );
-        let edge = GraphEdge::dangling_to_sink(BeltId::new(0, 0), to);
+        let edge = GraphEdge::dangling_to_sink(BeltId::new(0), to);
         assert!(edge.involves_router());
     }
 }

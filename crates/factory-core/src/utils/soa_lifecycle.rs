@@ -319,10 +319,10 @@ use super::soa_macros::impl_generational_id;
 
 // Segment-local IDs (u16)
 impl_generational_id!(factory_types::FactoryId, u16);
-impl_generational_id!(factory_types::BeltId, u16);
-// StorageId, ConnectionBufferId, and RouterId are narrow (u16-only) post-#77/#78/#79;
-// they implement `DenseId` directly via `define_simple_id!` in factory-types, and
-// `StorageArrays` / `ConnectionBufferArrays` / `RouterArrays` use the narrow arm of
+// StorageId, ConnectionBufferId, RouterId, and BeltId are narrow (u16-only)
+// post-#77/#78/#79/#80; they implement `DenseId` directly via `define_simple_id!`
+// in factory-types, and `StorageArrays` / `ConnectionBufferArrays` /
+// `RouterArrays` / `BeltSleepArrays` use the narrow arm of
 // `impl_tombstoned_arrays!` instead of a `GenerationalId` impl.
 impl_generational_id!(factory_types::PowerConsumerId, u16);
 

@@ -178,7 +178,7 @@ fn belt_observation_sees_items_moving() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let belt_id = BeltId::new(0, 0);
+    let belt_id = BeltId::new(0);
 
     // Helper to get current belt display (interpolated cache state)
     let get_display = |client: &mut ClientSubsystem, tick: u32| -> String {
@@ -327,7 +327,7 @@ fn belt_observation_shows_backup_when_full() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let belt_id = BeltId::new(0, 0);
+    let belt_id = BeltId::new(0);
 
     // Run for enough ticks to produce many items (storage fills, belt backs up)
     // Factory produces 1 item every 2 ticks, so in 40 ticks we produce 20 items
@@ -475,7 +475,7 @@ fn factory_stalls_when_belt_backed_up() {
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
-    let belt_id = BeltId::new(0, 0);
+    let belt_id = BeltId::new(0);
 
     // Run enough ticks to fill storage and belt
     // Storage: 1 item, Belt: 3 items, so after 4+ items produced, should back up
@@ -616,7 +616,7 @@ fn stalled_belt_interpolation_no_jitter() {
         ],
     );
 
-    let belt_id = BeltId::new(0, 0);
+    let belt_id = BeltId::new(0);
     let sync_tick: u32 = 100;
 
     // Create cache and sync the belt
@@ -732,7 +732,7 @@ fn belt_with_source_no_sink_fills_and_stalls() {
     let config = StackSizeConfig::default();
     // Create a 5-slot belt with no sink
     let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed);
-    let belt_id = BeltId::new(0, 0);
+    let belt_id = BeltId::new(0);
 
     use factory_core::logistics::Stack;
 

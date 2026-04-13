@@ -158,7 +158,7 @@ fn belt_sleeps_on_filter_rejection() {
     );
 
     // The belt's wake should be TICK_NEVER since output is blocked
-    let belt_id = factory_types::BeltId::new(0, 0);
+    let belt_id = factory_types::BeltId::new(0);
     let wake = segment.belt_sleep_arrays().get_wake_at_tick(belt_id);
     assert_eq!(
         wake, TICK_NEVER,
@@ -404,7 +404,7 @@ fn filter_mutation_wakes_blocked_belt() {
     );
 
     // Check belt is sleeping
-    let belt_id = factory_types::BeltId::new(0, 0);
+    let belt_id = factory_types::BeltId::new(0);
     let wake_before = segment.belt_sleep_arrays().get_wake_at_tick(belt_id);
     assert_eq!(
         wake_before, TICK_NEVER,
@@ -484,7 +484,7 @@ fn recipe_change_wakes_blocked_belt() {
     // Run until items pile up on belt
     run_segment_checked(&mut segment, &[], 50);
 
-    let belt_id = factory_types::BeltId::new(0, 0);
+    let belt_id = factory_types::BeltId::new(0);
     let wake_before = segment.belt_sleep_arrays().get_wake_at_tick(belt_id);
     let belt_items_before = segment.belts()[0].item_count();
 
@@ -570,7 +570,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
         }
     }
 
-    let belt_id = factory_types::BeltId::new(0, 0);
+    let belt_id = factory_types::BeltId::new(0);
     let belt_items_before = segment.belts()[0].item_count();
     let wake_before = segment.belt_sleep_arrays().get_wake_at_tick(belt_id);
 

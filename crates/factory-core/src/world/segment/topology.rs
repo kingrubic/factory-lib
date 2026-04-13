@@ -64,13 +64,11 @@ impl Segment {
             vertex_to_step.push(step);
         }
         let belt_alive = self.belt_sleep_arrays.is_alive();
-        let belt_gens = self.belt_sleep_arrays.generations();
         for i in 0..self.belts.len() {
             if !belt_alive.get(i) {
                 continue;
             }
-            let generation = belt_gens.get(i).copied().unwrap_or(0);
-            let step = ExecutionStep::Belt(BeltId::new(i as u16, generation));
+            let step = ExecutionStep::Belt(BeltId::new(i as u16));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
