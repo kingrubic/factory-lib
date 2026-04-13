@@ -48,7 +48,7 @@ fn world_router_info_via_builder() {
 
     let segment_id = world.add_segment(segment).unwrap();
 
-    let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0, 0));
+    let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0));
     let info = world.router_info(router_ref).unwrap();
     // Splitter uses 1 priority input and N round-robin outputs
     assert_eq!(info.num_priority_inputs, 1);
@@ -62,7 +62,7 @@ fn world_router_info_returns_none_for_invalid_segment() {
     let world = World::new_sequential();
     let router_ref = RouterRef::new(
         factory_types::SegmentId::new(99, 0),
-        factory_types::RouterId::new(0, 0),
+        factory_types::RouterId::new(0),
     );
     assert!(world.router_info(router_ref).is_none());
 }
@@ -354,7 +354,7 @@ fn items_flow_through_router_to_multiple_storages() {
         .build();
 
     // Verify router info at segment level
-    let rid = RouterId::new(0, 0);
+    let rid = RouterId::new(0);
     let info = segment.router_info(rid).unwrap();
     assert_eq!(info.num_priority_inputs, 1);
     assert_eq!(info.num_rr_outputs, 2);
@@ -412,7 +412,7 @@ fn world_mutate_segment_creates_router() {
     });
 
     // Verify router exists and has correct info
-    let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0, 0));
+    let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0));
     let info = world.router_info(router_ref).unwrap();
     assert_eq!(info.num_priority_inputs, 1);
     assert_eq!(info.num_priority_outputs, 1);
@@ -661,7 +661,7 @@ fn setup_sleeping_router_with_storages() -> (Segment, RouterId) {
         .splitter(Endpoint::storage(0), 0, vec![Endpoint::Storage(1)])
         .build();
 
-    let router_id = RouterId::new(0, 0);
+    let router_id = RouterId::new(0);
 
     // Wake the router and run until all items have been routed and it sleeps
     {
@@ -966,7 +966,7 @@ fn reassign_rr_output_to_priority_changes_routing_order() {
     }
 
     // Find the belt connected to rr_dest_0 (storage index 2) and reassign it
-    let router_id = RouterId::new(0, 0);
+    let router_id = RouterId::new(0);
     let belt_to_rr_dest_0 = segment
         .graph_edges()
         .iter()
@@ -1129,7 +1129,7 @@ fn reassign_with_insert_index_controls_priority_order() {
     );
 
     // storages: [0]=source, [1]=priority_dest_0, [2]=priority_dest_1, [3]=rr_dest
-    let router_id = RouterId::new(0, 0);
+    let router_id = RouterId::new(0);
 
     // Find the belt connected to rr_dest (storage 3)
     let belt_to_rr_dest = segment
@@ -1516,7 +1516,7 @@ fn best_effort_reports_reassignment_failure() {
 
     // Queue a reassignment with a bad belt ID via best-effort
     let bad_belt = BeltId::new(99, 0);
-    let router_id = RouterId::new(0, 0);
+    let router_id = RouterId::new(0);
     let mut mutation = segment.begin_mutation();
     mutation.reassign_router_port_kind(
         router_id,

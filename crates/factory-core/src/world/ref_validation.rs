@@ -8,12 +8,12 @@
 //! sidecar value.
 //!
 //! For this prototype only `ValidatedFluidNetworkRef`,
-//! `ValidatedStorageRef`, and `ValidatedConnectionBufferRef` exist, and no
-//! wire handler consumes them yet — the types are here so the pattern and
-//! shape are settled for later migrations (RouterId, BeltId, FactoryId, …)
-//! to inherit.
+//! `ValidatedStorageRef`, `ValidatedConnectionBufferRef`, and
+//! `ValidatedRouterRef` exist, and no wire handler consumes them yet — the
+//! types are here so the pattern and shape are settled for later migrations
+//! (BeltId, FactoryId, …) to inherit.
 
-use factory_types::{ConnectionBufferRef, FluidNetworkRef, StorageRef};
+use factory_types::{ConnectionBufferRef, FluidNetworkRef, RouterRef, StorageRef};
 
 /// Generic stale-ref error.
 ///
@@ -143,6 +143,43 @@ impl ValidatedConnectionBufferRef {
     }
 
     pub(crate) fn raw(&self) -> ConnectionBufferRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `RouterRef` proving that a wire request's
+/// claimed generation has been checked against the server's per-slot
+/// sidecar inside `RouterArrays`. Construct via
+/// `World::validate_router_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so
+/// `World::validate_router_ref` can return it, and so wire handlers in
+/// `world` can consume it. If a concrete caller outside `world` needs it
+/// later, promote to `pub` then.
+//
+// No wire handler consumes `ValidatedRouterRef` yet — this is
+// infrastructure for #79 so the pattern shape is settled before the
+// remaining umbrella migrations inherit it. Suppress dead-code in non-test
+// builds; the inline `router_sidecar_tests` module in `orchestrator.rs`
+// exercises every item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedRouterRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedRouterRef(RouterRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedRouterRef {
+    pub(super) fn new(r: RouterRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> RouterRef {
         self.0
     }
 }

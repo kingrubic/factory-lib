@@ -379,11 +379,8 @@ mod tests {
             NodeId::Factory(FactoryId::new(0, 0))
         );
 
-        let router_node = GraphNode::Router(RouterId::new(0, 0));
-        assert_eq!(
-            router_node.to_node_id(),
-            NodeId::Router(RouterId::new(0, 0))
-        );
+        let router_node = GraphNode::Router(RouterId::new(0));
+        assert_eq!(router_node.to_node_id(), NodeId::Router(RouterId::new(0)));
     }
 
     #[test]
@@ -415,12 +412,12 @@ mod tests {
     #[test]
     fn router_to_router_detection() {
         let from = dummy_endpoint(
-            GraphNode::Router(RouterId::new(0, 0)),
+            GraphNode::Router(RouterId::new(0)),
             GraphConnectionKind::RouterPriorityOutput,
             0,
         );
         let to = dummy_endpoint(
-            GraphNode::Router(RouterId::new(1, 0)),
+            GraphNode::Router(RouterId::new(1)),
             GraphConnectionKind::RouterPriorityInput,
             1,
         );
@@ -536,7 +533,7 @@ mod tests {
 
         // Edge with router source only
         let from = dummy_endpoint(
-            GraphNode::Router(RouterId::new(0, 0)),
+            GraphNode::Router(RouterId::new(0)),
             GraphConnectionKind::RouterPriorityOutput,
             0,
         );
@@ -545,7 +542,7 @@ mod tests {
 
         // Edge with router sink only
         let to = dummy_endpoint(
-            GraphNode::Router(RouterId::new(0, 0)),
+            GraphNode::Router(RouterId::new(0)),
             GraphConnectionKind::RouterPriorityInput,
             0,
         );

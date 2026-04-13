@@ -75,13 +75,11 @@ impl Segment {
             vertex_to_step.push(step);
         }
         let router_alive = self.router_arrays.is_alive();
-        let router_gens = self.router_arrays.generations();
         for i in 0..self.router_arrays.len() {
             if !router_alive.get(i) {
                 continue;
             }
-            let generation = router_gens.get(i).copied().unwrap_or(0);
-            let step = ExecutionStep::Node(GraphNode::Router(RouterId::new(i as u16, generation)));
+            let step = ExecutionStep::Node(GraphNode::Router(RouterId::new(i as u16)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }

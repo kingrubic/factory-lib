@@ -368,7 +368,7 @@ fn test_error_display_storage_not_found() {
 
 #[test]
 fn test_error_display_router_not_found() {
-    let error = MutationError::RouterNotFound(RouterId::new(3, 0));
+    let error = MutationError::RouterNotFound(RouterId::new(3));
     let display = format!("{}", error);
     assert!(display.contains("Router not found"));
 }
@@ -412,7 +412,7 @@ fn test_commit_result_router_lookup() {
     let mut result = factory_core::world::mutation::CommitResult::default();
 
     let pending = factory_core::world::mutation::PendingRouterId(0);
-    let actual = RouterId::new(10, 0);
+    let actual = RouterId::new(10);
     result.router_id_map.insert(pending, actual);
 
     assert_eq!(result.router(pending), Some(actual));
@@ -1641,7 +1641,7 @@ fn remove_router_cascade_then_continue_execution() {
     // Remove router (cascade removes all connected belts)
     world
         .mutate_segment(segment_id, |mutation| {
-            mutation.remove_router(RouterId::new(0, 0));
+            mutation.remove_router(RouterId::new(0));
         })
         .unwrap()
         .unwrap();
@@ -2496,14 +2496,16 @@ fn test_router_create_remove_create_reuses_slots() {
         result.router(router).unwrap()
     };
 
-    // Same index but different generation
+    // Same narrow index but the sidecar generation should have been bumped.
     assert_eq!(
-        router_id_2.index, router_id_1.index,
+        router_id_2.idx(),
+        router_id_1.idx(),
         "second router should reuse the same slot index"
     );
     assert_ne!(
-        router_id_2.generation, router_id_1.generation,
-        "second router should have a different generation"
+        segment.router_arrays().generation(router_id_2.idx()),
+        Some(0),
+        "reused slot should have a non-zero sidecar generation"
     );
 
     // Array should not have grown
@@ -2513,8 +2515,10 @@ fn test_router_create_remove_create_reuses_slots() {
         "array should not grow when reusing slots"
     );
 
-    // Old ID is invalid, new ID is valid
-    assert!(!segment.router_arrays().is_valid(router_id_1));
+    // Post-#79: `RouterId` is a narrow `u16` slot index and `is_valid`
+    // is pure liveness — the reused slot returns true for both handles.
+    // ABA protection moves to `World::validate_router_ref` via the
+    // sidecar generation, exercised by `router_sidecar_tests`.
     assert!(segment.router_arrays().is_valid(router_id_2));
 }
 

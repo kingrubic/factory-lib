@@ -4294,7 +4294,7 @@ mod tests {
 
     #[test]
     fn test_router_ref_from_impls() {
-        let router_id = RouterId::new(0, 0);
+        let router_id = RouterId::new(0);
         let pending_router = PendingRouterId(1);
 
         assert!(matches!(RouterRef::from(router_id), RouterRef::Existing(_)));
@@ -4308,7 +4308,7 @@ mod tests {
     fn test_connection_target_convenience() {
         let factory_id = FactoryId::new(0, 0);
         let storage_id = StorageId::new(0);
-        let router_id = RouterId::new(0, 0);
+        let router_id = RouterId::new(0);
 
         assert!(matches!(
             ConnectionTarget::factory(factory_id, 0),

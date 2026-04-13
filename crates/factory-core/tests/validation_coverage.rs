@@ -369,7 +369,7 @@ fn test_flow_graph_dest_nodes() {
 #[test]
 fn test_flow_graph_source_nodes_excludes_routers() {
     let mut graph = FlowGraph::new();
-    let router = GraphNode::Router(RouterId::new(0, 0));
+    let router = GraphNode::Router(RouterId::new(0));
     let factory = GraphNode::Factory(FactoryId::new(0, 0));
 
     graph.add_node(router);
@@ -504,7 +504,7 @@ fn test_validate_belt_throughput_insufficient() {
 fn test_validate_router_throughput_bottleneck() {
     let mut graph = FlowGraph::new();
     let factory = GraphNode::Factory(FactoryId::new(0, 0));
-    let router = GraphNode::Router(RouterId::new(0, 0));
+    let router = GraphNode::Router(RouterId::new(0));
     let storage = GraphNode::Storage(StorageId::new(0));
 
     graph.add_node(factory);
@@ -540,7 +540,7 @@ fn test_validate_router_throughput_bottleneck() {
         required_throughput: _,
     } = &errors[0]
     {
-        assert_eq!(router_id.index, 0);
+        assert_eq!(router_id.idx(), 0);
         assert_eq!(output_capacity.items, 5);
     } else {
         panic!("Expected RouterBottleneck error");

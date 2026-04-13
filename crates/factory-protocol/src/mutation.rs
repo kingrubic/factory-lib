@@ -416,7 +416,7 @@ mod tests {
         let op = MutationOp::ConnectBeltToRouter {
             belt_id: BeltId::new(1, 0),
             belt_end: BeltEnd::Front,
-            router_id: RouterId::new(2, 0),
+            router_id: RouterId::new(2),
             port_slot: RouterPortSlot::new(RouterPortKind::RoundRobin, 3),
         };
         let rt = roundtrip!(op, MutationOp);
@@ -429,7 +429,7 @@ mod tests {
             } => {
                 assert_eq!(belt_id.index, 1);
                 assert_eq!(belt_end, BeltEnd::Front);
-                assert_eq!(router_id.index, 2);
+                assert_eq!(router_id.idx(), 2);
                 assert_eq!(port_slot.kind, RouterPortKind::RoundRobin);
                 assert_eq!(port_slot.index, 3);
             }
@@ -478,7 +478,7 @@ mod tests {
             id_mappings: IdMappings {
                 factories: vec![],
                 storages: vec![],
-                routers: vec![(0, RouterId::new(3, 0))],
+                routers: vec![(0, RouterId::new(3))],
                 belts: vec![],
             },
             item_loss: ItemLossReport::default(),
@@ -488,7 +488,7 @@ mod tests {
         assert_eq!(rt.request_id, 7);
         assert_eq!(rt.id_mappings.routers.len(), 1);
         assert_eq!(rt.id_mappings.routers[0].0, 0);
-        assert_eq!(rt.id_mappings.routers[0].1.index, 3);
+        assert_eq!(rt.id_mappings.routers[0].1.idx(), 3);
         assert!(!rt.item_loss.has_losses());
     }
 

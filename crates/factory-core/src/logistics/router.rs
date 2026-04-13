@@ -335,6 +335,20 @@ pub struct RouterClassificationResult {
 /// Routers only wake on events (no timed wakes), so we don't need
 /// `wake_at_tick` or `last_computed_tick` like factories.
 ///
+/// ## Slot lifecycle invariants
+///
+/// `RouterId` is a narrow `u16` slot index (post-#79); the per-slot
+/// `generations: Vec<u16>` sidecar lives inside this struct and is
+/// consulted only at wire ingress via
+/// `World::validate_router_ref` + `ValidatedRouterRef`. Internal
+/// `is_valid` checks are pure liveness.
+///
+/// The `remove`, `tombstone`, and `allocate` methods are the only
+/// sanctioned slot-lifecycle mutators. All other methods treat slot
+/// state as read-only. Any new lifecycle-mutating method must update
+/// `is_alive`, `free_list`, `generations`, and `wake_at_tick` in the
+/// same function body.
+///
 /// # Usage
 ///
 /// RouterArrays stores configuration and state for all routers in a segment:
@@ -442,8 +456,7 @@ impl RouterArrays {
         if let Some(reuse_idx) = self.free_list.pop() {
             // Reuse a tombstoned slot
             let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
+            self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
             self.wake_at_tick[idx] = 1; // Schedule for tick 1
 
@@ -463,11 +476,11 @@ impl RouterArrays {
             self.output_rr_indices[idx] = 0;
 
             self.dead_count -= 1;
-            RouterId::new(reuse_idx, generation)
+            RouterId::new(reuse_idx)
         } else {
             // Append new slot
             let idx = self.wake_at_tick.len();
-            let id = RouterId::new(idx as u16, 0);
+            let id = RouterId::new(idx as u16);
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
@@ -533,7 +546,7 @@ impl RouterArrays {
         self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
         self.dead_count += 1;
-        self.free_list.push(id.index);
+        self.free_list.push(id.idx() as u16);
         Some(buffer_ids)
     }
 
@@ -1321,7 +1334,7 @@ impl RouterArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(RouterArrays, RouterId);
+crate::utils::soa_macros::impl_tombstoned_arrays!(RouterArrays, RouterId, narrow);
 
 impl WakeableArrays for RouterArrays {
     #[inline]
@@ -1375,7 +1388,7 @@ mod tests {
     #[test]
     fn router_info_returns_none_for_invalid_id() {
         let arrays = RouterArrays::new();
-        let invalid = RouterId::new(99, 0);
+        let invalid = RouterId::new(99);
         assert!(arrays.router_info(invalid).is_none());
     }
 
@@ -1455,7 +1468,7 @@ mod tests {
     #[test]
     fn remove_port_by_buffer_returns_none_for_invalid_router() {
         let mut arrays = RouterArrays::new();
-        let invalid = RouterId::new(99, 0);
+        let invalid = RouterId::new(99);
         let removed = arrays.remove_port_by_buffer(invalid, RouterPort::PRIORITY_INPUT, buf(10));
         assert_eq!(removed, None);
     }
@@ -1634,7 +1647,7 @@ mod tests {
     #[test]
     fn reassign_port_kind_returns_not_found_for_invalid_router() {
         let mut arrays = RouterArrays::new();
-        let invalid = RouterId::new(99, 0);
+        let invalid = RouterId::new(99);
         let result = arrays.reassign_port_kind(
             invalid,
             buf(10),

@@ -770,7 +770,7 @@ impl FlowGraph {
 
         // 3. Add all routers as pseudo-nodes
         for rid in 0..segment.router_arrays().len() {
-            graph.add_node(GraphNode::Router(RouterId::new(rid as u16, 0)));
+            graph.add_node(GraphNode::Router(RouterId::new(rid as u16)));
         }
 
         // 4. Add edges from the segment's graph edge list
@@ -1322,7 +1322,7 @@ pub fn snapshot_router_state(segment: &Segment) -> HashMap<RouterId, RouterState
     let mut snapshots = HashMap::new();
 
     for rid_idx in 0..segment.router_arrays().len() {
-        let rid = RouterId::new(rid_idx as u16, 0);
+        let rid = RouterId::new(rid_idx as u16);
         if segment.router_arrays().is_valid(rid) {
             let (input_rr_index, output_rr_index) = segment.router_arrays().rr_indices(rid);
             snapshots.insert(

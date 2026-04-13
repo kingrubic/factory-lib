@@ -2162,8 +2162,8 @@ mod buffer_endpoint_tests {
         let from_id = buffers.allocate_output_stack();
         let to_id = buffers.allocate_input_stack();
 
-        let from_node = GraphNode::Router(RouterId::new(0, 0));
-        let to_node = GraphNode::Router(RouterId::new(1, 0));
+        let from_node = GraphNode::Router(RouterId::new(0));
+        let to_node = GraphNode::Router(RouterId::new(1));
         let edge = GraphEdge::new(
             BeltId::new(0, 0),
             GraphEndpoint::new(
