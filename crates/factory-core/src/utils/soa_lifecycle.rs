@@ -16,7 +16,7 @@
 //! same code as hand-written methods when accessors are inlined.
 
 use crate::utils::PackedBitmap;
-use factory_types::{TICK_NEVER, Ticks};
+use factory_types::{DenseId, TICK_NEVER, Ticks};
 
 // =============================================================================
 // WidthToUsize — portable u16/u32 → usize conversion
@@ -95,7 +95,20 @@ pub trait GenerationalId: Copy {
 /// - `mark_removed()`: Mark a slot as dead (caller handles custom cleanup first)
 pub trait TombstonedArrays {
     /// The ID type for this array (e.g., `FactoryId`, `BeltId`).
-    type Id: GenerationalId;
+    ///
+    /// Post-#89: the bound is `DenseId` (index-only). Legacy generational ids
+    /// still implement this via `impl_generational_id!`, which also emits a
+    /// `DenseId` impl. Narrow `define_simple_id!` ids satisfy it directly.
+    type Id: DenseId;
+
+    /// The integer width used for generation counters and free-list storage.
+    ///
+    /// Segment-local containers use `u16`; world-level power containers use
+    /// `u32`. Post-migration narrow-id containers always use `u16`. This is an
+    /// associated type (rather than `<Self::Id as GenerationalId>::Width`) so
+    /// that narrow ids that don't implement `GenerationalId` can still supply a
+    /// width.
+    type Width: Copy + Eq + std::fmt::Display + WidthToUsize;
 
     /// Returns the is_alive bitmap.
     fn is_alive(&self) -> &PackedBitmap;
@@ -104,10 +117,10 @@ pub trait TombstonedArrays {
     fn is_alive_mut(&mut self) -> &mut PackedBitmap;
 
     /// Returns the generation counters.
-    fn generations(&self) -> &[<Self::Id as GenerationalId>::Width];
+    fn generations(&self) -> &[Self::Width];
 
     /// Returns mutable access to the generation counters.
-    fn generations_mut(&mut self) -> &mut Vec<<Self::Id as GenerationalId>::Width>;
+    fn generations_mut(&mut self) -> &mut Vec<Self::Width>;
 
     /// Returns the dead count.
     fn dead_count(&self) -> usize;
@@ -116,10 +129,27 @@ pub trait TombstonedArrays {
     fn set_dead_count(&mut self, count: usize);
 
     /// Returns the free list.
-    fn free_list(&self) -> &[<Self::Id as GenerationalId>::Width];
+    fn free_list(&self) -> &[Self::Width];
 
     /// Returns mutable access to the free list.
-    fn free_list_mut(&mut self) -> &mut Vec<<Self::Id as GenerationalId>::Width>;
+    fn free_list_mut(&mut self) -> &mut Vec<Self::Width>;
+
+    /// Returns whether `stored` matches the generation embedded in `id`.
+    ///
+    /// Narrow ids have no generation; the default returns `true` (pure liveness
+    /// check). Legacy generational containers override this via the macro to
+    /// compare against `id.generation()`.
+    #[inline]
+    fn compare_generation(_id: Self::Id, _stored: Self::Width) -> bool {
+        true
+    }
+
+    /// Converts an id into the width used by `free_list`.
+    ///
+    /// Emitted per-impl by `impl_tombstoned_arrays!` because the legal cast
+    /// differs between legacy (`id.raw_index()`) and narrow (`id.to_index() as
+    /// Width`) shapes.
+    fn id_to_width(id: Self::Id) -> Self::Width;
 
     // === Default Implementations ===
 
@@ -128,14 +158,14 @@ pub trait TombstonedArrays {
     /// An ID is valid if:
     /// 1. The index is within bounds
     /// 2. The slot is marked alive
-    /// 3. The generation matches
+    /// 3. `compare_generation` returns true (always true for narrow ids)
     #[inline]
     fn is_valid(&self, id: Self::Id) -> bool {
-        let idx = id.idx();
+        let idx = id.to_index();
         if idx >= self.generations().len() {
             return false;
         }
-        self.is_alive().get(idx) && self.generations()[idx] == id.generation()
+        self.is_alive().get(idx) && Self::compare_generation(id, self.generations()[idx])
     }
 
     /// Marks a slot as removed (tombstoned).
@@ -154,10 +184,10 @@ pub trait TombstonedArrays {
         if !self.is_valid(id) {
             return false;
         }
-        let idx = id.idx();
+        let idx = id.to_index();
         self.is_alive_mut().clear_bit(idx);
         self.set_dead_count(self.dead_count() + 1);
-        self.free_list_mut().push(id.raw_index());
+        self.free_list_mut().push(Self::id_to_width(id));
         true
     }
 
@@ -232,7 +262,7 @@ pub trait WakeableArrays: TombstonedArrays {
     #[inline]
     fn get_wake_at_tick(&self, id: Self::Id) -> Ticks {
         self.wake_at_tick_slice()
-            .get(id.idx())
+            .get(id.to_index())
             .copied()
             .unwrap_or(TICK_NEVER)
     }
@@ -241,7 +271,7 @@ pub trait WakeableArrays: TombstonedArrays {
     /// If already scheduled for an earlier tick, keeps the earlier wake.
     #[inline]
     fn wake(&mut self, id: Self::Id, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick_slice_mut().get_mut(id.idx())
+        if let Some(slot) = self.wake_at_tick_slice_mut().get_mut(id.to_index())
             && *slot > tick
         {
             *slot = tick;
@@ -251,7 +281,7 @@ pub trait WakeableArrays: TombstonedArrays {
     /// Clears a scheduled wake for an ID.
     #[inline]
     fn clear_scheduled_wake(&mut self, id: Self::Id) {
-        if let Some(slot) = self.wake_at_tick_slice_mut().get_mut(id.idx()) {
+        if let Some(slot) = self.wake_at_tick_slice_mut().get_mut(id.to_index()) {
             *slot = TICK_NEVER;
         }
     }
@@ -261,13 +291,7 @@ pub trait WakeableArrays: TombstonedArrays {
     /// Implementors return `(&PackedBitmap, &[Width], &mut [Ticks])` giving
     /// simultaneous read access to alive bitmap and generations, plus write
     /// access to wake_at_tick for clearing one-shot wakes.
-    fn drain_due_parts(
-        &mut self,
-    ) -> (
-        &PackedBitmap,
-        &[<Self::Id as GenerationalId>::Width],
-        &mut [Ticks],
-    );
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[Self::Width], &mut [Ticks]);
 
     /// Drains entities that are due to run at the current tick into a bitmap.
     ///

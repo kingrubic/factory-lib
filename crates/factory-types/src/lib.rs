@@ -143,6 +143,21 @@ macro_rules! define_generational_id {
                 if self.is_none() { None } else { Some(self) }
             }
         }
+
+        impl $crate::DenseId for $name {
+            #[inline]
+            fn to_index(self) -> usize {
+                self.index as usize
+            }
+
+            #[inline]
+            fn from_index(idx: usize) -> Self {
+                Self {
+                    index: idx as $inner,
+                    generation: 0,
+                }
+            }
+        }
     };
     ($name:ident, $inner:ty, ord) => {
         #[derive(
@@ -204,6 +219,21 @@ macro_rules! define_generational_id {
             #[inline]
             pub const fn to_option(self) -> Option<Self> {
                 if self.is_none() { None } else { Some(self) }
+            }
+        }
+
+        impl $crate::DenseId for $name {
+            #[inline]
+            fn to_index(self) -> usize {
+                self.index as usize
+            }
+
+            #[inline]
+            fn from_index(idx: usize) -> Self {
+                Self {
+                    index: idx as $inner,
+                    generation: 0,
+                }
             }
         }
     };

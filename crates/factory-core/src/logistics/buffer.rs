@@ -1192,6 +1192,21 @@ impl ConnectionBufferId {
     }
 }
 
+impl factory_types::DenseId for ConnectionBufferId {
+    #[inline]
+    fn to_index(self) -> usize {
+        self.index as usize
+    }
+
+    #[inline]
+    fn from_index(idx: usize) -> Self {
+        Self {
+            index: idx as u16,
+            generation: 0,
+        }
+    }
+}
+
 /// Reference to a belt endpoint buffer.
 ///
 /// Either points to the connection buffer arrays or to a Storage (special case).
