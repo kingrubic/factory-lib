@@ -128,10 +128,11 @@
 //! See `factory-core/tests/router_tests.rs` for integration test examples.
 
 use crate::logistics::MultiStack;
-use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
+use crate::logistics::buffer::ConnectionBufferArrays;
 use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
+use factory_types::ConnectionBufferId;
 use factory_types::{RouterId, TICK_NEVER, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -1341,10 +1342,10 @@ impl WakeableArrays for RouterArrays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logistics::buffer::ConnectionBufferId;
+    use factory_types::ConnectionBufferId;
 
     fn buf(idx: u16) -> ConnectionBufferId {
-        ConnectionBufferId::new(idx, 0)
+        ConnectionBufferId::new(idx)
     }
 
     // =========================================================================

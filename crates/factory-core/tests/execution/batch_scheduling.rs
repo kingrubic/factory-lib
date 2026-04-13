@@ -24,7 +24,7 @@ use factory_types::{
 };
 
 fn dummy_buffer_ref(idx: u16) -> BufferRef {
-    BufferRef::Buffer(ConnectionBufferId::new(idx, 0))
+    BufferRef::Buffer(ConnectionBufferId::new(idx))
 }
 
 /// Creates a simple linear chain: Factory0 -> Belt0 -> Factory1 -> Belt1 -> Storage0

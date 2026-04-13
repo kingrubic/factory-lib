@@ -554,6 +554,27 @@ impl StorageId {
     }
 }
 
+define_simple_id!(ConnectionBufferId, u16);
+
+impl ConnectionBufferId {
+    /// Creates a new connection buffer ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedConnectionBufferRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `ConnectionBufferArrays`. See #78.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
 // =============================================================================
 // Production IDs (Segment-Local)
 // =============================================================================
@@ -568,6 +589,7 @@ define_ref_type!(FactoryRef, FactoryId);
 define_ref_type!(StorageRef, StorageId);
 define_ref_type!(BeltRef, BeltId);
 define_ref_type!(RouterRef, RouterId);
+define_ref_type!(ConnectionBufferRef, ConnectionBufferId);
 
 // =============================================================================
 // Node IDs (for segment topology)

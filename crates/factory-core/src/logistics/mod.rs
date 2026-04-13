@@ -19,9 +19,10 @@ pub use belt_endpoints::{
 pub use belt_sleep::BeltSleepArrays;
 pub use buffer::{
     BeltSink, BeltSource, Buffer, BufferFilter, BufferRef, BufferSlotInfo, ConnectionBufferArrays,
-    ConnectionBufferId, InputStackBuffer, OutputBatch, OutputStackBuffer,
+    InputStackBuffer, OutputBatch, OutputStackBuffer,
 };
 pub use config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
+pub use factory_types::ConnectionBufferId;
 pub(crate) use router::RouterPort;
 pub use router::{
     PortDirection, ReassignResult, RouterArrays, RouterBatchClassification,

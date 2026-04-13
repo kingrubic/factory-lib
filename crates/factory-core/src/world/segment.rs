@@ -677,6 +677,16 @@ impl Segment {
         &self.connection_buffers
     }
 
+    /// Test-only mutable accessor for the connection buffer arrays.
+    ///
+    /// Production code routes buffer allocation through factory/router
+    /// mutations; this hook exists so `connection_buffer_sidecar_tests`
+    /// can drive the slot lifecycle directly.
+    #[cfg(test)]
+    pub(crate) fn connection_buffers_mut(&mut self) -> &mut ConnectionBufferArrays {
+        &mut self.connection_buffers
+    }
+
     /// Marks the execution order as dirty, requiring recomputation.
     /// Begins a batched mutation transaction on this segment.
     ///
@@ -2186,7 +2196,7 @@ mod buffer_endpoint_tests {
     fn test_invalid_buffer_id_returns_none() {
         // Test that invalid buffer IDs return None
         let mut buffers = ConnectionBufferArrays::new();
-        let invalid_id = ConnectionBufferId::new(999, 0); // Non-existent
+        let invalid_id = ConnectionBufferId::new(999); // Non-existent
 
         let from_node = GraphNode::Factory(FactoryId::new(0, 0));
         let to_node = GraphNode::Factory(FactoryId::new(1, 0));

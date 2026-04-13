@@ -321,10 +321,10 @@ use super::soa_macros::impl_generational_id;
 impl_generational_id!(factory_types::FactoryId, u16);
 impl_generational_id!(factory_types::BeltId, u16);
 impl_generational_id!(factory_types::RouterId, u16);
-// StorageId is narrow (u16-only) post-#77; it implements `DenseId` directly
-// via `define_simple_id!` in factory-types. `StorageArrays` uses the narrow
-// arm of `impl_tombstoned_arrays!` instead of a `GenerationalId` impl.
-impl_generational_id!(crate::logistics::ConnectionBufferId, u16);
+// StorageId and ConnectionBufferId are narrow (u16-only) post-#77/#78; they
+// implement `DenseId` directly via `define_simple_id!` in factory-types, and
+// `StorageArrays`/`ConnectionBufferArrays` use the narrow arm of
+// `impl_tombstoned_arrays!` instead of a `GenerationalId` impl.
 impl_generational_id!(factory_types::PowerConsumerId, u16);
 
 // Global power IDs (stay u32)

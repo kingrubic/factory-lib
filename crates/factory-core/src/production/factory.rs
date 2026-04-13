@@ -201,17 +201,17 @@
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
 use crate::fluid::{FactoryFluidBufferInfo, FluidBufferArrays};
+use crate::logistics::ConnectionBufferArrays;
 use crate::logistics::buffer::{BufferFilter, BufferSlotInfo};
 use crate::logistics::config::SlotLimitConfig;
-use crate::logistics::{ConnectionBufferArrays, ConnectionBufferId};
 use crate::power::{POWER_SCALE, POWER_SHIFT, PowerNetwork};
 use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    CompactFluidVolume, FactoryId, FluidBatch, FluidConsumerId, FluidNetworkId, FluidProducerId,
-    FluidRequirement, FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId, PowerNodeId,
-    PowerRole, ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
+    CompactFluidVolume, ConnectionBufferId, FactoryId, FluidBatch, FluidConsumerId, FluidNetworkId,
+    FluidProducerId, FluidRequirement, FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId,
+    PowerNodeId, PowerRole, ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 

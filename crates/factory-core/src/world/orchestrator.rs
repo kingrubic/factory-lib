@@ -18,8 +18,8 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, Coordinates, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
+    ActivePowerBufferId, CompactEnergy, ConnectionBufferRef, Coordinates, CyclicGeneratorId,
+    DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
     PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId,
     ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
     Ticks, TransportCostConfigId, TransportMode,
@@ -695,6 +695,64 @@ impl World {
             });
         }
         Ok(ValidatedStorageRef::new(r))
+    }
+
+    /// Validates a wire-supplied `ConnectionBufferRef` against the
+    /// per-slot generation sidecar in the segment's
+    /// `ConnectionBufferArrays`.
+    ///
+    /// Returns `NotFound` when the segment is missing, the slot is out of
+    /// range, or the slot has been tombstoned (freed without reuse).
+    /// Returns `Mismatch` when the slot is alive but the client's claimed
+    /// generation does not match the server's current sidecar value.
+    ///
+    /// This is infrastructure for the wire-ABA defense umbrella (#78). No
+    /// wire handler consumes the returned `ValidatedConnectionBufferRef`
+    /// yet — it exists to settle the pattern shape end to end before the
+    /// later migrations inherit it.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a connection-buffer mutation consumes the returned
+    // `ValidatedConnectionBufferRef`. Today only
+    // `connection_buffer_sidecar_tests` calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_connection_buffer_ref(
+        &self,
+        r: ConnectionBufferRef,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedConnectionBufferRef,
+        super::ref_validation::StaleRefError<ConnectionBufferRef>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedConnectionBufferRef};
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = segment.connection_buffers();
+        let Some(current_generation) = arrays.generation(r.local.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedConnectionBufferRef::new(r))
     }
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
@@ -2291,5 +2349,165 @@ mod storage_sidecar_tests {
             restored.validate_storage_ref(r1, 0).unwrap_err(),
             StaleRefError::Mismatch { .. },
         ));
+    }
+}
+
+#[cfg(test)]
+mod connection_buffer_sidecar_tests {
+    //! Tests for the `ConnectionBufferArrays` per-slot generation sidecar
+    //! and `World::validate_connection_buffer_ref` (#78). Mirrors the
+    //! shape of `storage_sidecar_tests` from the #77 migration.
+
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{ConnectionBufferId, ConnectionBufferRef, SegmentId};
+
+    fn make_world_with_segment() -> (World, SegmentId) {
+        let mut world = World::new();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id)
+    }
+
+    fn alloc_buffer(world: &World, seg_id: SegmentId) -> ConnectionBufferRef {
+        let seg_arc = world.segment(seg_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let id = seg.connection_buffers_mut().allocate_input_stack();
+        ConnectionBufferRef::new(seg_id, id)
+    }
+
+    fn remove_buffer(world: &World, r: ConnectionBufferRef) {
+        let seg_arc = world.segment(r.segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        assert!(seg.connection_buffers_mut().remove(r.local));
+    }
+
+    fn current_generation(world: &World, r: ConnectionBufferRef) -> Option<u16> {
+        let seg_arc = world.segment(r.segment)?;
+        let seg = seg_arc.lock().unwrap();
+        seg.connection_buffers().generation(r.local.idx())
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_buffer(&world, seg_id);
+        assert_eq!(current_generation(&world, r), Some(0));
+    }
+
+    #[test]
+    fn slot_reuse_bumps_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = alloc_buffer(&world, seg_id);
+        assert_eq!(current_generation(&world, r0), Some(0));
+        remove_buffer(&world, r0);
+        let r1 = alloc_buffer(&world, seg_id);
+        assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
+        assert_eq!(current_generation(&world, r1), Some(1));
+    }
+
+    #[test]
+    fn repeated_reuse_bumps_monotonically() {
+        let (world, seg_id) = make_world_with_segment();
+        let mut last = alloc_buffer(&world, seg_id);
+        for expected in 1u16..=4 {
+            remove_buffer(&world, last);
+            last = alloc_buffer(&world, seg_id);
+            assert_eq!(current_generation(&world, last), Some(expected));
+        }
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_buffer(&world, seg_id);
+        let validated = world.validate_connection_buffer_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_stale_generation_with_mismatch() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_buffer(&world, seg_id);
+        remove_buffer(&world, r);
+        let r_new = alloc_buffer(&world, seg_id);
+        assert_eq!(r_new.local, r.local);
+        // Old ref (generation 0) is stale: server is now at 1.
+        let err = world.validate_connection_buffer_ref(r, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_tombstoned_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_buffer(&world, seg_id);
+        remove_buffer(&world, r);
+        // Slot is freed and not yet reused — NotFound.
+        let err = world.validate_connection_buffer_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _) = make_world_with_segment();
+        let bogus = ConnectionBufferRef::new(SegmentId::new(999, 0), ConnectionBufferId::new(0));
+        let err = world.validate_connection_buffer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        // Segment exists but the slot index has never been allocated.
+        let bogus = ConnectionBufferRef::new(seg_id, ConnectionBufferId::new(42));
+        let err = world.validate_connection_buffer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
+        // Exercises the #78 save-format bump: `ConnectionBufferId` is now
+        // a narrow `u16`, so `BufferRef::Buffer` payloads inside the
+        // archived segment shrink. A slot that has been freed and reused
+        // must come back from the round trip with generation 1.
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = alloc_buffer(&world, seg_id);
+        remove_buffer(&world, r0);
+        let r1 = alloc_buffer(&world, seg_id);
+        assert_eq!(current_generation(&world, r1), Some(1));
+
+        let bytes = world.to_save_bytes().unwrap();
+        let restored = World::from_save_bytes(&bytes).unwrap();
+        assert_eq!(
+            current_generation(&restored, r1),
+            Some(1),
+            "sidecar must survive rkyv round-trip",
+        );
+        // The restored world should accept the current gen and reject
+        // the pre-bump one.
+        assert!(restored.validate_connection_buffer_ref(r1, 1).is_ok());
+        assert!(matches!(
+            restored.validate_connection_buffer_ref(r1, 0).unwrap_err(),
+            StaleRefError::Mismatch { .. },
+        ));
+    }
+
+    #[test]
+    fn size_of_connection_buffer_id_is_two_bytes() {
+        // Pins the narrowing against accidental regression.
+        assert_eq!(core::mem::size_of::<ConnectionBufferId>(), 2);
     }
 }

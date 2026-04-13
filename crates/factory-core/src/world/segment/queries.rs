@@ -4,7 +4,7 @@
 //! connection buffers. Includes recipe management, buffer push/pull, and
 //! storage slot operations.
 
-use crate::logistics::buffer::{BufferRef, BufferSlotInfo, ConnectionBufferId};
+use crate::logistics::buffer::{BufferRef, BufferSlotInfo};
 use crate::logistics::config::SlotLimitConfig;
 use crate::logistics::{ObservedStorageState, SlotLimitConfigRegistry, Storage, StorageArrays};
 use crate::production::FactoryArrays;
@@ -13,6 +13,7 @@ use crate::production::factory::{
     FactoryStatus, FluidBufferResizeResult, Recipe, RecipeChangeError, SetRecipeResult,
 };
 use crate::utils::{TombstonedArrays, WakeableArrays};
+use factory_types::ConnectionBufferId;
 use factory_types::{CompactFluidVolume, FactoryId, PowerNetworkId, SlotLimitConfigId, StorageId};
 
 use super::Segment;

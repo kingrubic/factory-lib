@@ -9,11 +9,13 @@
 
 use factory_core::fluid::FluidBufferArrays;
 use factory_core::logistics::SlotLimitConfig;
-use factory_core::logistics::buffer::{BufferFilter, ConnectionBufferArrays, ConnectionBufferId};
+use factory_core::logistics::buffer::{BufferFilter, ConnectionBufferArrays};
 use factory_core::production::{
     BufferParams, FactoryArrays, FactoryConfig, Recipe, RecipeChangeError,
 };
-use factory_types::{FactoryId, ItemBatch, ItemType, PowerRole, SlotLimitConfigId};
+use factory_types::{
+    ConnectionBufferId, FactoryId, ItemBatch, ItemType, PowerRole, SlotLimitConfigId,
+};
 
 // Item type constants
 const IRON: ItemType = 1;

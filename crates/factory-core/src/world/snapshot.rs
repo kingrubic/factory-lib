@@ -176,7 +176,13 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `StorageArrays` (tombstoned SoA container with per-slot
 ///   generation sidecar). `StorageId` narrowed from `{u16, u16}` to a
 ///   plain `u16`. Archived shape of `Segment` changes (#77).
-pub const SAVE_VERSION: u32 = 6;
+/// - `7`: `ConnectionBufferId` narrowed from `{u16 index, u16 generation}`
+///   to a plain `u16`. The `generations: Vec<u16>` sidecar inside
+///   `ConnectionBufferArrays` is unchanged in shape but is now consulted
+///   only at wire ingress via `World::validate_connection_buffer_ref`.
+///   Archived `BufferRef::Buffer` payloads inside routers, factories,
+///   stations, and segments shrink from 4 B to 2 B (#78).
+pub const SAVE_VERSION: u32 = 7;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

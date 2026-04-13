@@ -8,10 +8,9 @@
 
 use std::collections::HashMap;
 
-use factory_core::logistics::buffer::ConnectionBufferId;
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::segment::Segment;
-use factory_types::FactoryId;
+use factory_types::{ConnectionBufferId, FactoryId};
 
 /// Cached buffer ID mapping for a single factory.
 #[derive(Debug, Clone)]

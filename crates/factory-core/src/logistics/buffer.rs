@@ -16,15 +16,16 @@
 //! # Storage
 //!
 //! - `ConnectionBuffer`: Enum wrapper unifying all buffer types for polymorphic access
-//! - `ConnectionBufferArrays`: SoA storage with generational IDs for O(1) access
-//! - `ConnectionBufferId`: Generational ID for safe slot reuse
+//! - `ConnectionBufferArrays`: SoA storage with per-slot generation sidecar
+//!   for wire-level ABA defense (consulted only at wire ingress)
+//! - `ConnectionBufferId`: Narrow `u16` slot id (defined in `factory-types`)
 //! - `BufferRef`: Reference enum pointing to buffer arrays or direct Storage
 
 use crate::logistics::config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};
 use crate::logistics::{MultiStack, Stack};
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
-use factory_types::{ItemType, SlotLimitConfigId, StorageId};
+use factory_types::{ConnectionBufferId, ItemType, SlotLimitConfigId, StorageId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
@@ -1166,47 +1167,6 @@ impl OutputBatch {
 // Connection Buffer Storage
 // =============================================================================
 
-/// Unique identifier for a connection buffer in the buffer arrays.
-///
-/// Uses generational indexing for safe slot reuse after removal.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Archive, RkyvDeserialize, RkyvSerialize,
-)]
-pub struct ConnectionBufferId {
-    /// Slot index into the buffer arrays.
-    pub index: u16,
-    /// Generation counter for stale ID detection.
-    pub generation: u16,
-}
-
-impl ConnectionBufferId {
-    /// Creates a new buffer ID.
-    pub fn new(index: u16, generation: u16) -> Self {
-        Self { index, generation }
-    }
-
-    /// Returns the index as usize for array access.
-    #[inline]
-    pub fn idx(&self) -> usize {
-        self.index as usize
-    }
-}
-
-impl factory_types::DenseId for ConnectionBufferId {
-    #[inline]
-    fn to_index(self) -> usize {
-        self.index as usize
-    }
-
-    #[inline]
-    fn from_index(idx: usize) -> Self {
-        Self {
-            index: idx as u16,
-            generation: 0,
-        }
-    }
-}
-
 /// Reference to a belt endpoint buffer.
 ///
 /// Either points to the connection buffer arrays or to a Storage (special case).
@@ -1468,11 +1428,26 @@ impl BeltSource for ConnectionBuffer {
 ///
 /// Provides O(1) buffer access by ID, enabling simplified endpoint resolution
 /// and future parallel belt execution.
+///
+/// # Slot-lifecycle invariant
+///
+/// The `remove`, `drain_and_remove`, and `allocate` methods are the only
+/// sanctioned slot-lifecycle mutators. All other methods treat slot state as
+/// read-only. Any new lifecycle-mutating method must update `is_alive`,
+/// `free_list`, `generations`, and `dead_count` in the same function body —
+/// this keeps the per-slot generation sidecar atomic with liveness so wire
+/// ingress (`World::validate_connection_buffer_ref`) cannot observe a torn
+/// mid-mutation state.
+///
+/// `ConnectionBufferId` is a narrow `u16` slot index; the generation lives
+/// only in the `generations` sidecar and is consulted only at wire ingress,
+/// never on the internal hot path.
 #[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct ConnectionBufferArrays {
     /// The actual buffer storage.
     buffers: Vec<ConnectionBuffer>,
-    /// Generation counter per slot for stale ID detection.
+    /// Per-slot generation sidecar for wire-level ABA defense. Bumped on
+    /// slot reuse in `allocate`; never read by internal `is_valid`.
     generations: Vec<u16>,
     /// Bitmap tracking which slots are alive.
     is_alive: PackedBitmap,
@@ -1522,15 +1497,19 @@ impl ConnectionBufferArrays {
     }
 
     /// Allocates a new buffer and returns its ID.
+    ///
+    /// Slot-lifecycle mutator: touches `buffers`, `generations`, `is_alive`,
+    /// `free_list`, and `dead_count` in a single body. On reuse the per-slot
+    /// generation is bumped (wrapping) so the wire-level sidecar observes the
+    /// reuse even though the returned id no longer carries the counter.
     pub(crate) fn allocate(&mut self, buffer: ConnectionBuffer) -> ConnectionBufferId {
         if let Some(reuse_idx) = self.free_list.pop() {
             let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
-            self.generations[idx] = generation;
+            self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.buffers[idx] = buffer;
             self.is_alive.set(idx);
             self.dead_count -= 1;
-            ConnectionBufferId::new(reuse_idx, generation)
+            ConnectionBufferId(reuse_idx)
         } else {
             let idx = self.buffers.len();
             self.buffers.push(buffer);
@@ -1540,7 +1519,7 @@ impl ConnectionBufferArrays {
                 self.is_alive.resize(idx + 1);
             }
             self.is_alive.set(idx);
-            ConnectionBufferId::new(idx as u16, 0)
+            ConnectionBufferId(idx as u16)
         }
     }
 
@@ -1593,18 +1572,19 @@ impl ConnectionBufferArrays {
     }
 
     /// Removes a buffer by ID. Returns true if it was removed.
+    ///
+    /// Slot-lifecycle mutator: pure liveness check, then touches `is_alive`,
+    /// `dead_count`, and `free_list` in one body. Does not bump
+    /// `generations[idx]` — the bump happens on reuse in `allocate`.
     pub fn remove(&mut self, id: ConnectionBufferId) -> bool {
         let idx = id.idx();
-        if idx >= self.buffers.len() {
-            return false;
-        }
-        if !self.is_alive.get(idx) || self.generations[idx] != id.generation {
+        if idx >= self.buffers.len() || !self.is_alive.get(idx) {
             return false;
         }
 
         self.is_alive.clear_bit(idx);
         self.dead_count += 1;
-        self.free_list.push(id.index);
+        self.free_list.push(id.0);
         true
     }
 
@@ -1749,7 +1729,7 @@ impl ConnectionBufferArrays {
         id2: ConnectionBufferId,
     ) -> (Option<&mut ConnectionBuffer>, Option<&mut ConnectionBuffer>) {
         // Same ID = can't borrow twice
-        if id1.index == id2.index {
+        if id1.0 == id2.0 {
             return (None, None);
         }
 
@@ -1757,12 +1737,8 @@ impl ConnectionBufferArrays {
         let idx1 = id1.idx();
         let idx2 = id2.idx();
 
-        let valid1 = idx1 < self.buffers.len()
-            && self.is_alive.get(idx1)
-            && self.generations[idx1] == id1.generation;
-        let valid2 = idx2 < self.buffers.len()
-            && self.is_alive.get(idx2)
-            && self.generations[idx2] == id2.generation;
+        let valid1 = idx1 < self.buffers.len() && self.is_alive.get(idx1);
+        let valid2 = idx2 < self.buffers.len() && self.is_alive.get(idx2);
 
         if !valid1 || !valid2 {
             return (None, None);
@@ -1909,7 +1885,7 @@ impl ConnectionBufferArrays {
     pub fn iter_ids(&self) -> impl Iterator<Item = ConnectionBufferId> + '_ {
         self.is_alive
             .iter_set_bits()
-            .map(|idx| ConnectionBufferId::new(idx as u16, self.generations[idx]))
+            .map(|idx| ConnectionBufferId(idx as u16))
     }
 
     /// Returns the total capacity (including dead slots).
@@ -2018,7 +1994,11 @@ impl ConnectionBufferArrays {
 // TombstonedArrays Trait Implementation
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(ConnectionBufferArrays, ConnectionBufferId);
+crate::utils::soa_macros::impl_tombstoned_arrays!(
+    ConnectionBufferArrays,
+    ConnectionBufferId,
+    narrow
+);
 
 #[cfg(test)]
 mod tests {
@@ -2232,21 +2212,27 @@ mod tests {
         let id1 = buffers.allocate_input_stack();
         let id2 = buffers.allocate_input_stack();
         assert_eq!(buffers.len(), 2);
+        let gen_before = buffers.generation(id1.idx()).unwrap();
 
         // Remove first
         assert!(buffers.remove(id1));
         assert_eq!(buffers.len(), 1);
+        // Narrow id: is_valid is a pure liveness check. A freed-without-reuse
+        // slot reports not alive; the sibling slot is still alive.
         assert!(!buffers.is_valid(id1));
         assert!(buffers.is_valid(id2));
 
-        // Allocate reuses slot
+        // Allocate reuses slot and bumps the sidecar generation.
         let id3 = buffers.allocate_input_stack();
         assert_eq!(buffers.len(), 2);
-        assert_eq!(id3.index, id1.index);
-        assert_ne!(id3.generation, id1.generation);
+        assert_eq!(id3.0, id1.0, "reused slot must share the index");
+        let gen_after = buffers.generation(id3.idx()).unwrap();
+        assert_eq!(gen_after, gen_before.wrapping_add(1));
 
-        // Old ID still invalid
-        assert!(!buffers.is_valid(id1));
+        // is_valid no longer distinguishes stale ids from fresh ones once the
+        // slot has been reused — that is wire-ingress's job via the sidecar.
+        // Both id1 and id3 alias the same live slot at the liveness layer.
+        assert!(buffers.is_valid(id1));
         assert!(buffers.is_valid(id3));
     }
 

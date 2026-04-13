@@ -5,10 +5,11 @@
 
 use super::DroneError;
 use super::config::{StationConfig, StationSlotConfig};
-use crate::logistics::buffer::{ConnectionBufferArrays, ConnectionBufferId};
+use crate::logistics::buffer::ConnectionBufferArrays;
 use factory_types::{
-    CompactEnergy, CompactPower, Coordinates, DroneNetworkId, ItemType, PowerConsumerId, SegmentId,
-    SegmentLocalStationId, StationRef, StationSlotId, TICK_NEVER, Ticks, TransportMode,
+    CompactEnergy, CompactPower, ConnectionBufferId, Coordinates, DroneNetworkId, ItemType,
+    PowerConsumerId, SegmentId, SegmentLocalStationId, StationRef, StationSlotId, TICK_NEVER,
+    Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
