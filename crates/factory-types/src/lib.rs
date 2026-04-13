@@ -695,7 +695,37 @@ define_simple_id!(SlotLimitConfigId, u32);
 // =============================================================================
 
 define_simple_id!(PowerNetworkId, u32);
+
+impl PowerNetworkId {
+    /// Creates a new power network ID at the given slot index.
+    #[inline]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
 define_simple_id!(PowerNodeId, u32);
+
+impl PowerNodeId {
+    /// Creates a new power node ID at the given slot index.
+    #[inline]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
 define_simple_id!(PowerConsumerId, u16);
 
 impl PowerConsumerId {
@@ -1167,6 +1197,21 @@ impl RequestId {
 }
 
 define_simple_id!(DroneNetworkId, u32);
+
+impl DroneNetworkId {
+    /// Creates a new drone network ID at the given slot index.
+    #[inline]
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
 define_simple_id!(FlightId, u32);
 define_simple_id!(StationSlotId, u32);
 define_simple_id!(TransportCostConfigId, u32);

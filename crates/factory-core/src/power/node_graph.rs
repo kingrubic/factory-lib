@@ -7,32 +7,84 @@
 //! This design keeps core spatial-agnostic: the game layer decides what "nearby"
 //! means and builds the graph accordingly (3D distance, 2D grid, hex, etc.).
 
+use std::sync::{Arc, RwLock};
+
 use factory_types::{PowerNetworkId, PowerNodeId, PoweredEntityId};
 
+use crate::power::PowerNetwork;
+use crate::utils::DenseMap;
 use crate::utils::node_graph::NetworkIdAllocator;
 
-/// Counter-bumping allocator for `PowerNetworkId`.
+/// Slot-reusing allocator backing `PowerNetworkId` with `DenseMap::allocate`
+/// (post-#83 Part B).
 ///
-/// Power networks currently live behind `Arc<RwLock<_>>` in a `BTreeMap` on
-/// `World`, so there is no `DenseMap` to allocate into — the world keeps a
-/// monotonic `u32` counter and this allocator bumps it. Migrating power
-/// storage to `DenseMap::allocate` (and thereby reusing freed slots) is a
-/// separate future issue; when it lands only this impl changes.
+/// Every mint for power networks flows through this — `add_power_node`,
+/// `reconcile_node_removal_split`, and `disconnect_power_nodes` all call
+/// `add_node` / `remove_node` / `disconnect_nodes` on `PowerNodeGraph`
+/// which ask this allocator. Freed slots are reused, so build/destroy
+/// loops and network merges do not climb the `u32` counter.
+///
+/// Also owns the bump on the per-slot generation sidecar
+/// (`World::power_network_generations`, see umbrella #72): a fresh slot
+/// starts at generation `0`, and every reuse of a freed slot increments
+/// its sidecar entry (`wrapping_add(1)`). This is the single mint point
+/// for the power network ABA defense.
+///
+/// The allocator eagerly materializes an empty `PowerNetwork` inside the
+/// `DenseMap` — callers that need to write into the network after mint
+/// look it up by the returned id.
 pub struct PowerNetAlloc<'a> {
-    pub next: &'a mut u32,
+    pub networks: &'a mut DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
+    pub generations: &'a mut Vec<u16>,
 }
 
 impl<'a> PowerNetAlloc<'a> {
-    pub fn new(next: &'a mut u32) -> Self {
-        Self { next }
+    pub fn new(
+        networks: &'a mut DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
+        generations: &'a mut Vec<u16>,
+    ) -> Self {
+        Self {
+            networks,
+            generations,
+        }
     }
 }
 
 impl NetworkIdAllocator<PowerNetworkId> for PowerNetAlloc<'_> {
     fn allocate(&mut self) -> PowerNetworkId {
-        let id = PowerNetworkId(*self.next);
-        *self.next += 1;
+        let id = self
+            .networks
+            .allocate(Arc::new(RwLock::new(PowerNetwork::new())));
+        bump_generation_on_allocate(self.generations, id.idx());
+        debug_assert_eq!(
+            self.generations.len(),
+            self.networks.capacity(),
+            "power_network_generations sidecar desynced from power_networks after PowerNetAlloc::allocate",
+        );
         id
+    }
+}
+
+/// Maintains a per-slot generation sidecar after a `DenseMap::allocate`
+/// call. Fresh slot → push `0`. Reused slot → `wrapping_add(1)`. See
+/// #76/#83 for the u16 safety precondition.
+///
+/// Generic over id type (the caller passes `id.idx()`) so the same
+/// helper serves `PowerNetAlloc` and `DroneNetAlloc`.
+///
+/// Invariant: after this call, `generations.len() ==
+/// networks.capacity()` of the backing `DenseMap`.
+#[inline]
+pub(crate) fn bump_generation_on_allocate(generations: &mut Vec<u16>, idx: usize) {
+    if idx == generations.len() {
+        generations.push(0);
+    } else {
+        debug_assert!(
+            idx < generations.len(),
+            "generation sidecar out of sync: idx={idx} len={}",
+            generations.len(),
+        );
+        generations[idx] = generations[idx].wrapping_add(1);
     }
 }
 

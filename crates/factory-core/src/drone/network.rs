@@ -9,6 +9,7 @@
 //! its (slightly stale) cached view of capacities.
 
 use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
 
 use crate::drone::cache::SupplierCache;
 use crate::drone::config::TransportCostConfig;
@@ -18,11 +19,67 @@ use crate::drone::messages::{
     DispatchNotification, DroneReturn,
 };
 use crate::drone::transport::TransportDistance;
+use crate::power::node_graph::bump_generation_on_allocate;
+use crate::utils::DenseMap;
 use factory_types::{
     CompactEnergy, DroneNetworkId, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
     TransportCostConfigId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+/// Slot-reusing allocator backing `DroneNetworkId` with `DenseMap::allocate`
+/// (post-#83 Part B).
+///
+/// Mirrors `PowerNetAlloc` / `FluidNetAlloc`. No `remove_drone_network`
+/// API exists today, so the free list stays empty in practice — the
+/// scaffolding is here for symmetry and for when a future remove path
+/// lands. Also owns the bump on `World::drone_network_generations`
+/// (umbrella #72).
+///
+/// Callers pass the constructed `DroneNetwork` (with a placeholder id);
+/// the allocator takes ownership, asks `DenseMap::allocate` for a slot,
+/// and re-stamps the network's id to the slot id via `set_id`.
+pub struct DroneNetAlloc<'a> {
+    pub networks: &'a mut DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
+    pub generations: &'a mut Vec<u16>,
+}
+
+impl<'a> DroneNetAlloc<'a> {
+    pub fn new(
+        networks: &'a mut DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
+        generations: &'a mut Vec<u16>,
+    ) -> Self {
+        Self {
+            networks,
+            generations,
+        }
+    }
+
+    /// Allocates a new `DroneNetworkId` slot and installs the given
+    /// network at that id (restamping its internal id). Bumps the
+    /// generation sidecar on slot reuse. Returns the allocated id.
+    pub fn allocate(&mut self, mut network: DroneNetwork) -> DroneNetworkId {
+        let placeholder = Arc::new(Mutex::new(DroneNetwork::new(
+            DroneNetworkId(0),
+            network.transport_cost_config_id,
+        )));
+        let id = self.networks.allocate(placeholder);
+        network.set_id(id);
+        *self
+            .networks
+            .get_mut(id)
+            .expect("slot just allocated")
+            .lock()
+            .expect("drone network lock poisoned") = network;
+        bump_generation_on_allocate(self.generations, id.idx());
+        debug_assert_eq!(
+            self.generations.len(),
+            self.networks.capacity(),
+            "drone_network_generations sidecar desynced from drone_networks after DroneNetAlloc::allocate",
+        );
+        id
+    }
+}
 
 /// Batch of cargo pickups to route to supplier segments.
 pub type CargoPickupBatch = Vec<(SegmentId, CargoPickup)>;
@@ -101,6 +158,14 @@ impl DroneNetwork {
     /// Returns the network ID.
     pub fn id(&self) -> DroneNetworkId {
         self.id
+    }
+
+    /// Overwrites the network's id. Only valid inside the `DroneNetAlloc`
+    /// allocator: a drone network is constructed with a placeholder id,
+    /// then `DenseMap::allocate` decides the actual slot, and this
+    /// setter re-stamps the id to match. Do not call from elsewhere.
+    pub(crate) fn set_id(&mut self, id: DroneNetworkId) {
+        self.id = id;
     }
 
     /// Returns the current tick.

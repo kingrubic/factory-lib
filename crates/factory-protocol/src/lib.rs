@@ -10,10 +10,10 @@
 pub mod mutation;
 
 use factory_types::{
-    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId,
-    FactoryRef, FlightId, FluidNetworkRef, FluidTankRef, ItemType, PassiveConsumerId,
-    PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, RouterRef, SegmentId, StationRef,
-    StorageRef, Ticks,
+    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DroneNetworkId,
+    EnergyBufferId, FactoryRef, FlightId, FluidNetworkRef, FluidTankRef, ItemType,
+    PassiveConsumerId, PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId,
+    RouterRef, SegmentId, StationRef, StorageRef, Ticks,
 };
 use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -368,6 +368,39 @@ pub struct WirePassiveGeneratorRef {
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireCyclicGeneratorRef {
     pub id: CyclicGeneratorId,
+    pub generation: u16,
+}
+
+/// Wire-format power network reference carrying the client's claimed
+/// per-slot generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_power_network_ref`, which
+/// checks `generation` against `World.power_network_generations` and
+/// returns an unforgeable `ValidatedPowerNetworkRef` on success or a
+/// `StaleRefError` on mismatch. Generation bumps happen when a freed
+/// `PowerNetworkId` slot is reused by `PowerNetAlloc` — either through
+/// a singleton-network split, a bridge-removal split, or a
+/// merge-released slot returned to the free list. See umbrella #72
+/// and issue #83 Part B.
+///
+/// No wire handler consumes this type yet.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WirePowerNetworkRef {
+    pub id: PowerNetworkId,
+    pub generation: u16,
+}
+
+/// Wire-format drone network reference carrying the client's claimed
+/// per-slot generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_drone_network_ref`. No
+/// remove path exists for drone networks today, so the sidecar
+/// populates only on fresh allocation (generation stays `0` until a
+/// future `remove_drone_network` API lands). See umbrella #72 and
+/// issue #83 Part B.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireDroneNetworkRef {
+    pub id: DroneNetworkId,
     pub generation: u16,
 }
 

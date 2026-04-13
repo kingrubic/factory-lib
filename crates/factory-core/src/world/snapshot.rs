@@ -141,10 +141,18 @@ pub struct WorldSnapshot {
     /// Registered power cycles (solar, wind, etc.).
     pub power_cycles: Vec<PowerCycle>,
 
-    /// ID generation counters.
+    /// ID generation counter.
     pub next_segment: usize,
-    pub next_power_network_id: u32,
-    pub next_drone_network_id: u32,
+
+    /// Per-slot generation sidecar for `PowerNetworkId`. Grows in
+    /// lockstep with `power_networks` and is consulted only at wire
+    /// ingress via `World::validate_power_network_ref` (#83 Part B).
+    pub power_network_generations: Vec<u16>,
+
+    /// Per-slot generation sidecar for `DroneNetworkId`. Grows in
+    /// lockstep with `drone_networks` and is consulted only at wire
+    /// ingress via `World::validate_drone_network_ref` (#83 Part B).
+    pub drone_network_generations: Vec<u16>,
 }
 
 /// Save file magic bytes. ASCII "FLIBSAVE".
@@ -230,7 +238,21 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `StationRef`, `DroneFlightSchedule.origin_station`/`destination_station`,
 ///   and every `StationId`-bearing payload shrink by 2 B per occurrence
 ///   (#83 Part B).
-pub const SAVE_VERSION: u32 = 13;
+/// - `14`: `PowerNetworkId` and `DroneNetworkId` migrate from monotonic
+///   `u32` counters to `DenseMap::allocate` freelist reuse via
+///   `PowerNetAlloc` / `DroneNetAlloc` allocator wrappers. `World` gains
+///   `power_network_generations: Vec<u16>` and
+///   `drone_network_generations: Vec<u16>` sidecars that grow in
+///   lockstep with their respective DenseMaps and bump on slot reuse;
+///   they are consulted only at wire ingress via
+///   `World::validate_power_network_ref` /
+///   `validate_drone_network_ref`. The `connect_power_nodes` merge
+///   path now `remove`s the absorbed network from `power_networks`, so
+///   its slot reenters the free list — before this change absorbed
+///   networks leaked as dead memory on every merge. The
+///   `next_power_network_id` / `next_drone_network_id` counters are
+///   removed from both `World` and `WorldSnapshot` (#83 Part B).
+pub const SAVE_VERSION: u32 = 14;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

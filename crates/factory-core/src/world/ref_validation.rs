@@ -15,9 +15,10 @@
 //! complete.
 
 use factory_types::{
-    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId,
-    FactoryRef, FluidNetworkRef, FluidTankRef, PassiveConsumerId, PassiveFluidSourceRef,
-    PassiveGeneratorId, PowerConsumerRef, RouterRef, StationRef, StorageRef,
+    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DroneNetworkId,
+    EnergyBufferId, FactoryRef, FluidNetworkRef, FluidTankRef, PassiveConsumerId,
+    PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId, RouterRef,
+    StationRef, StorageRef,
 };
 
 /// Generic stale-ref error.
@@ -511,6 +512,53 @@ impl ValidatedStationRef {
     }
 
     pub(crate) fn raw(&self) -> StationRef {
+        self.0
+    }
+}
+
+// =============================================================================
+// World-level network id Validated*Refs (#83 Part B)
+// =============================================================================
+//
+// `PowerNetworkId` and `DroneNetworkId` live directly on `World` in
+// `DenseMap`s with freelist reuse (post-#83 Part B). Allocation goes
+// through `PowerNetAlloc` / `DroneNetAlloc`, which bump the per-slot
+// generation sidecar on reuse. These wrappers guard the wire-ingress
+// lookup path via `World::validate_power_network_ref` /
+// `validate_drone_network_ref`.
+
+/// Unforgeable wrapper over `PowerNetworkId`. Construct via
+/// `World::validate_power_network_ref`.
+// TODO(#86): remove the dead-code gate when a wire handler consumes this.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedPowerNetworkRef(PowerNetworkId);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedPowerNetworkRef {
+    pub(super) fn new(id: PowerNetworkId) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn raw(&self) -> PowerNetworkId {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `DroneNetworkId`. Construct via
+/// `World::validate_drone_network_ref`.
+// TODO(#86): remove the dead-code gate when a wire handler consumes this.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedDroneNetworkRef(DroneNetworkId);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedDroneNetworkRef {
+    pub(super) fn new(id: DroneNetworkId) -> Self {
+        Self(id)
+    }
+
+    pub(crate) fn raw(&self) -> DroneNetworkId {
         self.0
     }
 }

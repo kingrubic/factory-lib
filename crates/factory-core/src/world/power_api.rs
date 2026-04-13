@@ -632,6 +632,9 @@ impl World {
     // =========================================================================
 
     /// Inserts a power network with a specific ID (for client sync).
+    ///
+    /// Grows `power_network_generations` in lockstep so subsequent
+    /// `PowerNetAlloc::allocate` calls see a consistent sidecar length.
     pub fn insert_power_network(
         &mut self,
         id: PowerNetworkId,
@@ -640,9 +643,12 @@ impl World {
         if self.power_networks.contains_key(id) {
             return Err(InsertError { id });
         }
-        self.next_power_network_id = self.next_power_network_id.max(id.0 + 1);
         self.power_networks
             .insert(id, Arc::new(RwLock::new(network)));
+        let idx = id.idx();
+        if self.power_network_generations.len() <= idx {
+            self.power_network_generations.resize(idx + 1, 0);
+        }
         Ok(())
     }
 
@@ -663,19 +669,14 @@ impl World {
     /// Add a new power node. Returns the node ID.
     /// The node is created in its own singleton network.
     pub fn add_power_node(&mut self) -> PowerNodeId {
-        let mut alloc = crate::power::PowerNetAlloc::new(&mut self.next_power_network_id);
-        let node_id = self.power_node_graph.add_node(&mut alloc);
-        let network_id = self
-            .power_node_graph
-            .network_for_node(node_id)
-            .expect("newly created node should have network");
-
-        // Initialize the PowerNetwork object in the HashMap
-        self.power_networks
-            .entry(network_id)
-            .or_insert_with(|| Arc::new(RwLock::new(PowerNetwork::new())));
-
-        node_id
+        let mut alloc = crate::power::PowerNetAlloc::new(
+            &mut self.power_networks,
+            &mut self.power_network_generations,
+        );
+        // `PowerNetAlloc::allocate` materializes an empty `PowerNetwork`
+        // inside the DenseMap at the allocated id, so no follow-up
+        // `entry(..).or_insert_with(..)` is needed here.
+        self.power_node_graph.add_node(&mut alloc)
     }
 
     /// Remove a power node and all its connections.
@@ -783,7 +784,10 @@ impl World {
             self.cyclic_generator_arrays.node[idx] = PowerNodeId::NONE;
         }
 
-        let mut alloc = crate::power::PowerNetAlloc::new(&mut self.next_power_network_id);
+        let mut alloc = crate::power::PowerNetAlloc::new(
+            &mut self.power_networks,
+            &mut self.power_network_generations,
+        );
         let removal = self.power_node_graph.remove_node(node_id, &mut alloc)?;
 
         // Handle network splits: recompute_networks_for_components assigns NEW IDs
@@ -1110,7 +1114,10 @@ impl World {
         a: PowerNodeId,
         b: PowerNodeId,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
-        let mut alloc = crate::power::PowerNetAlloc::new(&mut self.next_power_network_id);
+        let mut alloc = crate::power::PowerNetAlloc::new(
+            &mut self.power_networks,
+            &mut self.power_network_generations,
+        );
         let result = self.power_node_graph.disconnect_nodes(a, b, &mut alloc)?;
 
         let mut affected_factories = Vec::new();
@@ -1722,6 +1729,13 @@ impl World {
             seg.factory_arrays
                 .remap_power_network(old_network, new_network);
         }
+
+        // Release the absorbed network slot so it reenters the DenseMap
+        // free list. Before #83 Part B this was left behind as dead
+        // memory in `power_networks` — a per-merge leak. Now the next
+        // `PowerNetAlloc::allocate` reuses this slot and bumps the
+        // generation sidecar on the reused index.
+        self.power_networks.remove(old_network);
     }
 
     /// Sync a single factory's network assignment.
