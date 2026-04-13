@@ -22,8 +22,7 @@ use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, World};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    PowerNetworkId, PowerNodeId, SegmentId, SegmentLocalStationId, SlotLimitConfigId,
-    StationSlotId, StorageId,
+    PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId, StationId, StationSlotId, StorageId,
 };
 
 // Item type constants
@@ -666,7 +665,7 @@ fn build_demander_segment_with_capacity(
 fn get_station_slot_items(
     world: &World,
     segment_id: SegmentId,
-    station_idx: u32,
+    station_idx: u16,
     slot_idx: usize,
 ) -> u16 {
     world
@@ -682,7 +681,7 @@ fn get_station_slot_items(
 }
 
 /// Helper to get available drones from a station.
-fn get_station_available_drones(world: &World, segment_id: SegmentId, station_idx: u32) -> u16 {
+fn get_station_available_drones(world: &World, segment_id: SegmentId, station_idx: u16) -> u16 {
     world
         .segment(segment_id)
         .unwrap()
@@ -690,7 +689,7 @@ fn get_station_available_drones(world: &World, segment_id: SegmentId, station_id
         .unwrap()
         .drone_state()
         .station_arrays()
-        .available_drones(SegmentLocalStationId(station_idx))
+        .available_drones(StationId::new(station_idx))
 }
 
 // ============================================================================
@@ -1429,7 +1428,7 @@ fn min_batch_size_threshold() {
         .lock()
         .unwrap()
         .begin_mutation()
-        .station_slot_add_items(SegmentLocalStationId(0), StationSlotId(0), 20);
+        .station_slot_add_items(StationId::new(0), StationSlotId(0), 20);
 
     // Run more ticks
     for _ in 0..50 {
@@ -1631,7 +1630,7 @@ fn production_to_drone_to_consumption_chain() {
             .unwrap()
             .begin_mutation()
             .station_slot_add_items(
-                SegmentLocalStationId(0),
+                StationId::new(0),
                 StationSlotId(0),
                 storage_items.min(20) as u16,
             );
@@ -2021,7 +2020,7 @@ fn same_global_position_prefers_local_over_global() {
     let global_drones_seg0 = seg_0_guard
         .drone_state()
         .station_arrays()
-        .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Global);
+        .available_drones_for_mode(StationId::new(0), TransportMode::Global);
     drop(seg_0_guard);
 
     // If local was used, global drones should remain mostly unused
@@ -2344,11 +2343,11 @@ fn global_drone_returns_to_global_pool() {
         let initial_global = seg_0_guard
             .drone_state()
             .station_arrays()
-            .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Global);
+            .available_drones_for_mode(StationId::new(0), TransportMode::Global);
         let initial_local = seg_0_guard
             .drone_state()
             .station_arrays()
-            .available_drones(SegmentLocalStationId(0));
+            .available_drones(StationId::new(0));
         assert_eq!(initial_global, 1, "Should start with 1 global drone");
         assert_eq!(initial_local, 0, "Should have no local drones");
     }
@@ -2370,11 +2369,11 @@ fn global_drone_returns_to_global_pool() {
         let final_global = seg_1_guard
             .drone_state()
             .station_arrays()
-            .available_drones_for_mode(SegmentLocalStationId(0), TransportMode::Global);
+            .available_drones_for_mode(StationId::new(0), TransportMode::Global);
         let final_local = seg_1_guard
             .drone_state()
             .station_arrays()
-            .available_drones(SegmentLocalStationId(0));
+            .available_drones(StationId::new(0));
 
         // Global drone should have returned to global pool (at demander since PULL mode)
         // or supplier (if PUSH mode was used)

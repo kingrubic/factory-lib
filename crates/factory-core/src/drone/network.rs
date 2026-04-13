@@ -540,9 +540,7 @@ impl DroneNetwork {
 mod tests {
     use super::*;
     use crate::drone::messages::CapacityUpdate;
-    use factory_types::{
-        Coordinates, ItemType, RequestId, SegmentLocalStationId, StationRef, TransportMode,
-    };
+    use factory_types::{Coordinates, ItemType, RequestId, StationId, StationRef, TransportMode};
 
     fn test_cost_config() -> TransportCostConfig {
         TransportCostConfig::default_config()
@@ -579,7 +577,7 @@ mod tests {
             network_id: DroneNetworkId(0),
             demander: StationRef {
                 segment: factory_types::SegmentId::new(0, 0),
-                local: SegmentLocalStationId(0),
+                local: StationId::new(0),
             },
             demander_slot: StationSlotId(0),
             demander_coords: Coordinates::new(0, 0),
@@ -601,7 +599,7 @@ mod tests {
         // Set up a supplier with items at distance 10 from demander
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(1),
+            local: StationId::new(1),
         };
 
         let updates = vec![make_capacity_update(
@@ -617,7 +615,7 @@ mod tests {
         // Create a demand request from a demander WITH drones (PULL mode)
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let demand = DemandRequest {
@@ -664,7 +662,7 @@ mod tests {
         // Set up a push-enabled supplier with drones and energy
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let mut capacity_update = make_capacity_update(
@@ -684,7 +682,7 @@ mod tests {
         // Create a demand request from a demander WITHOUT drones (PUSH mode)
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let demand = DemandRequest {
@@ -724,7 +722,7 @@ mod tests {
         // Set up a push-enabled supplier with drones
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(2, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let mut capacity_update = make_capacity_update(
@@ -743,13 +741,13 @@ mod tests {
         // Demander 1: HAS drones (PULL mode)
         let demander1 = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         // Demander 2: NO drones (PUSH mode)
         let demander2 = StationRef {
             segment: factory_types::SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let demands = vec![
@@ -814,7 +812,7 @@ mod tests {
         // Set up a supplier WITHOUT push_enabled
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let capacity_update = make_capacity_update(
@@ -830,7 +828,7 @@ mod tests {
         // Create a demand request from a demander WITHOUT drones
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let demand = DemandRequest {
@@ -872,7 +870,7 @@ mod tests {
         // Set up a supplier at distance 50 from demander
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(1),
+            local: StationId::new(1),
         };
 
         let updates = vec![make_capacity_update(
@@ -887,7 +885,7 @@ mod tests {
 
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let demand = DemandRequest {
@@ -921,7 +919,7 @@ mod tests {
 
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         // First request for (demander, slot 0)
@@ -979,7 +977,7 @@ mod tests {
         // Set up supplier
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(1),
+            local: StationId::new(1),
         };
         network.ingest_capacity_updates(&[make_capacity_update(
             supplier,
@@ -993,7 +991,7 @@ mod tests {
         // Set up demand with available drone
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         let demand = DemandRequest {
             request_id: RequestId::new(0, 1),
@@ -1037,7 +1035,7 @@ mod tests {
         // Set up supplier close to demander (distance ~10)
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         network.ingest_capacity_updates(&[make_capacity_update(
             supplier,
@@ -1050,7 +1048,7 @@ mod tests {
 
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         let demand = DemandRequest {
             request_id: RequestId::new(0, 1),
@@ -1092,7 +1090,7 @@ mod tests {
 
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         network.ingest_capacity_updates(&[make_capacity_update(
             supplier,
@@ -1105,7 +1103,7 @@ mod tests {
 
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         let demand = DemandRequest {
             request_id: RequestId::new(0, 1),
@@ -1159,7 +1157,7 @@ mod tests {
         // Supplier with limited capacity (15 items)
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(5),
+            local: StationId::new(5),
         };
         network.ingest_capacity_updates(&[make_capacity_update(
             supplier,
@@ -1173,11 +1171,11 @@ mod tests {
         // Two demanders each wanting 10 items
         let demander1 = StationRef {
             segment: factory_types::SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         let demander2 = StationRef {
             segment: factory_types::SegmentId::new(2, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         let demands = vec![
@@ -1226,11 +1224,11 @@ mod tests {
         // Two suppliers, each with 5000 items
         let supplier1 = StationRef {
             segment: factory_types::SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         let supplier2 = StationRef {
             segment: factory_types::SegmentId::new(2, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         network.ingest_capacity_updates(&[
@@ -1254,7 +1252,7 @@ mod tests {
 
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
 
         // 10 sub-requests of 1000 each (simulating what the segment would emit
@@ -1307,7 +1305,7 @@ mod tests {
 
         let supplier = StationRef {
             segment: factory_types::SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         network.ingest_capacity_updates(&[make_capacity_update(
             supplier,
@@ -1320,7 +1318,7 @@ mod tests {
 
         let demander = StationRef {
             segment: factory_types::SegmentId::new(0, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         let demand = DemandRequest {
             request_id: RequestId::new(0, 1),

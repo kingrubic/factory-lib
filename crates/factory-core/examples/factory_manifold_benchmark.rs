@@ -63,8 +63,7 @@ use factory_core::world::World;
 use factory_core::world::mutation::{BeltEndpointRef, PendingEdgeSpec, StationSpec};
 use factory_types::{
     BeltDistance, BeltSpeed, Coordinates, DroneNetworkId, ItemType, PowerNetworkId, PowerNodeId,
-    SegmentId, SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId, StorageId,
-    StorageRef,
+    SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId, StorageRef,
 };
 
 // =============================================================================
@@ -345,7 +344,7 @@ fn add_supply_station(
     drone_net: DroneNetworkId,
     power_net: Option<PowerNetworkId>,
     coords: Coordinates,
-) -> SegmentLocalStationId {
+) -> StationId {
     let result = world
         .mutate_segment(seg_id, |m| {
             let station = m.add_station(StationSpec {
@@ -387,7 +386,7 @@ fn add_demand_station(
     drone_net: DroneNetworkId,
     power_net: Option<PowerNetworkId>,
     coords: Coordinates,
-) -> SegmentLocalStationId {
+) -> StationId {
     let result = world
         .mutate_segment(seg_id, |m| {
             let station = m.add_station(StationSpec {
@@ -418,12 +417,7 @@ fn add_demand_station(
 }
 
 /// Pre-seeds a supply station with initial items to bootstrap the pipeline.
-fn seed_supply_station(
-    world: &mut World,
-    seg_id: SegmentId,
-    station_local: SegmentLocalStationId,
-    count: u16,
-) {
+fn seed_supply_station(world: &mut World, seg_id: SegmentId, station_local: StationId, count: u16) {
     let station_ref = StationRef {
         segment: seg_id,
         local: station_local,

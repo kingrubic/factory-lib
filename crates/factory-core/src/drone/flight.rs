@@ -564,13 +564,13 @@ impl FlightArrays {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{RequestId, SegmentId, SegmentLocalStationId};
+    use factory_types::{RequestId, SegmentId, StationId};
 
     /// Helper to create a StationRef for tests.
-    fn station(segment: usize, local: u32) -> StationRef {
+    fn station(segment: usize, local: u16) -> StationRef {
         StationRef {
             segment: SegmentId::new(segment as u16, 0),
-            local: SegmentLocalStationId(local),
+            local: StationId::new(local),
         }
     }
 

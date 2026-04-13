@@ -140,8 +140,8 @@ use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
 use factory_types::{
-    DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, SegmentLocalStationId,
-    StationRef, StationSlotId, Ticks, TransportCostConfigId, TransportMode,
+    DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId, StationRef,
+    StationSlotId, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use station::StationSlotOps;
@@ -260,7 +260,7 @@ impl SegmentDroneState {
     /// This method:
     /// 1. Registers a power consumer for the station with segment power buffers
     /// 2. Adds the station to segment-local station arrays
-    /// 3. Returns the SegmentLocalStationId
+    /// 3. Returns the StationId
     ///
     /// The caller (Segment) is responsible for constructing the StationRef.
     pub fn add_station(
@@ -270,7 +270,7 @@ impl SegmentDroneState {
         coordinates: factory_types::Coordinates,
         network_id: DroneNetworkId,
         consumer_id: PowerConsumerId,
-    ) -> SegmentLocalStationId {
+    ) -> StationId {
         self.station_arrays
             .add(segment, config, coordinates, network_id, consumer_id)
     }
@@ -356,7 +356,7 @@ impl SegmentDroneState {
     /// Used for immediate capacity updates after pickups to minimize cache staleness.
     fn broadcast_slot_capacity(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         item_type: ItemType,
         segment: SegmentId,
@@ -478,7 +478,7 @@ impl SegmentDroneState {
         });
 
         for station_idx in 0..self.station_arrays.len() {
-            let station_id = SegmentLocalStationId(station_idx as u32);
+            let station_id = StationId::new(station_idx as u16);
 
             // Process timed wakes
             if self.station_arrays.wake_at_tick(station_id) <= current_tick {
@@ -529,7 +529,7 @@ impl SegmentDroneState {
     /// Returns `true` if at least one `DemandRequest` was pushed.
     fn process_station_demand_requests(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         segment: SegmentId,
         tick: Ticks,
         power_buffers: &StationPowerBuffers,
@@ -631,10 +631,7 @@ impl SegmentDroneState {
     }
 
     /// Collects demand slot information including min_batch and max_batch for each slot.
-    fn collect_demand_slots_with_min_batch(
-        &self,
-        station_id: SegmentLocalStationId,
-    ) -> Vec<DemandSlotInfo> {
+    fn collect_demand_slots_with_min_batch(&self, station_id: StationId) -> Vec<DemandSlotInfo> {
         let Some(config) = self.station_arrays.config(station_id) else {
             return Vec::new();
         };
@@ -757,7 +754,7 @@ impl SegmentDroneState {
         self.drone_queues.reset_broadcast_countdown();
 
         for station_idx in 0..self.station_arrays.len() {
-            let station_id = SegmentLocalStationId(station_idx as u32);
+            let station_id = StationId::new(station_idx as u16);
             self.broadcast_station_capacity(station_id, segment, current_tick, power_buffers);
         }
     }
@@ -765,7 +762,7 @@ impl SegmentDroneState {
     /// Broadcasts capacity for a single station's supply slots.
     pub fn broadcast_station_capacity(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         segment: SegmentId,
         tick: Ticks,
         power_buffers: &StationPowerBuffers,
@@ -831,18 +828,18 @@ mod tests {
     };
     use crate::power::StationPowerBuffers;
     use factory_types::{
-        Coordinates, DroneNetworkId, FlightId, PowerNetworkId, SegmentId, SegmentLocalStationId,
-        SlotLimitConfigId, StationRef, StationSlotId, TransportMode,
+        Coordinates, DroneNetworkId, FlightId, PowerNetworkId, SegmentId, SlotLimitConfigId,
+        StationId, StationRef, StationSlotId, TransportMode,
     };
 
     fn segment_id() -> SegmentId {
         SegmentId::new(0, 0)
     }
 
-    fn station_ref(local: u32) -> StationRef {
+    fn station_ref(local: u16) -> StationRef {
         StationRef {
             segment: segment_id(),
-            local: SegmentLocalStationId(local),
+            local: StationId::new(local),
         }
     }
 
@@ -862,13 +859,13 @@ mod tests {
     fn add_test_station(
         state: &mut SegmentDroneState,
         power_buffers: &mut StationPowerBuffers,
-    ) -> SegmentLocalStationId {
+    ) -> StationId {
         let config = test_station_config();
         let consumer_id = power_buffers.add_station_consumer(
             Some(PowerNetworkId(0)),
             config.energy_buffer_capacity,
             config.energy_charge_rate,
-            SegmentLocalStationId(state.station_arrays.len() as u32),
+            StationId::new(state.station_arrays.len() as u16),
         );
         state.add_station(
             segment_id(),
@@ -934,7 +931,7 @@ mod tests {
             request_id: RequestId::new(0, 0),
             dest_station: StationRef {
                 segment: SegmentId::new(99, 0),
-                local: SegmentLocalStationId(0),
+                local: StationId::new(0),
             },
             dest_slot: StationSlotId(0),
             item_type: 42,
@@ -1054,7 +1051,7 @@ mod tests {
             Some(PowerNetworkId(0)),
             config.energy_buffer_capacity,
             config.energy_charge_rate,
-            SegmentLocalStationId(0),
+            StationId::new(0),
         );
         let local_id = state.add_station(
             segment_id(),
@@ -1118,7 +1115,7 @@ mod tests {
             supplier_slot: StationSlotId(0),
             demander: StationRef {
                 segment: SegmentId::new(1, 0),
-                local: SegmentLocalStationId(0),
+                local: StationId::new(0),
             },
             demander_slot: StationSlotId(0),
             item_type: 42,
@@ -1172,7 +1169,7 @@ mod tests {
             Some(PowerNetworkId(0)),
             config.energy_buffer_capacity,
             config.energy_charge_rate,
-            SegmentLocalStationId(0),
+            StationId::new(0),
         );
         let local_id = state.add_station(
             segment_id(),
@@ -1193,7 +1190,7 @@ mod tests {
             supplier_slot: StationSlotId(0),
             demander: StationRef {
                 segment: SegmentId::new(1, 0),
-                local: SegmentLocalStationId(0),
+                local: StationId::new(0),
             },
             demander_slot: StationSlotId(0),
             item_type: 42,
@@ -1235,7 +1232,7 @@ mod tests {
             supplier_slot: StationSlotId(0),
             demander: StationRef {
                 segment: SegmentId::new(1, 0),
-                local: SegmentLocalStationId(0),
+                local: StationId::new(0),
             },
             demander_slot: StationSlotId(0),
             item_type: 42,
@@ -1292,7 +1289,7 @@ mod tests {
             Some(PowerNetworkId(0)),
             config.energy_buffer_capacity,
             config.energy_charge_rate,
-            SegmentLocalStationId(0),
+            StationId::new(0),
         );
         state.add_station(
             segment_id(),
@@ -1306,7 +1303,7 @@ mod tests {
 
         let supplier = StationRef {
             segment: SegmentId::new(1, 0),
-            local: SegmentLocalStationId(0),
+            local: StationId::new(0),
         };
         let update = crate::drone::messages::CapacityUpdate {
             supplier,

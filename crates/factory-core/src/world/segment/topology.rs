@@ -7,7 +7,7 @@ use crate::execution::{BatchSchedule, ExecutionStep};
 use crate::logistics::buffer::BufferRef;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, RouterId, SegmentLocalStationId, StationSlotId, StorageId};
+use factory_types::{BeltId, FactoryId, RouterId, StationId, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::graph_algorithms::{analyze_scc_dag, tarjan_scc};
@@ -80,8 +80,7 @@ impl Segment {
         }
 
         // Add station slots discovered from graph_edges (they're sparse, so scan edges)
-        let mut seen_station_slots: HashSet<(SegmentLocalStationId, StationSlotId)> =
-            HashSet::new();
+        let mut seen_station_slots: HashSet<(StationId, StationSlotId)> = HashSet::new();
         for edge in &self.graph_edges {
             if let Some(ref from) = edge.from
                 && let GraphNode::StationSlot(station_id, slot_id) = from.node()

@@ -6,10 +6,13 @@
 use super::DroneError;
 use super::config::{StationConfig, StationSlotConfig};
 use crate::logistics::buffer::ConnectionBufferArrays;
+use crate::utils::PackedBitmap;
+use crate::utils::soa_lifecycle::TombstonedArrays;
+use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
     CompactEnergy, CompactPower, ConnectionBufferId, Coordinates, DroneNetworkId, ItemType,
-    PowerConsumerId, SegmentId, SegmentLocalStationId, StationRef, StationSlotId, TICK_NEVER,
-    Ticks, TransportMode,
+    PowerConsumerId, SegmentId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks,
+    TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -559,7 +562,7 @@ impl SlotStateArrays {
 ///
 /// All slot query and mutation methods are provided as defaults.
 pub trait StationSlotOps {
-    /// The station ID type (StationId or SegmentLocalStationId).
+    /// The station ID type (StationId or StationId).
     type StationId: Copy;
 
     /// Converts the station ID to a usize index.
@@ -577,7 +580,7 @@ pub trait StationSlotOps {
     #[inline]
     fn slot_flat_idx(&self, station_id: Self::StationId, slot_id: StationSlotId) -> Option<usize> {
         self.slot_states()
-            .try_flat_idx(self.station_idx(station_id), slot_id.0 as usize)
+            .try_flat_idx(self.station_idx(station_id), slot_id.idx())
     }
 
     /// Returns items available to supply for a slot.
@@ -588,7 +591,7 @@ pub trait StationSlotOps {
         slot_id: StationSlotId,
     ) -> Option<u16> {
         self.slot_states()
-            .available_to_supply(self.station_idx(station_id), slot_id.0 as usize)
+            .available_to_supply(self.station_idx(station_id), slot_id.idx())
     }
 
     /// Returns space available to receive for a slot.
@@ -601,7 +604,7 @@ pub trait StationSlotOps {
     ) -> Option<u16> {
         self.slot_states().available_to_receive(
             self.station_idx(station_id),
-            slot_id.0 as usize,
+            slot_id.idx(),
             capacity,
         )
     }
@@ -615,7 +618,7 @@ pub trait StationSlotOps {
         capacity: u16,
     ) -> Option<u16> {
         self.slot_states()
-            .space_needed(self.station_idx(station_id), slot_id.0 as usize, capacity)
+            .space_needed(self.station_idx(station_id), slot_id.idx(), capacity)
     }
 
     /// Reserves items for an outbound flight.
@@ -628,7 +631,7 @@ pub trait StationSlotOps {
     ) {
         let idx = self.station_idx(station_id);
         self.slot_states_mut()
-            .reserve_outgoing(idx, slot_id.0 as usize, quantity);
+            .reserve_outgoing(idx, slot_id.idx(), quantity);
     }
 
     /// Reserves space for an inbound flight.
@@ -641,7 +644,7 @@ pub trait StationSlotOps {
     ) {
         let idx = self.station_idx(station_id);
         self.slot_states_mut()
-            .reserve_incoming(idx, slot_id.0 as usize, quantity);
+            .reserve_incoming(idx, slot_id.idx(), quantity);
     }
 
     /// Clears incoming reservation (after drone delivers).
@@ -654,7 +657,7 @@ pub trait StationSlotOps {
     ) {
         let idx = self.station_idx(station_id);
         self.slot_states_mut()
-            .clear_incoming_reservation(idx, slot_id.0 as usize, quantity);
+            .clear_incoming_reservation(idx, slot_id.idx(), quantity);
     }
 
     /// Adds items to a station slot.
@@ -667,7 +670,7 @@ pub trait StationSlotOps {
     ) {
         let idx = self.station_idx(station_id);
         self.slot_states_mut()
-            .add_items(idx, slot_id.0 as usize, quantity);
+            .add_items(idx, slot_id.idx(), quantity);
     }
 
     /// Removes items from a station slot and clears outgoing reservation.
@@ -681,7 +684,7 @@ pub trait StationSlotOps {
     ) {
         let idx = self.station_idx(station_id);
         self.slot_states_mut()
-            .remove_items_with_reservation(idx, slot_id.0 as usize, quantity);
+            .remove_items_with_reservation(idx, slot_id.idx(), quantity);
     }
 }
 
@@ -690,10 +693,25 @@ pub trait StationSlotOps {
 // =============================================================================
 
 /// SoA (Structure-of-Arrays) storage for segment-local stations.
-/// Indexed by SegmentLocalStationId (dense indices within this segment).
+/// Indexed by `StationId` (dense u16 indices within this segment).
 ///
 /// Stations are OWNED by segments in the parallel architecture.
 /// This enables each segment to process its stations without shared mutable state.
+///
+/// ## Slot lifecycle invariants
+///
+/// `StationId` is a narrow `u16` slot index (post-#83 Part B); the per-slot
+/// `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+/// only at wire ingress via `World::validate_station_ref` +
+/// `ValidatedStationRef`. Internal `is_valid` checks are pure liveness.
+///
+/// The hand-rolled `add` and `remove_station` are the only sanctioned
+/// slot-lifecycle mutators. All other methods treat slot state as read-only.
+/// Any new lifecycle-mutating method must touch `is_alive`, `free_list`,
+/// `generations`, and every data column a reused slot must not inherit from
+/// the prior occupant, in one function body. `WakeableArrays` is not impl'd
+/// here, so the semantic `wake_at_tick` field tracks scheduled station wakes
+/// independent of slot liveness.
 #[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentStationArrays {
     // === HOT PATH (every drone scheduling tick) ===
@@ -726,7 +744,19 @@ pub struct SegmentStationArrays {
     configs: Vec<StationConfig>,
     /// Maps to global identity (segment + local_id).
     global_ids: Vec<StationRef>,
+
+    // === TOMBSTONE STATE ===
+    /// Bitmap tracking live (non-tombstoned) slots.
+    is_alive: PackedBitmap,
+    /// Per-slot generation counters for stale ID detection (wire ABA defense).
+    generations: Vec<u16>,
+    /// Free list of reusable slot indices.
+    free_list: Vec<u16>,
+    /// Number of dead (tombstoned) slots.
+    dead_count: usize,
 }
+
+impl_tombstoned_arrays!(SegmentStationArrays, StationId, narrow, u16);
 
 impl SegmentStationArrays {
     /// Creates a new empty station arrays structure.
@@ -745,6 +775,14 @@ impl SegmentStationArrays {
     }
 
     /// Adds a station and returns its segment-local ID.
+    ///
+    /// Always appends a new slot. The tombstone `free_list` is populated by
+    /// `remove_station` for future wire-ABA defense, but `add` does not
+    /// consume from it yet: `SlotStateArrays` uses a flat per-station
+    /// base-offset layout that would require rewriting downstream offsets on
+    /// in-place reuse. Until that refactor lands, live ids stay monotonic and
+    /// the sidecar exercises the `NotFound` path only. TODO(#83B): enable
+    /// free-list reuse here once `SlotStateArrays::reset_station` exists.
     pub fn add(
         &mut self,
         segment: SegmentId,
@@ -752,13 +790,16 @@ impl SegmentStationArrays {
         coordinates: Coordinates,
         network_id: DroneNetworkId,
         power_consumer_id: PowerConsumerId,
-    ) -> SegmentLocalStationId {
-        let local = SegmentLocalStationId(self.is_awake.len() as u32);
-
+    ) -> StationId {
         let local_drones = config.local_drones.drone_count;
         let global_drones = config.global_drones.drone_count;
         let slot_count = config.slots.len();
 
+        let idx = self.is_awake.len();
+        let local = StationId::new(idx as u16);
+        self.is_alive.resize(idx + 1);
+        self.is_alive.set(idx);
+        self.generations.push(0);
         self.is_awake.push(true); // Start awake
         self.wake_at_tick.push(TICK_NEVER);
         self.available_local_drones.push(local_drones);
@@ -771,31 +812,50 @@ impl SegmentStationArrays {
         self.power_consumer_ids.push(power_consumer_id);
         self.configs.push(config);
         self.global_ids.push(StationRef { segment, local });
-
         local
+    }
+
+    /// Tombstones a station slot.
+    ///
+    /// Returns `true` if the slot was alive and has been marked dead. The
+    /// slot's flat `SlotStateArrays` rows remain in place; `add` does not
+    /// currently reuse free-list slots (see `add` docs). Callers are
+    /// responsible for any cross-container cleanup (e.g., unlinking flights
+    /// targeting this station) *before* invoking this.
+    #[cfg_attr(not(test), allow(dead_code))] // TODO(#86)
+    pub fn remove_station(&mut self, id: StationId) -> bool {
+        if !self.is_valid(id) {
+            return false;
+        }
+        let idx = id.idx();
+        // Clear semantic wake state so a tombstoned slot can't be iterated
+        // as "awake" by awake_stations.
+        self.is_awake[idx] = false;
+        self.wake_at_tick[idx] = TICK_NEVER;
+        self.mark_removed(id)
     }
 
     /// Returns whether a station is awake.
     #[inline]
-    pub fn is_awake(&self, id: SegmentLocalStationId) -> bool {
-        self.is_awake.get(id.0 as usize).copied().unwrap_or(false)
+    pub fn is_awake(&self, id: StationId) -> bool {
+        self.is_awake.get(id.idx()).copied().unwrap_or(false)
     }
 
     /// Wakes a station and clears any pending timed wake (redundant once awake).
     #[inline]
-    pub fn wake(&mut self, id: SegmentLocalStationId) {
-        if let Some(slot) = self.is_awake.get_mut(id.0 as usize) {
+    pub fn wake(&mut self, id: StationId) {
+        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
             *slot = true;
         }
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             *slot = TICK_NEVER;
         }
     }
 
     /// Puts a station to sleep.
     #[inline]
-    pub fn sleep(&mut self, id: SegmentLocalStationId) {
-        if let Some(slot) = self.is_awake.get_mut(id.0 as usize) {
+    pub fn sleep(&mut self, id: StationId) {
+        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
             *slot = false;
         }
     }
@@ -803,9 +863,9 @@ impl SegmentStationArrays {
     /// Returns the wake_at_tick for a station.
     /// Returns `TICK_NEVER` if no wake is scheduled.
     #[inline]
-    pub fn wake_at_tick(&self, id: SegmentLocalStationId) -> Ticks {
+    pub fn wake_at_tick(&self, id: StationId) -> Ticks {
         self.wake_at_tick
-            .get(id.0 as usize)
+            .get(id.idx())
             .copied()
             .unwrap_or(TICK_NEVER)
     }
@@ -814,8 +874,8 @@ impl SegmentStationArrays {
     ///
     /// Uses min-wins semantics: keeps the earlier of the existing and new wake tick.
     #[inline]
-    pub fn schedule_wake(&mut self, id: SegmentLocalStationId, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize)
+    pub fn schedule_wake(&mut self, id: StationId, tick: Ticks) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx())
             && tick < *slot
         {
             *slot = tick;
@@ -824,8 +884,8 @@ impl SegmentStationArrays {
 
     /// Clears any pending timed wake for a station.
     #[inline]
-    pub fn clear_scheduled_wake(&mut self, id: SegmentLocalStationId) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.0 as usize) {
+    pub fn clear_scheduled_wake(&mut self, id: StationId) {
+        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
             *slot = TICK_NEVER;
         }
     }
@@ -835,8 +895,8 @@ impl SegmentStationArrays {
     /// Used for the sleep decision: stations with no actionable demand sleep immediately.
     /// Uses `available_to_receive` (which accounts for `reserved_incoming`) to avoid
     /// duplicate requests for slots with in-flight deliveries.
-    pub fn has_actionable_demand(&self, id: SegmentLocalStationId) -> bool {
-        let Some(config) = self.configs.get(id.0 as usize) else {
+    pub fn has_actionable_demand(&self, id: StationId) -> bool {
+        let Some(config) = self.configs.get(id.idx()) else {
             return false;
         };
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
@@ -858,8 +918,8 @@ impl SegmentStationArrays {
     ///
     /// Used to schedule timed retries: the station has some space but not enough
     /// for a full batch, so it should wake later to re-check after belts drain items.
-    pub fn has_sub_threshold_demand(&self, id: SegmentLocalStationId) -> bool {
-        let Some(config) = self.configs.get(id.0 as usize) else {
+    pub fn has_sub_threshold_demand(&self, id: StationId) -> bool {
+        let Some(config) = self.configs.get(id.idx()) else {
             return false;
         };
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
@@ -905,25 +965,25 @@ impl SegmentStationArrays {
     /// Returns the number of available local drones.
     /// Defaults to local drones.
     #[inline]
-    pub fn available_drones(&self, id: SegmentLocalStationId) -> u16 {
+    pub fn available_drones(&self, id: StationId) -> u16 {
         self.available_local_drones
-            .get(id.0 as usize)
+            .get(id.idx())
             .copied()
             .unwrap_or(0)
     }
 
     /// Returns the number of available drones for a specific transport mode.
     #[inline]
-    pub fn available_drones_for_mode(&self, id: SegmentLocalStationId, mode: TransportMode) -> u16 {
+    pub fn available_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
         let (available, _) = self.drone_arrays_for_mode(mode);
-        available.get(id.0 as usize).copied().unwrap_or(0)
+        available.get(id.idx()).copied().unwrap_or(0)
     }
 
     /// Returns the number of in-flight drones for a specific transport mode.
     #[inline]
-    pub fn in_flight_drones_for_mode(&self, id: SegmentLocalStationId, mode: TransportMode) -> u16 {
+    pub fn in_flight_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
         let (_, in_flight) = self.drone_arrays_for_mode(mode);
-        in_flight.get(id.0 as usize).copied().unwrap_or(0)
+        in_flight.get(id.idx()).copied().unwrap_or(0)
     }
 
     /// Sets the total drone count for the given transport mode.
@@ -937,12 +997,12 @@ impl SegmentStationArrays {
     /// (cannot recall drones mid-flight).
     pub fn set_drone_count(
         &mut self,
-        id: SegmentLocalStationId,
+        id: StationId,
         mode: TransportMode,
         new_count: u16,
     ) -> Result<u16, DroneError> {
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
-        let idx = id.0 as usize;
+        let idx = id.idx();
         let avail = available.get(idx).copied().unwrap_or(0);
         let flying = in_flight.get(idx).copied().unwrap_or(0);
         let old_total = avail + flying;
@@ -959,18 +1019,14 @@ impl SegmentStationArrays {
     /// Dispatches a local drone (decrements available, increments in-flight).
     /// Returns true if successful. For backwards compatibility.
     #[inline]
-    pub fn dispatch_drone(&mut self, id: SegmentLocalStationId) -> bool {
+    pub fn dispatch_drone(&mut self, id: StationId) -> bool {
         self.dispatch_drone_for_mode(id, TransportMode::Local)
     }
 
     /// Dispatches a drone for a specific transport mode.
     #[inline]
-    pub fn dispatch_drone_for_mode(
-        &mut self,
-        id: SegmentLocalStationId,
-        mode: TransportMode,
-    ) -> bool {
-        let idx = id.0 as usize;
+    pub fn dispatch_drone_for_mode(&mut self, id: StationId, mode: TransportMode) -> bool {
+        let idx = id.idx();
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         if idx >= available.len() {
             return false;
@@ -986,14 +1042,14 @@ impl SegmentStationArrays {
     /// Returns a local drone to the station (increments available, decrements in-flight).
     /// For backwards compatibility.
     #[inline]
-    pub fn return_drone(&mut self, id: SegmentLocalStationId) {
+    pub fn return_drone(&mut self, id: StationId) {
         self.return_drone_for_mode(id, TransportMode::Local);
     }
 
     /// Returns a drone for a specific transport mode.
     #[inline]
-    pub fn return_drone_for_mode(&mut self, id: SegmentLocalStationId, mode: TransportMode) {
-        let idx = id.0 as usize;
+    pub fn return_drone_for_mode(&mut self, id: StationId, mode: TransportMode) {
+        let idx = id.idx();
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         if idx >= in_flight.len() {
             return;
@@ -1005,55 +1061,49 @@ impl SegmentStationArrays {
     }
 
     /// Returns whether any drone is available (local or global).
-    pub fn has_any_drone(&self, id: SegmentLocalStationId) -> bool {
+    pub fn has_any_drone(&self, id: StationId) -> bool {
         self.available_drones_for_mode(id, TransportMode::Local) > 0
             || self.available_drones_for_mode(id, TransportMode::Global) > 0
     }
 
     /// Returns the coordinates of a station.
     #[inline]
-    pub fn coordinates(&self, id: SegmentLocalStationId) -> Coordinates {
-        self.coordinates
-            .get(id.0 as usize)
-            .copied()
-            .unwrap_or_default()
+    pub fn coordinates(&self, id: StationId) -> Coordinates {
+        self.coordinates.get(id.idx()).copied().unwrap_or_default()
     }
 
     /// Sets the coordinates for a station.
     #[inline]
-    pub fn set_coordinates(&mut self, id: SegmentLocalStationId, coords: Coordinates) {
-        if let Some(c) = self.coordinates.get_mut(id.0 as usize) {
+    pub fn set_coordinates(&mut self, id: StationId, coords: Coordinates) {
+        if let Some(c) = self.coordinates.get_mut(id.idx()) {
             *c = coords;
         }
     }
 
     /// Returns the drone network ID for a station.
     #[inline]
-    pub fn network_id(&self, id: SegmentLocalStationId) -> DroneNetworkId {
-        self.network_ids
-            .get(id.0 as usize)
-            .copied()
-            .unwrap_or_default()
+    pub fn network_id(&self, id: StationId) -> DroneNetworkId {
+        self.network_ids.get(id.idx()).copied().unwrap_or_default()
     }
 
     /// Returns the power consumer ID for a station.
     #[inline]
-    pub fn power_consumer_id(&self, id: SegmentLocalStationId) -> PowerConsumerId {
+    pub fn power_consumer_id(&self, id: StationId) -> PowerConsumerId {
         self.power_consumer_ids
-            .get(id.0 as usize)
+            .get(id.idx())
             .copied()
             .unwrap_or(PowerConsumerId::new(0))
     }
 
     /// Returns the global station ID.
     #[inline]
-    pub fn global_id(&self, id: SegmentLocalStationId) -> Option<StationRef> {
-        self.global_ids.get(id.0 as usize).copied()
+    pub fn global_id(&self, id: StationId) -> Option<StationRef> {
+        self.global_ids.get(id.idx()).copied()
     }
 
     /// Returns a reference to the station config.
-    pub fn config(&self, id: SegmentLocalStationId) -> Option<&StationConfig> {
-        self.configs.get(id.0 as usize)
+    pub fn config(&self, id: StationId) -> Option<&StationConfig> {
+        self.configs.get(id.idx())
     }
 
     /// Returns a reference to the slot state arrays for direct access.
@@ -1070,14 +1120,9 @@ impl SegmentStationArrays {
 
     /// Adds items to a station slot.
     /// Sets the `became_non_empty` transition flag if the slot was empty.
-    pub fn add_items(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-        quantity: u16,
-    ) {
-        let si = station_id.0 as usize;
-        let sl = slot_id.0 as usize;
+    pub fn add_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
+        let si = station_id.idx();
+        let sl = slot_id.idx();
         if let Some(flat_idx) = self.slot_states.try_flat_idx(si, sl) {
             let was_empty = self.slot_states.item_count_at(flat_idx) == 0;
             self.slot_states.add_items(si, sl, quantity);
@@ -1090,14 +1135,9 @@ impl SegmentStationArrays {
     /// Removes items from a station slot (for pickup by drones).
     /// Also clears the corresponding outgoing reservation.
     /// Sets the `became_non_full` transition flag if the slot was at capacity.
-    pub fn remove_items(
-        &mut self,
-        station_id: SegmentLocalStationId,
-        slot_id: StationSlotId,
-        quantity: u16,
-    ) {
-        let si = station_id.0 as usize;
-        let sl = slot_id.0 as usize;
+    pub fn remove_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
+        let si = station_id.idx();
+        let sl = slot_id.idx();
         if let Some(flat_idx) = self.slot_states.try_flat_idx(si, sl) {
             let capacity = self
                 .configs
@@ -1116,30 +1156,30 @@ impl SegmentStationArrays {
     /// Calculates the distance to a target coordinate.
     ///
     /// Returns `None` if the station and target are in different dimensions.
-    pub fn distance_to(
-        &self,
-        station_id: SegmentLocalStationId,
-        target: Coordinates,
-    ) -> Option<f32> {
+    pub fn distance_to(&self, station_id: StationId, target: Coordinates) -> Option<f32> {
         self.coordinates(station_id).distance_to(&target)
     }
 
     /// Returns an iterator over all awake station IDs.
-    pub fn awake_stations(&self) -> impl Iterator<Item = SegmentLocalStationId> + '_ {
-        self.is_awake
-            .iter()
-            .enumerate()
-            .filter(|&(_, awake)| *awake)
-            .map(|(idx, _)| SegmentLocalStationId(idx as u32))
+    ///
+    /// Skips tombstoned slots (bitmap-accelerated via `is_alive`) and filters
+    /// to `is_awake = true`. Tombstoned slots have `is_awake` cleared by
+    /// `remove_station`, but the bitmap check is the authoritative liveness
+    /// gate and matches the iteration pattern used by other tombstoned SoAs.
+    pub fn awake_stations(&self) -> impl Iterator<Item = StationId> + '_ {
+        self.is_alive
+            .iter_set_bits()
+            .filter(|&idx| self.is_awake[idx])
+            .map(|idx| StationId::new(idx as u16))
     }
 
     /// Returns demand slots that need items (have space and are in demand mode).
     /// Skips unconfigured slots.
     pub fn demand_slots_needing(
         &self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
     ) -> Vec<(StationSlotId, ItemType, u16)> {
-        let idx = station_id.0 as usize;
+        let idx = station_id.idx();
         let config = match self.configs.get(idx) {
             Some(c) => c,
             None => return vec![],
@@ -1167,11 +1207,8 @@ impl SegmentStationArrays {
 
     /// Returns supply slots with available items.
     /// Skips unconfigured slots.
-    pub fn supply_slots(
-        &self,
-        station_id: SegmentLocalStationId,
-    ) -> Vec<(StationSlotId, ItemType, u16)> {
-        let idx = station_id.0 as usize;
+    pub fn supply_slots(&self, station_id: StationId) -> Vec<(StationSlotId, ItemType, u16)> {
+        let idx = station_id.idx();
         let config = match self.configs.get(idx) {
             Some(c) => c,
             None => return vec![],
@@ -1209,13 +1246,13 @@ impl SegmentStationArrays {
     /// Registers an input buffer ID for a station slot.
     pub fn add_slot_input_buffer(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         buf_id: ConnectionBufferId,
     ) {
         if let Some(flat_idx) = self
             .slot_states
-            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)
+            .try_flat_idx(station_id.idx(), slot_id.idx())
         {
             self.slot_states.add_input_buffer_at(flat_idx, buf_id);
         }
@@ -1224,13 +1261,13 @@ impl SegmentStationArrays {
     /// Registers an output buffer ID for a station slot.
     pub fn add_slot_output_buffer(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         buf_id: ConnectionBufferId,
     ) {
         if let Some(flat_idx) = self
             .slot_states
-            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)
+            .try_flat_idx(station_id.idx(), slot_id.idx())
         {
             self.slot_states.add_output_buffer_at(flat_idx, buf_id);
         }
@@ -1246,14 +1283,14 @@ impl SegmentStationArrays {
     /// Sets the `became_non_empty` transition flag if the slot was empty and items arrived.
     pub fn drain_input_buffers(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         capacity: u16,
         buffers: &mut ConnectionBufferArrays,
     ) {
         let flat_idx = match self
             .slot_states
-            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)
+            .try_flat_idx(station_id.idx(), slot_id.idx())
         {
             Some(idx) => idx,
             None => return,
@@ -1290,7 +1327,7 @@ impl SegmentStationArrays {
     /// Sets the `became_non_full` transition flag if the slot was at capacity and items left.
     pub fn fill_output_buffers(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         capacity: u16,
         item_type: ItemType,
@@ -1298,7 +1335,7 @@ impl SegmentStationArrays {
     ) {
         let flat_idx = match self
             .slot_states
-            .try_flat_idx(station_id.0 as usize, slot_id.0 as usize)
+            .try_flat_idx(station_id.idx(), slot_id.idx())
         {
             Some(idx) => idx,
             None => return,
@@ -1365,8 +1402,12 @@ impl SegmentStationArrays {
         debug_assert_eq!(self.configs.len(), len, "configs length mismatch");
         debug_assert_eq!(self.global_ids.len(), len, "global_ids length mismatch");
 
-        // Per-station drone bookkeeping: available + in_flight == config total
-        for i in 0..len {
+        // Tombstone invariants: generations length, bitmap capacity, free_list.
+        self.sanity_check_tombstone_invariants(len);
+
+        // Per-station drone bookkeeping: available + in_flight == config total.
+        // Only check live slots — tombstoned slots' parallel rows are stale.
+        for i in self.is_alive.iter_set_bits() {
             let local_total = self.available_local_drones[i] + self.in_flight_local_drones[i];
             let config_local = self.configs[i].local_drones.drone_count;
             debug_assert_eq!(
@@ -1399,11 +1440,11 @@ impl SegmentStationArrays {
 // =============================================================================
 
 impl StationSlotOps for SegmentStationArrays {
-    type StationId = SegmentLocalStationId;
+    type StationId = factory_types::StationId;
 
     #[inline]
     fn station_idx(&self, id: Self::StationId) -> usize {
-        id.0 as usize
+        id.idx()
     }
 
     #[inline]
@@ -1689,10 +1730,10 @@ mod tests {
         );
 
         // Slot states should have 3 slots for this station, all zero.
-        assert_eq!(arrays.slot_states().slot_count(id.0 as usize), 3);
-        assert_eq!(arrays.slot_states().item_count(id.0 as usize, 0), Some(0));
-        assert_eq!(arrays.slot_states().item_count(id.0 as usize, 1), Some(0));
-        assert_eq!(arrays.slot_states().item_count(id.0 as usize, 2), Some(0));
+        assert_eq!(arrays.slot_states().slot_count(id.idx()), 3);
+        assert_eq!(arrays.slot_states().item_count(id.idx(), 0), Some(0));
+        assert_eq!(arrays.slot_states().item_count(id.idx(), 1), Some(0));
+        assert_eq!(arrays.slot_states().item_count(id.idx(), 2), Some(0));
     }
 
     #[test]

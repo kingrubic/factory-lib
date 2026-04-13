@@ -7,9 +7,7 @@
 
 use crate::logistics::buffer::BufferRef;
 use crate::logistics::router::{PortDirection, RouterPort, RouterPortKind};
-use factory_types::{
-    BeltId, FactoryId, NodeId, RouterId, SegmentLocalStationId, StationSlotId, StorageId,
-};
+use factory_types::{BeltId, FactoryId, NodeId, RouterId, StationId, StationSlotId, StorageId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// A node in the segment's graph topology.
@@ -24,7 +22,7 @@ pub enum GraphNode {
     /// A storage node (buffers items).
     Storage(StorageId),
     /// A station slot for drone logistics (segment-local).
-    StationSlot(SegmentLocalStationId, StationSlotId),
+    StationSlot(StationId, StationSlotId),
     /// A router node (redistributes items between belts).
     Router(RouterId),
 }

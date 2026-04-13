@@ -9,7 +9,7 @@ use crate::execution::{
     SccBlock, partition_into_batches,
 };
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, RouterId, SegmentLocalStationId, StationSlotId, StorageId};
+use factory_types::{BeltId, FactoryId, RouterId, StationId, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::Segment;
@@ -46,7 +46,7 @@ impl Segment {
         let mut layer_routers: Vec<Vec<RouterId>> = vec![vec![]; num_layers];
         let mut layer_factories: Vec<Vec<FactoryId>> = vec![vec![]; num_layers];
         let mut layer_storages: Vec<Vec<StorageId>> = vec![vec![]; num_layers];
-        let mut layer_station_slots: Vec<Vec<(SegmentLocalStationId, StationSlotId)>> =
+        let mut layer_station_slots: Vec<Vec<(StationId, StationSlotId)>> =
             vec![vec![]; num_layers];
         let mut layer_step_order: Vec<Vec<LayerStep>> = vec![vec![]; num_layers];
 
@@ -402,7 +402,7 @@ impl Segment {
             Factory(FactoryId, Option<usize>),
             Router(RouterId, Option<usize>),
             Storage(StorageId),
-            StationSlot(SegmentLocalStationId, StationSlotId),
+            StationSlot(StationId, StationSlotId),
         }
 
         let classified: Vec<StepKind> = order
@@ -582,7 +582,7 @@ impl Segment {
             Factory(FactoryId, Option<usize>), // (id, batch_idx)
             Router(RouterId, Option<usize>),   // (id, batch_idx)
             Storage(StorageId),
-            StationSlot(SegmentLocalStationId, StationSlotId),
+            StationSlot(StationId, StationSlotId),
             SccBlock(usize),
         }
 

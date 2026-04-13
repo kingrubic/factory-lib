@@ -17,7 +17,7 @@
 use factory_types::{
     ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, EnergyBufferId,
     FactoryRef, FluidNetworkRef, FluidTankRef, PassiveConsumerId, PassiveFluidSourceRef,
-    PassiveGeneratorId, PowerConsumerRef, RouterRef, StorageRef,
+    PassiveGeneratorId, PowerConsumerRef, RouterRef, StationRef, StorageRef,
 };
 
 /// Generic stale-ref error.
@@ -354,9 +354,9 @@ impl ValidatedPassiveFluidSourceRef {
 // infrastructure for #82 so the pattern shape is settled before the
 // protocol migration (#75) lands wire-reachable power-buffer slot
 // mutations. Clients today don't hold handles to power-buffer slots
-// directly (stations are addressed via `SegmentLocalStationId`/
-// `StationId`), so this gate will likely persist longer than the fluid
-// ones. Suppress dead-code in non-test builds; the inline
+// directly (stations are addressed via `StationRef`), so this gate will
+// likely persist longer than the fluid ones. Suppress dead-code in
+// non-test builds; the inline
 // `power_consumer_sidecar_tests` module in `orchestrator.rs` exercises
 // every item.
 // TODO(#86): remove this gate when the first wire handler consumes
@@ -474,6 +474,43 @@ impl ValidatedCyclicGeneratorRef {
     }
 
     pub(crate) fn raw(&self) -> CyclicGeneratorId {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `StationRef` proving that a wire request's
+/// claimed generation has been checked against the server's per-slot
+/// sidecar inside `SegmentStationArrays`. Construct via
+/// `World::validate_station_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so
+/// `World::validate_station_ref` can return it, and so wire handlers in
+/// `world` can consume it.
+//
+// No wire handler consumes `ValidatedStationRef` yet — this is
+// infrastructure for #83 Part B so the pattern shape is settled before
+// the protocol migration (#75) lands wire-reachable station mutations.
+// Suppress dead-code in non-test builds; the inline
+// `station_sidecar_tests` module in `orchestrator.rs` exercises every
+// item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedStationRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedStationRef(StationRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedStationRef {
+    pub(super) fn new(r: StationRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> StationRef {
         self.0
     }
 }

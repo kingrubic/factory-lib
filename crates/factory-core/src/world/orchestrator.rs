@@ -931,9 +931,8 @@ impl World {
     /// See `validate_factory_ref` for the general shape and error
     /// semantics. Infrastructure for the wire-ABA defense umbrella; no
     /// wire handler consumes the returned `ValidatedPowerConsumerRef`
-    /// yet — clients today address stations via `StationRef`/
-    /// `SegmentLocalStationId`, not via direct power-buffer slot
-    /// handles.
+    /// yet — clients today address stations via `StationRef`, not via
+    /// direct power-buffer slot handles.
     //
     // TODO(#86): remove this dead-code gate when the first wire handler
     // for a power consumer mutation consumes the returned
@@ -977,6 +976,57 @@ impl World {
             });
         }
         Ok(ValidatedPowerConsumerRef::new(r))
+    }
+
+    /// Validates a wire-borne `StationRef` against the server's current
+    /// per-slot generation sidecar inside `SegmentStationArrays` (#83
+    /// Part B).
+    ///
+    /// See `validate_factory_ref` for the general shape and error
+    /// semantics. Infrastructure for the wire-ABA defense umbrella; no
+    /// wire handler consumes the returned `ValidatedStationRef` yet.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a station mutation consumes the returned `ValidatedStationRef`.
+    // Today only `station_sidecar_tests` calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_station_ref(
+        &self,
+        r: StationRef,
+        claimed_generation: u16,
+    ) -> Result<
+        super::ref_validation::ValidatedStationRef,
+        super::ref_validation::StaleRefError<StationRef>,
+    > {
+        use super::ref_validation::{StaleRefError, ValidatedStationRef};
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = segment.drone_state().station_arrays();
+        let Some(current_generation) = arrays.generation(r.local.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedStationRef::new(r))
     }
 
     /// Validates a wire-supplied `EnergyBufferId` against the per-slot
@@ -3579,9 +3629,7 @@ mod power_consumer_sidecar_tests {
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
-    use factory_types::{
-        PowerConsumerId, PowerConsumerRef, PowerNetworkId, SegmentId, SegmentLocalStationId,
-    };
+    use factory_types::{PowerConsumerId, PowerConsumerRef, PowerNetworkId, SegmentId, StationId};
 
     fn make_world_with_segment() -> (World, SegmentId) {
         let mut world = World::new();
@@ -3598,7 +3646,7 @@ mod power_consumer_sidecar_tests {
             Some(PowerNetworkId(0)),
             1_000,
             100,
-            SegmentLocalStationId(0),
+            StationId::new(0),
         );
         drop(seg);
         PowerConsumerRef::new(seg_id, id)
@@ -3728,6 +3776,177 @@ mod power_consumer_sidecar_tests {
     #[test]
     fn size_of_power_consumer_id_is_two_bytes() {
         assert_eq!(core::mem::size_of::<PowerConsumerId>(), 2);
+    }
+}
+
+#[cfg(test)]
+mod station_sidecar_tests {
+    //! Tests for the `SegmentStationArrays` per-slot generation sidecar
+    //! and `World::validate_station_ref` (#83 Part B). `StationId` is a
+    //! narrow `u16` segment-local slot index.
+    //!
+    //! **Known gap, intentional for this migration**: `add` is currently
+    //! append-only and does not consume the `free_list`. The flat
+    //! per-station base-offset layout of `SlotStateArrays` would need a
+    //! `reset_station` splice to safely rewrite a tombstoned slot's
+    //! storage in place. Until that lands, `add` never bumps the
+    //! generation sidecar and the `Mismatch` branch of
+    //! `validate_station_ref` is unreachable via the normal flow. The
+    //! scaffolding is still valuable: the `NotFound` branch catches
+    //! stale refs to tombstoned slots today, and when slot reuse lands
+    //! it will pick up the generation-bump automatically via the
+    //! existing `mark_removed`/`add` pair.
+    use super::*;
+    use crate::drone::config::{StationConfig, StationSlotConfig};
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{
+        Coordinates, DroneNetworkId, SegmentId, SlotLimitConfigId, StationId, StationRef,
+    };
+
+    fn make_world_with_segment() -> (World, SegmentId) {
+        let mut world = World::new();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id)
+    }
+
+    fn test_station_config() -> StationConfig {
+        StationConfig::new(
+            vec![
+                StationSlotConfig::supply(1, 100, false),
+                StationSlotConfig::demand(2, 100),
+            ],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(1)
+        .with_energy_buffer_capacity(1_000)
+        .with_charge_rate(10)
+    }
+
+    fn alloc_station(world: &World, seg_id: SegmentId) -> StationRef {
+        let seg_arc = world.segment(seg_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        seg.add_station(
+            test_station_config(),
+            Coordinates::new(0, 0),
+            DroneNetworkId(0),
+            None,
+        )
+    }
+
+    fn remove_station(world: &World, r: StationRef) -> bool {
+        let seg_arc = world.segment(r.segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        seg.drone_state_mut()
+            .station_arrays_mut()
+            .remove_station(r.local)
+    }
+
+    fn current_generation(world: &World, r: StationRef) -> Option<u16> {
+        let seg_arc = world.segment(r.segment)?;
+        let seg = seg_arc.lock().unwrap();
+        seg.drone_state().station_arrays().generation(r.local.idx())
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_station(&world, seg_id);
+        assert_eq!(current_generation(&world, r), Some(0));
+    }
+
+    #[test]
+    fn remove_tombstones_slot_without_bumping() {
+        // `remove_station` marks the slot dead but does not bump the
+        // sidecar — the bump happens on reuse. Since `add` is currently
+        // append-only, tombstoned slots keep their pre-remove generation
+        // indefinitely.
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_station(&world, seg_id);
+        assert!(remove_station(&world, r));
+        assert_eq!(
+            current_generation(&world, r),
+            Some(0),
+            "tombstoned slot should keep its pre-remove generation until reuse",
+        );
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_station(&world, seg_id);
+        let validated = world.validate_station_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_tombstoned_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_station(&world, seg_id);
+        assert!(remove_station(&world, r));
+        let err = world.validate_station_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _) = make_world_with_segment();
+        let bogus = StationRef::new(SegmentId::new(999, 0), StationId::new(0));
+        let err = world.validate_station_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_with_not_found() {
+        let (world, seg_id) = make_world_with_segment();
+        let bogus = StationRef::new(seg_id, StationId::new(42));
+        let err = world.validate_station_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_generation_mismatch_on_live_slot() {
+        // With no reuse path today, we synthesize a generation mismatch
+        // by claiming a non-zero generation on a freshly-allocated slot.
+        // Exercises the `Mismatch` branch without relying on slot reuse.
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_station(&world, seg_id);
+        let err = world.validate_station_ref(r, 7).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 7);
+                assert_eq!(current_generation, 0);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn rkyv_roundtrip_preserves_sidecar() {
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_station(&world, seg_id);
+        assert_eq!(current_generation(&world, r), Some(0));
+
+        let bytes = world.to_save_bytes().unwrap();
+        let restored = World::from_save_bytes(&bytes).unwrap();
+        assert_eq!(
+            current_generation(&restored, r),
+            Some(0),
+            "sidecar must survive rkyv round-trip",
+        );
+        assert!(restored.validate_station_ref(r, 0).is_ok());
+    }
+
+    #[test]
+    fn size_of_station_id_is_two_bytes() {
+        assert_eq!(core::mem::size_of::<StationId>(), 2);
     }
 }
 

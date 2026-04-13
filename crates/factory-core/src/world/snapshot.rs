@@ -221,7 +221,16 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   Each id shrinks from 8 B to 4 B, and each sidecar slot from 4 B to
 ///   2 B (#83). Closes the bespoke-SoA track of umbrella #72 for
 ///   world-level power.
-pub const SAVE_VERSION: u32 = 12;
+/// - `13`: `SegmentLocalStationId` renamed to `StationId` and narrowed
+///   from `u32` to `u16`. `SegmentStationArrays` gains a narrow-arm
+///   `impl_tombstoned_arrays!` with `is_alive`/`generations`/`free_list`/
+///   `dead_count` fields; its sidecar is consulted only at wire ingress
+///   via `World::validate_station_ref`. The dead world-level
+///   `StationId(u32)` and `GlobalSlotId` types are removed. Archived
+///   `StationRef`, `DroneFlightSchedule.origin_station`/`destination_station`,
+///   and every `StationId`-bearing payload shrink by 2 B per occurrence
+///   (#83 Part B).
+pub const SAVE_VERSION: u32 = 13;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

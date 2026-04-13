@@ -371,12 +371,12 @@ impl SupplierCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{DroneNetworkId, SegmentId, SegmentLocalStationId};
+    use factory_types::{DroneNetworkId, SegmentId, StationId};
 
-    fn make_station(segment: usize, local: u32) -> StationRef {
+    fn make_station(segment: usize, local: u16) -> StationRef {
         StationRef {
             segment: SegmentId::new(segment as u16, 0),
-            local: SegmentLocalStationId(local),
+            local: StationId::new(local),
         }
     }
 

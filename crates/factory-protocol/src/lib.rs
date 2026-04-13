@@ -302,6 +302,28 @@ pub struct WirePowerConsumerRef {
     pub generation: u16,
 }
 
+/// Wire-format station reference carrying the client's claimed per-slot
+/// generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_station_ref`, which checks
+/// `generation` against the per-slot sidecar inside
+/// `SegmentStationArrays` and returns an unforgeable
+/// `ValidatedStationRef` on success or a `StaleRefError` on mismatch.
+/// See umbrella #72 and issue #83 Part B.
+///
+/// The sidecar is `u16` wide; ABA correctness requires that no client's
+/// view can be stale enough for the field to wrap past the server's
+/// value. This is enforced by the server's drift/resync threshold — see
+/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+///
+/// No wire handler consumes this type yet. It is defined so that the
+/// shape is nailed down for later protocol work.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireStationRef {
+    pub r: StationRef,
+    pub generation: u16,
+}
+
 // =============================================================================
 // World-level power wire refs (#83)
 // =============================================================================

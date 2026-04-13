@@ -7,8 +7,8 @@ use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, StationSpec,
 };
 use factory_types::{
-    Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNodeId, SegmentLocalStationId,
-    SlotLimitConfigId, StationRef, StationSlotId, StorageId, StorageRef, TransportMode,
+    Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNodeId, SlotLimitConfigId, StationId,
+    StationRef, StationSlotId, StorageId, StorageRef, TransportMode,
 };
 
 const ITEM_A: ItemType = 1;
@@ -214,7 +214,7 @@ fn station_energy_level_starts_at_zero() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
     let energy = world.station_energy_level(station_ref).unwrap();
     assert_eq!(energy, 0);
@@ -239,7 +239,7 @@ fn station_drone_counts_matches_config() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
     let (available, in_flight, total) = world
         .station_drone_counts(station_ref, TransportMode::Local)
@@ -268,7 +268,7 @@ fn station_slot_add_and_remove_items() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
     let slot = StationSlotId(0);
 
@@ -306,7 +306,7 @@ fn station_slot_remove_items_clamps_to_available() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
     let slot = StationSlotId(0);
 
@@ -341,7 +341,7 @@ fn add_station_drones_increments_count() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
 
     // Start with 2 local drones, add 3 more
@@ -372,7 +372,7 @@ fn remove_station_drones_decrements_count() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
 
     // Start with 2 local drones, remove 1
@@ -403,7 +403,7 @@ fn remove_station_drones_returns_err_when_exceeding_available() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
 
     // Try to remove 5 when only 2 available — should return Err
@@ -423,7 +423,7 @@ fn station_info_returns_none_for_invalid_station() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(99),
+        local: StationId::new(99),
     };
     assert!(world.station_info(station_ref).is_none());
 }
@@ -443,7 +443,7 @@ fn station_slot_ops_return_none_for_invalid_slot() {
 
     let station_ref = StationRef {
         segment: segment_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
 
     // Slot 5 doesn't exist (station has only slot 0)

@@ -11,8 +11,7 @@ use factory_core::world::mutation::{
 use factory_core::world::{StorageSpec, World};
 use factory_types::{
     Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, PowerNodeId,
-    SegmentLocalStationId, SlotLimitConfigId, StationRef, StationSlotId, StorageId, StorageRef,
-    TICK_NEVER,
+    SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER,
 };
 
 const ITEM_A: ItemType = 1;
@@ -46,7 +45,7 @@ fn add_second_power(world: &mut World) -> (PowerNodeId, PowerNetworkId) {
 fn station_slot_items(
     world: &World,
     segment_id: factory_types::SegmentId,
-    station_idx: u32,
+    station_idx: u16,
     slot_idx: usize,
 ) -> u16 {
     world
@@ -62,7 +61,7 @@ fn station_slot_items(
 }
 
 /// Helper to check if a station is awake.
-fn station_is_awake(world: &World, segment_id: factory_types::SegmentId, station_idx: u32) -> bool {
+fn station_is_awake(world: &World, segment_id: factory_types::SegmentId, station_idx: u16) -> bool {
     world
         .segment(segment_id)
         .unwrap()
@@ -70,14 +69,14 @@ fn station_is_awake(world: &World, segment_id: factory_types::SegmentId, station
         .unwrap()
         .drone_state()
         .station_arrays()
-        .is_awake(SegmentLocalStationId(station_idx))
+        .is_awake(StationId::new(station_idx))
 }
 
 /// Helper to read station wake_at_tick.
 fn station_wake_at_tick(
     world: &World,
     segment_id: factory_types::SegmentId,
-    station_idx: u32,
+    station_idx: u16,
 ) -> u32 {
     world
         .segment(segment_id)
@@ -86,7 +85,7 @@ fn station_wake_at_tick(
         .unwrap()
         .drone_state()
         .station_arrays()
-        .wake_at_tick(SegmentLocalStationId(station_idx))
+        .wake_at_tick(StationId::new(station_idx))
 }
 
 /// Supply station spec with configurable push, drones, energy.
@@ -161,7 +160,7 @@ fn drone_delivers_items_belt_carries_to_storage() {
 
     let supply_ref = StationRef {
         segment: seg_a_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
     world.station_slot_add_items(supply_ref, StationSlotId(0), 50);
 
@@ -541,7 +540,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
 fn station_slot_reserved_incoming(
     world: &World,
     segment_id: factory_types::SegmentId,
-    station_idx: u32,
+    station_idx: u16,
     slot_idx: usize,
 ) -> u16 {
     world
@@ -598,7 +597,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
 
     let supply_ref = StationRef {
         segment: seg_a_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
     world.station_slot_add_items(supply_ref, StationSlotId(0), 50);
 
@@ -681,7 +680,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
 
     let supply_ref = StationRef {
         segment: seg_a_id,
-        local: SegmentLocalStationId(0),
+        local: StationId::new(0),
     };
     world.station_slot_add_items(supply_ref, StationSlotId(0), 100);
 
@@ -781,7 +780,7 @@ fn concurrent_drone_deliveries_respect_capacity() {
     for station_local in 0..2 {
         let supply_ref = StationRef {
             segment: seg_a_id,
-            local: SegmentLocalStationId(station_local),
+            local: StationId(station_local),
         };
         world.station_slot_add_items(supply_ref, StationSlotId(0), 100);
     }

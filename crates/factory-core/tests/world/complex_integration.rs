@@ -27,8 +27,7 @@ use factory_core::utils::builders::{
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, World};
 use factory_types::{
-    Coordinates, DroneNetworkId, ItemType, SegmentId, SegmentLocalStationId, SlotLimitConfigId,
-    StationSlotId,
+    Coordinates, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
 };
 
 // =========================================================================
@@ -150,7 +149,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .lock()
         .unwrap()
         .begin_mutation()
-        .station_slot_add_items(SegmentLocalStationId(0), StationSlotId(0), items_to_seed);
+        .station_slot_add_items(StationId::new(0), StationSlotId(0), items_to_seed);
 
     // Run to allow drone transfers
     for _ in 0..60 {
@@ -1443,7 +1442,7 @@ fn three_segment_drone_relay_chain() {
         .lock()
         .unwrap()
         .begin_mutation()
-        .station_slot_add_items(SegmentLocalStationId(0), StationSlotId(0), seed_count);
+        .station_slot_add_items(StationId::new(0), StationSlotId(0), seed_count);
 
     // Phase 2: Run drones for first hop (seg0 → seg1)
     for _ in 0..80 {
@@ -1473,9 +1472,9 @@ fn three_segment_drone_relay_chain() {
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         // Remove from demander (station 0, slot 0)
-        mutation.station_slot_remove_items(SegmentLocalStationId(0), StationSlotId(0), relay_count);
+        mutation.station_slot_remove_items(StationId::new(0), StationSlotId(0), relay_count);
         // Add to supplier (station 1, slot 0)
-        mutation.station_slot_add_items(SegmentLocalStationId(1), StationSlotId(0), relay_count);
+        mutation.station_slot_add_items(StationId::new(1), StationSlotId(0), relay_count);
     }
 
     // Phase 3: Run drones for second hop (seg1 → seg2)

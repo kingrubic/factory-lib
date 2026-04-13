@@ -270,7 +270,7 @@ pub const ITEM_SIZE: u16 = 128;  // Size of one item slot on a belt
 pub enum NodeId {
     Factory(FactoryId),
     Storage(StorageId),
-    StationSlot(SegmentLocalStationId, StationSlotId),
+    StationSlot(StationId, StationSlotId),
     Router(RouterId),
 }
 ```

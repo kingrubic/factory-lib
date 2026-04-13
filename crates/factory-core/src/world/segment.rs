@@ -20,8 +20,8 @@ use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
     BeltId, CompactEnergy, Coordinates, DenseId, DroneNetworkId, FactoryId, FluidNetworkId,
-    PowerNetworkId, ResearchTypeId, RouterId, SegmentId, SegmentLocalStationId, StationRef,
-    StationSlotId, StorageId, Ticks, TransportCostConfigId, TransportMode,
+    PowerNetworkId, ResearchTypeId, RouterId, SegmentId, StationId, StationRef, StationSlotId,
+    StorageId, Ticks, TransportCostConfigId, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -315,15 +315,13 @@ pub struct Segment {
     pub(super) belt_to_graph_edge: Vec<usize>,
     /// Maps station slot to execution order index for O(1) wake bitmap lookup.
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) station_slot_to_order_index: HashMap<(SegmentLocalStationId, StationSlotId), usize>,
+    pub(super) station_slot_to_order_index: HashMap<(StationId, StationSlotId), usize>,
     /// Precomputed input belts for each station slot (belts that feed into slot).
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) station_slot_input_belts:
-        HashMap<(SegmentLocalStationId, StationSlotId), Vec<BeltId>>,
+    pub(super) station_slot_input_belts: HashMap<(StationId, StationSlotId), Vec<BeltId>>,
     /// Precomputed output belts for each station slot (belts that slot feeds into).
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) station_slot_output_belts:
-        HashMap<(SegmentLocalStationId, StationSlotId), Vec<BeltId>>,
+    pub(super) station_slot_output_belts: HashMap<(StationId, StationSlotId), Vec<BeltId>>,
 
     // === Pre-computed Belt Endpoint Flags (derived — rebuilt on deserialization) ===
     /// Cached bitmap: belt at index `bid.idx()` has an input source.
@@ -1131,12 +1129,12 @@ impl Segment {
         power_network_id: Option<PowerNetworkId>,
     ) -> StationRef {
         // Register station as power consumer using the segment-local index
-        let local_idx = self.drone_state.station_arrays().len() as u32;
+        let local_idx = self.drone_state.station_arrays().len() as u16;
         let consumer_id = self.power_buffers.add_station_consumer(
             power_network_id,
             config.energy_buffer_capacity,
             config.energy_charge_rate,
-            SegmentLocalStationId(local_idx),
+            StationId::new(local_idx),
         );
 
         // Add to station arrays with segment ID for StationRef construction
@@ -1478,7 +1476,7 @@ impl Segment {
     /// fills output buffers from item_count, and wakes neighboring belts on transitions.
     pub(super) fn execute_station_slot(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         current_tick: Ticks,
     ) {
@@ -1518,7 +1516,7 @@ impl Segment {
     /// clears them, and wakes the appropriate neighboring belts for the next tick.
     pub(super) fn wake_station_slot_neighbors(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         slot_id: StationSlotId,
         current_tick: Ticks,
     ) {
@@ -1569,14 +1567,14 @@ impl Segment {
     /// Wakes a station (marks as awake for current tick).
     ///
     /// Note: Station arrays still use the is_awake model (not yet migrated to wake_at_tick).
-    pub fn wake_station(&mut self, station_id: SegmentLocalStationId) {
+    pub fn wake_station(&mut self, station_id: StationId) {
         self.drone_state.station_arrays_mut().wake(station_id);
     }
 
     /// Gets the coordinates of a station in this segment.
     ///
     /// Returns None if the station does not exist.
-    pub fn station_coords(&self, station_id: SegmentLocalStationId) -> Option<Coordinates> {
+    pub fn station_coords(&self, station_id: StationId) -> Option<Coordinates> {
         if (station_id.0 as usize) < self.drone_state.station_arrays().len() {
             Some(self.drone_state.station_arrays().coordinates(station_id))
         } else {
@@ -1585,7 +1583,7 @@ impl Segment {
     }
 
     /// Returns observed state of a station.
-    pub fn station_info(&self, id: SegmentLocalStationId) -> Option<StationInfo> {
+    pub fn station_info(&self, id: StationId) -> Option<StationInfo> {
         let arrays = self.drone_state.station_arrays();
         let config = arrays.config(id)?.clone();
         let consumer_id = arrays.power_consumer_id(id);
@@ -1618,7 +1616,7 @@ impl Segment {
     }
 
     /// Returns the current energy buffer level for a station.
-    pub fn station_energy_level(&self, id: SegmentLocalStationId) -> Option<CompactEnergy> {
+    pub fn station_energy_level(&self, id: StationId) -> Option<CompactEnergy> {
         let arrays = self.drone_state.station_arrays();
         if (id.0 as usize) >= arrays.len() {
             return None;
@@ -1630,7 +1628,7 @@ impl Segment {
     /// Returns (available, in_flight, total) drone counts for a station.
     pub fn station_drone_counts(
         &self,
-        id: SegmentLocalStationId,
+        id: StationId,
         mode: TransportMode,
     ) -> Option<(u16, u16, u16)> {
         let arrays = self.drone_state.station_arrays();

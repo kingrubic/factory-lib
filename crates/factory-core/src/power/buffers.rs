@@ -23,8 +23,7 @@ use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
-    CompactEnergy, CompactPower, Power, PowerConsumerId, PowerNetworkId, PowerRemainder,
-    SegmentLocalStationId,
+    CompactEnergy, CompactPower, Power, PowerConsumerId, PowerNetworkId, PowerRemainder, StationId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -36,7 +35,7 @@ use super::network::PowerNetwork;
 pub enum PowerConsumerType {
     /// Station with variable consumption (per-trip energy).
     /// Uses segment-local station ID since power buffers are segment-local.
-    Station(SegmentLocalStationId),
+    Station(StationId),
 }
 
 /// Segment-local energy storage for station power consumers.
@@ -108,7 +107,7 @@ impl StationPowerBuffers {
         network_id: Option<PowerNetworkId>,
         buffer_capacity: CompactEnergy,
         charge_rate: CompactPower,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
     ) -> PowerConsumerId {
         let net_id = network_id.unwrap_or(PowerNetworkId::NONE);
         let consumer_type = PowerConsumerType::Station(station_id);
@@ -328,7 +327,7 @@ mod tests {
             Some(PowerNetworkId(0)),
             capacity,
             charge_rate,
-            SegmentLocalStationId(0),
+            StationId::new(0),
         );
         (buffers, id, network)
     }
@@ -521,21 +520,13 @@ mod tests {
     #[test]
     fn slot_reuse_after_remove() {
         let mut buffers = StationPowerBuffers::new();
-        let id1 = buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            1000,
-            100,
-            SegmentLocalStationId(0),
-        );
+        let id1 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));
         assert_eq!(id1.idx(), 0);
 
         buffers.remove_consumer(id1);
-        let id2 = buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            2000,
-            200,
-            SegmentLocalStationId(1),
-        );
+        let id2 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 2000, 200, StationId::new(1));
 
         // Should reuse slot 0; sidecar bumps on reuse. Narrow ids id1/id2
         // compare equal (same u16 slot), but the per-slot generation
@@ -550,12 +541,8 @@ mod tests {
     #[test]
     fn stale_id_returns_defaults() {
         let mut buffers = StationPowerBuffers::new();
-        let id = buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            1000,
-            100,
-            SegmentLocalStationId(0),
-        );
+        let id =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));
 
         buffers.remove_consumer(id);
 
@@ -577,12 +564,8 @@ mod tests {
         let mut buffers = StationPowerBuffers::new();
         let network = PowerNetwork::new();
 
-        let id1 = buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            1000,
-            100,
-            SegmentLocalStationId(0),
-        );
+        let id1 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));
 
         // Charge up the buffer.
         let satisfactions = [POWER_SCALE];
@@ -595,12 +578,8 @@ mod tests {
         buffers.remove_consumer(id1);
 
         // Add a new consumer that reuses the same slot.
-        let id2 = buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            2000,
-            200,
-            SegmentLocalStationId(1),
-        );
+        let id2 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 2000, 200, StationId::new(1));
 
         assert_eq!(id2.idx(), id1.idx());
         assert_eq!(buffers.generation(id2.idx()), Some(1));
@@ -613,12 +592,8 @@ mod tests {
         let mut buffers = StationPowerBuffers::new();
         let network = PowerNetwork::new();
 
-        let id = buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            1000,
-            100,
-            SegmentLocalStationId(0),
-        );
+        let id =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));
 
         // Tick to bring charging online.
         let satisfactions = [POWER_SCALE];
@@ -635,18 +610,10 @@ mod tests {
         let mut buffers = StationPowerBuffers::new();
         let network = PowerNetwork::new();
 
-        let id1 = buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            1000,
-            100,
-            SegmentLocalStationId(0),
-        );
-        let id2 = buffers.add_station_consumer(
-            Some(PowerNetworkId(0)),
-            1000,
-            100,
-            SegmentLocalStationId(1),
-        );
+        let id1 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));
+        let id2 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(1));
 
         buffers.remove_consumer(id1);
 

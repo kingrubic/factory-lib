@@ -10,7 +10,7 @@ use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
-use factory_types::{PowerConsumerId, RequestId, SegmentLocalStationId, StationSlotId, Ticks};
+use factory_types::{PowerConsumerId, RequestId, StationId, StationSlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Interval between capacity broadcasts (in ticks).
@@ -20,7 +20,7 @@ pub const CAPACITY_BROADCAST_INTERVAL: Ticks = 10;
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingRequest {
     /// The station that made this request.
-    pub station_id: SegmentLocalStationId,
+    pub station_id: StationId,
     /// The power consumer ID for energy refunds.
     pub consumer_id: PowerConsumerId,
     /// When the request was submitted.
@@ -324,7 +324,7 @@ mod tests {
     // Helper constructors for minimal distinguishable messages.
 
     fn station(index: u16) -> StationRef {
-        StationRef::new(SegmentId::new(index, 0), SegmentLocalStationId(0))
+        StationRef::new(SegmentId::new(index, 0), StationId::new(0))
     }
 
     fn capacity_update(tick: Ticks) -> CapacityUpdate {

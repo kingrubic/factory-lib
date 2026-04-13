@@ -218,14 +218,14 @@ pub struct DroneReturn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{SegmentId, SegmentLocalStationId};
+    use factory_types::{SegmentId, StationId};
 
     #[test]
     fn capacity_update_creation() {
         let update = CapacityUpdate {
             supplier: StationRef {
                 segment: SegmentId::new(0, 0),
-                local: SegmentLocalStationId(1),
+                local: StationId::new(1),
             },
             slot_id: StationSlotId(0),
             item_type: 42,

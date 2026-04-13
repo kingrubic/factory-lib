@@ -78,7 +78,7 @@ use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, Coordinates, DroneNetworkId, FactoryId,
     FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, FluidVolume, ItemBatch,
     NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
-    SegmentLocalStationId, SlotLimitConfigId, StationSlotId, StorageId, TransportMode,
+    SlotLimitConfigId, StationId, StationSlotId, StorageId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -124,7 +124,7 @@ pub enum BufferedNodeRef {
     /// An existing storage container in the segment.
     ExistingStorage(StorageId),
     /// An existing station slot in the segment.
-    ExistingStationSlot(SegmentLocalStationId, StationSlotId),
+    ExistingStationSlot(StationId, StationSlotId),
     /// A factory that will be created by this mutation.
     PendingFactory(PendingFactoryId),
     /// A storage container that will be created by this mutation.
@@ -259,7 +259,7 @@ impl ConnectionTarget {
     }
 
     /// Create a connection target for an existing station slot.
-    pub fn station_slot(id: SegmentLocalStationId, slot: StationSlotId) -> Self {
+    pub fn station_slot(id: StationId, slot: StationSlotId) -> Self {
         ConnectionTarget::Buffered {
             node: BufferedNodeRef::ExistingStationSlot(id, slot),
             index: 0,
@@ -363,7 +363,7 @@ impl BeltEndpointRef {
     }
 
     /// Creates a connected endpoint targeting an existing station slot.
-    pub fn station_slot(id: SegmentLocalStationId, slot: StationSlotId) -> Self {
+    pub fn station_slot(id: StationId, slot: StationSlotId) -> Self {
         Self::Connected(ConnectionTarget::station_slot(id, slot))
     }
 
@@ -433,7 +433,7 @@ pub enum MutationError {
     BeltEndAlreadyDangling { belt: BeltId, end: BeltEnd },
     /// Referenced station slot was not found.
     StationSlotNotFound {
-        station: SegmentLocalStationId,
+        station: StationId,
         slot: StationSlotId,
     },
     /// Reconnection would create a forbidden router-to-router edge.
@@ -678,7 +678,7 @@ pub struct CommitResult {
     /// Mapping from pending belt IDs to actual belt IDs.
     pub belt_id_map: HashMap<PendingBeltId, BeltId>,
     /// Mapping from pending station IDs to actual segment-local station IDs.
-    pub station_id_map: HashMap<PendingStationId, SegmentLocalStationId>,
+    pub station_id_map: HashMap<PendingStationId, StationId>,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
     /// Power generators that went offline during removal.
@@ -751,7 +751,7 @@ impl CommitResult {
     }
 
     /// Looks up the actual station ID for a pending ID.
-    pub fn station(&self, pending: PendingStationId) -> Option<SegmentLocalStationId> {
+    pub fn station(&self, pending: PendingStationId) -> Option<StationId> {
         self.station_id_map.get(&pending).copied()
     }
 }
@@ -1684,7 +1684,7 @@ impl<'a> SegmentMutation<'a> {
     // =========================================================================
 
     /// Sets the coordinates for a station in this segment.
-    pub fn set_station_coords(&mut self, station_id: SegmentLocalStationId, coords: Coordinates) {
+    pub fn set_station_coords(&mut self, station_id: StationId, coords: Coordinates) {
         self.segment
             .drone_state
             .station_arrays_mut()
@@ -1696,7 +1696,7 @@ impl<'a> SegmentMutation<'a> {
     /// Adjusts available drones by the delta. Returns the previous total count.
     pub fn set_station_drone_count(
         &mut self,
-        station_id: SegmentLocalStationId,
+        station_id: StationId,
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, DroneError> {
@@ -1710,7 +1710,7 @@ impl<'a> SegmentMutation<'a> {
     /// Wakes the station so it can evaluate dispatch opportunities.
     pub fn station_slot_add_items(
         &mut self,
-        id: SegmentLocalStationId,
+        id: StationId,
         slot: StationSlotId,
         quantity: u16,
     ) -> Option<u16> {
@@ -1727,7 +1727,7 @@ impl<'a> SegmentMutation<'a> {
     /// Wakes the station so it can re-evaluate demand.
     pub fn station_slot_remove_items(
         &mut self,
-        id: SegmentLocalStationId,
+        id: StationId,
         slot: StationSlotId,
         quantity: u16,
     ) -> Option<u16> {
@@ -1744,7 +1744,7 @@ impl<'a> SegmentMutation<'a> {
     /// Increases drone count for a station. Returns new total. Wakes the station.
     pub fn add_station_drones(
         &mut self,
-        id: SegmentLocalStationId,
+        id: StationId,
         mode: TransportMode,
         count: u16,
     ) -> Option<u16> {
@@ -1765,7 +1765,7 @@ impl<'a> SegmentMutation<'a> {
     /// Decreases drone count for a station. Returns new total.
     pub fn remove_station_drones(
         &mut self,
-        id: SegmentLocalStationId,
+        id: StationId,
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, DroneError> {

@@ -309,7 +309,7 @@ macro_rules! define_simple_id {
 ///
 /// ```ignore
 /// define_ref_type!(FactoryRef, FactoryId);
-/// define_ref_type!(StationRef, SegmentLocalStationId);
+/// define_ref_type!(StationRef, StationId);
 /// ```
 macro_rules! define_ref_type {
     ($name:ident, $local:ty) => {
@@ -679,7 +679,7 @@ pub enum NodeId {
     /// Uses segment-local station ID since station slots only participate in
     /// belt topology within their containing segment. Cross-segment station
     /// coordination uses [`StationRef`] directly in drone messages.
-    StationSlot(SegmentLocalStationId, StationSlotId),
+    StationSlot(StationId, StationSlotId),
     /// Router for item distribution between belts.
     Router(RouterId),
 }
@@ -1082,9 +1082,28 @@ impl FactoryFluidPort {
 // Drone Logistics IDs (Mixed - see individual types)
 // =============================================================================
 
-define_simple_id!(StationId, u32);
-define_simple_id!(SegmentLocalStationId, u32);
-define_ref_type!(StationRef, SegmentLocalStationId);
+define_simple_id!(StationId, u16);
+
+impl StationId {
+    /// Creates a new station ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedStationRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `SegmentStationArrays`. See #83.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+define_ref_type!(StationRef, StationId);
 
 /// Globally unique request identifier for drone logistics.
 ///
@@ -1152,40 +1171,17 @@ define_simple_id!(FlightId, u32);
 define_simple_id!(StationSlotId, u32);
 define_simple_id!(TransportCostConfigId, u32);
 
-/// Globally unique identifier for a station slot.
-/// Combines station identity with slot index for self-contained slot references.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    Hash,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-pub struct GlobalSlotId {
-    pub station_id: StationId,
-    pub slot_index: u32,
-}
-
-impl GlobalSlotId {
-    /// Creates a new global slot ID.
+impl StationSlotId {
+    /// Creates a new station slot ID.
     #[inline]
-    pub const fn new(station_id: StationId, slot_index: u32) -> Self {
-        Self {
-            station_id,
-            slot_index,
-        }
+    pub const fn new(idx: u32) -> Self {
+        Self(idx)
     }
 
-    /// Returns the slot index as a StationSlotId.
+    /// Returns the slot index as `usize` for array indexing.
     #[inline]
-    pub const fn slot_id(&self) -> StationSlotId {
-        StationSlotId(self.slot_index)
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
     }
 }
 
