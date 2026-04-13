@@ -48,7 +48,7 @@ impl Segment {
             // must reference an existing network and appear in its membership list.
             self.fluid_buffers.for_each_alive_consumer(|cid| {
                 if let Some(nid) = self.fluid_buffers.consumer_network_id(cid) {
-                    let network = self.fluid_networks.get(&nid);
+                    let network = self.fluid_networks.get(nid);
                     debug_assert!(
                         network.is_some(),
                         "consumer {cid:?} references non-existent network {nid:?}"
@@ -62,7 +62,7 @@ impl Segment {
             });
             self.fluid_buffers.for_each_alive_producer(|pid| {
                 if let Some(nid) = self.fluid_buffers.producer_network_id(pid) {
-                    let network = self.fluid_networks.get(&nid);
+                    let network = self.fluid_networks.get(nid);
                     debug_assert!(
                         network.is_some(),
                         "producer {pid:?} references non-existent network {nid:?}"
@@ -77,7 +77,7 @@ impl Segment {
 
             // Reverse check: every ID in a network's membership list must be
             // alive and point back to that network.
-            for (&nid, network) in &self.fluid_networks {
+            for (nid, network) in &self.fluid_networks {
                 for &cid in network.consumers() {
                     debug_assert!(
                         self.fluid_buffers.consumer_network_id(cid) == Some(nid),

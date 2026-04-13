@@ -16,6 +16,7 @@ factory-types = { workspace = true }
 rkyv = { workspace = true }
 tracing = { workspace = true }
 fixedbitset = "0.5"
+flate2 = "1"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

@@ -809,7 +809,7 @@ pub enum FactoryStatus {
 
 /// SoA layout for factory hot-path execution data.
 /// Indexed by FactoryId (dense indices within segment).
-#[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+#[derive(Debug, Default, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FactoryArrays {
     // === TOMBSTONE TRACKING ===
     /// Whether each slot is alive (not removed). Used for validity checks.
@@ -870,8 +870,41 @@ pub struct FactoryArrays {
     // === OPTIMIZATION CACHES ===
     /// Reusable cache for grouping factories by network during fast-forward.
     /// Cleared and reused each tick to avoid repeated allocations.
+    ///
+    /// **BTreeMap** for deterministic iteration order on the tick path.
+    /// `fast_forward_mid_cycle` iterates this map to apply batched power
+    /// accounting and `last_computed_tick` updates — HashMap iteration would
+    /// be seeded per-process and could desync lockstep peers. See commit
+    /// c1075d4 for the project-wide policy.
     #[rkyv(with = rkyv::with::Skip)]
-    network_groups_cache: std::collections::HashMap<usize, Vec<usize>>,
+    network_groups_cache: std::collections::BTreeMap<usize, Vec<usize>>,
+}
+
+impl PartialEq for FactoryArrays {
+    /// Compares logical SoA state. The `network_groups_cache` field is
+    /// excluded: it is a per-tick reusable grouping buffer (cleared and
+    /// rebuilt each call to `fast_forward_mid_cycle`) with no simulation
+    /// meaning, and it is rkyv-skipped — including it here would make
+    /// rkyv-round-tripped arrays compare unequal to the originals they
+    /// came from.
+    fn eq(&self, other: &Self) -> bool {
+        self.is_alive == other.is_alive
+            && self.generations == other.generations
+            && self.dead_count == other.dead_count
+            && self.free_list == other.free_list
+            && self.wake_at_tick == other.wake_at_tick
+            && self.remaining_ticks_in_cycle == other.remaining_ticks_in_cycle
+            && self.last_computed_tick == other.last_computed_tick
+            && self.ticks_per_cycle_stored == other.ticks_per_cycle_stored
+            && self.input_buffer_ids == other.input_buffer_ids
+            && self.output_buffer_ids == other.output_buffer_ids
+            && self.configs == other.configs
+            && self.slot_limit_config_ids == other.slot_limit_config_ids
+            && self.last_observed_power == other.last_observed_power
+            && self.is_online == other.is_online
+            && self.fluid_consumer_ids == other.fluid_consumer_ids
+            && self.fluid_producer_ids == other.fluid_producer_ids
+    }
 }
 
 impl FactoryArrays {

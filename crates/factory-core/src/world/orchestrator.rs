@@ -1968,6 +1968,75 @@ impl World {
             pool: ThreadPool::new(1),
         }
     }
+
+    /// Serializes this world into a self-contained, versioned save blob.
+    ///
+    /// Returns a `Vec<u8>` containing the 8-byte magic [`SAVE_MAGIC`], a
+    /// little-endian [`SAVE_VERSION`], and the gzip-compressed rkyv-encoded
+    /// [`WorldSnapshot`]. The caller owns the bytes and chooses the transport
+    /// (write to disk, stream over the network, store in a database, etc.).
+    /// This function does not touch the filesystem.
+    ///
+    /// [`SAVE_MAGIC`]: super::snapshot::SAVE_MAGIC
+    /// [`SAVE_VERSION`]: super::snapshot::SAVE_VERSION
+    /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
+    pub fn to_save_bytes(&self) -> Result<Vec<u8>, super::snapshot::SaveError> {
+        use std::io::Write;
+
+        use super::snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError};
+
+        let snapshot = self.snapshot();
+        let rkyv_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
+            .map_err(|e| SaveError::Rkyv(e.to_string()))?;
+
+        let mut out = Vec::with_capacity(SAVE_MAGIC.len() + 4 + rkyv_bytes.len() / 2);
+        out.extend_from_slice(SAVE_MAGIC);
+        out.extend_from_slice(&SAVE_VERSION.to_le_bytes());
+
+        let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::default());
+        encoder.write_all(&rkyv_bytes)?;
+        let out = encoder.finish()?;
+        Ok(out)
+    }
+
+    /// Reconstructs a `World` from a save blob previously produced by
+    /// [`World::to_save_bytes`].
+    ///
+    /// Rejects blobs with the wrong magic or a version that does not match
+    /// [`SAVE_VERSION`]. The returned world uses a single-worker thread pool;
+    /// call [`World::set_thread_count`] to restore parallelism.
+    ///
+    /// [`SAVE_VERSION`]: super::snapshot::SAVE_VERSION
+    pub fn from_save_bytes(bytes: &[u8]) -> Result<Self, super::snapshot::SaveError> {
+        use std::io::Read;
+
+        use super::snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, WorldSnapshot};
+
+        let header_len = SAVE_MAGIC.len() + 4;
+        if bytes.len() < header_len {
+            return Err(SaveError::BadMagic);
+        }
+        if &bytes[..SAVE_MAGIC.len()] != SAVE_MAGIC {
+            return Err(SaveError::BadMagic);
+        }
+        let mut version_bytes = [0u8; 4];
+        version_bytes.copy_from_slice(&bytes[SAVE_MAGIC.len()..header_len]);
+        let version = u32::from_le_bytes(version_bytes);
+        if version != SAVE_VERSION {
+            return Err(SaveError::VersionMismatch {
+                found: version,
+                expected: SAVE_VERSION,
+            });
+        }
+
+        let mut decoder = flate2::read::GzDecoder::new(&bytes[header_len..]);
+        let mut rkyv_bytes = Vec::new();
+        decoder.read_to_end(&mut rkyv_bytes)?;
+
+        let snapshot = rkyv::from_bytes::<WorldSnapshot, rkyv::rancor::Error>(&rkyv_bytes)
+            .map_err(|e| SaveError::Rkyv(e.to_string()))?;
+        Ok(Self::from_snapshot(snapshot))
+    }
 }
 
 impl Default for World {

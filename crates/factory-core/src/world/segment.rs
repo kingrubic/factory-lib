@@ -109,7 +109,20 @@ pub struct Segment {
     /// Segment-local fluid buffers for factory fluid I/O.
     pub(super) fluid_buffers: FluidBufferArrays,
     /// Fluid networks owned by this segment.
-    pub(super) fluid_networks: HashMap<FluidNetworkId, FluidNetwork>,
+    ///
+    /// **DenseMap** (Vec-backed sparse ID store) for two reasons:
+    /// - Deterministic iteration order on the tick path. The fluid phase in
+    ///   `batch_exec.rs` iterates this map to advance networks, collect
+    ///   dirty IDs, and wake blocked factories; HashMap iteration would be
+    ///   seeded per-process and desync lockstep peers (see commit c1075d4).
+    /// - Matches how `World` stores power/drone networks. Fluid networks
+    ///   used to live on `World` in a `DenseMap<_, Arc<RwLock<FluidNetwork>>>`
+    ///   before commit c9cdaac moved them to `Segment`; that move
+    ///   inadvertently switched the container to `HashMap` while dropping
+    ///   the `Arc<RwLock<>>` wrapper. DenseMap is the right storage for this
+    ///   access pattern (sparse monotonic `u16` IDs, O(1) lookup, cache-
+    ///   friendly iteration, idiomatic across the rest of the crate).
+    pub(super) fluid_networks: DenseMap<FluidNetworkId, FluidNetwork>,
     /// Fluid tank SoA arrays for tanks on this segment's networks.
     pub(super) fluid_tanks: FluidTankArrays,
     /// Fluid passive source SoA arrays for sources on this segment's networks.
@@ -317,6 +330,53 @@ pub struct Segment {
     compiled_state: Option<super::compiled_state::CompiledSegmentState>,
 }
 
+impl Segment {
+    /// Test/debug helper: returns the names of `Segment` fields whose values
+    /// differ between `self` and `other`, using the same set of fields as
+    /// `PartialEq`. Empty slice means the segments are equal. Useful for
+    /// narrowing down snapshot / determinism round-trip test failures.
+    pub fn eq_diff(&self, other: &Self) -> Vec<&'static str> {
+        let mut diffs = Vec::new();
+        if self.current_tick != other.current_tick {
+            diffs.push("current_tick");
+        }
+        if self.belts != other.belts {
+            diffs.push("belts");
+        }
+        if self.storages != other.storages {
+            diffs.push("storages");
+        }
+        if self.factory_arrays != other.factory_arrays {
+            diffs.push("factory_arrays");
+        }
+        if self.router_arrays != other.router_arrays {
+            diffs.push("router_arrays");
+        }
+        if self.belt_sleep_arrays != other.belt_sleep_arrays {
+            diffs.push("belt_sleep_arrays");
+        }
+        if self.connection_buffers != other.connection_buffers {
+            diffs.push("connection_buffers");
+        }
+        if self.power_buffers != other.power_buffers {
+            diffs.push("power_buffers");
+        }
+        if self.network_satisfactions != other.network_satisfactions {
+            diffs.push("network_satisfactions");
+        }
+        if self.network_power_delivered != other.network_power_delivered {
+            diffs.push("network_power_delivered");
+        }
+        if self.fluid_buffers != other.fluid_buffers {
+            diffs.push("fluid_buffers");
+        }
+        if self.drone_state != other.drone_state {
+            diffs.push("drone_state");
+        }
+        diffs
+    }
+}
+
 impl PartialEq for Segment {
     fn eq(&self, other: &Self) -> bool {
         // Compare core execution state (functionally identical)
@@ -411,7 +471,7 @@ impl Segment {
             router_arrays,
             power_buffers,
             fluid_buffers: FluidBufferArrays::new(),
-            fluid_networks: HashMap::new(),
+            fluid_networks: DenseMap::new(),
             fluid_tanks: FluidTankArrays::new(),
             fluid_sources: PassiveFluidSourceArrays::new(),
             fluid_node_graph: FluidNodeGraph::new(),
@@ -535,13 +595,6 @@ impl Segment {
 
         // Mark topology as dirty so recompute_execution_order runs fully
         self.order_dirty = true;
-
-        // Clear incoming reservations: pending_requests is skipped during serialization
-        // (defaults to empty), so reserved_incoming would be orphaned without this.
-        self.drone_state
-            .station_arrays_mut()
-            .slot_states_mut()
-            .clear_all_incoming_reservations();
 
         // Rebuild execution order, batch schedule, entity-to-belt indices,
         // station slot adjacency, and belt topology caches
@@ -722,12 +775,12 @@ impl Segment {
 
     /// Returns a reference to a fluid network owned by this segment.
     pub fn fluid_network(&self, id: FluidNetworkId) -> Option<&FluidNetwork> {
-        self.fluid_networks.get(&id)
+        self.fluid_networks.get(id)
     }
 
     /// Returns a mutable reference to a fluid network owned by this segment.
     pub fn fluid_network_mut(&mut self, id: FluidNetworkId) -> Option<&mut FluidNetwork> {
-        self.fluid_networks.get_mut(&id)
+        self.fluid_networks.get_mut(id)
     }
 
     /// Inserts a fluid network into this segment.
@@ -737,7 +790,7 @@ impl Segment {
 
     /// Removes a fluid network from this segment.
     pub(crate) fn remove_fluid_network(&mut self, id: FluidNetworkId) -> Option<FluidNetwork> {
-        self.fluid_networks.remove(&id)
+        self.fluid_networks.remove(id)
     }
 
     /// Returns a reference to the segment's fluid tank arrays.
@@ -762,7 +815,7 @@ impl Segment {
 
     /// Returns an iterator over all fluid network IDs owned by this segment.
     pub fn fluid_network_ids(&self) -> impl Iterator<Item = FluidNetworkId> + '_ {
-        self.fluid_networks.keys().copied()
+        self.fluid_networks.keys()
     }
 
     /// Returns a reference to the segment's fluid node graph.

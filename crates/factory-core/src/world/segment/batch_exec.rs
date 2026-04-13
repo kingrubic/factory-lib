@@ -97,7 +97,7 @@ impl Segment {
             let _span = tracing::trace_span!("fluid_wake_scan").entered();
             self.fluid_networks_scratch.clear();
             self.fluid_networks_scratch2.clear();
-            for (&nid, network) in &self.fluid_networks {
+            for (nid, network) in &self.fluid_networks {
                 if network.satisfaction_increased() || network.drain_rate_became_positive() {
                     self.fluid_networks_scratch.push(nid);
                 }
@@ -114,7 +114,7 @@ impl Segment {
                 let factory_arrays = &mut self.factory_arrays;
 
                 for &nid in &scratch {
-                    if let Some(network) = fluid_networks.get(&nid) {
+                    if let Some(network) = fluid_networks.get(nid) {
                         for &cid in network.consumers() {
                             if fluid_buffers.consumer_has_wake_threshold(cid)
                                 && let Some(owner) = fluid_buffers.factory_for_consumer(cid)
@@ -143,7 +143,7 @@ impl Segment {
                 let satisfaction_changed = &mut self.sync_satisfaction_changed;
 
                 for &nid in &scratch2 {
-                    if let Some(network) = fluid_networks.get(&nid) {
+                    if let Some(network) = fluid_networks.get(nid) {
                         for &cid in network.consumers() {
                             if let Some(owner) = fluid_buffers.factory_for_consumer(cid) {
                                 satisfaction_changed.set(owner.idx());
@@ -205,7 +205,7 @@ impl Segment {
         {
             let _span = tracing::trace_span!("apply_fluid_reports").entered();
             for report in &self.fluid_reports {
-                if let Some(network) = self.fluid_networks.get_mut(&report.network_id) {
+                if let Some(network) = self.fluid_networks.get_mut(report.network_id) {
                     match report.kind {
                         super::FluidReportKind::ConsumptionOnline => {
                             network.report_consumption_online(report.rate);

@@ -337,7 +337,7 @@ pub struct BeltItemPosition {
 /// - **Input**: items drop onto the back of the belt whenever `empty_space_back >=
 ///   ITEM_SIZE`. New space is created by items advancing forward. For empty belts,
 ///   one immediate placement is allowed, then earned distance governs the rest.
-#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct Belt {
     length: BeltDistance,
     speed: BeltSpeed,
@@ -378,6 +378,25 @@ pub struct Belt {
     /// Reset at start of each execution method.
     #[rkyv(with = rkyv::with::Skip)]
     last_run_back_added: u16,
+}
+
+impl PartialEq for Belt {
+    /// Compares logical belt state only. Per-run scratch counters
+    /// (`direct_access_gen`, `run_gen`, `last_run_front_consumed`,
+    /// `last_run_back_added`) are excluded because they are incremental-sync
+    /// bookkeeping for the compiled-state cache — they carry no simulation
+    /// meaning and are rkyv-skipped, so including them here would make
+    /// rkyv-round-tripped belts compare unequal to the originals they came
+    /// from even though they are semantically identical.
+    fn eq(&self, other: &Self) -> bool {
+        self.length == other.length
+            && self.speed == other.speed
+            && self.items == other.items
+            && self.empty_space_front == other.empty_space_front
+            && self.empty_space_back == other.empty_space_back
+            && self.output_blocked == other.output_blocked
+            && self.total_items == other.total_items
+    }
 }
 
 impl Belt {

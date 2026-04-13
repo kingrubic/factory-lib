@@ -4,17 +4,59 @@
 //! can be serialized with rkyv. The snapshot extracts data from `Arc<Mutex<T>>`
 //! and `Arc<RwLock<T>>` wrappers into owned values.
 //!
+//! # Layers
+//!
+//! There are two public layers:
+//!
+//! 1. **In-memory snapshot** via [`World::snapshot`] /
+//!    [`World::from_snapshot`] — produces a plain [`WorldSnapshot`] value.
+//!    Useful when the caller only needs round-tripping within the process
+//!    (e.g. `state_hash`, client sync, test fixtures).
+//! 2. **Versioned save blob** via [`World::to_save_bytes`] /
+//!    [`World::from_save_bytes`] — wraps the snapshot in a header + gzip
+//!    encoding so callers can persist it, stream it, or checksum it. This
+//!    layer does not touch the filesystem; it emits and consumes
+//!    `Vec<u8>` / `&[u8]` blobs and leaves durability concerns (atomic
+//!    writes, `fsync`, file naming, cloud upload, …) to the caller.
+//!
 //! # Usage
 //!
 //! ```ignore
-//! // Serialize
+//! // In-memory round-trip
 //! let snapshot = world.snapshot();
 //! let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).unwrap();
-//!
-//! // Deserialize
 //! let snapshot: WorldSnapshot = rkyv::from_bytes::<WorldSnapshot, rkyv::rancor::Error>(&bytes).unwrap();
 //! let world = World::from_snapshot(snapshot);
+//!
+//! // Save blob (the caller handles I/O)
+//! let blob: Vec<u8> = world.to_save_bytes().unwrap();
+//! std::fs::write("save.flib", &blob).unwrap();
+//! let blob = std::fs::read("save.flib").unwrap();
+//! let world = World::from_save_bytes(&blob).unwrap();
 //! ```
+//!
+//! # Save blob format
+//!
+//! ```text
+//! [0..8]   magic bytes: b"FLIBSAVE"
+//! [8..12]  version: u32 little-endian (see SAVE_VERSION)
+//! [12..]   gzip(rkyv_bytes(WorldSnapshot))
+//! ```
+//!
+//! # Versioning policy
+//!
+//! Save blobs are versioned via [`SAVE_VERSION`]. Any change to the layout
+//! of a serialized type (including transitively reachable types like
+//! `Segment`) breaks the archived format. Per the project's "breaking
+//! changes are acceptable" policy, we do not implement a migration layer:
+//! bump [`SAVE_VERSION`] on any breaking change, and [`World::from_save_bytes`]
+//! returns [`SaveError::VersionMismatch`] on mismatched blobs.
+//!
+//! # Thread pool
+//!
+//! The worker thread pool is not persisted. [`World::from_snapshot`] and
+//! [`World::from_save_bytes`] produce a sequential (single-worker) `World`;
+//! call [`World::set_thread_count`] afterwards to restore parallelism.
 
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
@@ -103,6 +145,71 @@ pub struct WorldSnapshot {
     pub next_segment: usize,
     pub next_power_network_id: u32,
     pub next_drone_network_id: u32,
+}
+
+/// Save file magic bytes. ASCII "FLIBSAVE".
+pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
+
+/// Save file format version. Bump on any breaking change to any serialized type.
+///
+/// Version history:
+/// - `1`: Initial format.
+/// - `2`: `Segment.fluid_networks` switched from `HashMap` to
+///   `DenseMap<FluidNetworkId, FluidNetwork>` (restoring the container type
+///   used before commit c9cdaac moved fluid networks from `World` to
+///   `Segment`). `FactoryArrays.network_groups_cache` switched from
+///   `HashMap` to `BTreeMap` (rkyv-skipped, layout change is transparent).
+///   `SegmentDroneState.pending_requests` and `SupplierCache.entries` are
+///   now serialized instead of skipped.
+pub const SAVE_VERSION: u32 = 2;
+
+/// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
+///
+/// [`World::to_save_bytes`]: super::orchestrator::World::to_save_bytes
+/// [`World::from_save_bytes`]: super::orchestrator::World::from_save_bytes
+#[derive(Debug)]
+pub enum SaveError {
+    /// Gzip encoding or decoding error. Gzip is buffered in-memory, so an
+    /// `Io` error here indicates a malformed compressed payload (e.g. a
+    /// truncated or corrupted save blob), not a filesystem failure — this
+    /// API does not touch the filesystem.
+    Io(std::io::Error),
+    /// Blob does not start with [`SAVE_MAGIC`].
+    BadMagic,
+    /// Version field does not match [`SAVE_VERSION`].
+    VersionMismatch { found: u32, expected: u32 },
+    /// rkyv failed to serialize or deserialize the snapshot payload.
+    Rkyv(String),
+}
+
+impl fmt::Display for SaveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SaveError::Io(e) => write!(f, "save blob gzip codec error: {}", e),
+            SaveError::BadMagic => write!(f, "save blob has bad magic (not a factory-lib save)"),
+            SaveError::VersionMismatch { found, expected } => write!(
+                f,
+                "save blob version mismatch: found {}, expected {}",
+                found, expected
+            ),
+            SaveError::Rkyv(msg) => write!(f, "save blob rkyv error: {}", msg),
+        }
+    }
+}
+
+impl std::error::Error for SaveError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            SaveError::Io(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<std::io::Error> for SaveError {
+    fn from(e: std::io::Error) -> Self {
+        SaveError::Io(e)
+    }
 }
 
 impl fmt::Debug for WorldSnapshot {

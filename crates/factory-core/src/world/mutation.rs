@@ -2732,12 +2732,12 @@ fn apply_recipe_op(
 
             // Remove tombstoned buffers from network membership lists
             for (cid, nid) in &r.removed_consumer_networks {
-                if let Some(network) = segment.fluid_networks.get_mut(nid) {
+                if let Some(network) = segment.fluid_networks.get_mut(*nid) {
                     network.remove_consumer(*cid);
                 }
             }
             for (pid, nid) in &r.removed_producer_networks {
-                if let Some(network) = segment.fluid_networks.get_mut(nid) {
+                if let Some(network) = segment.fluid_networks.get_mut(*nid) {
                     network.remove_producer(*pid);
                 }
             }
@@ -3100,12 +3100,12 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
 
                 // Remove from network membership lists
                 for (cid, nid) in consumer_networks {
-                    if let Some(network) = segment.fluid_networks.get_mut(&nid) {
+                    if let Some(network) = segment.fluid_networks.get_mut(nid) {
                         network.remove_consumer(cid);
                     }
                 }
                 for (pid, nid) in producer_networks {
-                    if let Some(network) = segment.fluid_networks.get_mut(&nid) {
+                    if let Some(network) = segment.fluid_networks.get_mut(nid) {
                         network.remove_producer(pid);
                     }
                 }

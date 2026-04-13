@@ -929,3 +929,264 @@ fn belt_sleep_wake_roundtrip() {
         }
     }
 }
+
+// =========================================================================
+// Strong round-trip: per-Segment equality (issue #70)
+// =========================================================================
+
+/// Assert that two worlds are equivalent on every observable axis that affects
+/// simulation: current tick, segment set, and per-segment core state via the
+/// existing `Segment: PartialEq` impl (which skips derived caches).
+fn assert_worlds_eq(a: &World, b: &World, context: &str) {
+    assert_eq!(
+        a.current_tick(),
+        b.current_tick(),
+        "{}: current_tick mismatch",
+        context
+    );
+    assert_eq!(
+        a.segment_count(),
+        b.segment_count(),
+        "{}: segment_count mismatch",
+        context
+    );
+
+    let a_ids: Vec<_> = a.segment_ids().collect();
+    let b_ids: Vec<_> = b.segment_ids().collect();
+    assert_eq!(a_ids, b_ids, "{}: segment id sets differ", context);
+
+    for id in a_ids {
+        let a_seg = a.segment(id).expect("segment missing in a");
+        let b_seg = b.segment(id).expect("segment missing in b");
+        let a_lock = a_seg.lock().unwrap();
+        let b_lock = b_seg.lock().unwrap();
+        let diffs = a_lock.eq_diff(&b_lock);
+        assert!(
+            diffs.is_empty(),
+            "{}: segment {:?} differs in fields: {:?}",
+            context,
+            id,
+            diffs
+        );
+    }
+}
+
+/// Build a reasonably non-trivial world: two segments, factories, storages,
+/// power consumers, and a fluid network on one segment. Used as the substrate
+/// for strong round-trip tests.
+fn build_rich_world() -> World {
+    let (mut world, power_node, _network) = setup_powered_world(100_000);
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    let seg1 = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 3, 40).with_power_consumer(power_node, 100))
+        .factory(FactoryBuilder::source(ITEM_B, 2, 50).with_power_consumer(power_node, 120))
+        .storage(5000, cfg)
+        .storage(5000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(&world);
+    world.add_segment(seg1).unwrap();
+
+    let seg2 = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 1, 20).with_power_consumer(power_node, 80))
+        .storage(3000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(&world);
+    world.add_segment(seg2).unwrap();
+
+    for _ in 0..200 {
+        world.run();
+    }
+    world
+}
+
+#[test]
+fn strong_roundtrip_segment_equality() {
+    // Bitwise round-trip: snapshot → rkyv bytes → from_snapshot must produce
+    // a world whose segments are equal (per `Segment: PartialEq`) to the
+    // original live world. Any subsystem whose state is mutated by `run()`
+    // but excluded from the snapshot would surface as a diff here.
+    let world = build_rich_world();
+    let restored = snapshot_roundtrip(&world);
+    assert_worlds_eq(&world, &restored, "in-memory snapshot round-trip");
+
+    // Tick both forward and re-check for divergence.
+    let mut world = world;
+    let mut restored = restored;
+    for _ in 0..200 {
+        world.run();
+        restored.run();
+    }
+    assert_worlds_eq(&world, &restored, "after 200 ticks post round-trip");
+}
+
+/// Build a world that exercises drone logistics state: supplier + demander
+/// segments sharing a drone network, with the supplier seeded with stock and
+/// ticked far enough that drones are in flight and `pending_requests` /
+/// `reserved_incoming` / `SupplierCache.entries` / `flight_arrays` all hold
+/// non-trivial state at snapshot time.
+fn build_rich_drone_world() -> World {
+    use factory_types::{Coordinates, SegmentId};
+
+    let mut world = World::new();
+    let cfg = slot_cfg(&mut world, u16::MAX);
+
+    // Independent power network per segment (matches the drone/snapshot.rs
+    // layout used by drone_mid_flight_roundtrip).
+    let power_node_0 = world.add_power_node();
+    let power_net_0 = world.network_for_node(power_node_0).unwrap();
+    let gen_0 = world.add_passive_generator(10_000);
+    world.attach_passive_generator(gen_0, power_node_0).unwrap();
+
+    let power_node_1 = world.add_power_node();
+    let power_net_1 = world.network_for_node(power_node_1).unwrap();
+    let gen_1 = world.add_passive_generator(10_000);
+    world.attach_passive_generator(gen_1, power_node_1).unwrap();
+
+    let drone_network = world.add_drone_network();
+
+    let supplier = super::super::common::build_drone_supplier_segment(
+        SegmentId::new(0, 0),
+        power_node_0,
+        power_net_0,
+        drone_network,
+        ITEM_A,
+        Coordinates::new(0, 0),
+        40,
+        cfg,
+    );
+    world.add_segment(supplier).unwrap();
+
+    let demander = super::super::common::build_drone_demander_segment(
+        SegmentId::new(1, 0),
+        power_net_1,
+        drone_network,
+        ITEM_A,
+        Coordinates::new(50, 0),
+        cfg,
+    );
+    world.add_segment(demander).unwrap();
+
+    // Tick past CAPACITY_BROADCAST_INTERVAL + scheduling + first flights so
+    // the snapshot captures a system with populated `SupplierCache.entries`,
+    // live `pending_requests`, non-zero `reserved_incoming`, and in-flight
+    // drones in `flight_arrays`.
+    for _ in 0..50 {
+        world.run();
+    }
+    world
+}
+
+#[test]
+fn strong_roundtrip_drone_state() {
+    // Ensures the save/load round-trip covers drone-network and station
+    // state that was previously lost (pending_requests was Skip'd, and
+    // SupplierCache.entries was Skip'd). Segment::eq compares DroneQueues
+    // and SegmentDroneState in full, so any regression in their
+    // serialization surfaces here.
+    let world = build_rich_drone_world();
+    let restored = snapshot_roundtrip(&world);
+    assert_worlds_eq(&world, &restored, "in-memory drone round-trip");
+
+    let mut world = world;
+    let mut restored = restored;
+    for _ in 0..200 {
+        world.run();
+        restored.run();
+    }
+    assert_worlds_eq(
+        &world,
+        &restored,
+        "drone world after 200 ticks post round-trip",
+    );
+}
+
+// =========================================================================
+// to_save_bytes / from_save_bytes round-trip (issue #70)
+// =========================================================================
+
+#[test]
+fn save_bytes_roundtrip() {
+    let world = build_rich_world();
+
+    let blob = world.to_save_bytes().expect("to_save_bytes failed");
+    assert!(!blob.is_empty(), "save blob should be non-empty");
+
+    let reloaded = World::from_save_bytes(&blob).expect("from_save_bytes failed");
+    assert_worlds_eq(&world, &reloaded, "save blob round-trip");
+}
+
+#[test]
+fn save_bytes_two_clients_determinism() {
+    let world = build_rich_world();
+    let blob = world.to_save_bytes().unwrap();
+
+    let mut a = World::from_save_bytes(&blob).unwrap();
+    let mut b = World::from_save_bytes(&blob).unwrap();
+
+    for _ in 0..200 {
+        a.run();
+        b.run();
+    }
+
+    assert_worlds_eq(&a, &b, "two worlds loaded from same blob, ticked 200");
+}
+
+#[test]
+fn save_bytes_rejects_bad_magic() {
+    use factory_core::world::SaveError;
+
+    match World::from_save_bytes(b"NOTASAVEnope\x00\x00\x00\x00") {
+        Err(SaveError::BadMagic) => {}
+        other => panic!("expected BadMagic, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn save_bytes_rejects_short_blob() {
+    use factory_core::world::SaveError;
+
+    // Too short to even contain the magic + version header.
+    match World::from_save_bytes(b"short") {
+        Err(SaveError::BadMagic) => {}
+        other => panic!("expected BadMagic for short blob, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn save_bytes_rejects_version_mismatch() {
+    use factory_core::world::{SAVE_MAGIC, SAVE_VERSION, SaveError};
+
+    let mut blob = Vec::new();
+    blob.extend_from_slice(SAVE_MAGIC);
+    blob.extend_from_slice(&SAVE_VERSION.wrapping_add(999).to_le_bytes());
+    // Gzip body not reached — version check fails first.
+    blob.extend_from_slice(&[0u8; 16]);
+
+    match World::from_save_bytes(&blob) {
+        Err(SaveError::VersionMismatch { found, expected }) => {
+            assert_eq!(expected, SAVE_VERSION);
+            assert_eq!(found, SAVE_VERSION.wrapping_add(999));
+        }
+        other => panic!("expected VersionMismatch, got {:?}", other.err()),
+    }
+}
+
+#[test]
+fn save_bytes_rejects_truncated_gzip() {
+    use factory_core::world::SaveError;
+
+    // Valid header, then a few bytes of junk gzip body. Gzip decode should
+    // fail with SaveError::Io (which, for this API, means "malformed
+    // compressed payload" — the API does not touch the filesystem).
+    let world = build_rich_world();
+    let mut blob = world.to_save_bytes().unwrap();
+    let header_len = 8 + 4;
+    blob.truncate(header_len + 4);
+
+    match World::from_save_bytes(&blob).err() {
+        Some(SaveError::Io(_)) => {}
+        other => panic!("expected Io for truncated gzip, got {:?}", other),
+    }
+}

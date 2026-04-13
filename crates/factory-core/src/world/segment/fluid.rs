@@ -54,7 +54,7 @@ impl Segment {
             .map(|&cid| {
                 if let Some(network_id) = self.fluid_buffers.consumer_network_id(cid) {
                     self.fluid_networks
-                        .get(&network_id)
+                        .get(network_id)
                         .map(|n| n.satisfaction())
                         .unwrap_or(0)
                 } else {
@@ -86,7 +86,7 @@ impl Segment {
     /// Returns 0 if the network is not owned by this segment.
     pub fn fluid_network_satisfaction(&self, network_id: FluidNetworkId) -> u64 {
         self.fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .map(|n| n.satisfaction())
             .unwrap_or(0)
     }
@@ -98,7 +98,7 @@ impl Segment {
     /// Returns 0 if the network is not owned by this segment.
     pub fn fluid_network_pool_drain_rate(&self, network_id: FluidNetworkId) -> u64 {
         self.fluid_networks
-            .get(&network_id)
+            .get(network_id)
             .map(|n| n.pool_net_drain_rate())
             .unwrap_or(0)
     }
@@ -113,7 +113,7 @@ impl Segment {
 
         // Disjoint field borrows: fluid_networks and fluid_buffers are read-only,
         // factory_arrays is mutably borrowed — all disjoint fields of Segment.
-        let Some(network) = self.fluid_networks.get(&network_id) else {
+        let Some(network) = self.fluid_networks.get(network_id) else {
             return;
         };
         let fluid_buffers = &self.fluid_buffers;
@@ -145,7 +145,7 @@ impl Segment {
         }
         let max_id = self.fluid_networks.keys().map(|id| id.0).max().unwrap_or(0) as usize;
         let mut delivered = vec![0u64; max_id + 1];
-        for (&nid, network) in &self.fluid_networks {
+        for (nid, network) in &self.fluid_networks {
             delivered[nid.0 as usize] = network.fluid_delivered(self.current_tick);
         }
         delivered
@@ -188,7 +188,7 @@ impl Segment {
         }
 
         let tick = self.current_tick;
-        for (&nid, network) in &self.fluid_networks {
+        for (nid, network) in &self.fluid_networks {
             let idx = nid.0 as usize;
             self.fluid_delivered[idx] = network.fluid_delivered(tick);
             if rates_changed {
@@ -227,7 +227,7 @@ impl Segment {
                 .sum_producer_levels_by_network(&mut self.fluid_drain_totals);
 
             // Step 2: Deposit to pools, compute accepted amounts
-            for (&nid, network) in &mut self.fluid_networks {
+            for (nid, network) in &mut self.fluid_networks {
                 let idx = nid.0 as usize;
                 let total = self.fluid_drain_totals[idx];
                 if total == 0 {
@@ -263,7 +263,7 @@ impl Segment {
         // the pool to maintain conservation. update_pool does NOT deduct
         // consumption — this withdrawal is the sole consumer-side drain.
         let _span = tracing::trace_span!("pool_withdrawal").entered();
-        for (&nid, network) in &mut self.fluid_networks {
+        for (nid, network) in &mut self.fluid_networks {
             let idx = nid.0 as usize;
             let fill_total = self.delivery_fill_totals.get(idx).copied().unwrap_or(0);
             if fill_total > 0 {

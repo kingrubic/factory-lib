@@ -28,7 +28,7 @@ pub use mutation::{
 };
 pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, World};
 pub use segment::Segment;
-pub use snapshot::WorldSnapshot;
+pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, WorldSnapshot};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,

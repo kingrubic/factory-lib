@@ -188,8 +188,10 @@ fn build_demander_segment(
 // =========================================================================
 
 /// Drone in-flight at snapshot time completes delivery correctly after restore.
-/// Validates that the `pending_requests` skip + `clear_all_incoming_reservations`
-/// self-healing does not cause item loss or duplication.
+/// `pending_requests` is serialized alongside `reserved_incoming`, the network's
+/// `pending_demands`/`pending_dispatches`, and `flight_arrays` — so the demander
+/// and restored world must stay bitwise-identical across the delivery window,
+/// not just "close enough".
 #[test]
 fn drone_mid_flight_roundtrip() {
     let mut world = World::new();
@@ -227,16 +229,48 @@ fn drone_mid_flight_roundtrip() {
         world.run();
     }
 
-    // Snapshot while drones may be mid-flight.
+    // Snapshot while drones are mid-flight.
     let mut restored = snapshot_roundtrip(&world);
 
-    // Run both 200 more ticks — drones should complete deliveries.
+    // Pre-run bitwise check: every field that `Segment: PartialEq` covers
+    // (including the serialized `pending_requests`, `reserved_incoming`, and
+    // `DroneQueues.supplier_cache.entries`) must round-trip exactly.
+    for seg_id in [seg_0_id, seg_1_id] {
+        let orig = world.segment(seg_id).unwrap();
+        let rest = restored.segment(seg_id).unwrap();
+        let orig_lock = orig.lock().unwrap();
+        let rest_lock = rest.lock().unwrap();
+        assert!(
+            *orig_lock == *rest_lock,
+            "segment {:?} diverged immediately after rkyv round-trip (fields: {:?})",
+            seg_id,
+            orig_lock.eq_diff(&rest_lock),
+        );
+    }
+
+    // Run both 200 more ticks — drones should complete deliveries in lockstep.
     for _ in 0..200 {
         world.run();
         restored.run();
     }
 
-    // Compare demander station item counts.
+    // Post-run bitwise check: simulation stayed in sync across the delivery
+    // window. Any subsystem missing from the snapshot would surface here.
+    for seg_id in [seg_0_id, seg_1_id] {
+        let orig = world.segment(seg_id).unwrap();
+        let rest = restored.segment(seg_id).unwrap();
+        let orig_lock = orig.lock().unwrap();
+        let rest_lock = rest.lock().unwrap();
+        assert!(
+            *orig_lock == *rest_lock,
+            "segment {:?} diverged after 200 ticks post round-trip (fields: {:?})",
+            seg_id,
+            orig_lock.eq_diff(&rest_lock),
+        );
+    }
+
+    // Sanity: deliveries did actually happen (otherwise the test would
+    // trivially pass on two empty worlds).
     let orig_demander = world
         .segment(seg_1_id)
         .unwrap()
@@ -247,50 +281,8 @@ fn drone_mid_flight_roundtrip() {
         .slot_states()
         .item_count(0, 0)
         .unwrap_or(0);
-
-    let rest_demander = restored
-        .segment(seg_1_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .drone_state()
-        .station_arrays()
-        .slot_states()
-        .item_count(0, 0)
-        .unwrap_or(0);
-
-    // We allow a small difference due to the pending_requests self-healing
-    // window, but items should not be lost or wildly duplicated.
-    let diff = (orig_demander as i32 - rest_demander as i32).unsigned_abs();
-    assert!(
-        diff <= 2,
-        "drone delivery divergence too large: orig={orig_demander}, restored={rest_demander}, diff={diff}"
-    );
-
-    // Both should have received items.
     assert!(
         orig_demander > 0,
-        "original demander should have received items"
-    );
-    assert!(
-        rest_demander > 0,
-        "restored demander should have received items"
-    );
-
-    // Compare supplier storage too.
-    let orig_storage =
-        world.segment(seg_0_id).unwrap().lock().unwrap().storages()[0].total_item_count();
-    let rest_storage = restored
-        .segment(seg_0_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .storages()[0]
-        .total_item_count();
-
-    let storage_diff = (orig_storage as i32 - rest_storage as i32).unsigned_abs();
-    assert!(
-        storage_diff <= 2,
-        "supplier storage divergence too large: orig={orig_storage}, restored={rest_storage}"
+        "test setup sanity: demander should have received items"
     );
 }

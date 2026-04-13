@@ -50,7 +50,11 @@ pub struct SupplierCache {
     /// `find_supplier*` methods break distance ties by iteration order; with
     /// HashMap that order is seeded per-process and would desync lockstep
     /// peers.
-    #[rkyv(with = rkyv::with::Skip)]
+    ///
+    /// Serialized: this cache is consulted by the drone network's scheduling
+    /// loop (`fulfill_demand` in `network.rs`), so any save/load that zeroed
+    /// it would produce divergent dispatch decisions during the window before
+    /// the next `CAPACITY_BROADCAST_INTERVAL`.
     entries: BTreeMap<(ItemType, StationRef, StationSlotId), CachedCapacity>,
 }
 

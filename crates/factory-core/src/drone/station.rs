@@ -397,14 +397,6 @@ impl SlotStateArrays {
         }
     }
 
-    /// Clears all incoming reservations across all slots.
-    ///
-    /// Used after deserialization to avoid orphaned reservations when
-    /// `pending_requests` is not serialized.
-    pub fn clear_all_incoming_reservations(&mut self) {
-        self.reserved_incoming.fill(0);
-    }
-
     // -------------------------------------------------------------------------
     // Transition Flags
     // -------------------------------------------------------------------------

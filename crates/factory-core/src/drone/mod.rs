@@ -198,7 +198,12 @@ pub struct SegmentDroneState {
     /// has observable side effects (clears reservations, wakes stations);
     /// HashMap iteration order would couple lockstep peers to per-process
     /// hash seeds.
-    #[rkyv(with = rkyv::with::Skip)]
+    ///
+    /// Serialized so save/load preserves the demander-side bookkeeping for
+    /// in-flight drone trips. This keeps `reserved_incoming` on station slots
+    /// in sync with the network's `pending_demands` / `pending_dispatches` /
+    /// `flight_arrays`, which are also serialized and reference the same
+    /// [`RequestId`]s.
     pending_requests: BTreeMap<RequestId, PendingRequest>,
 }
 
