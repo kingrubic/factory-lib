@@ -20,9 +20,33 @@ use serde::{Deserialize, Serialize};
 
 /// Trait for ID types that can be used as keys in dense Vec-backed maps.
 ///
-/// Implemented by `define_simple_id!` types where the inner value is a dense
-/// monotonic counter (0, 1, 2, ...). The sentinel `NONE` value (inner::MAX)
-/// must never be inserted into a `DenseMap`.
+/// Implemented by `define_simple_id!` types where the inner value is a
+/// small integer usable as a direct index into a [`Vec`]-backed container.
+/// "Dense" here means the expected allocation pattern packs live values
+/// contiguously near index 0 — not that ids are monotonic. Slots are
+/// reused via `DenseMap::allocate`'s min-first free list (see #71 in
+/// factory-core), and `DenseMap::compact_tail` relies on that packing to
+/// reclaim trailing memory. Ids are therefore *not* monotonic; a freed id
+/// can be reissued to a new value.
+///
+/// # Contract
+///
+/// - `to_index` / `from_index` form a bijection on valid (non-sentinel)
+///   values. Round-tripping any id through the pair must return the same
+///   id.
+/// - Each implementing type must define a sentinel `NONE` value (by
+///   convention `inner::MAX`) reserved as an Option-free tombstone. The
+///   sentinel must never be passed to `from_index` or inserted into a
+///   `DenseMap` — doing so would require allocating a Vec of `inner::MAX`
+///   length.
+///
+/// # ABA is not protected
+///
+/// `DenseId` carries no generation — slot reuse means a freed id and a
+/// later-allocated id can share the same bit pattern. Callers that need
+/// ABA detection must pair the id with a per-slot generation sidecar (see
+/// `factory-core::world::ref_validation` and umbrella #72) or use a
+/// generational SoA container.
 pub trait DenseId: Copy {
     fn to_index(self) -> usize;
     fn from_index(idx: usize) -> Self;
