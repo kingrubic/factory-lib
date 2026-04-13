@@ -168,7 +168,11 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 /// - `4`: `Segment.next_fluid_network_id` field removed. Fluid network IDs
 ///   are now minted through `FluidNetAlloc` (backed by `DenseMap::allocate`),
 ///   so the segment-local counter is gone from the archived layout.
-pub const SAVE_VERSION: u32 = 4;
+/// - `5`: `Segment.fluid_network_generations: Vec<u16>` added as the
+///   per-slot generation sidecar for wire-ABA validation (#76). Bumps on
+///   slot reuse via `FluidNetAlloc::allocate`, does not bump on remove or
+///   merge. Consumed by `World::validate_fluid_network_ref`.
+pub const SAVE_VERSION: u32 = 5;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

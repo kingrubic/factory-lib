@@ -9,7 +9,7 @@
 
 pub mod mutation;
 
-use factory_types::{FlightId, ItemType, SegmentId, StationRef, Ticks};
+use factory_types::{FlightId, FluidNetworkRef, ItemType, SegmentId, StationRef, Ticks};
 use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -97,6 +97,31 @@ pub struct ClientHello {
 pub struct ClientTickAck {
     /// Tick that was processed.
     pub tick: Ticks,
+}
+
+// =============================================================================
+// Wire Refs (wire-ABA validation, #76 umbrella #72)
+// =============================================================================
+
+/// Wire-format fluid network reference carrying the client's claimed
+/// per-slot generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_fluid_network_ref`, which
+/// checks `generation` against the segment's `fluid_network_generations`
+/// sidecar and returns an unforgeable `ValidatedFluidNetworkRef` on
+/// success or a `StaleRefError` on mismatch.
+///
+/// The sidecar is `u16` wide; ABA correctness requires that no client's
+/// view can be stale enough for the field to wrap past the server's
+/// value. This is enforced by the server's drift/resync threshold — see
+/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+///
+/// No wire handler consumes this type yet. It is defined so that the
+/// shape is nailed down for later protocol work.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireFluidNetworkRef {
+    pub r: FluidNetworkRef,
+    pub generation: u16,
 }
 
 // =============================================================================

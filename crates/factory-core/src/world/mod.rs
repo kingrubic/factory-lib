@@ -11,6 +11,7 @@ pub mod graph;
 pub mod mutation;
 mod orchestrator;
 mod power_api;
+mod ref_validation;
 pub mod segment;
 pub mod snapshot;
 pub mod validation;
@@ -27,6 +28,7 @@ pub use mutation::{
     StationSpec, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, World};
+pub use ref_validation::StaleRefError;
 pub use segment::Segment;
 pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, WorldSnapshot};
 pub use validation::{

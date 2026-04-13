@@ -1,0 +1,75 @@
+//! Wire-ref validation newtypes and the generic stale-ref error.
+//!
+//! Infrastructure for the per-entity generation sidecar ABA defense
+//! (umbrella #72, prototype #76). Wire-reachable mutation handlers must
+//! consume a `Validated*Ref` rather than a raw ref; the `Validated*Ref`
+//! can only be constructed by calling a `World::validate_*_ref` method
+//! that checks the caller's claimed generation against the current
+//! sidecar value.
+//!
+//! For this prototype only `ValidatedFluidNetworkRef` exists, and no
+//! wire handler consumes it yet — the type is here so the pattern and
+//! shape are settled for later migrations (StorageId, ConnectionBufferId,
+//! RouterId, BeltId, FactoryId, …) to inherit.
+
+use factory_types::FluidNetworkRef;
+
+/// Generic stale-ref error.
+///
+/// `Mismatch` is emitted when the slot is currently occupied but the
+/// client's claimed generation does not match the server's current
+/// sidecar value. `NotFound` covers the cases where the segment doesn't
+/// exist, the slot index is out of range, or the slot is currently
+/// empty (freed without reuse). Both are stale-ref failures from the
+/// client's perspective; wire handlers treat them uniformly by asking
+/// the client to refetch state and retry.
+///
+/// Field naming is deliberate: `claimed` names the client's assertion,
+/// `current` names the server's state at validation time. "Old"/"new"
+/// are relative terms that force the reader to re-derive the meaning on
+/// every sighting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StaleRefError<R> {
+    /// Slot is occupied but generation doesn't match.
+    Mismatch {
+        r: R,
+        claimed_generation: u16,
+        current_generation: u16,
+    },
+    /// Segment missing, slot out of range, or slot freed without reuse.
+    NotFound { r: R, claimed_generation: u16 },
+}
+
+/// Unforgeable wrapper over `FluidNetworkRef` proving that a wire
+/// request's claimed generation has been checked against the server's
+/// sidecar. Construct via `World::validate_fluid_network_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so `World::validate_*_ref`
+/// can return it, and so wire handlers in `world` can consume it. If a
+/// concrete caller outside `world` needs it later, promote to `pub`
+/// then.
+// No wire handler consumes `ValidatedFluidNetworkRef` yet — this is
+// prototype infrastructure for #76 so the pattern shape is settled before
+// later migrations inherit it. Suppress dead-code in non-test builds; the
+// inline `sidecar_tests` module in `fluid_api.rs` exercises every item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedFluidNetworkRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedFluidNetworkRef(FluidNetworkRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedFluidNetworkRef {
+    pub(super) fn new(r: FluidNetworkRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> FluidNetworkRef {
+        self.0
+    }
+}

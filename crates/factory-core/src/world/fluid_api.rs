@@ -26,6 +26,7 @@ use std::sync::{Arc, Mutex};
 
 use super::World;
 use super::orchestrator::InsertError;
+use super::ref_validation::{StaleRefError, ValidatedFluidNetworkRef};
 use super::segment::Segment;
 
 /// Maps a `FluidNetworkError` to the corresponding `FluidNodeError` variant,
@@ -568,6 +569,71 @@ impl World {
         }
         segment.remove_fluid_network(id);
         Ok(true)
+    }
+
+    /// Validates a wire-borne `FluidNetworkRef` against the server's current
+    /// per-slot generation sidecar (#76).
+    ///
+    /// Returns a `ValidatedFluidNetworkRef` when the claimed generation
+    /// matches the server's current value for the slot. Returns
+    /// `StaleRefError::Mismatch` when the slot is still occupied but the
+    /// generation differs, and `StaleRefError::NotFound` when the segment is
+    /// missing, the slot is out of range, or the slot is currently empty
+    /// (freed without reuse).
+    ///
+    /// This is infrastructure for the wire-ABA defense umbrella. No wire
+    /// handler consumes the returned `ValidatedFluidNetworkRef` yet — it
+    /// exists to settle the pattern shape end to end before the later
+    /// migrations inherit it.
+    //
+    // TODO(#86): remove this dead-code gate when the first wire handler
+    // for a fluid network mutation consumes the returned
+    // `ValidatedFluidNetworkRef`. Today only `sidecar_tests` calls this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_fluid_network_ref(
+        &self,
+        r: FluidNetworkRef,
+        claimed_generation: u16,
+    ) -> Result<ValidatedFluidNetworkRef, StaleRefError<FluidNetworkRef>> {
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        if segment.fluid_network(r.local).is_none() {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        let Some(current_generation) = segment.fluid_network_generation(r.local) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedFluidNetworkRef::new(r))
+    }
+
+    /// Returns the current sidecar generation for a fluid network, or
+    /// `None` if the segment or slot doesn't exist. Public read accessor
+    /// for tests and for callers that need to stamp a wire ref.
+    pub fn fluid_network_generation(&self, r: FluidNetworkRef) -> Option<u16> {
+        let segment = self
+            .segments
+            .get(&r.segment)?
+            .lock()
+            .expect("segment lock poisoned");
+        segment.fluid_network_generation(r.local)
     }
 
     /// Returns the number of fluid networks across all segments.
@@ -2272,5 +2338,157 @@ impl World {
             previous_network: old_network,
             retained_level: level,
         })
+    }
+}
+
+#[cfg(test)]
+mod sidecar_tests {
+    //! Tests for the fluid network generation sidecar and
+    //! `World::validate_fluid_network_ref` (#76).
+
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::SegmentId;
+
+    fn make_world_with_segment() -> (World, SegmentId) {
+        let mut world = World::new();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id)
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (mut world, seg_id) = make_world_with_segment();
+        let r = world.add_fluid_network(seg_id).unwrap();
+        assert_eq!(world.fluid_network_generation(r), Some(0));
+    }
+
+    #[test]
+    fn slot_reuse_bumps_generation() {
+        let (mut world, seg_id) = make_world_with_segment();
+        let r0 = world.add_fluid_network(seg_id).unwrap();
+        assert_eq!(world.fluid_network_generation(r0), Some(0));
+        world.remove_fluid_network(r0).unwrap();
+        let r1 = world.add_fluid_network(seg_id).unwrap();
+        assert_eq!(r1.local, r0.local, "DenseMap should reuse the freed slot");
+        assert_eq!(world.fluid_network_generation(r1), Some(1));
+    }
+
+    #[test]
+    fn repeated_reuse_bumps_monotonically() {
+        let (mut world, seg_id) = make_world_with_segment();
+        let mut last = world.add_fluid_network(seg_id).unwrap();
+        for expected in 1u16..=4 {
+            world.remove_fluid_network(last).unwrap();
+            last = world.add_fluid_network(seg_id).unwrap();
+            assert_eq!(world.fluid_network_generation(last), Some(expected));
+        }
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (mut world, seg_id) = make_world_with_segment();
+        let r = world.add_fluid_network(seg_id).unwrap();
+        let validated = world.validate_fluid_network_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_stale_generation_with_mismatch() {
+        let (mut world, seg_id) = make_world_with_segment();
+        let r = world.add_fluid_network(seg_id).unwrap();
+        world.remove_fluid_network(r).unwrap();
+        let r_new = world.add_fluid_network(seg_id).unwrap();
+        assert_eq!(r_new.local, r.local);
+        // Old ref (same slot, but generation 0) is stale: server is now at 1.
+        let err = world.validate_fluid_network_ref(r, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_missing_slot_with_not_found() {
+        let (mut world, seg_id) = make_world_with_segment();
+        let r = world.add_fluid_network(seg_id).unwrap();
+        world.remove_fluid_network(r).unwrap();
+        // Slot is freed and not yet reused — NotFound.
+        let err = world.validate_fluid_network_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _) = make_world_with_segment();
+        let bogus = FluidNetworkRef::new(SegmentId::new(999, 0), FluidNetworkId(0));
+        let err = world.validate_fluid_network_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn merge_does_not_bump_survivor_and_defers_absorbed_bump_to_reuse() {
+        // Build two singleton fluid networks via add_fluid_node, then connect
+        // their nodes — `connect_fluid_nodes` merges the smaller into the
+        // larger (ties broken by lower id). Sidecar on the survivor must
+        // remain untouched; the absorbed slot's bump is deferred to the next
+        // `allocate` that reuses it.
+        let (mut world, seg_id) = make_world_with_segment();
+        let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
+        let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
+        let gen_a_before = world.fluid_network_generation(net_a).unwrap();
+        let gen_b_before = world.fluid_network_generation(net_b).unwrap();
+        assert_eq!(gen_a_before, 0);
+        assert_eq!(gen_b_before, 0);
+
+        world.connect_fluid_nodes(node_a, node_b).unwrap();
+
+        // Exactly one of (net_a, net_b) survives; the other's slot is on
+        // the free list. Check liveness on the segment directly.
+        let (a_live, b_live) = {
+            let segment = world.segments.get(&seg_id).unwrap().lock().unwrap();
+            (
+                segment.fluid_network(net_a.local).is_some(),
+                segment.fluid_network(net_b.local).is_some(),
+            )
+        };
+        assert!(
+            a_live ^ b_live,
+            "exactly one network should survive the merge"
+        );
+
+        let (survivor, absorbed) = if a_live {
+            (net_a, net_b)
+        } else {
+            (net_b, net_a)
+        };
+
+        // Survivor's generation is unchanged.
+        assert_eq!(world.fluid_network_generation(survivor), Some(0));
+
+        // Absorbed slot's bump is deferred to the next allocate: a fresh
+        // `add_fluid_node` should reuse the lowest free index (the absorbed
+        // slot) and the sidecar should land at 1.
+        let (_new_node, new_net) = world.add_fluid_node(seg_id).unwrap();
+        assert_eq!(
+            new_net.local, absorbed.local,
+            "DenseMap should reuse the absorbed slot (lowest free index)"
+        );
+        assert_eq!(
+            world.fluid_network_generation(new_net),
+            Some(1),
+            "absorbed slot's deferred bump must land on next allocate"
+        );
     }
 }

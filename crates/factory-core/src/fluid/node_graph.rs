@@ -24,20 +24,29 @@ use crate::utils::node_graph::NetworkIdAllocator;
 /// `fluid_networks` at the same instant the graph learns the ID. Freed slots
 /// are reused, so a build/destroy loop does not climb the `u16` counter.
 ///
+/// Also owns the bump on the per-slot generation sidecar
+/// (`Segment::fluid_network_generations`, see #76): a fresh slot starts at
+/// generation `0`, and every reuse of a freed slot increments its sidecar
+/// entry (`wrapping_add(1)`). This is the single mint point for the fluid
+/// ABA defense.
+///
 /// Holds an optional `segment_id` to stamp on the new network (matches the
 /// `set_segment_id(Some(segment_id))` that every non-test caller does).
 pub struct FluidNetAlloc<'a> {
     pub networks: &'a mut DenseMap<FluidNetworkId, FluidNetwork>,
+    pub generations: &'a mut Vec<u16>,
     pub segment_id: Option<SegmentId>,
 }
 
 impl<'a> FluidNetAlloc<'a> {
     pub fn new(
         networks: &'a mut DenseMap<FluidNetworkId, FluidNetwork>,
+        generations: &'a mut Vec<u16>,
         segment_id: SegmentId,
     ) -> Self {
         Self {
             networks,
+            generations,
             segment_id: Some(segment_id),
         }
     }
@@ -47,7 +56,14 @@ impl NetworkIdAllocator<FluidNetworkId> for FluidNetAlloc<'_> {
     fn allocate(&mut self) -> FluidNetworkId {
         let mut network = FluidNetwork::new();
         network.set_segment_id(self.segment_id);
-        self.networks.allocate(network)
+        let id = self.networks.allocate(network);
+        crate::world::segment::bump_generation_on_allocate(self.generations, id);
+        debug_assert_eq!(
+            self.generations.len(),
+            self.networks.capacity(),
+            "fluid_network_generations sidecar desynced from fluid_networks after FluidNetAlloc::allocate",
+        );
+        id
     }
 }
 

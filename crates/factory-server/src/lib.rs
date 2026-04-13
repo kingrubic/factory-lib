@@ -155,6 +155,28 @@ const DEFAULT_APPLY_DELAY: Ticks = 1;
 const DRIFT_WARNING_THRESHOLD: Ticks = 30;
 
 /// Drift > this threshold transitions to `NeedsResync` (snapshot sent).
+///
+/// # u16 generation sidecar precondition (#76)
+///
+/// The per-entity generation sidecars used for wire-ABA validation are
+/// `u16`. ABA correctness requires that no client's view can be stale
+/// enough for the generation field to wrap past the server's current
+/// value. Concretely:
+///
+/// ```text
+/// DRIFT_RESYNC_THRESHOLD × max_per_slot_reuse_per_tick < u16::MAX / 2 (= 32767)
+/// ```
+///
+/// At the current value `300`, this allows up to ~109 reuses of the
+/// same slot per tick before the precondition breaks — wildly above any
+/// realistic factory-sim workload.
+///
+/// **If you raise `DRIFT_RESYNC_THRESHOLD`, re-check this math.** If
+/// the product ever approaches `u16::MAX / 2`, widen the sidecar fields
+/// (currently `Segment::fluid_network_generations: Vec<u16>`) to
+/// `u32` — and the matching wire types
+/// (`factory_protocol::WireFluidNetworkRef::generation`) with them —
+/// *before* bumping the threshold.
 const DRIFT_RESYNC_THRESHOLD: Ticks = 300;
 
 /// Ticks to wait for resync ack before disconnecting.

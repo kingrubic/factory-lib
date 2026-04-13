@@ -476,6 +476,40 @@ fn fluid_network_roundtrip() {
     );
 }
 
+/// Per-slot generation sidecar (`Segment::fluid_network_generations`, #76)
+/// survives a full save/load round trip with exact values, including for
+/// slots that are currently free but have non-zero history.
+#[test]
+fn fluid_network_generation_sidecar_roundtrip() {
+    let mut world = World::new_sequential();
+    let seg_id = world
+        .add_segment(SegmentBuilder::new().build_with_world(&world))
+        .unwrap();
+
+    // Build up a non-trivial sidecar state:
+    // - slot 0: reused twice → generation 2
+    // - slot 1: allocated once → generation 0 (currently live)
+    // - slot 2: allocated once, never reused → generation 0 (currently live)
+    let net_0a = world.add_fluid_network(seg_id).unwrap();
+    let net_1 = world.add_fluid_network(seg_id).unwrap();
+    let net_2 = world.add_fluid_network(seg_id).unwrap();
+    world.remove_fluid_network(net_0a).unwrap();
+    let net_0b = world.add_fluid_network(seg_id).unwrap();
+    assert_eq!(net_0b.local, net_0a.local);
+    world.remove_fluid_network(net_0b).unwrap();
+    let net_0c = world.add_fluid_network(seg_id).unwrap();
+    assert_eq!(net_0c.local, net_0a.local);
+    assert_eq!(world.fluid_network_generation(net_0c), Some(2));
+    assert_eq!(world.fluid_network_generation(net_1), Some(0));
+    assert_eq!(world.fluid_network_generation(net_2), Some(0));
+
+    let restored = snapshot_roundtrip(&world);
+
+    assert_eq!(restored.fluid_network_generation(net_0c), Some(2));
+    assert_eq!(restored.fluid_network_generation(net_1), Some(0));
+    assert_eq!(restored.fluid_network_generation(net_2), Some(0));
+}
+
 // =========================================================================
 // Fluid Brownout Roundtrip (Priority 1)
 // =========================================================================

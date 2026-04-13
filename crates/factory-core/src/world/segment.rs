@@ -19,9 +19,9 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, CompactEnergy, Coordinates, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId,
-    ResearchTypeId, RouterId, SegmentId, SegmentLocalStationId, StationRef, StationSlotId,
-    StorageId, Ticks, TransportCostConfigId, TransportMode,
+    BeltId, CompactEnergy, Coordinates, DenseId, DroneNetworkId, FactoryId, FluidNetworkId,
+    PowerNetworkId, ResearchTypeId, RouterId, SegmentId, SegmentLocalStationId, StationRef,
+    StationSlotId, StorageId, Ticks, TransportCostConfigId, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -50,6 +50,27 @@ pub enum FluidReportKind {
 
 // Re-export DisplacedStack for use in DisplacedItems
 pub use crate::production::factory::DisplacedStack;
+
+/// Maintains the `fluid_network_generations` sidecar after a
+/// `DenseMap::allocate` call. Fresh slot → push `0`. Reused slot →
+/// `wrapping_add(1)`. See #76 for the u16 safety precondition.
+///
+/// Invariant: after this call, `generations.len() == entries.len()` of the
+/// backing `DenseMap`.
+#[inline]
+pub(crate) fn bump_generation_on_allocate(generations: &mut Vec<u16>, id: FluidNetworkId) {
+    let idx = id.to_index();
+    if idx == generations.len() {
+        generations.push(0);
+    } else {
+        debug_assert!(
+            idx < generations.len(),
+            "fluid_network_generations sidecar out of sync: idx={idx} len={}",
+            generations.len(),
+        );
+        generations[idx] = generations[idx].wrapping_add(1);
+    }
+}
 
 /// Displaced items from a factory recipe change.
 ///
@@ -123,6 +144,14 @@ pub struct Segment {
     ///   access pattern (sparse monotonic `u16` IDs, O(1) lookup, cache-
     ///   friendly iteration, idiomatic across the rest of the crate).
     pub(super) fluid_networks: DenseMap<FluidNetworkId, FluidNetwork>,
+    /// Per-slot generation sidecar for `fluid_networks`. Indexed by
+    /// `FluidNetworkId::to_index()`. Grows in lockstep with
+    /// `fluid_networks.entries`; a fresh slot starts at `0`, and every reuse
+    /// of a freed slot via `FluidNetAlloc::allocate` increments its entry
+    /// (`wrapping_add(1)`). Used by `World::validate_fluid_network_ref` to
+    /// reject wire requests whose claimed generation is stale. Bumps only on
+    /// free+reuse — merges do not bump the survivor. See #76.
+    pub(super) fluid_network_generations: Vec<u16>,
     /// Fluid tank SoA arrays for tanks on this segment's networks.
     pub(super) fluid_tanks: FluidTankArrays,
     /// Fluid passive source SoA arrays for sources on this segment's networks.
@@ -470,6 +499,7 @@ impl Segment {
             power_buffers,
             fluid_buffers: FluidBufferArrays::new(),
             fluid_networks: DenseMap::new(),
+            fluid_network_generations: Vec::new(),
             fluid_tanks: FluidTankArrays::new(),
             fluid_sources: PassiveFluidSourceArrays::new(),
             fluid_node_graph: FluidNodeGraph::new(),
@@ -781,19 +811,54 @@ impl Segment {
     }
 
     /// Inserts a fluid network into this segment.
+    ///
+    /// Grows `fluid_network_generations` to cover the inserted slot if
+    /// needed (intermediate slots start at generation `0`). The existing
+    /// generation at the target slot is preserved if it is already sized —
+    /// client-sync and deserialization paths land here.
     pub(crate) fn insert_fluid_network(&mut self, id: FluidNetworkId, network: FluidNetwork) {
+        let idx = id.to_index();
+        if idx >= self.fluid_network_generations.len() {
+            self.fluid_network_generations.resize(idx + 1, 0);
+        }
         self.fluid_networks.insert(id, network);
+        debug_assert_eq!(
+            self.fluid_network_generations.len(),
+            self.fluid_networks.capacity(),
+            "fluid_network_generations sidecar desynced from fluid_networks after insert",
+        );
     }
 
     /// Allocates a fluid network at the lowest available slot (reusing
     /// previously-freed IDs before extending the backing storage).
+    ///
+    /// Bumps `fluid_network_generations[idx]` on slot reuse and pushes a
+    /// fresh `0` on new-slot allocation.
     pub(crate) fn allocate_fluid_network(&mut self, network: FluidNetwork) -> FluidNetworkId {
-        self.fluid_networks.allocate(network)
+        let id = self.fluid_networks.allocate(network);
+        bump_generation_on_allocate(&mut self.fluid_network_generations, id);
+        debug_assert_eq!(
+            self.fluid_network_generations.len(),
+            self.fluid_networks.capacity(),
+            "fluid_network_generations sidecar desynced from fluid_networks after allocate",
+        );
+        id
     }
 
     /// Removes a fluid network from this segment.
+    ///
+    /// Does **not** bump the sidecar. The bump is deferred to the next
+    /// `allocate` that reuses the freed slot — strict "bump only on
+    /// free+reuse" policy (#76).
     pub(crate) fn remove_fluid_network(&mut self, id: FluidNetworkId) -> Option<FluidNetwork> {
         self.fluid_networks.remove(id)
+    }
+
+    /// Returns the current generation of the given fluid network slot, or
+    /// `None` if the slot index is out of range for the sidecar. Used by
+    /// `World::validate_fluid_network_ref` and tests.
+    pub fn fluid_network_generation(&self, id: FluidNetworkId) -> Option<u16> {
+        self.fluid_network_generations.get(id.to_index()).copied()
     }
 
     /// Returns a reference to the segment's fluid tank arrays.
@@ -841,9 +906,11 @@ impl Segment {
         let Self {
             fluid_node_graph,
             fluid_networks,
+            fluid_network_generations,
             ..
         } = self;
-        let mut alloc = crate::fluid::FluidNetAlloc::new(fluid_networks, segment_id);
+        let mut alloc =
+            crate::fluid::FluidNetAlloc::new(fluid_networks, fluid_network_generations, segment_id);
         fluid_node_graph.add_node(&mut alloc)
     }
 
@@ -857,9 +924,11 @@ impl Segment {
         let Self {
             fluid_node_graph,
             fluid_networks,
+            fluid_network_generations,
             ..
         } = self;
-        let mut alloc = crate::fluid::FluidNetAlloc::new(fluid_networks, segment_id);
+        let mut alloc =
+            crate::fluid::FluidNetAlloc::new(fluid_networks, fluid_network_generations, segment_id);
         fluid_node_graph.remove_node(node_id, &mut alloc)
     }
 
@@ -874,9 +943,11 @@ impl Segment {
         let Self {
             fluid_node_graph,
             fluid_networks,
+            fluid_network_generations,
             ..
         } = self;
-        let mut alloc = crate::fluid::FluidNetAlloc::new(fluid_networks, segment_id);
+        let mut alloc =
+            crate::fluid::FluidNetAlloc::new(fluid_networks, fluid_network_generations, segment_id);
         fluid_node_graph.disconnect_nodes(a, b, &mut alloc)
     }
 
