@@ -1019,6 +1019,11 @@ define_ref_type!(StationRef, StationId);
 pub struct RequestId {
     /// Which segment generated this request.
     pub segment_index: u16,
+    /// Segment generation at the time of issue. Part of request identity so
+    /// that in-flight messages targeting a tombstoned segment cannot
+    /// collide with a later allocation that reuses the same
+    /// `segment_index`.
+    pub segment_generation: u16,
     /// Monotonic sequence number within the segment.
     pub sequence: u32,
 }
@@ -1026,9 +1031,20 @@ pub struct RequestId {
 impl RequestId {
     /// Creates a new request ID.
     #[inline]
-    pub const fn new(segment_index: u16, sequence: u32) -> Self {
+    pub const fn new(segment_index: u16, segment_generation: u16, sequence: u32) -> Self {
         Self {
             segment_index,
+            segment_generation,
+            sequence,
+        }
+    }
+
+    /// Creates a new request ID rooted at the given segment.
+    #[inline]
+    pub const fn from_segment(segment: SegmentId, sequence: u32) -> Self {
+        Self {
+            segment_index: segment.index,
+            segment_generation: segment.generation,
             sequence,
         }
     }
@@ -1036,13 +1052,16 @@ impl RequestId {
     /// Sentinel value representing "no request".
     pub const NONE: Self = Self {
         segment_index: u16::MAX,
+        segment_generation: u16::MAX,
         sequence: u32::MAX,
     };
 
     /// Returns `true` if this is the sentinel "none" value.
     #[inline]
     pub const fn is_none(self) -> bool {
-        self.segment_index == u16::MAX && self.sequence == u32::MAX
+        self.segment_index == u16::MAX
+            && self.segment_generation == u16::MAX
+            && self.sequence == u32::MAX
     }
 
     /// Converts to `Option`, returning `None` for the sentinel value.

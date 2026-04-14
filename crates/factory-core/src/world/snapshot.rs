@@ -270,7 +270,14 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   generation bump, and `compact_tail` drops trailing tombstones
 ///   across every parallel column. The `Mismatch` branch of
 ///   `validate_station_ref` becomes reachable.
-pub const SAVE_VERSION: u32 = 16;
+/// - `17`: `RequestId` gains a `segment_generation: u16` field so that
+///   in-flight drone messages targeting a tombstoned segment can't be
+///   misrouted to a later allocation that reuses the same
+///   `segment_index`. `DroneQueues::seed_request_id_counter` now takes
+///   the full `SegmentId` instead of just the index, and every emitted
+///   request carries its issuing segment's generation. The wire shape
+///   of `RequestId` (and every message that embeds it) grows by 2 B.
+pub const SAVE_VERSION: u32 = 17;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

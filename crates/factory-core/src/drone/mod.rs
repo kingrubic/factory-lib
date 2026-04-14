@@ -911,7 +911,7 @@ mod tests {
 
         // Write cargo delivery to incoming write buffer, then swap to make readable
         let delivery = CargoDelivery {
-            request_id: RequestId::new(0, 0),
+            request_id: RequestId::new(0, 0, 0),
             dest_station: station_ref(local_id.0),
             dest_slot: StationSlotId(0),
             item_type: 42,
@@ -942,7 +942,7 @@ mod tests {
 
         // Delivery for a different segment
         let delivery = CargoDelivery {
-            request_id: RequestId::new(0, 0),
+            request_id: RequestId::new(0, 0, 0),
             dest_station: StationRef {
                 segment: SegmentId::new(99, 0),
                 local: StationId::new(0),
@@ -1122,7 +1122,7 @@ mod tests {
 
         // Write dispatch notification to write buffer, then swap
         let dispatch = DispatchNotification {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             dispatcher: station_ref(local_id.0),
             energy_cost: 200,
             supplier: station_ref(local_id.0),
@@ -1197,7 +1197,7 @@ mod tests {
 
         // Write dispatch notification
         let dispatch = DispatchNotification {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             dispatcher: station_ref(local_id.0),
             energy_cost: 200,
             supplier: station_ref(local_id.0),
@@ -1226,7 +1226,7 @@ mod tests {
             .drain_pending_dispatch_failures()
             .collect();
         assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].request_id, RequestId::new(0, 1));
+        assert_eq!(failures[0].request_id, RequestId::new(0, 0, 1));
         assert_eq!(failures[0].reason, DispatchFailureReason::NoDroneAvailable);
     }
 
@@ -1239,7 +1239,7 @@ mod tests {
         // Don't add any energy — buffer level is 0
 
         let dispatch = DispatchNotification {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             dispatcher: station_ref(local_id.0),
             energy_cost: 200,
             supplier: station_ref(local_id.0),

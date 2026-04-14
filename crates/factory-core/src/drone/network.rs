@@ -638,7 +638,7 @@ mod tests {
     /// Returns a `DemandRequest` with sensible defaults for testing.
     fn base_demand_request() -> DemandRequest {
         DemandRequest {
-            request_id: RequestId::new(0, 0),
+            request_id: RequestId::new(0, 0, 0),
             network_id: DroneNetworkId(0),
             demander: StationRef {
                 segment: factory_types::SegmentId::new(0, 0),
@@ -684,7 +684,7 @@ mod tests {
         };
 
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -751,7 +751,7 @@ mod tests {
         };
 
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -817,7 +817,7 @@ mod tests {
 
         let demands = vec![
             DemandRequest {
-                request_id: RequestId::new(0, 1),
+                request_id: RequestId::new(0, 0, 1),
                 demander: demander1,
                 item_type: 42,
                 quantity: 10,
@@ -826,7 +826,7 @@ mod tests {
                 ..base_demand_request()
             },
             DemandRequest {
-                request_id: RequestId::new(0, 2),
+                request_id: RequestId::new(0, 0, 2),
                 demander: demander2,
                 demander_coords: Coordinates::new(5, 0),
                 item_type: 42,
@@ -897,7 +897,7 @@ mod tests {
         };
 
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -954,7 +954,7 @@ mod tests {
         };
 
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -989,7 +989,7 @@ mod tests {
 
         // First request for (demander, slot 0)
         let demand_v1 = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 5,
@@ -1000,7 +1000,7 @@ mod tests {
 
         // Second request for same (demander, slot 0) — now both coexist
         let demand_v2 = DemandRequest {
-            request_id: RequestId::new(0, 2),
+            request_id: RequestId::new(0, 0, 2),
             demander,
             item_type: 42,
             quantity: 20,
@@ -1010,8 +1010,14 @@ mod tests {
 
         // Both requests coexist (keyed by RequestId, not station+slot)
         assert_eq!(network.pending_demand_count(), 2);
-        assert_eq!(network.pending_demands[&RequestId::new(0, 1)].quantity, 5);
-        assert_eq!(network.pending_demands[&RequestId::new(0, 2)].quantity, 20);
+        assert_eq!(
+            network.pending_demands[&RequestId::new(0, 0, 1)].quantity,
+            5
+        );
+        assert_eq!(
+            network.pending_demands[&RequestId::new(0, 0, 2)].quantity,
+            20
+        );
     }
 
     #[test]
@@ -1019,7 +1025,7 @@ mod tests {
         let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             network_id: DroneNetworkId(99), // Wrong network
             item_type: 42,
             quantity: 5,
@@ -1059,7 +1065,7 @@ mod tests {
             local: StationId::new(0),
         };
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -1116,7 +1122,7 @@ mod tests {
             local: StationId::new(0),
         };
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -1171,7 +1177,7 @@ mod tests {
             local: StationId::new(0),
         };
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -1245,7 +1251,7 @@ mod tests {
 
         let demands = vec![
             DemandRequest {
-                request_id: RequestId::new(0, 1),
+                request_id: RequestId::new(0, 0, 1),
                 demander: demander1,
                 demander_slot: StationSlotId(0),
                 item_type: 42,
@@ -1255,7 +1261,7 @@ mod tests {
                 ..base_demand_request()
             },
             DemandRequest {
-                request_id: RequestId::new(0, 2),
+                request_id: RequestId::new(0, 0, 2),
                 demander: demander2,
                 demander_slot: StationSlotId(0),
                 item_type: 42,
@@ -1324,7 +1330,7 @@ mod tests {
         // with max_batch_size=1000 and 10,000 demand)
         let demands: Vec<_> = (0..10)
             .map(|i| DemandRequest {
-                request_id: RequestId::new(0, i as u32 + 1),
+                request_id: RequestId::new(0, 0, i as u32 + 1),
                 demander,
                 item_type: 42,
                 quantity: 1000,
@@ -1386,7 +1392,7 @@ mod tests {
             local: StationId::new(0),
         };
         let demand = DemandRequest {
-            request_id: RequestId::new(0, 1),
+            request_id: RequestId::new(0, 0, 1),
             demander,
             item_type: 42,
             quantity: 10,
@@ -1405,7 +1411,7 @@ mod tests {
         let arrival_tick = dispatches[0].1.arrival_tick;
         let (deliveries, _) = network.advance_flights(arrival_tick);
         assert_eq!(deliveries.len(), 1);
-        assert_eq!(deliveries[0].1.request_id, RequestId::new(0, 1));
+        assert_eq!(deliveries[0].1.request_id, RequestId::new(0, 0, 1));
 
         // pending_dispatches should now be empty (cleaned up on delivery)
         assert_eq!(network.pending_dispatches.len(), 0);
