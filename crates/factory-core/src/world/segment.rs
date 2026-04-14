@@ -1495,10 +1495,12 @@ impl Segment {
             None => return, // Unconfigured slot — nothing to transfer
         };
 
-        // Phase 1+2: Drain input buffers / fill output buffers (domain logic in station.rs)
-        let arrays = self.drone_state.station_arrays_mut();
-        arrays.drain_input_buffers(station_id, slot_id, capacity, &mut self.connection_buffers);
-        arrays.fill_output_buffers(
+        // Phase 1+2: Drain input buffers + fill output buffers in one pass.
+        // `execute_slot_transfer` looks the station's `StationSlots` up once
+        // and runs both phases over the borrow (rather than re-fetching per
+        // phase like the separate `drain_input_buffers` / `fill_output_buffers`
+        // helpers used to).
+        self.drone_state.station_arrays_mut().execute_slot_transfer(
             station_id,
             slot_id,
             capacity,

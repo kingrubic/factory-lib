@@ -767,6 +767,10 @@ impl SegmentDroneState {
     }
 
     /// Broadcasts capacity for a single station's supply slots.
+    ///
+    /// The per-station `StationSlots` borrow is hoisted once before the
+    /// per-slot loop so the #92 per-station indirection is paid once per
+    /// call instead of once per slot.
     pub fn broadcast_station_capacity(
         &mut self,
         station_id: StationId,
@@ -777,6 +781,12 @@ impl SegmentDroneState {
         let Some(config) = self.station_arrays.config(station_id) else {
             return;
         };
+        let Some(slots) = self.station_arrays.station_slots(station_id) else {
+            return;
+        };
+        if slots.slot_count() < config.slots.len() {
+            return;
+        }
 
         let coordinates = self.station_arrays.coordinates(station_id);
         let network_id = self.station_arrays.network_id(station_id);
@@ -799,10 +809,7 @@ impl SegmentDroneState {
             }
 
             let slot_id = StationSlotId(slot_idx as u32);
-            let available = self
-                .station_arrays
-                .slot_available_to_supply(station_id, slot_id)
-                .unwrap_or(0);
+            let available = slots.available_to_supply_unchecked(slot_idx);
 
             let update = CapacityUpdate {
                 supplier: StationRef {

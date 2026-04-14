@@ -916,20 +916,25 @@ impl SegmentStationArrays {
     ///
     /// Used for the sleep decision: stations with no actionable demand sleep immediately.
     /// Uses `available_to_receive` (which accounts for `reserved_incoming`) to avoid
-    /// duplicate requests for slots with in-flight deliveries.
+    /// duplicate requests for slots with in-flight deliveries. The `StationSlots`
+    /// borrow is hoisted once outside the per-slot loop so the #92 per-station
+    /// indirection is paid once per call, not once per slot.
     pub fn has_actionable_demand(&self, id: StationId) -> bool {
         let Some(config) = self.configs.get(id.idx()) else {
             return false;
         };
+        let Some(slots) = self.slot_states.get(id.idx()) else {
+            return false;
+        };
+        if slots.slot_count() < config.slots.len() {
+            return false;
+        }
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
             if !slot_config.is_demand() {
                 continue;
             }
-            let slot_id = StationSlotId(slot_idx as u32);
-            if let Some(available) =
-                self.slot_available_to_receive(id, slot_id, slot_config.capacity)
-                && available >= slot_config.min_batch_size
-            {
+            let available = slots.available_to_receive_unchecked(slot_idx, slot_config.capacity);
+            if available >= slot_config.min_batch_size {
                 return true;
             }
         }
@@ -940,20 +945,23 @@ impl SegmentStationArrays {
     ///
     /// Used to schedule timed retries: the station has some space but not enough
     /// for a full batch, so it should wake later to re-check after belts drain items.
+    /// Shares `has_actionable_demand`'s borrow-once hoisting.
     pub fn has_sub_threshold_demand(&self, id: StationId) -> bool {
         let Some(config) = self.configs.get(id.idx()) else {
             return false;
         };
+        let Some(slots) = self.slot_states.get(id.idx()) else {
+            return false;
+        };
+        if slots.slot_count() < config.slots.len() {
+            return false;
+        }
         for (slot_idx, slot_config) in config.slots.iter().enumerate() {
             if !slot_config.is_demand() {
                 continue;
             }
-            let slot_id = StationSlotId(slot_idx as u32);
-            if let Some(available) =
-                self.slot_available_to_receive(id, slot_id, slot_config.capacity)
-                && available > 0
-                && available < slot_config.min_batch_size
-            {
+            let available = slots.available_to_receive_unchecked(slot_idx, slot_config.capacity);
+            if available > 0 && available < slot_config.min_batch_size {
                 return true;
             }
         }
@@ -1369,6 +1377,63 @@ impl SegmentStationArrays {
             _ => return,
         };
 
+        Self::drain_input_buffers_into(slots, sl, capacity, buffers);
+    }
+
+    /// Fills output connection buffers from the station slot's item_count.
+    ///
+    /// For each output buffer connected to this slot, pushes items from the slot.
+    /// Does NOT clear outgoing reservations (belt-driven removal, not drone pickup).
+    /// Sets the `became_non_full` transition flag if the slot was at capacity and items left.
+    pub fn fill_output_buffers(
+        &mut self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+        capacity: u16,
+        item_type: ItemType,
+        buffers: &mut ConnectionBufferArrays,
+    ) {
+        let sl = slot_id.idx();
+        let slots = match self.slot_states.get_mut(station_id.idx()) {
+            Some(s) if sl < s.slot_count() => s,
+            _ => return,
+        };
+
+        Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers);
+    }
+
+    /// Combined drain + fill for one station slot in a single `StationSlots`
+    /// lookup. The segment-level per-slot execution loop calls this so the
+    /// #92 per-station indirection is paid once per slot instead of twice
+    /// (once for drain, once for fill).
+    pub fn execute_slot_transfer(
+        &mut self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+        capacity: u16,
+        item_type: ItemType,
+        buffers: &mut ConnectionBufferArrays,
+    ) {
+        let sl = slot_id.idx();
+        let slots = match self.slot_states.get_mut(station_id.idx()) {
+            Some(s) if sl < s.slot_count() => s,
+            _ => return,
+        };
+
+        Self::drain_input_buffers_into(slots, sl, capacity, buffers);
+        Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers);
+    }
+
+    /// Inner drain helper that operates on a pre-borrowed `StationSlots`
+    /// and a validated slot index. Used by both the single-slot
+    /// `drain_input_buffers` shim and the combined `execute_slot_transfer`
+    /// path so the lookup stays in one place.
+    fn drain_input_buffers_into(
+        slots: &mut StationSlots,
+        sl: usize,
+        capacity: u16,
+        buffers: &mut ConnectionBufferArrays,
+    ) {
         let buffer_count = slots.input_buffer_ids(sl).len();
         for i in 0..buffer_count {
             let current_count = slots.item_count_unchecked(sl);
@@ -1394,25 +1459,14 @@ impl SegmentStationArrays {
         }
     }
 
-    /// Fills output connection buffers from the station slot's item_count.
-    ///
-    /// For each output buffer connected to this slot, pushes items from the slot.
-    /// Does NOT clear outgoing reservations (belt-driven removal, not drone pickup).
-    /// Sets the `became_non_full` transition flag if the slot was at capacity and items left.
-    pub fn fill_output_buffers(
-        &mut self,
-        station_id: StationId,
-        slot_id: StationSlotId,
+    /// Inner fill helper; see [`drain_input_buffers_into`](Self::drain_input_buffers_into).
+    fn fill_output_buffers_into(
+        slots: &mut StationSlots,
+        sl: usize,
         capacity: u16,
         item_type: ItemType,
         buffers: &mut ConnectionBufferArrays,
     ) {
-        let sl = slot_id.idx();
-        let slots = match self.slot_states.get_mut(station_id.idx()) {
-            Some(s) if sl < s.slot_count() => s,
-            _ => return,
-        };
-
         let buffer_count = slots.output_buffer_ids(sl).len();
         for i in 0..buffer_count {
             let current_count = slots.item_count_unchecked(sl);
