@@ -266,27 +266,41 @@ impl StationSlots {
         }
     }
 
-    /// Reserves items for an outbound flight.
+    /// Reserves items for an outbound flight. Returns `true` on success,
+    /// `false` if `slot_idx` is out of bounds.
     #[inline]
-    pub fn reserve_outgoing(&mut self, slot_idx: usize, quantity: u16) {
+    #[must_use = "silently dropped reservations diverge capacity from pending-request bookkeeping"]
+    pub fn reserve_outgoing(&mut self, slot_idx: usize, quantity: u16) -> bool {
         if let Some(slot) = self.reserved_outgoing.get_mut(slot_idx) {
             *slot += quantity;
+            true
+        } else {
+            false
         }
     }
 
-    /// Reserves space for an inbound flight.
+    /// Reserves space for an inbound flight. Returns `true` on success,
+    /// `false` if `slot_idx` is out of bounds.
     #[inline]
-    pub fn reserve_incoming(&mut self, slot_idx: usize, quantity: u16) {
+    #[must_use = "silently dropped reservations diverge capacity from pending-request bookkeeping"]
+    pub fn reserve_incoming(&mut self, slot_idx: usize, quantity: u16) -> bool {
         if let Some(slot) = self.reserved_incoming.get_mut(slot_idx) {
             *slot += quantity;
+            true
+        } else {
+            false
         }
     }
 
-    /// Clears incoming reservation (after drone delivers).
+    /// Clears incoming reservation (after drone delivers). Returns `true` on
+    /// success, `false` if `slot_idx` is out of bounds.
     #[inline]
-    pub fn clear_incoming_reservation(&mut self, slot_idx: usize, quantity: u16) {
+    pub fn clear_incoming_reservation(&mut self, slot_idx: usize, quantity: u16) -> bool {
         if let Some(slot) = self.reserved_incoming.get_mut(slot_idx) {
             *slot = slot.saturating_sub(quantity);
+            true
+        } else {
+            false
         }
     }
 
@@ -557,42 +571,53 @@ pub trait StationSlotOps {
             .space_needed(slot_id.idx(), capacity)
     }
 
-    /// Reserves items for an outbound flight.
+    /// Reserves items for an outbound flight. Returns `true` on success,
+    /// `false` if the station or slot is gone. Callers must check — a
+    /// swallowed reservation silently diverges capacity from any
+    /// pending-request bookkeeping paired with it.
     #[inline]
+    #[must_use]
     fn slot_reserve_outgoing(
         &mut self,
         station_id: Self::StationId,
         slot_id: StationSlotId,
         quantity: u16,
-    ) {
-        if let Some(slots) = self.station_slots_mut(station_id) {
-            slots.reserve_outgoing(slot_id.idx(), quantity);
+    ) -> bool {
+        match self.station_slots_mut(station_id) {
+            Some(slots) => slots.reserve_outgoing(slot_id.idx(), quantity),
+            None => false,
         }
     }
 
-    /// Reserves space for an inbound flight.
+    /// Reserves space for an inbound flight. Returns `true` on success,
+    /// `false` if the station or slot is gone. Callers must check — see
+    /// [`slot_reserve_outgoing`](Self::slot_reserve_outgoing).
     #[inline]
+    #[must_use]
     fn slot_reserve_incoming(
         &mut self,
         station_id: Self::StationId,
         slot_id: StationSlotId,
         quantity: u16,
-    ) {
-        if let Some(slots) = self.station_slots_mut(station_id) {
-            slots.reserve_incoming(slot_id.idx(), quantity);
+    ) -> bool {
+        match self.station_slots_mut(station_id) {
+            Some(slots) => slots.reserve_incoming(slot_id.idx(), quantity),
+            None => false,
         }
     }
 
-    /// Clears incoming reservation (after drone delivers).
+    /// Clears incoming reservation (after drone delivers). Returns `true`
+    /// on success, `false` if the station or slot is gone.
     #[inline]
     fn slot_clear_incoming_reservation(
         &mut self,
         station_id: Self::StationId,
         slot_id: StationSlotId,
         quantity: u16,
-    ) {
-        if let Some(slots) = self.station_slots_mut(station_id) {
-            slots.clear_incoming_reservation(slot_id.idx(), quantity);
+    ) -> bool {
+        match self.station_slots_mut(station_id) {
+            Some(slots) => slots.clear_incoming_reservation(slot_id.idx(), quantity),
+            None => false,
         }
     }
 
@@ -1553,13 +1578,34 @@ mod tests {
     }
 
     #[test]
+    fn station_slots_reserve_out_of_bounds_returns_false() {
+        let mut slots = StationSlots::new(2);
+        assert!(!slots.reserve_incoming(5, 10));
+        assert!(!slots.reserve_outgoing(5, 10));
+        assert!(!slots.clear_incoming_reservation(5, 10));
+        // In-bounds call still reports success.
+        assert!(slots.reserve_incoming(0, 1));
+    }
+
+    #[test]
+    fn station_slots_default_reserve_returns_false() {
+        // Tombstoned stations hold a `StationSlots::default()` (zero-slot).
+        // Every reservation on such a station must return false so callers
+        // know the capacity reservation did not land.
+        let mut slots = StationSlots::default();
+        assert!(!slots.reserve_incoming(0, 5));
+        assert!(!slots.reserve_outgoing(0, 5));
+        assert!(!slots.clear_incoming_reservation(0, 5));
+    }
+
+    #[test]
     fn station_slots_derived_values() {
         let mut slots = StationSlots::new(2);
 
         // Set up: item_count=50, reserved_outgoing=10, reserved_incoming=5
         slots.set_item_count(0, 50);
-        slots.reserve_outgoing(0, 10);
-        slots.reserve_incoming(0, 5);
+        assert!(slots.reserve_outgoing(0, 10));
+        assert!(slots.reserve_incoming(0, 5));
 
         // available_to_supply = item_count - reserved_outgoing = 50 - 10 = 40
         assert_eq!(slots.available_to_supply(0), Some(40));
@@ -1580,7 +1626,7 @@ mod tests {
         assert_eq!(slots.item_count(0), Some(50));
 
         // Test reserve_outgoing
-        slots.reserve_outgoing(0, 20);
+        assert!(slots.reserve_outgoing(0, 20));
         assert_eq!(slots.reserved_outgoing(0), Some(20));
 
         // Test remove_items (item count only, no reservation clearing)
@@ -1594,7 +1640,7 @@ mod tests {
         assert_eq!(slots.reserved_outgoing(0), Some(10));
 
         // Test reserve_incoming
-        slots.reserve_incoming(0, 10);
+        assert!(slots.reserve_incoming(0, 10));
         assert_eq!(slots.reserved_incoming(0), Some(10));
 
         // Test clear_incoming_reservation

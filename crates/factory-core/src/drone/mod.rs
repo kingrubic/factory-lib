@@ -603,6 +603,17 @@ impl SegmentDroneState {
                     available_energy,
                 };
 
+                // Reserve incoming space first so the pending-request +
+                // drone-queue pair is only committed if the reservation
+                // actually lands. If the station has vanished mid-iteration,
+                // abort without leaking a capacity-less pending request.
+                if !self
+                    .station_arrays
+                    .slot_reserve_incoming(station_id, info.slot_id, batch)
+                {
+                    break;
+                }
+
                 // Track pending request for timeout/failure handling
                 self.pending_requests.insert(
                     request_id,
@@ -614,10 +625,6 @@ impl SegmentDroneState {
                         reserved_quantity: batch,
                     },
                 );
-
-                // Reserve incoming space so subsequent sub-requests see reduced capacity
-                self.station_arrays
-                    .slot_reserve_incoming(station_id, info.slot_id, batch);
 
                 // Submit request to drone network
                 self.drone_queues.push_demand_request(request);
