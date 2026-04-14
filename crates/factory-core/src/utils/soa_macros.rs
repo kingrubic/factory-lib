@@ -90,6 +90,11 @@ macro_rules! impl_tombstoned_arrays {
             fn truncate_columns(&mut self, new_len: usize) {
                 $crate::utils::soa_macros::truncate_column_list!(self, new_len, $($col)*);
             }
+
+            #[cfg(feature = "sanity-check")]
+            fn check_column_lens_against(&self, expected: usize) {
+                $crate::utils::soa_macros::check_column_list!(self, expected, $($col)*);
+            }
         }
 
     };
@@ -137,5 +142,60 @@ macro_rules! truncate_column_list {
     };
 }
 
+/// Helper macro: expands a comma-separated column list into a sequence of
+/// `debug_assert_eq!` statements that verify each column's length equals the
+/// expected canonical length. Used by `impl_tombstoned_arrays!` to build the
+/// `check_column_lens_against` body.
+///
+/// Handles the same column forms as `truncate_column_list!`:
+/// - `name` — plain `Vec`-backed field, checked via `.len()`.
+/// - `bitmap(name)` — `PackedBitmap` field, checked via `.len()`.
+/// - `flat(name)` — `FlatVecMap` field, checked via `.entity_count()`.
+/// - `custom(name)` — skipped (bespoke columns own their own invariants).
+#[cfg(feature = "sanity-check")]
+macro_rules! check_column_list {
+    // Terminal: no more columns.
+    ($self:ident, $expected:ident $(,)?) => {};
+
+    // flat(name) — FlatVecMap
+    ($self:ident, $expected:ident, flat($field:ident) $(, $($rest:tt)*)?) => {
+        debug_assert_eq!(
+            $self.$field.entity_count(),
+            $expected,
+            concat!(stringify!($field), " (flat) length drift")
+        );
+        $crate::utils::soa_macros::check_column_list!($self, $expected $(, $($rest)*)?);
+    };
+
+    // bitmap(name) — PackedBitmap
+    ($self:ident, $expected:ident, bitmap($field:ident) $(, $($rest:tt)*)?) => {
+        debug_assert_eq!(
+            $self.$field.len(),
+            $expected,
+            concat!(stringify!($field), " (bitmap) length drift")
+        );
+        $crate::utils::soa_macros::check_column_list!($self, $expected $(, $($rest)*)?);
+    };
+
+    // custom(name) — skipped; bespoke columns own their own invariants.
+    ($self:ident, $expected:ident, custom($field:ident) $(, $($rest:tt)*)?) => {
+        let _ = &$self.$field;
+        let _ = $expected;
+        $crate::utils::soa_macros::check_column_list!($self, $expected $(, $($rest)*)?);
+    };
+
+    // plain name — Vec-backed
+    ($self:ident, $expected:ident, $field:ident $(, $($rest:tt)*)?) => {
+        debug_assert_eq!(
+            $self.$field.len(),
+            $expected,
+            concat!(stringify!($field), " length drift")
+        );
+        $crate::utils::soa_macros::check_column_list!($self, $expected $(, $($rest)*)?);
+    };
+}
+
+#[cfg(feature = "sanity-check")]
+pub(crate) use check_column_list;
 pub(crate) use impl_tombstoned_arrays;
 pub(crate) use truncate_column_list;

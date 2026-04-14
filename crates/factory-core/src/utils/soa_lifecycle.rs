@@ -277,20 +277,32 @@ pub trait TombstonedArrays {
         self.free_list_mut().retain(|w| w.to_usize() < new_len);
     }
 
+    /// Asserts that every parallel SoA column owned by this container has the
+    /// same length as `expected`. Overridden by `impl_tombstoned_arrays!` from
+    /// the `columns = [...]` list so column drift in a hand-rolled `add` is
+    /// caught centrally. Defaults to a no-op so non-macro implementors
+    /// (e.g. test mocks) need no additional wiring.
+    #[cfg(feature = "sanity-check")]
+    fn check_column_lens_against(&self, _expected: usize) {}
+
     /// Checks tombstone invariants shared by all SoA types.
     ///
     /// Verifies:
     /// 1. Generation array length matches `array_len`
     /// 2. Bitmap capacity is sufficient
-    /// 3. Free list indices are in bounds and point to dead slots
-    /// 4. Alive count (bitmap set bits) matches `array_len - dead_count`
+    /// 3. Every parallel data column length matches `array_len` (via
+    ///    [`check_column_lens_against`](Self::check_column_lens_against),
+    ///    which the macro fills in from the `columns = [...]` list)
+    /// 4. Free list indices are in bounds and point to dead slots
+    /// 5. Alive count (bitmap set bits) matches `array_len - dead_count`
     ///
-    /// Callers should check type-specific parallel array lengths and per-alive
-    /// invariants separately.
+    /// Callers should still check per-alive invariants separately.
     #[cfg(feature = "sanity-check")]
     fn sanity_check_tombstone_invariants(&self, array_len: usize) {
         debug_assert_eq!(self.generations().len(), array_len);
         debug_assert!(self.is_alive().len() >= array_len);
+
+        self.check_column_lens_against(array_len);
 
         for &idx in self.free_list() {
             let i = idx.to_usize();
