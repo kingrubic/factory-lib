@@ -807,7 +807,10 @@ pub enum FactoryStatus {
     Ready,
 }
 
-/// SoA layout for factory hot-path execution data.
+/// Bespoke tombstoned SoA for factory hot-path execution data: per-tick
+/// iteration over narrow `u16` `FactoryId` keys with a `PackedBitmap` liveness
+/// bitmap and parallel `Vec` columns (cache-friendly; DenseMap/BTreeMap lose
+/// here because hot-path iteration wants flat Vec layout and narrow keys).
 /// Indexed by FactoryId (dense indices within segment).
 ///
 /// ## Slot lifecycle invariants
@@ -819,9 +822,8 @@ pub enum FactoryStatus {
 /// (`is_alive.get(idx)`).
 ///
 /// The `add`, `remove`, and `tombstone` methods are the only sanctioned
-/// slot-lifecycle mutators. All other methods treat slot state as read-only.
-/// Any new lifecycle-mutating method must update `is_alive`, `free_list`,
-/// `generations`, and `wake_at_tick` in the same function body — a stale
+/// slot-lifecycle mutators and must honor the atomicity contract documented
+/// in `crates/factory-core/src/utils/soa_lifecycle.rs` — a stale
 /// `wake_at_tick` entry from a prior occupant would otherwise wake the new
 /// occupant on the wrong schedule, breaking determinism.
 ///
@@ -3537,8 +3539,8 @@ impl WakeableArrays for FactoryArrays {
         &mut self.wake_at_tick
     }
 
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u16], &mut [Ticks]) {
-        (&self.is_alive, &self.generations, &mut self.wake_at_tick)
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &mut [Ticks]) {
+        (&self.is_alive, &mut self.wake_at_tick)
     }
 }
 

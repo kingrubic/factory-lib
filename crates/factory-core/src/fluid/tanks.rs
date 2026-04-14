@@ -25,7 +25,10 @@ use factory_types::{FluidNodeId, FluidTankId, FluidVolume};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
 
-/// SoA storage for fluid tanks.
+/// Bespoke tombstoned SoA for fluid tanks: narrow `u16` `FluidTankId` keys
+/// with a `PackedBitmap` liveness bitmap and parallel `Vec` columns. See
+/// the module doc block for the slot lifecycle invariants and the atomicity
+/// contract in `crates/factory-core/src/utils/soa_lifecycle.rs`.
 ///
 /// Tanks are attached to fluid nodes (not directly to networks).
 /// The network ID is derived from the node's network membership.

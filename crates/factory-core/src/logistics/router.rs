@@ -337,6 +337,9 @@ pub struct RouterClassificationResult {
 ///
 /// ## Slot lifecycle invariants
 ///
+/// Bespoke tombstoned SoA: per-tick iteration over narrow `u16` `RouterId`
+/// keys with a `PackedBitmap` liveness bitmap and parallel `Vec` columns.
+///
 /// `RouterId` is a narrow `u16` slot index (post-#79); the per-slot
 /// `generations: Vec<u16>` sidecar lives inside this struct and is
 /// consulted only at wire ingress via
@@ -344,10 +347,9 @@ pub struct RouterClassificationResult {
 /// `is_valid` checks are pure liveness.
 ///
 /// The `remove`, `tombstone`, and `allocate` methods are the only
-/// sanctioned slot-lifecycle mutators. All other methods treat slot
-/// state as read-only. Any new lifecycle-mutating method must update
-/// `is_alive`, `free_list`, `generations`, and `wake_at_tick` in the
-/// same function body.
+/// sanctioned slot-lifecycle mutators and must honor the atomicity
+/// contract documented in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
 ///
 /// # Usage
 ///
@@ -1347,8 +1349,8 @@ impl WakeableArrays for RouterArrays {
         &mut self.wake_at_tick
     }
 
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u16], &mut [Ticks]) {
-        (&self.is_alive, &self.generations, &mut self.wake_at_tick)
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &mut [Ticks]) {
+        (&self.is_alive, &mut self.wake_at_tick)
     }
 }
 

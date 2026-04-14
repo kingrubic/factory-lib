@@ -5,15 +5,54 @@
 //!
 //! # Traits
 //!
-//! - [`GenerationalId`]: ID types with index and generation (for ABA protection)
-//! - [`TombstonedArrays`]: Arrays supporting tombstone-based removal with generational IDs
-//! - [`WakeableArrays`]: Arrays supporting wake/sleep scheduling
+//! - [`TombstonedArrays`]: Arrays supporting tombstone-based removal with a
+//!   liveness bitmap and a `Vec<u16>` generation sidecar (consulted only at
+//!   wire ingress, never on internal hot paths).
+//! - [`WakeableArrays`]: Arrays supporting wake/sleep scheduling.
 //!
 //! # Design
 //!
 //! Implementors should use `#[inline]` on their trait method implementations to
 //! ensure zero-overhead abstraction. The default implementations compile to the
 //! same code as hand-written methods when accessors are inlined.
+//!
+//! # Atomicity contract for lifecycle mutators
+//!
+//! Every method that mutates container lifetime state — `add` / `insert` /
+//! `allocate` / `remove` / `tombstone` / anything that transitions a slot
+//! between alive and dead — MUST touch all of these fields in a single function
+//! body:
+//!
+//! - `is_alive` (the liveness bitmap)
+//! - `free_list` (free-slot stack)
+//! - `generations` (generation sidecar)
+//! - `dead_count`
+//! - `wake_at_tick`, for wakeable containers
+//!
+//! The rules are:
+//!
+//! - **Allocate (reuse branch):** pop from `free_list`, set the alive bit,
+//!   `wrapping_add(1)` on `generations[idx]`, decrement `dead_count`,
+//!   re-initialize `wake_at_tick[idx]` if wakeable, clear any parallel data
+//!   columns belonging to the slot.
+//! - **Allocate (append branch):** push a new entry to every SoA column, push
+//!   `0` to `generations`, resize and set the alive bit, push `TICK_NEVER` (or
+//!   the wakeable container's sentinel) to `wake_at_tick`.
+//! - **Remove:** clear the alive bit, increment `dead_count`, push to
+//!   `free_list`, reset `wake_at_tick[idx]` to the sentinel if wakeable, clear
+//!   any parallel data columns. Do **not** bump `generations[idx]` on remove —
+//!   the bump happens on the next reuse, so stale wire-reachable ids still
+//!   resolve to their old generation until the slot is actually reused.
+//!
+//! Use [`TombstonedArrays::mark_removed`] for the standard alive-bit / dead-
+//! count / free-list bookkeeping. Bespoke `remove` methods that clean up
+//! parallel data columns MUST either call `mark_removed` or replicate its
+//! field-set exactly.
+//!
+//! Drift is caught under `--features sanity-check` by
+//! [`TombstonedArrays::sanity_check_tombstone_invariants`] and
+//! [`WakeableArrays::sanity_check_wake_invariants`]. Every container's
+//! `sanity_check()` method should call both.
 
 use crate::utils::PackedBitmap;
 use factory_types::{DenseId, TICK_NEVER, Ticks};
@@ -46,59 +85,36 @@ impl WidthToUsize for u32 {
 }
 
 // =============================================================================
-// GenerationalId Trait
-// =============================================================================
-
-/// Trait for ID types that use generational indexing.
-///
-/// Generational IDs combine an index with a generation counter to detect
-/// stale references after slot reuse. The associated `Width` type determines
-/// the storage width for both index and generation (e.g., `u16` for
-/// segment-local IDs, `u32` for global IDs).
-pub trait GenerationalId: Copy {
-    /// The integer width used for index and generation storage.
-    type Width: Copy + Eq + std::fmt::Display + WidthToUsize;
-
-    /// Returns the slot index as usize for array indexing.
-    fn idx(&self) -> usize;
-
-    /// Returns the generation counter in its native width.
-    fn generation(&self) -> Self::Width;
-
-    /// Returns the raw index in its native width (for free list storage).
-    fn raw_index(&self) -> Self::Width;
-
-    /// Creates an ID from index and generation.
-    fn from_parts(index: Self::Width, generation: Self::Width) -> Self;
-}
-
-// =============================================================================
 // TombstonedArrays Trait
 // =============================================================================
 
-/// Trait for SoA arrays that support tombstone-based removal with generational IDs.
+/// Trait for SoA arrays that support tombstone-based removal.
 ///
 /// Tombstoning allows O(1) removal while preserving indices for other live entries.
 /// Removed slots are marked dead and added to a free list for reuse.
+///
+/// Every container tracks a parallel `Vec<u16>` of generation counters alongside
+/// the alive bitmap. The generation sidecar is consulted **only** at wire
+/// ingress via the `World::validate_*_ref` functions — internal `is_valid`
+/// calls are pure liveness bitmap checks.
 ///
 /// # Required Methods
 ///
 /// Implementors must provide accessors to the underlying storage:
 /// - `is_alive()` / `is_alive_mut()`: Bitmap tracking live slots
-/// - `generations()` / `generations_mut()`: Generation counters per slot
+/// - `generations()` / `generations_mut()`: Generation counter sidecar
 /// - `dead_count()` / `set_dead_count()`: Count of tombstoned slots
-/// - `free_list_mut()`: Free list for slot reuse
+/// - `free_list()` / `free_list_mut()`: Free list for slot reuse
+/// - `id_to_width()`: Convert an id to the free-list element width
 ///
 /// # Default Implementations
 ///
-/// - `is_valid()`: Check if an ID refers to a live slot with matching generation
-/// - `mark_removed()`: Mark a slot as dead (caller handles custom cleanup first)
+/// - `is_valid()`: Pure liveness check (bounds + alive bit).
+/// - `mark_removed()`: Standard tombstone bookkeeping.
+/// - `alive_count()`: Count of live slots.
+/// - `sanity_check_tombstone_invariants()`: Debug-only invariant audit.
 pub trait TombstonedArrays {
     /// The ID type for this array (e.g., `FactoryId`, `BeltId`).
-    ///
-    /// Post-#89: the bound is `DenseId` (index-only). Legacy generational ids
-    /// still implement this via `impl_generational_id!`, which also emits a
-    /// `DenseId` impl. Narrow `define_simple_id!` ids satisfy it directly.
     type Id: DenseId;
 
     /// The integer width used for the free-list and slot index storage.
@@ -108,13 +124,6 @@ pub trait TombstonedArrays {
     /// is type-correct.
     type Width: Copy + Eq + std::fmt::Display + WidthToUsize;
 
-    /// The integer width used for the generation sidecar.
-    ///
-    /// Always `u16` for narrow-id containers (per #76's drift-threshold
-    /// precondition — wire format carries generations as u16). Legacy
-    /// generational containers mirror the id's `GenerationalId::Width`.
-    type GenWidth: Copy + Eq + std::fmt::Display + WidthToUsize;
-
     /// Returns the is_alive bitmap.
     fn is_alive(&self) -> &PackedBitmap;
 
@@ -122,10 +131,10 @@ pub trait TombstonedArrays {
     fn is_alive_mut(&mut self) -> &mut PackedBitmap;
 
     /// Returns the generation counters.
-    fn generations(&self) -> &[Self::GenWidth];
+    fn generations(&self) -> &[u16];
 
     /// Returns mutable access to the generation counters.
-    fn generations_mut(&mut self) -> &mut Vec<Self::GenWidth>;
+    fn generations_mut(&mut self) -> &mut Vec<u16>;
 
     /// Returns the dead count.
     fn dead_count(&self) -> usize;
@@ -139,39 +148,23 @@ pub trait TombstonedArrays {
     /// Returns mutable access to the free list.
     fn free_list_mut(&mut self) -> &mut Vec<Self::Width>;
 
-    /// Returns whether `stored` matches the generation embedded in `id`.
-    ///
-    /// Post-#90 every SoA container uses narrow ids; the default returns
-    /// `true` (pure liveness check). Generations live in the per-slot
-    /// sidecar and are consulted only at wire ingress via the
-    /// `ValidatedFooRef` / `World::validate_foo_ref` pair.
-    #[inline]
-    fn compare_generation(_id: Self::Id, _stored: Self::GenWidth) -> bool {
-        true
-    }
-
     /// Converts an id into the width used by `free_list`.
     ///
     /// Emitted per-impl by `impl_tombstoned_arrays!` because the legal cast
-    /// differs between legacy (`id.raw_index()`) and narrow (`id.to_index() as
-    /// Width`) shapes.
+    /// differs between segment-local (`u16` width) and world-level (`u32`
+    /// width) shapes.
     fn id_to_width(id: Self::Id) -> Self::Width;
 
     // === Default Implementations ===
 
-    /// Returns whether an ID is valid (alive with matching generation).
+    /// Returns whether an ID is valid (in bounds and alive).
     ///
-    /// An ID is valid if:
-    /// 1. The index is within bounds
-    /// 2. The slot is marked alive
-    /// 3. `compare_generation` returns true (always true for narrow ids)
+    /// Pure liveness check — the generation sidecar is consulted only at wire
+    /// ingress via `World::validate_*_ref`, never here.
     #[inline]
     fn is_valid(&self, id: Self::Id) -> bool {
         let idx = id.to_index();
-        if idx >= self.generations().len() {
-            return false;
-        }
-        self.is_alive().get(idx) && Self::compare_generation(id, self.generations()[idx])
+        idx < self.generations().len() && self.is_alive().get(idx)
     }
 
     /// Marks a slot as removed (tombstoned).
@@ -182,7 +175,8 @@ pub trait TombstonedArrays {
     /// - Adds the index to the free list
     ///
     /// **Important:** Callers should perform any custom cleanup (e.g., clearing
-    /// connection lists, collecting buffer IDs) *before* calling this method.
+    /// connection lists, collecting buffer IDs, resetting `wake_at_tick`)
+    /// *before* calling this method.
     ///
     /// Returns `true` if the slot was marked removed, `false` if the ID was invalid.
     #[inline]
@@ -253,7 +247,7 @@ pub trait TombstonedArrays {
 /// - `get_wake_at_tick()`: Get the scheduled wake tick for an ID
 /// - `wake()`: Schedule a wake (keeps earlier wake if already scheduled)
 /// - `clear_scheduled_wake()`: Cancel a scheduled wake
-/// - `drain_due()`: Collect all IDs due to wake at the current tick
+/// - `drain_due_into()`: Collect all IDs due to wake at the current tick
 pub trait WakeableArrays: TombstonedArrays {
     /// Returns the wake_at_tick array.
     fn wake_at_tick_slice(&self) -> &[Ticks];
@@ -294,10 +288,10 @@ pub trait WakeableArrays: TombstonedArrays {
 
     /// Returns disjoint borrows for single-pass drain_due iteration.
     ///
-    /// Implementors return `(&PackedBitmap, &[GenWidth], &mut [Ticks])` giving
-    /// simultaneous read access to alive bitmap and generations, plus write
-    /// access to wake_at_tick for clearing one-shot wakes.
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[Self::GenWidth], &mut [Ticks]);
+    /// Implementors return `(&PackedBitmap, &mut [Ticks])` giving read access
+    /// to the alive bitmap plus write access to `wake_at_tick` for clearing
+    /// one-shot wakes.
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &mut [Ticks]);
 
     /// Drains entities that are due to run at the current tick into a bitmap.
     ///
@@ -307,7 +301,7 @@ pub trait WakeableArrays: TombstonedArrays {
     /// Uses bitmap-accelerated scan to skip dead slots efficiently.
     /// Zero allocation: bits are set directly on a pre-allocated bitmap.
     fn drain_due_into(&mut self, current_tick: Ticks, target: &mut PackedBitmap) {
-        let (alive, _generations, wake_ticks) = self.drain_due_parts();
+        let (alive, wake_ticks) = self.drain_due_parts();
         for idx in alive.iter_set_bits() {
             if wake_ticks[idx] <= current_tick {
                 wake_ticks[idx] = TICK_NEVER;
@@ -315,9 +309,18 @@ pub trait WakeableArrays: TombstonedArrays {
             }
         }
     }
-}
 
-// Post-#90: every SoA container in the workspace uses narrow (`define_simple_id!`)
-// ids and the narrow arm of `impl_tombstoned_arrays!`. No `GenerationalId` impls
-// remain; the legacy trait and its macro arm are kept here only as scaffolding
-// for #84, which will delete them outright.
+    /// Checks wakeable invariants — `wake_at_tick.len() == array_len`.
+    ///
+    /// Called from each wakeable container's `sanity_check()` alongside
+    /// `sanity_check_tombstone_invariants`.
+    #[cfg(feature = "sanity-check")]
+    fn sanity_check_wake_invariants(&self, array_len: usize) {
+        debug_assert_eq!(
+            self.wake_at_tick_slice().len(),
+            array_len,
+            "wake_at_tick length drift (expected {})",
+            array_len
+        );
+    }
+}

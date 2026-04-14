@@ -49,7 +49,11 @@ pub(crate) const CHARGE_POOLED: CompactEnergy = CompactEnergy::MAX;
 // Energy Buffer SoA
 // =============================================================================
 
-/// SoA storage for energy buffers (batteries).
+/// Bespoke tombstoned SoA for energy buffers (batteries): narrow `u32`
+/// `EnergyBufferId` keys (world-level scale) with a `PackedBitmap` liveness
+/// bitmap and parallel `Vec` columns. See the module doc block for the
+/// slot lifecycle invariants and the atomicity contract in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
 ///
 /// Energy buffers contribute their capacity and charge to the network pool
 /// when attached. When detached, they retain a proportional share.
@@ -126,7 +130,11 @@ impl_tombstoned_arrays!(EnergyBufferArrays, EnergyBufferId, narrow, u32);
 // Passive Consumer SoA
 // =============================================================================
 
-/// SoA storage for passive power consumers (always-on drains).
+/// Bespoke tombstoned SoA for passive power consumers (always-on drains):
+/// narrow `u32` `PassiveConsumerId` keys, `PackedBitmap` liveness, parallel
+/// `Vec` columns. See the module doc block for slot lifecycle invariants
+/// and the atomicity contract in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
 #[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub(crate) struct PassiveConsumerArrays {
     // === TOMBSTONE TRACKING ===
@@ -185,7 +193,11 @@ impl_tombstoned_arrays!(PassiveConsumerArrays, PassiveConsumerId, narrow, u32);
 // Passive Generator SoA
 // =============================================================================
 
-/// SoA storage for passive power generators (always-on supply).
+/// Bespoke tombstoned SoA for passive power generators (always-on supply):
+/// narrow `u32` `PassiveGeneratorId` keys, `PackedBitmap` liveness, parallel
+/// `Vec` columns. See the module doc block for slot lifecycle invariants
+/// and the atomicity contract in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
 #[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub(crate) struct PassiveGeneratorArrays {
     // === TOMBSTONE TRACKING ===
@@ -244,7 +256,11 @@ impl_tombstoned_arrays!(PassiveGeneratorArrays, PassiveGeneratorId, narrow, u32)
 // Cyclic Generator SoA
 // =============================================================================
 
-/// SoA storage for cyclic power generators (solar, wind, etc.).
+/// Bespoke tombstoned SoA for cyclic power generators (solar, wind, etc.):
+/// narrow `u32` `CyclicGeneratorId` keys, `PackedBitmap` liveness, parallel
+/// `Vec` columns. See the module doc block for slot lifecycle invariants
+/// and the atomicity contract in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
 #[derive(Clone, Default, Archive, RkyvDeserialize, RkyvSerialize)]
 pub(crate) struct CyclicGeneratorArrays {
     // === TOMBSTONE TRACKING ===
@@ -313,7 +329,12 @@ impl_tombstoned_arrays!(CyclicGeneratorArrays, CyclicGeneratorId, narrow, u32);
 // Active Power Buffer SoA
 // =============================================================================
 
-/// SoA storage for active power buffers (chargeable, externally drainable).
+/// Bespoke tombstoned SoA for active power buffers (chargeable, externally
+/// drainable): narrow `u32` `ActivePowerBufferId` keys, `PackedBitmap`
+/// liveness, parallel `Vec` columns iterated every tick in
+/// `fill_active_power_buffers`. See the module doc block for slot lifecycle
+/// invariants and the atomicity contract in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
 ///
 /// Active power buffers own their charge locally and charge from network
 /// satisfaction each tick. Used for drone batteries, vehicle charges, etc.

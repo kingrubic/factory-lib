@@ -18,7 +18,7 @@ pub mod soa_lifecycle;
 pub(crate) mod soa_macros;
 
 // Re-export SoA lifecycle traits
-pub use soa_lifecycle::{GenerationalId, TombstonedArrays, WakeableArrays};
+pub use soa_lifecycle::{TombstonedArrays, WakeableArrays};
 
 // Re-export builder types
 pub use builders::{

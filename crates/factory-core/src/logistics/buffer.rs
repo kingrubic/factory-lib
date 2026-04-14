@@ -1424,18 +1424,18 @@ impl BeltSource for ConnectionBuffer {
     }
 }
 
-/// SoA storage for all connection buffers in a segment.
-///
-/// Provides O(1) buffer access by ID, enabling simplified endpoint resolution
-/// and future parallel belt execution.
+/// Bespoke tombstoned SoA for all connection buffers in a segment: narrow
+/// `u16` `ConnectionBufferId` keys, `PackedBitmap` liveness, and a
+/// `Vec<ConnectionBuffer>` column. Provides O(1) buffer access by ID,
+/// enabling simplified endpoint resolution and future parallel belt
+/// execution.
 ///
 /// # Slot-lifecycle invariant
 ///
 /// The `remove`, `drain_and_remove`, and `allocate` methods are the only
-/// sanctioned slot-lifecycle mutators. All other methods treat slot state as
-/// read-only. Any new lifecycle-mutating method must update `is_alive`,
-/// `free_list`, `generations`, and `dead_count` in the same function body —
-/// this keeps the per-slot generation sidecar atomic with liveness so wire
+/// sanctioned slot-lifecycle mutators and must honor the atomicity contract
+/// documented in `crates/factory-core/src/utils/soa_lifecycle.rs` — this
+/// keeps the per-slot generation sidecar atomic with liveness so wire
 /// ingress (`World::validate_connection_buffer_ref`) cannot observe a torn
 /// mid-mutation state.
 ///

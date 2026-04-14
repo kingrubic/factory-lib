@@ -40,6 +40,12 @@ pub enum PowerConsumerType {
 
 /// Segment-local energy storage for station power consumers.
 ///
+/// Bespoke tombstoned SoA: per-tick `fill_station_buffers` iteration over
+/// narrow `u16` `PowerConsumerId` keys with a `PackedBitmap` liveness bitmap
+/// and parallel `Vec` columns. See the module doc block for the slot
+/// lifecycle invariants and the atomicity contract in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
+///
 /// Stations accumulate energy based on network satisfaction and consume it per-trip.
 /// Factories no longer use power buffers; they use network satisfaction directly.
 #[derive(Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]

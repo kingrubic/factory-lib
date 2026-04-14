@@ -260,8 +260,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   sidecars now live inside the two new tombstoned containers and are
 ///   consulted only at wire ingress via
 ///   `World::validate_fluid_consumer_ref` / `validate_fluid_producer_ref`.
-///   This closes out the narrow-id migration umbrella (#72) and unblocks
-///   #84 deleting the `GenerationalId` trait.
+///   This closes out the narrow-id migration umbrella (#72).
 pub const SAVE_VERSION: u32 = 15;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].

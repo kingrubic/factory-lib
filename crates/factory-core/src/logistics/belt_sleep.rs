@@ -18,7 +18,9 @@ use factory_types::{BeltId, TICK_NEVER, Ticks};
 // Belt Sleep Arrays (SoA storage for belt sleep/wake state)
 // =============================================================================
 
-/// SoA storage for belt sleep/wake state.
+/// Bespoke tombstoned SoA for belt sleep/wake state: per-tick `drain_due`
+/// iteration over narrow `u16` `BeltId` keys with a `PackedBitmap` liveness
+/// bitmap and parallel `Vec` columns.
 /// Indexed by BeltId.0 (dense indices within segment).
 ///
 /// ## Slot lifecycle invariants
@@ -29,9 +31,8 @@ use factory_types::{BeltId, TICK_NEVER, Ticks};
 /// Internal `is_valid` checks are pure liveness.
 ///
 /// The `add` and `remove` methods are the only sanctioned slot-lifecycle
-/// mutators. All other methods treat slot state as read-only. Any new
-/// lifecycle-mutating method must update `is_alive`, `free_list`,
-/// `generations`, and `wake_at_tick` in the same function body — stale
+/// mutators and must honor the atomicity contract documented in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs` — stale
 /// `wake_at_tick` entries from a prior occupant would otherwise wake the
 /// new occupant on the wrong schedule, breaking determinism.
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -119,7 +120,7 @@ impl BeltSleepArrays {
     /// instead of `TICK_NEVER` so that event wakes arriving between drain_due
     /// and the belt's post-execution reschedule don't trigger lct resets.
     pub fn drain_due(&mut self, current_tick: Ticks) -> Vec<BeltId> {
-        let (alive, _generations, wake_ticks) = self.drain_due_parts();
+        let (alive, wake_ticks) = self.drain_due_parts();
         let mut result = Vec::new();
         for idx in alive.iter_set_bits() {
             if wake_ticks[idx] <= current_tick {
@@ -309,8 +310,8 @@ impl WakeableArrays for BeltSleepArrays {
         &mut self.wake_at_tick
     }
 
-    fn drain_due_parts(&mut self) -> (&PackedBitmap, &[u16], &mut [Ticks]) {
-        (&self.is_alive, &self.generations, &mut self.wake_at_tick)
+    fn drain_due_parts(&mut self) -> (&PackedBitmap, &mut [Ticks]) {
+        (&self.is_alive, &mut self.wake_at_tick)
     }
 
     /// Overrides the default `drain_due_into` to use [`DRAIN_CLEARED`](BeltSleepArrays::DRAIN_CLEARED)
@@ -320,7 +321,7 @@ impl WakeableArrays for BeltSleepArrays {
     /// wakes arriving between drain and post-execution reschedule don't trigger
     /// spurious `last_computed_tick` resets.
     fn drain_due_into(&mut self, current_tick: Ticks, target: &mut PackedBitmap) {
-        let (alive, _generations, wake_ticks) = self.drain_due_parts();
+        let (alive, wake_ticks) = self.drain_due_parts();
         for idx in alive.iter_set_bits() {
             if wake_ticks[idx] <= current_tick {
                 wake_ticks[idx] = BeltSleepArrays::DRAIN_CLEARED;

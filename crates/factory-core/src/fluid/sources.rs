@@ -26,7 +26,11 @@ use factory_types::{FluidNodeId, FluidRate, PassiveFluidSourceId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::HashSet;
 
-/// SoA storage for passive fluid sources.
+/// Bespoke tombstoned SoA for passive fluid sources: narrow `u16`
+/// `PassiveFluidSourceId` keys with a `PackedBitmap` liveness bitmap and
+/// parallel `Vec` columns. See the module doc block for the slot lifecycle
+/// invariants and the atomicity contract in
+/// `crates/factory-core/src/utils/soa_lifecycle.rs`.
 ///
 /// Sources are attached to fluid nodes (not directly to networks).
 /// The network ID is derived from the node's network membership.

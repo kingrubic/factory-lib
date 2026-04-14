@@ -692,7 +692,9 @@ pub trait StationSlotOps {
 // Segment-Local Station Arrays (for parallel drone logistics)
 // =============================================================================
 
-/// SoA (Structure-of-Arrays) storage for segment-local stations.
+/// Bespoke tombstoned SoA for segment-local stations: narrow `u16`
+/// `StationId` keys with a `PackedBitmap` liveness bitmap and parallel `Vec`
+/// columns for per-tick drone scheduling.
 /// Indexed by `StationId` (dense u16 indices within this segment).
 ///
 /// Stations are OWNED by segments in the parallel architecture.
@@ -706,12 +708,10 @@ pub trait StationSlotOps {
 /// `ValidatedStationRef`. Internal `is_valid` checks are pure liveness.
 ///
 /// The hand-rolled `add` and `remove_station` are the only sanctioned
-/// slot-lifecycle mutators. All other methods treat slot state as read-only.
-/// Any new lifecycle-mutating method must touch `is_alive`, `free_list`,
-/// `generations`, and every data column a reused slot must not inherit from
-/// the prior occupant, in one function body. `WakeableArrays` is not impl'd
-/// here, so the semantic `wake_at_tick` field tracks scheduled station wakes
-/// independent of slot liveness.
+/// slot-lifecycle mutators and must honor the atomicity contract documented
+/// in `crates/factory-core/src/utils/soa_lifecycle.rs`. `WakeableArrays` is
+/// not impl'd here, so the semantic `wake_at_tick` field tracks scheduled
+/// station wakes independent of slot liveness.
 #[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentStationArrays {
     // === HOT PATH (every drone scheduling tick) ===
