@@ -839,6 +839,13 @@ impl SegmentStationArrays {
         // as "awake" by awake_stations.
         self.is_awake[idx] = false;
         self.wake_at_tick[idx] = TICK_NEVER;
+        // Drop the `StationSlotConfig` Vec per the heap-clearing contract
+        // in `soa_lifecycle.rs` — it's the largest heap owner in the cold
+        // `configs` column. `slot_states` rows stay in place until
+        // TODO(#83B) adds `SlotStateArrays::reset_station`; until then
+        // `add` never reuses free-list slots so the retained flat rows
+        // don't accumulate across add+remove cycles.
+        self.configs[idx].slots = Vec::new();
         self.mark_removed(id)
     }
 

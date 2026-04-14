@@ -88,9 +88,17 @@ impl StorageArrays {
     ///
     /// Returns `true` if the slot was live and has been tombstoned, `false`
     /// if the ID was already dead or out of range. The storage value is
-    /// left in place so positional reads into `items()` stay stable; new
-    /// allocations into the slot overwrite it.
+    /// released via `Storage::clear_for_tombstone`, dropping the
+    /// `Vec<Option<Stack>>` slot buffer so dead slots don't retain heap
+    /// or bloat `WorldSnapshot` payloads. Positional reads into `items()`
+    /// stay stable (the `Vec<Storage>` length is unchanged), but callers
+    /// must still consult `is_alive` before treating a slot as live.
     pub fn remove(&mut self, id: StorageId) -> bool {
+        if !self.is_valid(id) {
+            return false;
+        }
+        let idx = id.idx();
+        self.items[idx].clear_for_tombstone();
         self.mark_removed(id)
     }
 
@@ -276,6 +284,22 @@ mod tests {
         assert_eq!(arr.len(), 0);
         assert_eq!(arr.dead_count(), 0);
         assert!(arr.free_list().is_empty());
+    }
+
+    #[test]
+    fn remove_drops_slot_heap() {
+        // Regression for gh#92: tombstoned slots must release their
+        // `Vec<Option<Stack>>` backing buffer so dead slots don't bloat
+        // `WorldSnapshot` or retain heap across the container's lifetime.
+        let mut arr = StorageArrays::new();
+        let id = arr.add(Storage::new(64, SlotLimitConfigId::default()));
+        assert_eq!(arr.items()[id.idx()].capacity(), 64);
+        assert!(arr.remove(id));
+        assert_eq!(
+            arr.items()[id.idx()].capacity(),
+            0,
+            "dead slot must drop its slot buffer"
+        );
     }
 
     #[test]

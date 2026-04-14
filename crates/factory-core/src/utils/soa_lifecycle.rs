@@ -39,10 +39,18 @@
 //!   `0` to `generations`, resize and set the alive bit, push `TICK_NEVER` (or
 //!   the wakeable container's sentinel) to `wake_at_tick`.
 //! - **Remove:** clear the alive bit, increment `dead_count`, insert into
-//!   `free_list`, reset `wake_at_tick[idx]` to the sentinel if wakeable, clear
-//!   any parallel data columns. Do **not** bump `generations[idx]` on remove —
-//!   the bump happens on the next reuse, so stale wire-reachable ids still
-//!   resolve to their old generation until the slot is actually reused.
+//!   `free_list`, reset `wake_at_tick[idx]` to the sentinel if wakeable, and
+//!   drop the heap owned by any parallel data column at `idx` (recipes,
+//!   storage slot arrays, connection buffers, etc.). Heap clearing matters
+//!   for two reasons: (a) `WorldSnapshot` serializes entire parallel
+//!   arrays, so stale payloads in dead slots bloat every save until the
+//!   slot is reused; (b) long-lived dead slots would otherwise retain
+//!   heap allocations indefinitely. Scalar-only columns (plain integers,
+//!   bitmaps, id sidecars) can be left alone — `add` overwrites them on
+//!   reuse and they carry no heap. Do **not** bump `generations[idx]` on
+//!   remove — the bump happens on the next reuse, so stale wire-reachable
+//!   ids still resolve to their old generation until the slot is actually
+//!   reused.
 //!
 //! # Compaction
 //!

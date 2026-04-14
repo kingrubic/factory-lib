@@ -92,6 +92,30 @@ impl Storage {
         }
     }
 
+    /// Releases the slot buffer and resets bookkeeping to zero.
+    ///
+    /// Called by `StorageArrays::remove` on tombstoned slots to drop the
+    /// `Vec<Option<Stack>>` allocation so dead slots don't bloat
+    /// `WorldSnapshot` payloads or retain heap across the lifetime of the
+    /// container. The slot stays positionally addressable (the owning
+    /// `Vec<Storage>` length is unchanged), but reads through it are
+    /// gated by `is_alive` on the parent. `StorageArrays::add` overwrites
+    /// the slot on reuse, so post-tombstone contents never leak into a
+    /// fresh allocation.
+    pub(crate) fn clear_for_tombstone(&mut self) {
+        self.capacity = 0;
+        self.slots = Vec::new();
+        self.occupied_count = 0;
+        self.total_item_count = 0;
+        self.fill_cursor = 0;
+        self.drain_cursor = 0;
+        self.slot_limit_config_id = SlotLimitConfigId::default();
+        self.mode = StorageMode::Fifo;
+        self.output_stack_size_override = None;
+        self.became_non_empty = false;
+        self.became_non_full = false;
+    }
+
     /// Creates a storage with pre-populated slots placed at indices 0..n.
     pub fn with_contents(
         capacity: u32,

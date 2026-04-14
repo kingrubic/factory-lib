@@ -1199,6 +1199,17 @@ pub(crate) enum ConnectionBuffer {
 }
 
 impl ConnectionBuffer {
+    /// Returns a small placeholder buffer for tombstoned slots.
+    ///
+    /// Used by `ConnectionBufferArrays::remove` to drop any heap the
+    /// outgoing variant held (output stacks, input accumulators) so dead
+    /// slots don't retain payloads or bloat `WorldSnapshot`. Reuse via
+    /// `allocate()` overwrites the slot entirely, so the placeholder is
+    /// never observed as a live buffer.
+    pub(crate) fn empty_tombstone() -> Self {
+        Self::InputStack(InputStackBuffer::new())
+    }
+
     /// Creates a new router input (passthrough) buffer.
     pub fn input_stack() -> Self {
         Self::InputStack(InputStackBuffer::new())
@@ -1583,6 +1594,10 @@ impl ConnectionBufferArrays {
             return false;
         }
 
+        // Drop the previous buffer's heap (stacks, item accumulators) per
+        // the lifecycle contract in `soa_lifecycle.rs`. `allocate` will
+        // overwrite the slot on reuse.
+        self.buffers[idx] = ConnectionBuffer::empty_tombstone();
         self.is_alive.clear_bit(idx);
         self.dead_count += 1;
         self.free_list.insert(id.0);

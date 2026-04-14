@@ -1023,6 +1023,9 @@ impl FactoryArrays {
     /// The slot will be reused by future `add()` calls.
     ///
     /// This method also clears the wake schedule, unlike the generic `mark_removed()`.
+    /// Heap-owning parallel columns at `idx` are reset per the lifecycle
+    /// contract in `soa_lifecycle.rs`: `FactoryConfig`'s recipe + fluid
+    /// port Vecs and the four `FlatVecMap` buffer-id sidecars.
     pub fn remove(&mut self, id: FactoryId) -> bool {
         if !self.is_valid(id) {
             return false;
@@ -1034,6 +1037,10 @@ impl FactoryArrays {
         self.output_buffer_ids.clear_entity(idx);
         self.fluid_consumer_ids.clear_entity(idx);
         self.fluid_producer_ids.clear_entity(idx);
+        let cfg = &mut self.configs[idx];
+        cfg.recipe = None;
+        cfg.fluid_inputs = Vec::new();
+        cfg.fluid_outputs = Vec::new();
         self.dead_count += 1;
         self.free_list.insert(id.0);
         true
