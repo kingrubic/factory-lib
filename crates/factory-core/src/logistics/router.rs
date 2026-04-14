@@ -518,7 +518,9 @@ impl RouterArrays {
     /// can remove them from the pool), or `None` if the ID was invalid.
     /// The slot will be reused by future `add()` calls.
     ///
-    /// This method also clears connection lists, unlike the generic `mark_removed()`.
+    /// Clears connection lists + wake schedule, then delegates the
+    /// `is_alive` / `dead_count` / `free_list` sequence to
+    /// `TombstonedArrays::mark_removed`.
     pub fn remove(&mut self, id: RouterId) -> Option<Vec<ConnectionBufferId>> {
         if !self.is_valid(id) {
             return None;
@@ -546,10 +548,8 @@ impl RouterArrays {
         self.preallocated_priority_outputs[idx].clear();
         self.preallocated_rr_outputs[idx].clear();
 
-        self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
-        self.dead_count += 1;
-        self.free_list.insert(id.idx() as u16);
+        self.mark_removed(id);
         Some(buffer_ids)
     }
 

@@ -1038,16 +1038,13 @@ impl FactoryArrays {
             return false;
         }
         let idx = id.idx();
-        self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
         self.input_buffer_ids.clear_entity(idx);
         self.output_buffer_ids.clear_entity(idx);
         self.fluid_consumer_ids.clear_entity(idx);
         self.fluid_producer_ids.clear_entity(idx);
         self.configs[idx] = FactoryConfig::default();
-        self.dead_count += 1;
-        self.free_list.insert(id.0);
-        true
+        self.mark_removed(id)
     }
 
     /// Returns the remaining ticks in cycle for a factory.

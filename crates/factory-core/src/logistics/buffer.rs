@@ -1585,23 +1585,17 @@ impl ConnectionBufferArrays {
 
     /// Removes a buffer by ID. Returns true if it was removed.
     ///
-    /// Slot-lifecycle mutator: pure liveness check, then touches `is_alive`,
-    /// `dead_count`, and `free_list` in one body. Does not bump
-    /// `generations[idx]` — the bump happens on reuse in `allocate`.
+    /// Drops the previous buffer's heap (stacks, item accumulators) per
+    /// the lifecycle contract in `soa_lifecycle.rs`, then delegates the
+    /// `is_alive` / `dead_count` / `free_list` sequence to
+    /// `TombstonedArrays::mark_removed`. Does not bump `generations[idx]`
+    /// — the bump happens on reuse in `allocate`.
     pub fn remove(&mut self, id: ConnectionBufferId) -> bool {
-        let idx = id.idx();
-        if idx >= self.buffers.len() || !self.is_alive.get(idx) {
+        if !self.is_valid(id) {
             return false;
         }
-
-        // Drop the previous buffer's heap (stacks, item accumulators) per
-        // the lifecycle contract in `soa_lifecycle.rs`. `allocate` will
-        // overwrite the slot on reuse.
-        self.buffers[idx] = ConnectionBuffer::empty_tombstone();
-        self.is_alive.clear_bit(idx);
-        self.dead_count += 1;
-        self.free_list.insert(id.0);
-        true
+        self.buffers[id.idx()] = ConnectionBuffer::empty_tombstone();
+        self.mark_removed(id)
     }
 
     // Note: is_valid() is provided by TombstonedArrays trait

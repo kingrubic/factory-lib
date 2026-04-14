@@ -182,17 +182,14 @@ impl BeltSleepArrays {
     /// Returns `true` if the belt was removed, `false` if the ID was invalid.
     /// Note: The actual Belt in Segment::belts must also be handled separately.
     ///
-    /// This method also clears the wake schedule, unlike the generic `mark_removed()`.
+    /// Clears the wake schedule and delegates the `is_alive` / `dead_count`
+    /// / `free_list` sequence to `TombstonedArrays::mark_removed`.
     pub fn remove(&mut self, id: BeltId) -> bool {
         if !self.is_valid(id) {
             return false;
         }
-        let idx = id.idx();
-        self.is_alive.clear_bit(idx);
-        self.wake_at_tick[idx] = TICK_NEVER;
-        self.dead_count += 1;
-        self.free_list.insert(id.0);
-        true
+        self.wake_at_tick[id.idx()] = TICK_NEVER;
+        self.mark_removed(id)
     }
 
     /// Returns the last computed tick for a belt.
