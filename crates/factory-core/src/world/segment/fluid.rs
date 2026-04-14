@@ -3,7 +3,7 @@
 //! Contains methods for getting/setting fluid network satisfaction ratios,
 //! fluid delivery tracking, factory fluid queries, and targeted fluid wakes.
 
-use crate::fluid::{FLUID_SCALE, FactoryFluidBufferInfo, FluidBufferArrays};
+use crate::fluid::{FLUID_SCALE, FactoryFluidBufferInfo, FluidBuffers};
 use crate::utils::WakeableArrays;
 use factory_types::{CompactFluidVolume, FactoryId, FluidConsumerId, FluidNetworkId};
 
@@ -11,15 +11,15 @@ use super::Segment;
 
 impl Segment {
     /// Returns a reference to the segment's fluid buffer arrays.
-    pub fn fluid_buffers(&self) -> &FluidBufferArrays {
+    pub fn fluid_buffers(&self) -> &FluidBuffers {
         &self.fluid_buffers
     }
 
     /// Returns the consumer buffer level after accounting for pending delivery.
     ///
-    /// Unlike [`FluidBufferArrays::consumer_level`], which returns the raw SoA
+    /// Unlike [`FluidBuffers::consumer_level`], which returns the raw SoA
     /// level (stale for idle factories), this computes the level as if
-    /// [`FluidBufferArrays::flush_consumers`] had just run — without mutating
+    /// [`FluidBuffers::flush_consumers`] had just run — without mutating
     /// any state. Use this for observation/display.
     pub fn flushed_consumer_level(&self, id: FluidConsumerId) -> CompactFluidVolume {
         self.fluid_buffers
@@ -27,7 +27,7 @@ impl Segment {
     }
 
     /// Returns a mutable reference to the segment's fluid buffer arrays.
-    pub fn fluid_buffers_mut(&mut self) -> &mut FluidBufferArrays {
+    pub fn fluid_buffers_mut(&mut self) -> &mut FluidBuffers {
         &mut self.fluid_buffers
     }
 

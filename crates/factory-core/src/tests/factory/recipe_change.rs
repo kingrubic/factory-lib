@@ -1,4 +1,4 @@
-use crate::fluid::FluidBufferArrays;
+use crate::fluid::FluidBuffers;
 use crate::logistics::ConnectionBufferArrays;
 use crate::logistics::buffer::BufferFilter;
 use crate::logistics::config::SlotLimitConfig;
@@ -13,7 +13,7 @@ const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 #[test]
 fn mid_cycle_resets_progress_on_recipe_change() {
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let slot_limit = SlotLimitConfig::unlimited();
 
@@ -84,7 +84,7 @@ const OIL: FluidType = 2;
 #[test]
 fn fluid_type_change_displaces_consumer() {
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     // Initial recipe: consumes WATER
     let recipe = Recipe::with_fluids(
@@ -158,7 +158,7 @@ fn fluid_type_change_displaces_consumer() {
 #[test]
 fn fluid_type_change_displaces_producer() {
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
 
     // Initial recipe: produces WATER
@@ -232,7 +232,7 @@ fn fluid_type_change_displaces_producer() {
 #[test]
 fn same_fluid_type_preserves_level() {
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
 
     let recipe = Recipe::with_fluids(
@@ -374,7 +374,7 @@ fn resize_below_active_recipe_rejected_items() {
 /// Shrinking fluid buffers below active recipe is rejected.
 #[test]
 fn resize_below_active_recipe_rejected_fluids() {
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
 
     let recipe = Recipe::with_fluids(

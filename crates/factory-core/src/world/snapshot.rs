@@ -252,7 +252,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   networks leaked as dead memory on every merge. The
 ///   `next_power_network_id` / `next_drone_network_id` counters are
 ///   removed from both `World` and `WorldSnapshot` (#83 Part B).
-pub const SAVE_VERSION: u32 = 14;
+/// - `15`: `FluidBufferArrays` is split into `FluidConsumerBufferArrays` +
+///   `FluidProducerBufferArrays` bundled behind a new `FluidBuffers` wrapper
+///   on `Segment`. `FluidConsumerId` / `FluidProducerId` narrow from the
+///   legacy `{ index: u16, generation: u16 }` shape to plain `u16` tuple
+///   structs via `define_simple_id!`. The per-slot `generations: Vec<u16>`
+///   sidecars now live inside the two new tombstoned containers and are
+///   consulted only at wire ingress via
+///   `World::validate_fluid_consumer_ref` / `validate_fluid_producer_ref`.
+///   This closes out the narrow-id migration umbrella (#72) and unblocks
+///   #84 deleting the `GenerationalId` trait.
+pub const SAVE_VERSION: u32 = 15;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

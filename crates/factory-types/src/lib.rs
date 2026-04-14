@@ -74,6 +74,8 @@ pub trait DenseId: Copy {
 /// `BTreeMap` keys, which is required for deterministic iteration in
 /// lockstep multiplayer.
 /// ```
+// TODO(#84): delete this macro once the `GenerationalId` trait is removed.
+#[allow(unused_macros)]
 macro_rules! define_generational_id {
     ($name:ident) => {
         define_generational_id!($name, u32);
@@ -1023,11 +1025,50 @@ impl PassiveFluidSourceId {
     }
 }
 
-// Segment-local fluid consumer buffer ID (indexes into FluidBufferArrays).
-define_generational_id!(FluidConsumerId, u16, ord);
+define_simple_id!(FluidConsumerId, u16);
 
-// Segment-local fluid producer buffer ID (indexes into FluidBufferArrays).
-define_generational_id!(FluidProducerId, u16, ord);
+impl FluidConsumerId {
+    /// Creates a new fluid consumer ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedFluidConsumerRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `FluidConsumerBufferArrays`. See #90.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+define_simple_id!(FluidProducerId, u16);
+
+impl FluidProducerId {
+    /// Creates a new fluid producer ID at the given slot index.
+    ///
+    /// Narrow id — no generation field. Wire-level ABA protection lives
+    /// in `factory-core::world::ref_validation::ValidatedFluidProducerRef`,
+    /// which compares a claimed generation against the per-slot sidecar
+    /// inside `FluidProducerBufferArrays`. See #90.
+    #[inline]
+    pub const fn new(idx: u16) -> Self {
+        Self(idx)
+    }
+
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
+define_ref_type!(FluidConsumerRef, FluidConsumerId);
+define_ref_type!(FluidProducerRef, FluidProducerId);
 
 /// A factory's fluid requirement for one input or output slot.
 ///

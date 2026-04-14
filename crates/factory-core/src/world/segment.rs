@@ -2,7 +2,7 @@ use crate::drone::config::{StationConfig, TransportCostConfigRegistry};
 use crate::drone::{SegmentDroneState, StationInfo, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
-    FluidBufferArrays, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
+    FluidBuffers, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
 };
 use crate::logistics::belt_endpoints::{BeltEndpoints, SinkEndpoint};
 use crate::logistics::buffer::{BeltSource, BufferRef, ConnectionBuffer, ConnectionBufferArrays};
@@ -133,7 +133,7 @@ pub struct Segment {
     /// Segment-local power buffers for all power consumers.
     pub(super) power_buffers: StationPowerBuffers,
     /// Segment-local fluid buffers for factory fluid I/O.
-    pub(super) fluid_buffers: FluidBufferArrays,
+    pub(super) fluid_buffers: FluidBuffers,
     /// Fluid networks owned by this segment.
     ///
     /// **DenseMap** (Vec-backed sparse ID store) for two reasons:
@@ -505,7 +505,7 @@ impl Segment {
             storages: storage_arrays,
             router_arrays,
             power_buffers,
-            fluid_buffers: FluidBufferArrays::new(),
+            fluid_buffers: FluidBuffers::new(),
             fluid_networks: DenseMap::new(),
             fluid_network_generations: Vec::new(),
             fluid_tanks: FluidTankArrays::new(),

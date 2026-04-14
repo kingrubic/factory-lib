@@ -2393,7 +2393,7 @@ fn add_factory_to_segment(
             .set_output_buffer_ids(factory_id, &all_ids);
     }
 
-    // Allocate fluid buffers in segment's FluidBufferArrays
+    // Allocate fluid buffers in segment's FluidBuffers
     // Buffers start unattached; network attachment is a separate operation.
     if !spec.fluid_inputs.is_empty() {
         let consumer_ids: Vec<_> = spec

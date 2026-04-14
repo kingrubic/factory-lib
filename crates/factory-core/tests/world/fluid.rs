@@ -478,10 +478,10 @@ fn mid_sim_factory_add_no_backfill() {
     // but that's capped at buffer capacity (500 mB).
     let level = seg
         .fluid_buffers()
-        .consumer_level(factory_types::FluidConsumerId::new(0, 0));
+        .consumer_level(factory_types::FluidConsumerId::new(0));
     let capacity = seg
         .fluid_buffers()
-        .consumer_capacity(factory_types::FluidConsumerId::new(0, 0));
+        .consumer_capacity(factory_types::FluidConsumerId::new(0));
     assert!(
         level <= capacity,
         "Consumer buffer should not exceed capacity: level={level}, capacity={capacity}"

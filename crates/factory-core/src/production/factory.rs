@@ -200,7 +200,7 @@
 //! - `WakeQueue`: Wake event dispatch system
 //! - Integration tests in `factory-core/tests/production_tests.rs`
 
-use crate::fluid::{FactoryFluidBufferInfo, FluidBufferArrays};
+use crate::fluid::{FactoryFluidBufferInfo, FluidBuffers};
 use crate::logistics::ConnectionBufferArrays;
 use crate::logistics::buffer::{BufferFilter, BufferSlotInfo};
 use crate::logistics::config::SlotLimitConfig;
@@ -881,10 +881,10 @@ pub struct FactoryArrays {
     is_online: Vec<bool>,
 
     // === FLUID BUFFER IDS ===
-    /// Fluid consumer buffer IDs per factory (indexes into segment's FluidBufferArrays).
+    /// Fluid consumer buffer IDs per factory (indexes into segment's FluidBuffers).
     /// Ordered to match `FactoryConfig::fluid_inputs` — slot N maps to fluid_inputs[N].
     fluid_consumer_ids: FlatVecMap<FluidConsumerId>,
-    /// Fluid producer buffer IDs per factory (indexes into segment's FluidBufferArrays).
+    /// Fluid producer buffer IDs per factory (indexes into segment's FluidBuffers).
     /// Ordered to match `FactoryConfig::fluid_outputs` — slot N maps to fluid_outputs[N].
     fluid_producer_ids: FlatVecMap<FluidProducerId>,
 
@@ -1369,7 +1369,7 @@ impl FactoryArrays {
     pub fn fluid_buffer_info(
         &self,
         id: FactoryId,
-        fluid_buffers: &FluidBufferArrays,
+        fluid_buffers: &FluidBuffers,
     ) -> Option<FactoryFluidBufferInfo> {
         if !self.is_valid(id) {
             return None;
@@ -2069,7 +2069,7 @@ impl FactoryArrays {
         id: FactoryId,
         target_consumers: usize,
         target_producers: usize,
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
         consumer_capacity: CompactFluidVolume,
         producer_capacity: CompactFluidVolume,
     ) -> Result<FluidBufferResizeResult, RecipeChangeError> {
@@ -2199,7 +2199,7 @@ impl FactoryArrays {
         ticks_per_cycle: u16,
         buffers: &mut ConnectionBufferArrays,
         slot_limit_config: &SlotLimitConfig,
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
         fluid_delivered: &[u64],
         current_tick: Ticks,
     ) -> Result<SetRecipeResult, RecipeChangeError> {
@@ -2895,7 +2895,7 @@ impl FactoryArrays {
     pub(crate) fn set_fluid_consumer_wake_thresholds(
         &self,
         id: FactoryId,
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
     ) {
         let config = match self.configs.get(id.idx()) {
             Some(c) => c,
@@ -2923,7 +2923,7 @@ impl FactoryArrays {
     pub(crate) fn clear_fluid_consumer_wake_thresholds(
         &self,
         id: FactoryId,
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
     ) {
         for &cid in self.fluid_consumer_ids(id) {
             fluid_buffers.clear_consumer_wake_threshold(cid);
@@ -2939,7 +2939,7 @@ impl FactoryArrays {
     pub(crate) fn set_fluid_producer_wake_thresholds(
         &self,
         id: FactoryId,
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
     ) {
         let config = match self.configs.get(id.idx()) {
             Some(c) => c,
@@ -2967,7 +2967,7 @@ impl FactoryArrays {
     pub(crate) fn clear_fluid_producer_wake_thresholds(
         &self,
         id: FactoryId,
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
     ) {
         for &pid in self.fluid_producer_ids(id) {
             fluid_buffers.clear_producer_wake_threshold(pid);
@@ -2978,7 +2978,7 @@ impl FactoryArrays {
     pub(crate) fn set_fluid_consumer_wake_thresholds_batch(
         &self,
         ids: &[FactoryId],
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
     ) {
         for &fid in ids {
             self.set_fluid_consumer_wake_thresholds(fid, fluid_buffers);
@@ -2989,7 +2989,7 @@ impl FactoryArrays {
     pub(crate) fn clear_fluid_consumer_wake_thresholds_batch(
         &self,
         ids: &[FactoryId],
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
     ) {
         for &fid in ids {
             self.clear_fluid_consumer_wake_thresholds(fid, fluid_buffers);
@@ -3000,7 +3000,7 @@ impl FactoryArrays {
     pub(crate) fn set_fluid_producer_wake_thresholds_batch(
         &self,
         ids: &[FactoryId],
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
     ) {
         for &fid in ids {
             self.set_fluid_producer_wake_thresholds(fid, fluid_buffers);
@@ -3011,7 +3011,7 @@ impl FactoryArrays {
     pub(crate) fn clear_fluid_producer_wake_thresholds_batch(
         &self,
         ids: &[FactoryId],
-        fluid_buffers: &mut FluidBufferArrays,
+        fluid_buffers: &mut FluidBuffers,
     ) {
         for &fid in ids {
             self.clear_fluid_producer_wake_thresholds(fid, fluid_buffers);

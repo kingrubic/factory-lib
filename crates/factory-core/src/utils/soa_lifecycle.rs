@@ -141,9 +141,10 @@ pub trait TombstonedArrays {
 
     /// Returns whether `stored` matches the generation embedded in `id`.
     ///
-    /// Narrow ids have no generation; the default returns `true` (pure liveness
-    /// check). Legacy generational containers override this via the macro to
-    /// compare against `id.generation()`.
+    /// Post-#90 every SoA container uses narrow ids; the default returns
+    /// `true` (pure liveness check). Generations live in the per-slot
+    /// sidecar and are consulted only at wire ingress via the
+    /// `ValidatedFooRef` / `World::validate_foo_ref` pair.
     #[inline]
     fn compare_generation(_id: Self::Id, _stored: Self::GenWidth) -> bool {
         true
@@ -316,20 +317,7 @@ pub trait WakeableArrays: TombstonedArrays {
     }
 }
 
-// =============================================================================
-// GenerationalId implementations for ID types
-// =============================================================================
-
-use super::soa_macros::impl_generational_id;
-
-// Narrow ids (post-#77…#83): StorageId, ConnectionBufferId, RouterId, BeltId,
-// FactoryId, FluidTankId, PassiveFluidSourceId, PowerConsumerId (all u16
-// segment-local) and EnergyBufferId, PassiveConsumerId, ActivePowerBufferId,
-// PassiveGeneratorId, CyclicGeneratorId (all u32 world-level) implement
-// `DenseId` directly via `define_simple_id!` in factory-types, and their SoA
-// containers use the narrow arm of `impl_tombstoned_arrays!` instead of a
-// `GenerationalId` impl.
-
-// Segment-local fluid IDs (still generational)
-impl_generational_id!(factory_types::FluidConsumerId, u16);
-impl_generational_id!(factory_types::FluidProducerId, u16);
+// Post-#90: every SoA container in the workspace uses narrow (`define_simple_id!`)
+// ids and the narrow arm of `impl_tombstoned_arrays!`. No `GenerationalId` impls
+// remain; the legacy trait and its macro arm are kept here only as scaffolding
+// for #84, which will delete them outright.

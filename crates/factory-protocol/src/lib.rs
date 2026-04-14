@@ -11,9 +11,9 @@ pub mod mutation;
 
 use factory_types::{
     ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryRef, FlightId, FluidNetworkRef, FluidTankRef, ItemType,
-    PassiveConsumerId, PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId,
-    RouterRef, SegmentId, StationRef, StorageRef, Ticks,
+    EnergyBufferId, FactoryRef, FlightId, FluidConsumerRef, FluidNetworkRef, FluidProducerRef,
+    FluidTankRef, ItemType, PassiveConsumerId, PassiveFluidSourceRef, PassiveGeneratorId,
+    PowerConsumerRef, PowerNetworkId, RouterRef, SegmentId, StationRef, StorageRef, Ticks,
 };
 use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -126,6 +126,35 @@ pub struct ClientTickAck {
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WireFluidNetworkRef {
     pub r: FluidNetworkRef,
+    pub generation: u16,
+}
+
+/// Wire-format fluid consumer buffer reference carrying the client's
+/// claimed per-slot generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_fluid_consumer_ref`, which
+/// checks `generation` against the per-slot sidecar inside
+/// `FluidConsumerBufferArrays` and returns an unforgeable
+/// `ValidatedFluidConsumerRef` on success or a `StaleRefError` on
+/// mismatch. See umbrella #72 and issue #90.
+///
+/// No wire handler consumes this type yet. It is defined so that the
+/// shape is nailed down for later protocol work.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireFluidConsumerRef {
+    pub r: FluidConsumerRef,
+    pub generation: u16,
+}
+
+/// Wire-format fluid producer buffer reference carrying the client's
+/// claimed per-slot generation for wire-ABA validation.
+///
+/// Server resolves this via `World::validate_fluid_producer_ref`. See
+/// [`WireFluidConsumerRef`] for the full rationale; this is the
+/// symmetric producer-side type. See umbrella #72 and issue #90.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WireFluidProducerRef {
+    pub r: FluidProducerRef,
     pub generation: u16,
 }
 

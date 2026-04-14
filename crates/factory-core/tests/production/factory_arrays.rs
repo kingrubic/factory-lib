@@ -3,7 +3,7 @@
 //! These tests verify factory behavior when interacting with input/output buffers,
 //! including cycle completion, I/O blocking, and batch operations.
 
-use factory_core::fluid::FluidBufferArrays;
+use factory_core::fluid::FluidBuffers;
 use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfig};
 use factory_core::power::POWER_SCALE;
@@ -25,7 +25,7 @@ const OUTPUT_TYPE: ItemType = 2;
 struct TestFixture {
     arrays: FactoryArrays,
     buffers: ConnectionBufferArrays,
-    fluid_buffers: FluidBufferArrays,
+    fluid_buffers: FluidBuffers,
 }
 
 impl TestFixture {
@@ -33,7 +33,7 @@ impl TestFixture {
         Self {
             arrays: FactoryArrays::new(),
             buffers: ConnectionBufferArrays::new(),
-            fluid_buffers: FluidBufferArrays::new(),
+            fluid_buffers: FluidBuffers::new(),
         }
     }
 }

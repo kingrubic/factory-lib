@@ -13,6 +13,8 @@
 /// impl_generational_id!(factory_types::FactoryId, u16);
 /// impl_generational_id!(factory_types::EnergyBufferId, u32);
 /// ```
+// TODO(#84): delete this macro once the `GenerationalId` trait is removed.
+#[allow(unused_macros)]
 macro_rules! impl_generational_id {
     ($Type:ty, $width:ty) => {
         impl $crate::utils::soa_lifecycle::GenerationalId for $Type {
@@ -41,6 +43,7 @@ macro_rules! impl_generational_id {
     };
 }
 
+#[allow(unused_imports)]
 pub(crate) use impl_generational_id;
 
 /// Generates a `TombstonedArrays` trait implementation for a SoA type.

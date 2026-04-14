@@ -7,7 +7,7 @@
 //! # Architecture
 //!
 //! - [`FluidNetwork`]: Core network with pool, satisfaction ratios, and lazy eval.
-//! - [`FluidBufferArrays`]: Segment-local SoA buffers for factory fluid I/O.
+//! - [`FluidBuffers`]: Segment-local SoA buffers for factory fluid I/O.
 //! - [`FluidNodeGraph`]: Abstract topology graph for fluid pipe networks.
 
 pub mod buffers;
@@ -16,7 +16,10 @@ pub mod node_graph;
 pub mod sources;
 pub mod tanks;
 
-pub use buffers::{FactoryFluidBufferInfo, FluidBufferArrays, FluidBufferSlotInfo};
+pub use buffers::{
+    FactoryFluidBufferInfo, FluidBufferSlotInfo, FluidBuffers, FluidConsumerBufferArrays,
+    FluidProducerBufferArrays,
+};
 pub use network::{FLUID_SCALE, FluidNetwork, FluidNetworkStats, FluidRegime};
 pub use node_graph::{
     FluidConnectionResult, FluidDisconnectionResult, FluidNetAlloc, FluidNodeError, FluidNodeGraph,

@@ -7,7 +7,7 @@
 //! - Validates buffer sufficiency when setting a recipe
 //! - Resets factory cycle state
 
-use factory_core::fluid::FluidBufferArrays;
+use factory_core::fluid::FluidBuffers;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::logistics::buffer::{BufferFilter, ConnectionBufferArrays};
 use factory_core::production::{
@@ -102,7 +102,7 @@ fn same_types_preserves_items() {
     // Recipe: [iron] -> [plate], set to [iron] -> [plate]
     // Items should stay in place
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -141,7 +141,7 @@ fn type_change_displaces_items() {
     // Recipe: [iron] -> [plate], change to [copper] -> [wire]
     // Iron items should be displaced
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -191,7 +191,7 @@ fn shrinking_removes_buffers() {
     // Recipe: [iron, coal] -> [steel], resize to 1 input then set [copper] -> [wire]
     // Should remove the coal input buffer via resize, then set_recipe updates filter
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -253,7 +253,7 @@ fn shrinking_removes_buffers() {
 fn expanding_recipe_adds_buffers() {
     // Recipe: [copper] -> [wire], resize to 2 inputs then set [iron, coal] -> [steel]
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -311,7 +311,7 @@ fn expanding_recipe_adds_buffers() {
 #[test]
 fn invalid_factory_returns_error() {
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -347,7 +347,7 @@ fn invalid_factory_returns_error() {
 fn empty_buffers_no_displacement() {
     // Recipe change with empty buffers should not produce displaced items
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -381,7 +381,7 @@ fn position_stable_partial_match() {
     // Recipe: [iron, coal] -> [steel], change to [iron, copper] -> [plate]
     // Slot 0 keeps iron (no displacement), slot 1 changes from coal to copper (displacement)
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -425,7 +425,7 @@ fn position_stable_partial_match() {
 #[test]
 fn set_recipe_fails_with_insufficient_input_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -455,7 +455,7 @@ fn set_recipe_fails_with_insufficient_input_buffers() {
 #[test]
 fn set_recipe_fails_with_insufficient_output_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -486,7 +486,7 @@ fn set_recipe_fails_with_insufficient_output_buffers() {
 fn set_recipe_allows_extra_buffers() {
     // Factory with 3 input buffers can accept recipe needing only 1
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -630,7 +630,7 @@ fn set_recipe_locks_unused_buffers() {
     // Factory with 3 input + 3 output buffers, but recipe only uses 1 input + 1 output.
     // Unused buffers should get empty filter (reject all).
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 
@@ -701,7 +701,7 @@ fn set_recipe_displaces_items_from_unused_buffers() {
     // Factory with 2 input buffers, recipe uses 1. Put items in buffer 1.
     // Items in the unused buffer should be displaced.
     let mut buffers = ConnectionBufferArrays::new();
-    let mut fluid_buffers = FluidBufferArrays::new();
+    let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
     let buffer_params = BufferParams::default();
 

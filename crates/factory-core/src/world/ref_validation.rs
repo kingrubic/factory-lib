@@ -16,9 +16,9 @@
 
 use factory_types::{
     ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DroneNetworkId,
-    EnergyBufferId, FactoryRef, FluidNetworkRef, FluidTankRef, PassiveConsumerId,
-    PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId, RouterRef,
-    StationRef, StorageRef,
+    EnergyBufferId, FactoryRef, FluidConsumerRef, FluidNetworkRef, FluidProducerRef, FluidTankRef,
+    PassiveConsumerId, PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId,
+    RouterRef, StationRef, StorageRef,
 };
 
 /// Generic stale-ref error.
@@ -297,6 +297,68 @@ impl ValidatedFluidTankRef {
     }
 
     pub(crate) fn raw(&self) -> FluidTankRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `FluidConsumerRef` proving that a wire
+/// request's claimed generation has been checked against the server's
+/// per-slot sidecar inside `FluidConsumerBufferArrays`. Construct via
+/// `World::validate_fluid_consumer_ref`.
+///
+/// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
+/// validated refs across code paths that haven't proven the invariant
+/// holds at the point of use.
+///
+/// Module-private to `world`: exported only so
+/// `World::validate_fluid_consumer_ref` can return it, and so wire
+/// handlers in `world` can consume it.
+//
+// No wire handler consumes `ValidatedFluidConsumerRef` yet — this is
+// infrastructure for #90 so the pattern shape is settled before the
+// protocol migration lands wire-reachable fluid buffer mutations.
+// Suppress dead-code in non-test builds; the inline
+// `fluid_consumer_sidecar_tests` module in `fluid_api.rs` exercises
+// every item.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedFluidConsumerRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedFluidConsumerRef(FluidConsumerRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedFluidConsumerRef {
+    pub(super) fn new(r: FluidConsumerRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> FluidConsumerRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `FluidProducerRef` proving that a wire
+/// request's claimed generation has been checked against the server's
+/// per-slot sidecar inside `FluidProducerBufferArrays`. Construct via
+/// `World::validate_fluid_producer_ref`.
+///
+/// See [`ValidatedFluidConsumerRef`] for the full rationale; this type
+/// is the symmetric producer-side equivalent.
+// TODO(#86): remove this gate when the first wire handler consumes
+// `ValidatedFluidProducerRef`.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedFluidProducerRef(FluidProducerRef);
+
+// TODO(#86): remove this gate alongside the struct gate above.
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedFluidProducerRef {
+    pub(super) fn new(r: FluidProducerRef) -> Self {
+        Self(r)
+    }
+
+    pub(crate) fn raw(&self) -> FluidProducerRef {
         self.0
     }
 }

@@ -1400,14 +1400,14 @@ impl Segment {
 // Free functions to avoid borrow conflicts when accessing disjoint Segment
 // fields (factory_arrays + fluid_buffers) simultaneously.
 
-use crate::fluid::FluidBufferArrays;
+use crate::fluid::FluidBuffers;
 
 /// Returns true if all fluid producer buffers for this factory have space
 /// for the per-cycle output volume. Vacuously true for factories with no
 /// fluid outputs.
 pub(super) fn has_fluid_output_space(
     factory_arrays: &crate::production::FactoryArrays,
-    fluid_buffers: &FluidBufferArrays,
+    fluid_buffers: &FluidBuffers,
     fid: FactoryId,
 ) -> bool {
     let Some(config) = factory_arrays.config(fid) else {
@@ -1436,7 +1436,7 @@ pub(super) fn has_fluid_output_space(
 /// factories with no fluid inputs.
 pub(super) fn has_fluid_inputs(
     factory_arrays: &crate::production::FactoryArrays,
-    fluid_buffers: &FluidBufferArrays,
+    fluid_buffers: &FluidBuffers,
     fid: FactoryId,
 ) -> bool {
     let Some(config) = factory_arrays.config(fid) else {
@@ -1464,7 +1464,7 @@ pub(super) fn has_fluid_inputs(
 /// Called after item emission succeeds.
 pub(super) fn deposit_fluid_outputs(
     factory_arrays: &crate::production::FactoryArrays,
-    fluid_buffers: &mut FluidBufferArrays,
+    fluid_buffers: &mut FluidBuffers,
     factories: &[FactoryId],
 ) {
     for &fid in factories {
@@ -1494,7 +1494,7 @@ pub(super) fn deposit_fluid_outputs(
 /// Called after item consumption succeeds and cycle starts.
 pub(super) fn consume_fluid_inputs(
     factory_arrays: &crate::production::FactoryArrays,
-    fluid_buffers: &mut FluidBufferArrays,
+    fluid_buffers: &mut FluidBuffers,
     factories: &[FactoryId],
 ) {
     for &fid in factories {
@@ -1526,7 +1526,7 @@ pub(super) fn consume_fluid_inputs(
 /// (see `collect_fluid_production_online`).
 pub(super) fn collect_fluid_reports_online(
     factory_arrays: &crate::production::FactoryArrays,
-    fluid_buffers: &FluidBufferArrays,
+    fluid_buffers: &FluidBuffers,
     started: &[FactoryId],
     reports: &mut Vec<super::FluidReport>,
 ) {
@@ -1560,7 +1560,7 @@ pub(super) fn collect_fluid_reports_online(
 /// Only reports once per factory (tracked via `already_reported` bitmap).
 pub(super) fn collect_fluid_production_online(
     factory_arrays: &crate::production::FactoryArrays,
-    fluid_buffers: &FluidBufferArrays,
+    fluid_buffers: &FluidBuffers,
     emitted: &[FactoryId],
     already_reported: &mut crate::utils::PackedBitmap,
     reports: &mut Vec<super::FluidReport>,
@@ -1599,7 +1599,7 @@ pub(super) fn collect_fluid_production_online(
 /// previously reported production online (tracked via `production_reported`).
 pub(super) fn collect_fluid_reports_offline(
     factory_arrays: &crate::production::FactoryArrays,
-    fluid_buffers: &FluidBufferArrays,
+    fluid_buffers: &FluidBuffers,
     idle: &[FactoryId],
     production_reported: &mut crate::utils::PackedBitmap,
     reports: &mut Vec<super::FluidReport>,
@@ -1645,7 +1645,7 @@ pub(super) fn collect_fluid_reports_offline(
 /// delivery counter. Only the consumers owned by the given factories are updated.
 pub(super) fn flush_fluid_consumers(
     factory_arrays: &crate::production::FactoryArrays,
-    fluid_buffers: &mut FluidBufferArrays,
+    fluid_buffers: &mut FluidBuffers,
     factories: &[FactoryId],
     fluid_delivered: &[u64],
     delivery_fill_totals: &mut [u64],

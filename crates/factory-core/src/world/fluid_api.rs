@@ -17,9 +17,10 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 #[cfg(test)]
 use factory_types::FluidType;
 use factory_types::{
-    FactoryFluidPort, FactoryId, FactoryRef, FluidConsumerId, FluidEntityId, FluidNetworkId,
-    FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidProducerId, FluidRate, FluidTankId,
-    FluidTankRef, FluidVolume, PassiveFluidSourceId, PassiveFluidSourceRef, SegmentId,
+    FactoryFluidPort, FactoryId, FactoryRef, FluidConsumerId, FluidConsumerRef, FluidEntityId,
+    FluidNetworkId, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidProducerId, FluidProducerRef,
+    FluidRate, FluidTankId, FluidTankRef, FluidVolume, PassiveFluidSourceId, PassiveFluidSourceRef,
+    SegmentId,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
@@ -27,7 +28,8 @@ use std::sync::{Arc, Mutex};
 use super::World;
 use super::orchestrator::InsertError;
 use super::ref_validation::{
-    StaleRefError, ValidatedFluidNetworkRef, ValidatedFluidTankRef, ValidatedPassiveFluidSourceRef,
+    StaleRefError, ValidatedFluidConsumerRef, ValidatedFluidNetworkRef, ValidatedFluidProducerRef,
+    ValidatedFluidTankRef, ValidatedPassiveFluidSourceRef,
 };
 use super::segment::Segment;
 
@@ -720,6 +722,106 @@ impl World {
             });
         }
         Ok(ValidatedPassiveFluidSourceRef::new(r))
+    }
+
+    /// Validates a `FluidConsumerRef` against the per-slot generation
+    /// sidecar inside `FluidConsumerBufferArrays`. See #90.
+    // TODO(#86): remove the dead-code gate when a wire handler consumes this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_fluid_consumer_ref(
+        &self,
+        r: FluidConsumerRef,
+        claimed_generation: u16,
+    ) -> Result<ValidatedFluidConsumerRef, StaleRefError<FluidConsumerRef>> {
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = &segment.fluid_buffers().consumers;
+        let Some(current_generation) = arrays.generation(r.local.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedFluidConsumerRef::new(r))
+    }
+
+    /// Validates a `FluidProducerRef` against the per-slot generation
+    /// sidecar inside `FluidProducerBufferArrays`. See #90.
+    // TODO(#86): remove the dead-code gate when a wire handler consumes this.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn validate_fluid_producer_ref(
+        &self,
+        r: FluidProducerRef,
+        claimed_generation: u16,
+    ) -> Result<ValidatedFluidProducerRef, StaleRefError<FluidProducerRef>> {
+        let Some(segment_arc) = self.segments.get(&r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let arrays = &segment.fluid_buffers().producers;
+        let Some(current_generation) = arrays.generation(r.local.idx()) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        if !arrays.is_valid(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        if current_generation != claimed_generation {
+            return Err(StaleRefError::Mismatch {
+                r,
+                claimed_generation,
+                current_generation,
+            });
+        }
+        Ok(ValidatedFluidProducerRef::new(r))
+    }
+
+    /// Returns the current sidecar generation for a fluid consumer, or
+    /// `None` if the segment or slot doesn't exist.
+    pub fn fluid_consumer_generation(&self, r: FluidConsumerRef) -> Option<u16> {
+        let segment = self
+            .segments
+            .get(&r.segment)?
+            .lock()
+            .expect("segment lock poisoned");
+        segment.fluid_buffers().consumers.generation(r.local.idx())
+    }
+
+    /// Returns the current sidecar generation for a fluid producer, or
+    /// `None` if the segment or slot doesn't exist.
+    pub fn fluid_producer_generation(&self, r: FluidProducerRef) -> Option<u16> {
+        let segment = self
+            .segments
+            .get(&r.segment)?
+            .lock()
+            .expect("segment lock poisoned");
+        segment.fluid_buffers().producers.generation(r.local.idx())
     }
 
     /// Returns the current sidecar generation for a fluid network, or
@@ -2837,5 +2939,226 @@ mod passive_fluid_source_sidecar_tests {
     #[test]
     fn size_of_passive_fluid_source_id_is_two_bytes() {
         assert_eq!(core::mem::size_of::<PassiveFluidSourceId>(), 2);
+    }
+}
+
+#[cfg(test)]
+mod fluid_consumer_sidecar_tests {
+    //! Tests for the `FluidConsumerBufferArrays` per-slot generation
+    //! sidecar and `World::validate_fluid_consumer_ref` (#90).
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{FluidConsumerId, FluidConsumerRef, FluidType, SegmentId};
+
+    const WATER: FluidType = 1;
+
+    fn make_world() -> (World, SegmentId) {
+        let mut world = World::new();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id)
+    }
+
+    fn alloc_consumer(world: &mut World, seg_id: SegmentId) -> FluidConsumerRef {
+        let seg_arc = world.segments.get(&seg_id).unwrap().clone();
+        let mut seg = seg_arc.lock().unwrap();
+        let id = seg.fluid_buffers_mut().add_consumer(1000, 100, 10, WATER);
+        FluidConsumerRef::new(seg_id, id)
+    }
+
+    fn tombstone_consumer(world: &mut World, r: FluidConsumerRef) {
+        let seg_arc = world.segments.get(&r.segment).unwrap().clone();
+        let mut seg = seg_arc.lock().unwrap();
+        seg.fluid_buffers_mut().tombstone_consumer(r.local);
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (mut world, seg_id) = make_world();
+        let r = alloc_consumer(&mut world, seg_id);
+        assert_eq!(world.fluid_consumer_generation(r), Some(0));
+    }
+
+    #[test]
+    fn slot_reuse_bumps_generation() {
+        let (mut world, seg_id) = make_world();
+        let r0 = alloc_consumer(&mut world, seg_id);
+        tombstone_consumer(&mut world, r0);
+        let r1 = alloc_consumer(&mut world, seg_id);
+        assert_eq!(r1.local, r0.local);
+        assert_eq!(world.fluid_consumer_generation(r1), Some(1));
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (mut world, seg_id) = make_world();
+        let r = alloc_consumer(&mut world, seg_id);
+        let validated = world.validate_fluid_consumer_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_stale_generation_with_mismatch() {
+        let (mut world, seg_id) = make_world();
+        let r = alloc_consumer(&mut world, seg_id);
+        tombstone_consumer(&mut world, r);
+        let r_new = alloc_consumer(&mut world, seg_id);
+        assert_eq!(r_new.local, r.local);
+        let err = world.validate_fluid_consumer_ref(r, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_tombstoned_slot_with_not_found() {
+        let (mut world, seg_id) = make_world();
+        let r = alloc_consumer(&mut world, seg_id);
+        tombstone_consumer(&mut world, r);
+        let err = world.validate_fluid_consumer_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _seg_id) = make_world();
+        let bogus = FluidConsumerRef::new(SegmentId::new(999, 0), FluidConsumerId::new(0));
+        let err = world.validate_fluid_consumer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_with_not_found() {
+        let (world, seg_id) = make_world();
+        let bogus = FluidConsumerRef::new(seg_id, FluidConsumerId::new(42));
+        let err = world.validate_fluid_consumer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn size_of_fluid_consumer_id_is_two_bytes() {
+        assert_eq!(core::mem::size_of::<FluidConsumerId>(), 2);
+    }
+}
+
+#[cfg(test)]
+mod fluid_producer_sidecar_tests {
+    //! Tests for the `FluidProducerBufferArrays` per-slot generation
+    //! sidecar and `World::validate_fluid_producer_ref` (#90). Mirrors
+    //! `fluid_consumer_sidecar_tests`.
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::{FluidProducerId, FluidProducerRef, FluidType, SegmentId};
+
+    const WATER: FluidType = 1;
+
+    fn make_world() -> (World, SegmentId) {
+        let mut world = World::new();
+        let seg_id = world
+            .add_segment(SegmentBuilder::new().build_with_world(&world))
+            .unwrap();
+        (world, seg_id)
+    }
+
+    fn alloc_producer(world: &mut World, seg_id: SegmentId) -> FluidProducerRef {
+        let seg_arc = world.segments.get(&seg_id).unwrap().clone();
+        let mut seg = seg_arc.lock().unwrap();
+        let id = seg.fluid_buffers_mut().add_producer(500, 0, WATER);
+        FluidProducerRef::new(seg_id, id)
+    }
+
+    fn tombstone_producer(world: &mut World, r: FluidProducerRef) {
+        let seg_arc = world.segments.get(&r.segment).unwrap().clone();
+        let mut seg = seg_arc.lock().unwrap();
+        seg.fluid_buffers_mut().tombstone_producer(r.local);
+    }
+
+    #[test]
+    fn fresh_allocate_starts_at_generation_zero() {
+        let (mut world, seg_id) = make_world();
+        let r = alloc_producer(&mut world, seg_id);
+        assert_eq!(world.fluid_producer_generation(r), Some(0));
+    }
+
+    #[test]
+    fn slot_reuse_bumps_generation() {
+        let (mut world, seg_id) = make_world();
+        let r0 = alloc_producer(&mut world, seg_id);
+        tombstone_producer(&mut world, r0);
+        let r1 = alloc_producer(&mut world, seg_id);
+        assert_eq!(r1.local, r0.local);
+        assert_eq!(world.fluid_producer_generation(r1), Some(1));
+    }
+
+    #[test]
+    fn validate_accepts_current_generation() {
+        let (mut world, seg_id) = make_world();
+        let r = alloc_producer(&mut world, seg_id);
+        let validated = world.validate_fluid_producer_ref(r, 0).unwrap();
+        assert_eq!(validated.raw(), r);
+    }
+
+    #[test]
+    fn validate_rejects_stale_generation_with_mismatch() {
+        let (mut world, seg_id) = make_world();
+        let r = alloc_producer(&mut world, seg_id);
+        tombstone_producer(&mut world, r);
+        let r_new = alloc_producer(&mut world, seg_id);
+        assert_eq!(r_new.local, r.local);
+        let err = world.validate_fluid_producer_ref(r, 0).unwrap_err();
+        match err {
+            StaleRefError::Mismatch {
+                r: got_r,
+                claimed_generation,
+                current_generation,
+            } => {
+                assert_eq!(got_r, r);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
+            }
+            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
+        }
+    }
+
+    #[test]
+    fn validate_rejects_tombstoned_slot_with_not_found() {
+        let (mut world, seg_id) = make_world();
+        let r = alloc_producer(&mut world, seg_id);
+        tombstone_producer(&mut world, r);
+        let err = world.validate_fluid_producer_ref(r, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (world, _seg_id) = make_world();
+        let bogus = FluidProducerRef::new(SegmentId::new(999, 0), FluidProducerId::new(0));
+        let err = world.validate_fluid_producer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_slot_with_not_found() {
+        let (world, seg_id) = make_world();
+        let bogus = FluidProducerRef::new(seg_id, FluidProducerId::new(42));
+        let err = world.validate_fluid_producer_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn size_of_fluid_producer_id_is_two_bytes() {
+        assert_eq!(core::mem::size_of::<FluidProducerId>(), 2);
     }
 }
