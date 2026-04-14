@@ -54,8 +54,11 @@ impl Segment {
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);
         }
-        // Storages don't use tombstoning
+        let storage_alive = self.storages.is_alive();
         for i in 0..self.storages.len() {
+            if !storage_alive.get(i) {
+                continue;
+            }
             let step = ExecutionStep::Node(GraphNode::Storage(StorageId::new(i as u16)));
             step_to_vertex.insert(step, vertex_to_step.len());
             vertex_to_step.push(step);

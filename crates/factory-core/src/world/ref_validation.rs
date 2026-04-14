@@ -76,7 +76,7 @@ impl ValidatedFluidNetworkRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> FluidNetworkRef {
+    pub(super) fn raw(&self) -> FluidNetworkRef {
         self.0
     }
 }
@@ -111,7 +111,7 @@ impl ValidatedStorageRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> StorageRef {
+    pub(super) fn raw(&self) -> StorageRef {
         self.0
     }
 }
@@ -148,7 +148,7 @@ impl ValidatedConnectionBufferRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> ConnectionBufferRef {
+    pub(super) fn raw(&self) -> ConnectionBufferRef {
         self.0
     }
 }
@@ -185,7 +185,7 @@ impl ValidatedRouterRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> RouterRef {
+    pub(super) fn raw(&self) -> RouterRef {
         self.0
     }
 }
@@ -222,7 +222,7 @@ impl ValidatedBeltRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> BeltRef {
+    pub(super) fn raw(&self) -> BeltRef {
         self.0
     }
 }
@@ -259,7 +259,7 @@ impl ValidatedFactoryRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> FactoryRef {
+    pub(super) fn raw(&self) -> FactoryRef {
         self.0
     }
 }
@@ -296,7 +296,7 @@ impl ValidatedFluidTankRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> FluidTankRef {
+    pub(super) fn raw(&self) -> FluidTankRef {
         self.0
     }
 }
@@ -333,7 +333,7 @@ impl ValidatedFluidConsumerRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> FluidConsumerRef {
+    pub(super) fn raw(&self) -> FluidConsumerRef {
         self.0
     }
 }
@@ -358,7 +358,7 @@ impl ValidatedFluidProducerRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> FluidProducerRef {
+    pub(super) fn raw(&self) -> FluidProducerRef {
         self.0
     }
 }
@@ -395,7 +395,7 @@ impl ValidatedPassiveFluidSourceRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> PassiveFluidSourceRef {
+    pub(super) fn raw(&self) -> PassiveFluidSourceRef {
         self.0
     }
 }
@@ -435,7 +435,7 @@ impl ValidatedPowerConsumerRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> PowerConsumerRef {
+    pub(super) fn raw(&self) -> PowerConsumerRef {
         self.0
     }
 }
@@ -464,7 +464,7 @@ impl ValidatedEnergyBufferRef {
         Self(id)
     }
 
-    pub(crate) fn raw(&self) -> EnergyBufferId {
+    pub(super) fn raw(&self) -> EnergyBufferId {
         self.0
     }
 }
@@ -482,7 +482,7 @@ impl ValidatedPassiveConsumerRef {
         Self(id)
     }
 
-    pub(crate) fn raw(&self) -> PassiveConsumerId {
+    pub(super) fn raw(&self) -> PassiveConsumerId {
         self.0
     }
 }
@@ -500,7 +500,7 @@ impl ValidatedActivePowerBufferRef {
         Self(id)
     }
 
-    pub(crate) fn raw(&self) -> ActivePowerBufferId {
+    pub(super) fn raw(&self) -> ActivePowerBufferId {
         self.0
     }
 }
@@ -518,7 +518,7 @@ impl ValidatedPassiveGeneratorRef {
         Self(id)
     }
 
-    pub(crate) fn raw(&self) -> PassiveGeneratorId {
+    pub(super) fn raw(&self) -> PassiveGeneratorId {
         self.0
     }
 }
@@ -536,7 +536,7 @@ impl ValidatedCyclicGeneratorRef {
         Self(id)
     }
 
-    pub(crate) fn raw(&self) -> CyclicGeneratorId {
+    pub(super) fn raw(&self) -> CyclicGeneratorId {
         self.0
     }
 }
@@ -573,7 +573,7 @@ impl ValidatedStationRef {
         Self(r)
     }
 
-    pub(crate) fn raw(&self) -> StationRef {
+    pub(super) fn raw(&self) -> StationRef {
         self.0
     }
 }
@@ -602,7 +602,7 @@ impl ValidatedPowerNetworkRef {
         Self(id)
     }
 
-    pub(crate) fn raw(&self) -> PowerNetworkId {
+    pub(super) fn raw(&self) -> PowerNetworkId {
         self.0
     }
 }
@@ -620,7 +620,7 @@ impl ValidatedDroneNetworkRef {
         Self(id)
     }
 
-    pub(crate) fn raw(&self) -> DroneNetworkId {
+    pub(super) fn raw(&self) -> DroneNetworkId {
         self.0
     }
 }
