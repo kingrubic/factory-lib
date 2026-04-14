@@ -701,6 +701,11 @@ pub struct SegmentStationArrays {
     dead_count: usize,
 }
 
+// NOTE: `SegmentStationArrays::add` is hand-rolled (it takes 5 arguments), so
+// every column named below must also appear in BOTH branches of `add` (reuse
+// and append) to keep the parallel arrays in lockstep. Column drift is caught
+// centrally by `TombstonedArrays::check_column_lens_against` under the
+// `sanity-check` feature.
 impl_tombstoned_arrays!(
     SegmentStationArrays,
     StationId,
@@ -728,14 +733,16 @@ impl SegmentStationArrays {
         Self::default()
     }
 
-    /// Returns the number of stations in this segment.
+    /// Returns the number of station slots (live + tombstoned) in this segment.
+    /// Matches the canonical `generations.len()` used by every sibling
+    /// tombstoned container.
     pub fn len(&self) -> usize {
-        self.is_awake.len()
+        self.generations.len()
     }
 
-    /// Returns true if there are no stations.
+    /// Returns true if there are no station slots.
     pub fn is_empty(&self) -> bool {
-        self.is_awake.is_empty()
+        self.generations.is_empty()
     }
 
     /// Adds a station and returns its segment-local ID.
