@@ -350,7 +350,12 @@ impl Recipe {
 
 /// Immutable configuration data for a factory.
 /// Separated from hot execution state for cache efficiency in SoA layouts.
-#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+///
+/// `Default` is derived so that `FactoryArrays::remove` can swap in
+/// `FactoryConfig::default()` on tombstone, freeing every heap-owning
+/// field in one step. Any future heap-owning field added here is
+/// automatically cleared on removal.
+#[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FactoryConfig {
     /// The production recipe. `None` means factory is idle (no recipe set).
     /// This is distinct from an empty recipe, which allows the factory to run.
@@ -1024,8 +1029,10 @@ impl FactoryArrays {
     ///
     /// This method also clears the wake schedule, unlike the generic `mark_removed()`.
     /// Heap-owning parallel columns at `idx` are reset per the lifecycle
-    /// contract in `soa_lifecycle.rs`: `FactoryConfig`'s recipe + fluid
-    /// port Vecs and the four `FlatVecMap` buffer-id sidecars.
+    /// contract in `soa_lifecycle.rs`: the four `FlatVecMap` buffer-id
+    /// sidecars are cleared, and the `FactoryConfig` is swapped for
+    /// `Default`, freeing `recipe`, `fluid_inputs`, `fluid_outputs`, and
+    /// any future heap-owning config fields in one step.
     pub fn remove(&mut self, id: FactoryId) -> bool {
         if !self.is_valid(id) {
             return false;
@@ -1037,10 +1044,7 @@ impl FactoryArrays {
         self.output_buffer_ids.clear_entity(idx);
         self.fluid_consumer_ids.clear_entity(idx);
         self.fluid_producer_ids.clear_entity(idx);
-        let cfg = &mut self.configs[idx];
-        cfg.recipe = None;
-        cfg.fluid_inputs = Vec::new();
-        cfg.fluid_outputs = Vec::new();
+        self.configs[idx] = FactoryConfig::default();
         self.dead_count += 1;
         self.free_list.insert(id.0);
         true
