@@ -732,10 +732,10 @@ impl Segment {
         belt_id
     }
 
-    /// Adds a GraphEdge for a belt that already exists in the segment.
+    /// Adds a `GraphEdge` for a belt that already exists in the segment.
     ///
-    /// This is the preferred method for the graph-unified model, as it directly
-    /// creates a GraphEdge without going through the legacy Edge type.
+    /// Registers the edge in `graph_edges` and updates `belt_to_graph_edge`
+    /// so the belt can be looked up by ID.
     pub(in crate::world) fn add_graph_edge(&mut self, graph_edge: GraphEdge) {
         let belt_id = graph_edge.belt;
         let edge_idx = self.graph_edges.len();

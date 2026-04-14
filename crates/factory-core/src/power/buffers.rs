@@ -185,9 +185,9 @@ impl StationPowerBuffers {
     }
 
     /// Returns the configured charge rate for a consumer, or `0` if the ID
-    /// is invalid. Callers building an `ItemLossReport` on station removal
-    /// use this together with [`Self::is_charging_online`] to decide whether
-    /// to report a consumer-offline transition to the network.
+    /// is invalid. Station-removal paths pair this with
+    /// [`Self::is_charging_online`] to emit a `power_consumers_offline`
+    /// record (rate + network) before tombstoning the buffer slot.
     pub fn charge_rate(&self, id: PowerConsumerId) -> CompactPower {
         if !self.is_valid(id) {
             return 0;

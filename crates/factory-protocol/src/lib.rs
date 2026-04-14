@@ -437,7 +437,15 @@ pub struct WireDroneNetworkRef {
 // Protocol Constants
 // =============================================================================
 
-/// Current protocol version.
+/// Current wire protocol version.
+///
+/// This is the version of the client/server message format defined in this
+/// crate. It is intentionally independent from `factory_core::world::SAVE_VERSION`,
+/// which versions the on-disk / snapshot format. The two counters evolve at
+/// different rates: wire messages change when the protocol types in this crate
+/// change, while the save version changes whenever the persistent `World`
+/// layout changes. Bump only when a field is added, removed, or reinterpreted
+/// in a way that breaks rkyv roundtrips against an older peer.
 pub const PROTOCOL_VERSION: u32 = 1;
 
 #[cfg(test)]

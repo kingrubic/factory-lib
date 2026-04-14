@@ -993,12 +993,16 @@ define_ref_type!(StationRef, StationId);
 
 /// Globally unique request identifier for drone logistics.
 ///
-/// Composite of `segment_index` (which segment generated the request) and
-/// `sequence` (monotonic counter within that segment). This makes the
-/// uniqueness invariant structural: two segments can never produce the same
-/// `RequestId` because their `segment_index` differs.
+/// Composite of `segment_index` (which segment generated the request),
+/// `segment_generation` (the issuing segment's generation at the time of
+/// issue), and `sequence` (monotonic counter within that segment). Including
+/// `segment_generation` makes uniqueness robust across segment removal and
+/// reuse: an in-flight request targeting a tombstoned segment cannot be
+/// confused with a later request from a freshly-allocated segment that
+/// happens to reuse the same `segment_index`.
 ///
-/// `Ord` is derived, which sorts by `segment_index` first, then `sequence`.
+/// `Ord` is derived, which sorts by `segment_index`, then `segment_generation`,
+/// then `sequence`.
 #[derive(
     Debug,
     Clone,

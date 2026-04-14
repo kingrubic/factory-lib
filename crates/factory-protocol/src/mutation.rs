@@ -62,6 +62,11 @@ pub enum CommitMode {
 ///
 /// Each variant maps to a method on `SegmentMutation`. The server validates
 /// and replays these operations to apply the mutation.
+///
+/// Note: not every `SegmentMutation` method is exposed on the wire yet —
+/// e.g. `SegmentMutation::remove_station` exists locally but has no
+/// `RemoveStation` variant here. Add new variants as features need to cross
+/// the network boundary.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub enum MutationOp {
     /// Add a new factory. Maps to `SegmentMutation::add_factory`.
@@ -75,12 +80,15 @@ pub enum MutationOp {
     /// Add a new station. Maps to `SegmentMutation::add_station`.
     AddStation { spec: StationSpec },
     /// Remove a factory (and optionally cascade-remove connected belts).
+    /// Maps to `SegmentMutation::remove_factory` / `remove_factory_only`.
     RemoveFactory { id: FactoryId, cascade: bool },
     /// Remove a storage container (and optionally cascade-remove connected belts).
+    /// Maps to `SegmentMutation::remove_storage` / `remove_storage_only`.
     RemoveStorage { id: StorageId, cascade: bool },
     /// Remove a router (and optionally cascade-remove connected belts).
+    /// Maps to `SegmentMutation::remove_router` / `remove_router_only`.
     RemoveRouter { id: RouterId, cascade: bool },
-    /// Remove a belt.
+    /// Remove a belt. Maps to `SegmentMutation::remove_belt`.
     RemoveBelt { id: BeltId },
     /// Set a factory's recipe. Maps to `SegmentMutation::set_factory_recipe`.
     SetFactoryRecipe {
