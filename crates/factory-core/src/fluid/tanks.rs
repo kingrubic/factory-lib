@@ -23,7 +23,7 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{FluidNodeId, FluidTankId, FluidVolume};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Bespoke tombstoned SoA for fluid tanks: narrow `u16` `FluidTankId` keys
 /// with a `PackedBitmap` liveness bitmap and parallel `Vec` columns. See
@@ -42,13 +42,19 @@ pub struct FluidTankArrays {
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection.
     generations: Vec<u16>,
-    /// Free list of reusable slot indices.
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices.
+    free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(FluidTankArrays, FluidTankId, narrow, u16);
+impl_tombstoned_arrays!(
+    FluidTankArrays,
+    FluidTankId,
+    narrow,
+    u16,
+    columns = [capacity, node]
+);
 
 impl FluidTankArrays {
     /// Creates an empty tank array.
@@ -58,7 +64,7 @@ impl FluidTankArrays {
 
     /// Adds a new tank and returns its ID.
     pub fn add(&mut self, capacity: FluidVolume, node: FluidNodeId) -> FluidTankId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -248,6 +254,21 @@ mod tests {
         for id in &alive {
             assert!(tanks.capacity(*id).is_some());
         }
+    }
+
+    #[test]
+    fn compact_tail_drops_trailing_dead_slots() {
+        let mut tanks = FluidTankArrays::new();
+        let node = FluidNodeId(0);
+        let ids: Vec<_> = (0..10).map(|i| tanks.add(1000 + i, node)).collect();
+        for id in ids.iter().skip(5) {
+            tanks.remove(*id);
+        }
+        tanks.compact_tail();
+        assert_eq!(tanks.generations().len(), 5);
+        assert_eq!(tanks.dead_count(), 0);
+        let new_id = tanks.add(99, node);
+        assert_eq!(new_id.idx(), 5);
     }
 
     #[test]

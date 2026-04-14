@@ -27,6 +27,7 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{ConnectionBufferId, ItemType, SlotLimitConfigId, StorageId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeSet;
 
 // =============================================================================
 // Buffer Filter
@@ -1451,8 +1452,8 @@ pub struct ConnectionBufferArrays {
     generations: Vec<u16>,
     /// Bitmap tracking which slots are alive.
     is_alive: PackedBitmap,
-    /// Free list for slot reuse.
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices.
+    free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
@@ -1470,7 +1471,7 @@ impl ConnectionBufferArrays {
             buffers: Vec::new(),
             generations: Vec::new(),
             is_alive: PackedBitmap::new(0),
-            free_list: Vec::new(),
+            free_list: BTreeSet::new(),
             dead_count: 0,
         }
     }
@@ -1481,7 +1482,7 @@ impl ConnectionBufferArrays {
             buffers: Vec::with_capacity(capacity),
             generations: Vec::with_capacity(capacity),
             is_alive: PackedBitmap::new(capacity),
-            free_list: Vec::new(),
+            free_list: BTreeSet::new(),
             dead_count: 0,
         }
     }
@@ -1503,7 +1504,7 @@ impl ConnectionBufferArrays {
     /// generation is bumped (wrapping) so the wire-level sidecar observes the
     /// reuse even though the returned id no longer carries the counter.
     pub(crate) fn allocate(&mut self, buffer: ConnectionBuffer) -> ConnectionBufferId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.buffers[idx] = buffer;
@@ -1584,7 +1585,7 @@ impl ConnectionBufferArrays {
 
         self.is_alive.clear_bit(idx);
         self.dead_count += 1;
-        self.free_list.push(id.0);
+        self.free_list.insert(id.0);
         true
     }
 
@@ -1929,8 +1930,9 @@ impl ConnectionBufferArrays {
             self.buffers.len()
         );
 
-        // 3. Free list: all indices are in-bounds and dead, no duplicates
-        for (i, &idx) in self.free_list.iter().enumerate() {
+        // 3. Free list: all indices are in-bounds and dead. Uniqueness is
+        //    a BTreeSet invariant, so no duplicate check is needed.
+        for &idx in &self.free_list {
             let idx_usize = idx as usize;
             debug_assert!(
                 idx_usize < self.buffers.len(),
@@ -1942,10 +1944,6 @@ impl ConnectionBufferArrays {
                 "free_list index {} is marked alive",
                 idx
             );
-            // O(n^2) duplicate check avoids HashSet allocation in hot path
-            for &other in &self.free_list[..i] {
-                debug_assert!(idx != other, "duplicate index {} in free_list", idx);
-            }
         }
 
         // 4. dead_count matches free_list length
@@ -1998,12 +1996,29 @@ crate::utils::soa_macros::impl_tombstoned_arrays!(
     ConnectionBufferArrays,
     ConnectionBufferId,
     narrow,
-    u16
+    u16,
+    columns = [buffers]
 );
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn connection_buffer_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = ConnectionBufferArrays::new();
+        let ids: Vec<_> = (0..10)
+            .map(|_| arr.allocate(ConnectionBuffer::input_stack()))
+            .collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.generations().len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        let new_id = arr.allocate(ConnectionBuffer::input_stack());
+        assert_eq!(new_id.idx(), 5);
+    }
 
     fn sample_stack(item_type: u16, count: u16) -> MultiStack {
         MultiStack::new(item_type, count)

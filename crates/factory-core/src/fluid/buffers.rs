@@ -78,6 +78,7 @@ use factory_types::{
     FluidVolume, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeSet;
 
 /// Sentinel value for "no wake threshold set". Using `u16::MAX` avoids
 /// `Option` discriminant overhead in SoA arrays (2 bytes vs 4 bytes per element).
@@ -148,11 +149,27 @@ pub struct FluidConsumerBufferArrays {
     // === Tombstone / slot reuse ===
     pub(crate) is_alive: PackedBitmap,
     pub(crate) generations: Vec<u16>,
-    pub(crate) free_list: Vec<u16>,
+    pub(crate) free_list: BTreeSet<u16>,
     pub(crate) dead_count: usize,
 }
 
-impl_tombstoned_arrays!(FluidConsumerBufferArrays, FluidConsumerId, narrow, u16);
+impl_tombstoned_arrays!(
+    FluidConsumerBufferArrays,
+    FluidConsumerId,
+    narrow,
+    u16,
+    columns = [
+        levels,
+        capacities,
+        volume_per_cycle,
+        ticks_per_cycle,
+        network_ids,
+        last_observed_delivery,
+        fluid_types,
+        wake_thresholds,
+        owners,
+    ]
+);
 
 impl FluidConsumerBufferArrays {
     /// Creates an empty container.
@@ -175,7 +192,7 @@ impl FluidConsumerBufferArrays {
         ticks_per_cycle: u16,
         fluid_type: FluidType,
     ) -> FluidConsumerId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -632,11 +649,25 @@ pub struct FluidProducerBufferArrays {
     // === Tombstone / slot reuse ===
     pub(crate) is_alive: PackedBitmap,
     pub(crate) generations: Vec<u16>,
-    pub(crate) free_list: Vec<u16>,
+    pub(crate) free_list: BTreeSet<u16>,
     pub(crate) dead_count: usize,
 }
 
-impl_tombstoned_arrays!(FluidProducerBufferArrays, FluidProducerId, narrow, u16);
+impl_tombstoned_arrays!(
+    FluidProducerBufferArrays,
+    FluidProducerId,
+    narrow,
+    u16,
+    columns = [
+        levels,
+        capacities,
+        network_ids,
+        fluid_types,
+        wake_thresholds,
+        volume_per_cycle,
+        owners,
+    ]
+);
 
 impl FluidProducerBufferArrays {
     /// Creates an empty container.
@@ -651,7 +682,7 @@ impl FluidProducerBufferArrays {
         volume_per_cycle: CompactFluidVolume,
         fluid_type: FluidType,
     ) -> FluidProducerId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -1365,6 +1396,34 @@ mod tests {
     /// Creates a zeroed delivery fill totals scratch buffer for tests.
     fn new_fill_totals() -> Vec<u64> {
         vec![0u64; 4]
+    }
+
+    #[test]
+    fn consumer_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = FluidConsumerBufferArrays::new();
+        let ids: Vec<_> = (0..10)
+            .map(|_| arr.add(1000, VPC_10, TPC_10, WATER))
+            .collect();
+        for id in ids.iter().skip(5) {
+            arr.tombstone(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.generations().len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        assert_eq!(arr.add(1000, VPC_10, TPC_10, WATER).idx(), 5);
+    }
+
+    #[test]
+    fn producer_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = FluidProducerBufferArrays::new();
+        let ids: Vec<_> = (0..10).map(|_| arr.add(1000, VPC_10, WATER)).collect();
+        for id in ids.iter().skip(5) {
+            arr.tombstone(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.generations().len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        assert_eq!(arr.add(1000, VPC_10, WATER).idx(), 5);
     }
 
     #[test]

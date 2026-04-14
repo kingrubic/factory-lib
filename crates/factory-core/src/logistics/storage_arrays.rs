@@ -30,6 +30,7 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::StorageId;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeSet;
 
 /// Tombstoned SoA container for `Storage` entities.
 ///
@@ -47,13 +48,13 @@ pub struct StorageArrays {
     /// only by `World::validate_storage_ref` for wire-level ABA protection;
     /// `is_valid` itself is pure liveness on the narrow-id path.
     generations: Vec<u16>,
-    /// Free list of reusable slot indices.
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices.
+    free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(StorageArrays, StorageId, narrow, u16);
+impl_tombstoned_arrays!(StorageArrays, StorageId, narrow, u16, columns = [items]);
 
 impl StorageArrays {
     /// Creates an empty container.
@@ -66,7 +67,7 @@ impl StorageArrays {
     /// Reuses a freed slot if one exists (bumping the per-slot generation)
     /// or pushes a fresh slot at the tail (generation starts at 0).
     pub fn add(&mut self, storage: Storage) -> StorageId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -223,12 +224,67 @@ mod tests {
     }
 
     #[test]
+    fn compact_tail_drops_trailing_dead_slots() {
+        let mut arr = StorageArrays::new();
+        let ids: Vec<_> = (0..10).map(|_| arr.add(mk())).collect();
+        assert_eq!(arr.len(), 10);
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.alive_count(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        // Next allocate extends past the old tail (no reuse).
+        let new_id = arr.add(mk());
+        assert_eq!(new_id, StorageId::new(5));
+    }
+
+    #[test]
+    fn compact_tail_preserves_interior_holes() {
+        let mut arr = StorageArrays::new();
+        let ids: Vec<_> = (0..10).map(|_| arr.add(mk())).collect();
+        arr.remove(ids[2]);
+        arr.remove(ids[4]);
+        arr.remove(ids[6]);
+        arr.compact_tail();
+        // Holes are interior — len unchanged.
+        assert_eq!(arr.len(), 10);
+        assert_eq!(arr.dead_count(), 3);
+    }
+
+    #[test]
+    fn min_first_reuse_returns_lowest_freed_slot() {
+        let mut arr = StorageArrays::new();
+        let ids: Vec<_> = (0..5).map(|_| arr.add(mk())).collect();
+        // Remove in reverse so LIFO would return 4 first; min-first returns 1.
+        arr.remove(ids[4]);
+        arr.remove(ids[3]);
+        arr.remove(ids[1]);
+        let reused = arr.add(mk());
+        assert_eq!(reused, StorageId::new(1));
+    }
+
+    #[test]
+    fn compact_tail_full_reclaim() {
+        let mut arr = StorageArrays::new();
+        let ids: Vec<_> = (0..8).map(|_| arr.add(mk())).collect();
+        for id in ids {
+            arr.remove(id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.len(), 0);
+        assert_eq!(arr.dead_count(), 0);
+        assert!(arr.free_list().is_empty());
+    }
+
+    #[test]
     fn remove_of_already_dead_slot_is_noop() {
         let mut arr = StorageArrays::new();
         let a = arr.add(mk());
         assert!(arr.remove(a));
         assert!(!arr.remove(a));
         assert_eq!(arr.dead_count(), 1);
-        assert_eq!(arr.free_list(), &[0]);
+        assert_eq!(arr.free_list(), &BTreeSet::from([0u16]));
     }
 }

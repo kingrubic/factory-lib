@@ -24,25 +24,36 @@
 //! body:
 //!
 //! - `is_alive` (the liveness bitmap)
-//! - `free_list` (free-slot stack)
+//! - `free_list` (min-first freed-slot set)
 //! - `generations` (generation sidecar)
 //! - `dead_count`
 //! - `wake_at_tick`, for wakeable containers
 //!
 //! The rules are:
 //!
-//! - **Allocate (reuse branch):** pop from `free_list`, set the alive bit,
-//!   `wrapping_add(1)` on `generations[idx]`, decrement `dead_count`,
-//!   re-initialize `wake_at_tick[idx]` if wakeable, clear any parallel data
-//!   columns belonging to the slot.
+//! - **Allocate (reuse branch):** `pop_first` from `free_list` (min-first),
+//!   set the alive bit, `wrapping_add(1)` on `generations[idx]`, decrement
+//!   `dead_count`, re-initialize `wake_at_tick[idx]` if wakeable, clear any
+//!   parallel data columns belonging to the slot.
 //! - **Allocate (append branch):** push a new entry to every SoA column, push
 //!   `0` to `generations`, resize and set the alive bit, push `TICK_NEVER` (or
 //!   the wakeable container's sentinel) to `wake_at_tick`.
-//! - **Remove:** clear the alive bit, increment `dead_count`, push to
+//! - **Remove:** clear the alive bit, increment `dead_count`, insert into
 //!   `free_list`, reset `wake_at_tick[idx]` to the sentinel if wakeable, clear
 //!   any parallel data columns. Do **not** bump `generations[idx]` on remove —
 //!   the bump happens on the next reuse, so stale wire-reachable ids still
 //!   resolve to their old generation until the slot is actually reused.
+//!
+//! # Compaction
+//!
+//! Min-first reuse concentrates live slots at low indices, so trailing dead
+//! slots can be reliably reclaimed. [`TombstonedArrays::compact_tail`] drops
+//! trailing tombstones from every parallel column: it calls the container's
+//! [`truncate_columns`](TombstonedArrays::truncate_columns) hook (which owns
+//! the list of parallel SoA Vecs) and itself truncates `generations`,
+//! `is_alive`, and the free list. Compaction does **not** renumber live
+//! slots, so it never invalidates cached ids and does not need to set
+//! `order_dirty`. It is caller-driven; decide per workload when to invoke it.
 //!
 //! Use [`TombstonedArrays::mark_removed`] for the standard alive-bit / dead-
 //! count / free-list bookkeeping. Bespoke `remove` methods that clean up
@@ -56,6 +67,7 @@
 
 use crate::utils::PackedBitmap;
 use factory_types::{DenseId, TICK_NEVER, Ticks};
+use std::collections::BTreeSet;
 
 // =============================================================================
 // WidthToUsize — portable u16/u32 → usize conversion
@@ -104,14 +116,16 @@ impl WidthToUsize for u32 {
 /// - `is_alive()` / `is_alive_mut()`: Bitmap tracking live slots
 /// - `generations()` / `generations_mut()`: Generation counter sidecar
 /// - `dead_count()` / `set_dead_count()`: Count of tombstoned slots
-/// - `free_list()` / `free_list_mut()`: Free list for slot reuse
+/// - `free_list()` / `free_list_mut()`: Min-first set of freed slot indices
 /// - `id_to_width()`: Convert an id to the free-list element width
+/// - `truncate_columns()`: Truncate every parallel SoA column to `new_len`
 ///
 /// # Default Implementations
 ///
 /// - `is_valid()`: Pure liveness check (bounds + alive bit).
 /// - `mark_removed()`: Standard tombstone bookkeeping.
 /// - `alive_count()`: Count of live slots.
+/// - `compact_tail()`: Drops trailing tombstones from every column.
 /// - `sanity_check_tombstone_invariants()`: Debug-only invariant audit.
 pub trait TombstonedArrays {
     /// The ID type for this array (e.g., `FactoryId`, `BeltId`).
@@ -120,9 +134,8 @@ pub trait TombstonedArrays {
     /// The integer width used for the free-list and slot index storage.
     ///
     /// Segment-local containers use `u16`; world-level containers use `u32`.
-    /// Tracks the id's index width so `free_list_mut().push(id_to_width(id))`
-    /// is type-correct.
-    type Width: Copy + Eq + std::fmt::Display + WidthToUsize;
+    /// `Ord` is required because the free list is a min-first `BTreeSet`.
+    type Width: Copy + Ord + std::fmt::Display + WidthToUsize;
 
     /// Returns the is_alive bitmap.
     fn is_alive(&self) -> &PackedBitmap;
@@ -142,11 +155,11 @@ pub trait TombstonedArrays {
     /// Sets the dead count.
     fn set_dead_count(&mut self, count: usize);
 
-    /// Returns the free list.
-    fn free_list(&self) -> &[Self::Width];
+    /// Returns the min-first free-slot set.
+    fn free_list(&self) -> &BTreeSet<Self::Width>;
 
-    /// Returns mutable access to the free list.
-    fn free_list_mut(&mut self) -> &mut Vec<Self::Width>;
+    /// Returns mutable access to the min-first free-slot set.
+    fn free_list_mut(&mut self) -> &mut BTreeSet<Self::Width>;
 
     /// Converts an id into the width used by `free_list`.
     ///
@@ -154,6 +167,16 @@ pub trait TombstonedArrays {
     /// differs between segment-local (`u16` width) and world-level (`u32`
     /// width) shapes.
     fn id_to_width(id: Self::Id) -> Self::Width;
+
+    /// Truncates every parallel SoA column owned by this container to
+    /// `new_len`, dropping the tail. Called by [`compact_tail`] after it has
+    /// determined how many trailing slots are dead. Implementors must NOT
+    /// touch `is_alive`, `generations`, `free_list`, or `dead_count` — the
+    /// default `compact_tail` handles those.
+    ///
+    /// Wakeable containers should truncate `wake_at_tick` here alongside
+    /// their other columns.
+    fn truncate_columns(&mut self, new_len: usize);
 
     // === Default Implementations ===
 
@@ -187,7 +210,7 @@ pub trait TombstonedArrays {
         let idx = id.to_index();
         self.is_alive_mut().clear_bit(idx);
         self.set_dead_count(self.dead_count() + 1);
-        self.free_list_mut().push(Self::id_to_width(id));
+        self.free_list_mut().insert(Self::id_to_width(id));
         true
     }
 
@@ -195,6 +218,45 @@ pub trait TombstonedArrays {
     #[inline]
     fn alive_count(&self) -> usize {
         self.generations().len().saturating_sub(self.dead_count())
+    }
+
+    /// Drops trailing tombstones from every parallel column.
+    ///
+    /// Scans `is_alive` from the back to find the longest run of dead slots,
+    /// then:
+    /// 1. Calls [`truncate_columns`](Self::truncate_columns) so the container
+    ///    can drop the tail of each parallel SoA Vec (including
+    ///    `wake_at_tick` for wakeable containers).
+    /// 2. Truncates `generations` and shrinks it.
+    /// 3. Resizes the `is_alive` bitmap.
+    /// 4. Updates `dead_count`.
+    /// 5. Drops now-out-of-range entries from the free list.
+    ///
+    /// Does not renumber live slots, so it is always safe to call without
+    /// touching `order_dirty` — cached ids pointing at live slots remain
+    /// valid. Caller-driven: decide per workload when to invoke it (tick
+    /// boundary, save time, level teardown, etc.).
+    fn compact_tail(&mut self) {
+        let old_len = self.generations().len();
+        let mut new_len = old_len;
+        while new_len > 0 && !self.is_alive().get(new_len - 1) {
+            new_len -= 1;
+        }
+        if new_len == old_len {
+            return;
+        }
+
+        let removed = old_len - new_len;
+        self.truncate_columns(new_len);
+
+        let generations = self.generations_mut();
+        generations.truncate(new_len);
+        generations.shrink_to_fit();
+
+        self.is_alive_mut().resize(new_len);
+        self.set_dead_count(self.dead_count() - removed);
+
+        self.free_list_mut().retain(|w| w.to_usize() < new_len);
     }
 
     /// Checks tombstone invariants shared by all SoA types.
@@ -322,5 +384,174 @@ pub trait WakeableArrays: TombstonedArrays {
             "wake_at_tick length drift (expected {})",
             array_len
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_types::DenseId;
+
+    /// Minimal `TombstonedArrays` implementor used to validate the default
+    /// `compact_tail` / `mark_removed` orchestration independently of any
+    /// real SoA container.
+    #[derive(Default)]
+    struct MockArrays {
+        values: Vec<u32>,
+        is_alive: PackedBitmap,
+        generations: Vec<u16>,
+        free_list: BTreeSet<u16>,
+        dead_count: usize,
+    }
+
+    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
+    struct MockId(u16);
+    impl DenseId for MockId {
+        fn to_index(self) -> usize {
+            self.0 as usize
+        }
+        fn from_index(idx: usize) -> Self {
+            MockId(idx as u16)
+        }
+    }
+
+    impl TombstonedArrays for MockArrays {
+        type Id = MockId;
+        type Width = u16;
+        fn is_alive(&self) -> &PackedBitmap {
+            &self.is_alive
+        }
+        fn is_alive_mut(&mut self) -> &mut PackedBitmap {
+            &mut self.is_alive
+        }
+        fn generations(&self) -> &[u16] {
+            &self.generations
+        }
+        fn generations_mut(&mut self) -> &mut Vec<u16> {
+            &mut self.generations
+        }
+        fn dead_count(&self) -> usize {
+            self.dead_count
+        }
+        fn set_dead_count(&mut self, count: usize) {
+            self.dead_count = count;
+        }
+        fn free_list(&self) -> &BTreeSet<u16> {
+            &self.free_list
+        }
+        fn free_list_mut(&mut self) -> &mut BTreeSet<u16> {
+            &mut self.free_list
+        }
+        fn id_to_width(id: MockId) -> u16 {
+            id.0
+        }
+        fn truncate_columns(&mut self, new_len: usize) {
+            self.values.truncate(new_len);
+            self.values.shrink_to_fit();
+        }
+    }
+
+    impl MockArrays {
+        fn add(&mut self, v: u32) -> MockId {
+            if let Some(idx) = self.free_list.pop_first() {
+                let i = idx as usize;
+                self.generations[i] = self.generations[i].wrapping_add(1);
+                self.is_alive.set(i);
+                self.values[i] = v;
+                self.dead_count -= 1;
+                MockId(idx)
+            } else {
+                let idx = self.values.len();
+                self.is_alive.resize(idx + 1);
+                self.is_alive.set(idx);
+                self.generations.push(0);
+                self.values.push(v);
+                MockId(idx as u16)
+            }
+        }
+    }
+
+    #[test]
+    fn compact_tail_drops_trailing_dead_slots() {
+        let mut m = MockArrays::default();
+        for i in 0..10 {
+            m.add(i);
+        }
+        for i in 5..10 {
+            assert!(m.mark_removed(MockId(i)));
+        }
+        m.compact_tail();
+        assert_eq!(m.generations().len(), 5);
+        assert_eq!(m.alive_count(), 5);
+        assert_eq!(m.dead_count(), 0);
+        assert!(m.free_list().is_empty());
+        // is_alive bitmap shrunk in lockstep
+        assert_eq!(m.is_alive().len(), 5);
+        // Next allocate extends past the old tail
+        let id = m.add(99);
+        assert_eq!(id, MockId(5));
+    }
+
+    #[test]
+    fn compact_tail_preserves_interior_holes() {
+        let mut m = MockArrays::default();
+        for i in 0..10 {
+            m.add(i);
+        }
+        m.mark_removed(MockId(2));
+        m.mark_removed(MockId(4));
+        m.compact_tail();
+        assert_eq!(m.generations().len(), 10);
+        assert_eq!(m.dead_count(), 2);
+        assert_eq!(m.free_list().len(), 2);
+    }
+
+    #[test]
+    fn min_first_reuse_returns_lowest_freed_slot() {
+        let mut m = MockArrays::default();
+        for i in 0..5 {
+            m.add(i);
+        }
+        // Free 4, 3, 1 out of insertion order; min-first returns 1.
+        m.mark_removed(MockId(4));
+        m.mark_removed(MockId(3));
+        m.mark_removed(MockId(1));
+        assert_eq!(m.add(99), MockId(1));
+        assert_eq!(m.add(99), MockId(3));
+        assert_eq!(m.add(99), MockId(4));
+    }
+
+    #[test]
+    fn compact_tail_mixed_interior_and_trailing() {
+        let mut m = MockArrays::default();
+        for i in 0..10 {
+            m.add(i);
+        }
+        // Free interior 3 and trailing 7-9.
+        m.mark_removed(MockId(3));
+        for i in 7..10 {
+            m.mark_removed(MockId(i));
+        }
+        m.compact_tail();
+        // Tail shrinks to 7, interior hole at 3 stays.
+        assert_eq!(m.generations().len(), 7);
+        assert_eq!(m.dead_count(), 1);
+        assert_eq!(m.free_list().len(), 1);
+        assert!(m.free_list().contains(&3));
+    }
+
+    #[test]
+    fn compact_tail_full_reclaim() {
+        let mut m = MockArrays::default();
+        for i in 0..8 {
+            m.add(i);
+        }
+        for i in 0..8 {
+            m.mark_removed(MockId(i));
+        }
+        m.compact_tail();
+        assert_eq!(m.generations().len(), 0);
+        assert_eq!(m.dead_count(), 0);
+        assert!(m.free_list().is_empty());
     }
 }

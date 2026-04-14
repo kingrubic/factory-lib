@@ -24,7 +24,7 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{FluidNodeId, FluidRate, PassiveFluidSourceId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 /// Bespoke tombstoned SoA for passive fluid sources: narrow `u16`
 /// `PassiveFluidSourceId` keys with a `PackedBitmap` liveness bitmap and
@@ -44,13 +44,19 @@ pub struct PassiveFluidSourceArrays {
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection.
     generations: Vec<u16>,
-    /// Free list of reusable slot indices.
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices.
+    free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(PassiveFluidSourceArrays, PassiveFluidSourceId, narrow, u16);
+impl_tombstoned_arrays!(
+    PassiveFluidSourceArrays,
+    PassiveFluidSourceId,
+    narrow,
+    u16,
+    columns = [rate, node]
+);
 
 impl PassiveFluidSourceArrays {
     /// Creates an empty source array.
@@ -63,7 +69,7 @@ impl PassiveFluidSourceArrays {
     /// The source starts unattached. Use the World-level `attach_passive_fluid_source`
     /// to bind it to a fluid node.
     pub fn add(&mut self, rate: FluidRate) -> PassiveFluidSourceId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -189,6 +195,19 @@ mod tests {
         assert_eq!(removed, Some(100));
         assert_eq!(sources.alive_count(), 0);
         assert_eq!(sources.rate(src), None);
+    }
+
+    #[test]
+    fn compact_tail_drops_trailing_dead_slots() {
+        let mut sources = PassiveFluidSourceArrays::new();
+        let ids: Vec<_> = (0..10).map(|i| sources.add(i)).collect();
+        for id in ids.iter().skip(5) {
+            sources.remove(*id);
+        }
+        sources.compact_tail();
+        assert_eq!(sources.generations().len(), 5);
+        assert_eq!(sources.dead_count(), 0);
+        assert_eq!(sources.add(99).idx(), 5);
     }
 
     #[test]

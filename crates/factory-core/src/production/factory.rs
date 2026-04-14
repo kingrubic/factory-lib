@@ -214,6 +214,7 @@ use factory_types::{
     PowerNodeId, PowerRole, ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeSet;
 
 /// A factory's production recipe - what it consumes and produces per cycle.
 ///
@@ -841,8 +842,8 @@ pub struct FactoryArrays {
     generations: Vec<u16>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
-    /// Free list of reusable slot indices (from removed factories).
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices (from removed factories).
+    free_list: BTreeSet<u16>,
 
     // === HOT PATH (every tick) ===
     /// Scheduled wake tick - component runs when wake_at_tick <= current_tick.
@@ -968,7 +969,7 @@ impl FactoryArrays {
             "ticks_per_cycle must be >= 1, got {ticks_per_cycle}"
         );
 
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             // Reuse a tombstoned slot
             let idx = reuse_idx as usize;
             let generation = self.generations[idx].wrapping_add(1);
@@ -1034,7 +1035,7 @@ impl FactoryArrays {
         self.fluid_consumer_ids.clear_entity(idx);
         self.fluid_producer_ids.clear_entity(idx);
         self.dead_count += 1;
-        self.free_list.push(id.0);
+        self.free_list.insert(id.0);
         true
     }
 
@@ -3526,7 +3527,26 @@ impl FactoryArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(FactoryArrays, FactoryId, narrow, u16);
+crate::utils::soa_macros::impl_tombstoned_arrays!(
+    FactoryArrays,
+    FactoryId,
+    narrow,
+    u16,
+    columns = [
+        wake_at_tick,
+        remaining_ticks_in_cycle,
+        last_computed_tick,
+        ticks_per_cycle_stored,
+        flat(input_buffer_ids),
+        flat(output_buffer_ids),
+        configs,
+        slot_limit_config_ids,
+        last_observed_power,
+        is_online,
+        flat(fluid_consumer_ids),
+        flat(fluid_producer_ids),
+    ]
+);
 
 impl WakeableArrays for FactoryArrays {
     #[inline]
@@ -3586,6 +3606,20 @@ pub(crate) mod tests {
             ticks_per_cycle,
             TEST_CONFIG_ID,
         )
+    }
+
+    #[test]
+    fn factory_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = FactoryArrays::new();
+        let ids: Vec<_> = (0..10).map(|_| sample_factory(&mut arr, 3)).collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        let new_id = sample_factory(&mut arr, 3);
+        assert_eq!(new_id.idx(), 5);
     }
 
     // =========================================================================

@@ -36,7 +36,7 @@ use factory_types::{
     PowerRemainder, PowerRole, PoweredEntityId, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
 
 use super::World;
@@ -63,7 +63,7 @@ pub(crate) struct EnergyBufferArrays {
     pub(crate) is_alive: PackedBitmap,
     pub(crate) generations: Vec<u16>,
     pub(crate) dead_count: usize,
-    pub(crate) free_list: Vec<u32>,
+    pub(crate) free_list: BTreeSet<u32>,
 
     // === DATA ===
     /// Maximum capacity (Joules).
@@ -80,7 +80,7 @@ impl EnergyBufferArrays {
     }
 
     pub(crate) fn add(&mut self, capacity: CompactEnergy) -> EnergyBufferId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -124,7 +124,13 @@ impl EnergyBufferArrays {
     }
 }
 
-impl_tombstoned_arrays!(EnergyBufferArrays, EnergyBufferId, narrow, u32);
+impl_tombstoned_arrays!(
+    EnergyBufferArrays,
+    EnergyBufferId,
+    narrow,
+    u32,
+    columns = [capacity, charge, node]
+);
 
 // =============================================================================
 // Passive Consumer SoA
@@ -141,7 +147,7 @@ pub(crate) struct PassiveConsumerArrays {
     pub(crate) is_alive: PackedBitmap,
     pub(crate) generations: Vec<u16>,
     pub(crate) dead_count: usize,
-    pub(crate) free_list: Vec<u32>,
+    pub(crate) free_list: BTreeSet<u32>,
 
     // === DATA ===
     /// Consumption rate (J/tick).
@@ -156,7 +162,7 @@ impl PassiveConsumerArrays {
     }
 
     pub(crate) fn add(&mut self, power: CompactPower) -> PassiveConsumerId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -187,7 +193,13 @@ impl PassiveConsumerArrays {
     }
 }
 
-impl_tombstoned_arrays!(PassiveConsumerArrays, PassiveConsumerId, narrow, u32);
+impl_tombstoned_arrays!(
+    PassiveConsumerArrays,
+    PassiveConsumerId,
+    narrow,
+    u32,
+    columns = [power, node]
+);
 
 // =============================================================================
 // Passive Generator SoA
@@ -204,7 +216,7 @@ pub(crate) struct PassiveGeneratorArrays {
     pub(crate) is_alive: PackedBitmap,
     pub(crate) generations: Vec<u16>,
     pub(crate) dead_count: usize,
-    pub(crate) free_list: Vec<u32>,
+    pub(crate) free_list: BTreeSet<u32>,
 
     // === DATA ===
     /// Output rate (J/tick).
@@ -219,7 +231,7 @@ impl PassiveGeneratorArrays {
     }
 
     pub(crate) fn add(&mut self, output: CompactPower) -> PassiveGeneratorId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -250,7 +262,13 @@ impl PassiveGeneratorArrays {
     }
 }
 
-impl_tombstoned_arrays!(PassiveGeneratorArrays, PassiveGeneratorId, narrow, u32);
+impl_tombstoned_arrays!(
+    PassiveGeneratorArrays,
+    PassiveGeneratorId,
+    narrow,
+    u32,
+    columns = [output, node]
+);
 
 // =============================================================================
 // Cyclic Generator SoA
@@ -267,7 +285,7 @@ pub(crate) struct CyclicGeneratorArrays {
     pub(crate) is_alive: PackedBitmap,
     pub(crate) generations: Vec<u16>,
     pub(crate) dead_count: usize,
-    pub(crate) free_list: Vec<u32>,
+    pub(crate) free_list: BTreeSet<u32>,
 
     // === DATA ===
     /// Power cycle this generator belongs to.
@@ -289,7 +307,7 @@ impl CyclicGeneratorArrays {
         peak_power: CompactPower,
         node: PowerNodeId,
     ) -> CyclicGeneratorId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -323,7 +341,13 @@ impl CyclicGeneratorArrays {
     }
 }
 
-impl_tombstoned_arrays!(CyclicGeneratorArrays, CyclicGeneratorId, narrow, u32);
+impl_tombstoned_arrays!(
+    CyclicGeneratorArrays,
+    CyclicGeneratorId,
+    narrow,
+    u32,
+    columns = [cycle_id, peak_power, node]
+);
 
 // =============================================================================
 // Active Power Buffer SoA
@@ -344,7 +368,7 @@ pub(crate) struct ActivePowerBufferArrays {
     pub(crate) is_alive: PackedBitmap,
     pub(crate) generations: Vec<u16>,
     pub(crate) dead_count: usize,
-    pub(crate) free_list: Vec<u32>,
+    pub(crate) free_list: BTreeSet<u32>,
 
     // === HOT PATH (every tick in fill_active_power_buffers) ===
     /// Maximum capacity (Joules).
@@ -373,7 +397,7 @@ impl ActivePowerBufferArrays {
         capacity: CompactEnergy,
         charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -426,7 +450,20 @@ impl ActivePowerBufferArrays {
     }
 }
 
-impl_tombstoned_arrays!(ActivePowerBufferArrays, ActivePowerBufferId, narrow, u32);
+impl_tombstoned_arrays!(
+    ActivePowerBufferArrays,
+    ActivePowerBufferId,
+    narrow,
+    u32,
+    columns = [
+        capacity,
+        charge_rate,
+        charge,
+        energy_remainder,
+        is_charging_online,
+        node
+    ]
+);
 
 /// Computes a buffer's proportional share of the network pool.
 ///
@@ -2766,5 +2803,75 @@ impl World {
             .collect();
 
         self.pool.execute_batch(jobs);
+    }
+}
+
+#[cfg(test)]
+mod compact_tail_tests {
+    use super::*;
+
+    #[test]
+    fn energy_buffer_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = EnergyBufferArrays::new();
+        let ids: Vec<_> = (0..10).map(|i| arr.add(100 + i as CompactEnergy)).collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.generations().len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        assert_eq!(arr.add(999).idx(), 5);
+    }
+
+    #[test]
+    fn passive_consumer_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = PassiveConsumerArrays::new();
+        let ids: Vec<_> = (0..10).map(|i| arr.add(i as CompactPower)).collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.generations().len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        assert_eq!(arr.add(999).idx(), 5);
+    }
+
+    #[test]
+    fn passive_generator_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = PassiveGeneratorArrays::new();
+        let ids: Vec<_> = (0..10).map(|i| arr.add(i as CompactPower)).collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.generations().len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        assert_eq!(arr.add(999).idx(), 5);
+    }
+
+    #[test]
+    fn cyclic_generator_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = CyclicGeneratorArrays::new();
+        let ids: Vec<_> = (0..10)
+            .map(|i| arr.add(PowerCycleId(0), i as CompactPower, PowerNodeId::NONE))
+            .collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.generations().len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+    }
+
+    #[test]
+    fn active_power_buffer_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = ActivePowerBufferArrays::new();
+        let ids: Vec<_> = (0..10).map(|i| arr.add(1000, i as CompactPower)).collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.generations().len(), 5);
+        assert_eq!(arr.dead_count(), 0);
     }
 }

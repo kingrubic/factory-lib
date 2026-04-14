@@ -135,6 +135,7 @@ use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::ConnectionBufferId;
 use factory_types::{RouterId, TICK_NEVER, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeSet;
 
 // =============================================================================
 // Router Port Types
@@ -397,8 +398,8 @@ pub struct RouterArrays {
     generations: Vec<u16>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
-    /// Free list of reusable slot indices (from removed routers).
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices (from removed routers).
+    free_list: BTreeSet<u16>,
 
     // === HOT PATH (every tick) ===
     /// Wake state - router runs when wake_at_tick <= current_tick.
@@ -455,7 +456,7 @@ impl RouterArrays {
     ///
     /// Returns the RouterId for the new router.
     pub fn add_buffer_only(&mut self) -> RouterId {
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             // Reuse a tombstoned slot
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
@@ -548,7 +549,7 @@ impl RouterArrays {
         self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
         self.dead_count += 1;
-        self.free_list.push(id.idx() as u16);
+        self.free_list.insert(id.idx() as u16);
         Some(buffer_ids)
     }
 
@@ -1336,7 +1337,25 @@ impl RouterArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(RouterArrays, RouterId, narrow, u16);
+crate::utils::soa_macros::impl_tombstoned_arrays!(
+    RouterArrays,
+    RouterId,
+    narrow,
+    u16,
+    columns = [
+        wake_at_tick,
+        input_rr_indices,
+        output_rr_indices,
+        flat(priority_input_connections),
+        flat(rr_input_connections),
+        flat(priority_output_connections),
+        flat(rr_output_connections),
+        preallocated_priority_inputs,
+        preallocated_rr_inputs,
+        preallocated_priority_outputs,
+        preallocated_rr_outputs,
+    ]
+);
 
 impl WakeableArrays for RouterArrays {
     #[inline]
@@ -1366,6 +1385,20 @@ mod tests {
     // =========================================================================
     // RouterInfo Tests
     // =========================================================================
+
+    #[test]
+    fn router_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = RouterArrays::new();
+        let ids: Vec<_> = (0..10).map(|_| arr.add_buffer_only()).collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        let new_id = arr.add_buffer_only();
+        assert_eq!(new_id.idx(), 5);
+    }
 
     #[test]
     fn router_info_returns_correct_counts() {

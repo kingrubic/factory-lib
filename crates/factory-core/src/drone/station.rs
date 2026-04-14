@@ -15,6 +15,7 @@ use factory_types::{
     TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeSet;
 
 // =============================================================================
 // Station Query Types
@@ -750,13 +751,19 @@ pub struct SegmentStationArrays {
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection (wire ABA defense).
     generations: Vec<u16>,
-    /// Free list of reusable slot indices.
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices.
+    free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(SegmentStationArrays, StationId, narrow, u16);
+impl_tombstoned_arrays!(
+    SegmentStationArrays,
+    StationId,
+    narrow,
+    u16,
+    compact = unsupported
+);
 
 impl SegmentStationArrays {
     /// Creates a new empty station arrays structure.

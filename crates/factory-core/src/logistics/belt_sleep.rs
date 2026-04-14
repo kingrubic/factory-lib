@@ -13,6 +13,7 @@ use crate::logistics::belt_endpoints::{
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{BeltId, TICK_NEVER, Ticks};
+use std::collections::BTreeSet;
 
 // =============================================================================
 // Belt Sleep Arrays (SoA storage for belt sleep/wake state)
@@ -44,8 +45,8 @@ pub struct BeltSleepArrays {
     generations: Vec<u16>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
-    /// Free list of reusable slot indices (from removed belts).
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices (from removed belts).
+    free_list: BTreeSet<u16>,
 
     // === HOT PATH ===
     /// Scheduled wake tick - checked during drain_due_belts.
@@ -84,7 +85,7 @@ impl BeltSleepArrays {
     /// reusing a slot, or push when appending.
     pub fn add(&mut self, current_tick: Ticks) -> BeltId {
         let wake_tick = current_tick + 1;
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -190,7 +191,7 @@ impl BeltSleepArrays {
         self.is_alive.clear_bit(idx);
         self.wake_at_tick[idx] = TICK_NEVER;
         self.dead_count += 1;
-        self.free_list.push(id.0);
+        self.free_list.insert(id.0);
         true
     }
 
@@ -297,7 +298,13 @@ impl BeltSleepArrays {
 // TombstonedArrays + WakeableArrays Trait Implementations
 // =============================================================================
 
-crate::utils::soa_macros::impl_tombstoned_arrays!(BeltSleepArrays, BeltId, narrow, u16);
+crate::utils::soa_macros::impl_tombstoned_arrays!(
+    BeltSleepArrays,
+    BeltId,
+    narrow,
+    u16,
+    columns = [wake_at_tick, last_computed_tick]
+);
 
 impl WakeableArrays for BeltSleepArrays {
     #[inline]
@@ -345,6 +352,20 @@ mod tests {
 
     fn belt_with_slots(slots: u32, speed: BeltSpeed) -> Belt {
         Belt::new((slots * ITEM_SIZE as u32) as BeltDistance, speed)
+    }
+
+    #[test]
+    fn compact_tail_drops_trailing_dead_slots() {
+        let mut arr = BeltSleepArrays::new();
+        let ids: Vec<_> = (0..10).map(|_| arr.add(0)).collect();
+        for id in ids.iter().skip(5) {
+            arr.remove(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.dead_count(), 0);
+        // Next allocate extends past the old tail.
+        assert_eq!(arr.add(0).idx(), 5);
     }
 
     #[test]

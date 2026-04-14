@@ -26,6 +26,7 @@ use factory_types::{
     CompactEnergy, CompactPower, Power, PowerConsumerId, PowerNetworkId, PowerRemainder, StationId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeSet;
 
 use super::network::PowerNetwork;
 
@@ -80,13 +81,28 @@ pub struct StationPowerBuffers {
     generations: Vec<u16>,
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
-    /// Free list of reusable slot indices.
-    free_list: Vec<u16>,
+    /// Min-first set of reusable slot indices.
+    free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(StationPowerBuffers, PowerConsumerId, narrow, u16);
+impl_tombstoned_arrays!(
+    StationPowerBuffers,
+    PowerConsumerId,
+    narrow,
+    u16,
+    columns = [
+        energy_buffers,
+        energy_capacities,
+        network_ids,
+        bitmap(waiting_for_power),
+        energy_remainder,
+        charge_rates,
+        bitmap(is_charging_online),
+        consumer_types,
+    ]
+);
 
 impl StationPowerBuffers {
     pub fn new() -> Self {
@@ -101,7 +117,7 @@ impl StationPowerBuffers {
             is_charging_online: PackedBitmap::default(),
             generations: Vec::new(),
             is_alive: PackedBitmap::default(),
-            free_list: Vec::new(),
+            free_list: BTreeSet::new(),
             dead_count: 0,
         }
     }
@@ -118,7 +134,7 @@ impl StationPowerBuffers {
         let net_id = network_id.unwrap_or(PowerNetworkId::NONE);
         let consumer_type = PowerConsumerType::Station(station_id);
 
-        if let Some(reuse_idx) = self.free_list.pop() {
+        if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
@@ -336,6 +352,22 @@ mod tests {
             StationId::new(0),
         );
         (buffers, id, network)
+    }
+
+    #[test]
+    fn station_buffers_compact_tail_drops_trailing_dead_slots() {
+        let mut arr = StationPowerBuffers::new();
+        let ids: Vec<_> = (0..10)
+            .map(|i| {
+                arr.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(i))
+            })
+            .collect();
+        for id in ids.iter().skip(5) {
+            arr.remove_consumer(*id);
+        }
+        arr.compact_tail();
+        assert_eq!(arr.len(), 5);
+        assert_eq!(arr.dead_count(), 0);
     }
 
     #[test]

@@ -216,6 +216,23 @@ impl<T: Copy> FlatVecMap<T> {
         Some(value)
     }
 
+    /// Truncates the map to `new_len` entities, dropping the tail.
+    ///
+    /// Any element data belonging to entities `>= new_len` is discarded and
+    /// the backing storage is shrunk to fit. Used by `compact_tail` on
+    /// tombstoned SoA containers to drop trailing dead slots in lockstep
+    /// with the container's other parallel columns.
+    pub fn truncate_entities(&mut self, new_len: usize) {
+        if new_len >= self.entity_count() {
+            return;
+        }
+        let data_end = self.offsets[new_len] as usize;
+        self.data.truncate(data_end);
+        self.offsets.truncate(new_len + 1);
+        self.data.shrink_to_fit();
+        self.offsets.shrink_to_fit();
+    }
+
     /// Rebuilds the entire map from an iterator of slices.
     ///
     /// Replaces all existing data. O(N_total).
