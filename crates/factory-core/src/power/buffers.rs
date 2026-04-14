@@ -184,6 +184,27 @@ impl StationPowerBuffers {
             .and_then(PowerNetworkId::to_option)
     }
 
+    /// Returns the configured charge rate for a consumer, or `0` if the ID
+    /// is invalid. Callers building an `ItemLossReport` on station removal
+    /// use this together with [`Self::is_charging_online`] to decide whether
+    /// to report a consumer-offline transition to the network.
+    pub fn charge_rate(&self, id: PowerConsumerId) -> CompactPower {
+        if !self.is_valid(id) {
+            return 0;
+        }
+        self.charge_rates[id.idx()]
+    }
+
+    /// Returns `true` if the consumer is currently reporting charging
+    /// demand online to its network. Used by remove paths to decide whether
+    /// to emit a `power_consumers_offline` record before tombstoning.
+    pub fn is_charging_online(&self, id: PowerConsumerId) -> bool {
+        if !self.is_valid(id) {
+            return false;
+        }
+        self.is_charging_online.get(id.idx())
+    }
+
     /// Consume a variable amount of energy from a consumer's buffer.
     /// Used for station trip costs. Returns true if successful.
     pub fn consume_amount(&mut self, id: PowerConsumerId, amount: CompactEnergy) -> bool {

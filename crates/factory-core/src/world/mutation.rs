@@ -553,6 +553,10 @@ pub struct ItemLossReport {
     pub factory_buffers: Vec<(FactoryId, Vec<Stack>)>,
     /// Items lost from router connection buffers (e.g. when disconnecting a belt from a router).
     pub router_buffers: Vec<(RouterId, Stack)>,
+    /// Items lost from removed station slots. Each slot's item count is
+    /// paired with its configured item type to form a `Stack`; slots with
+    /// `item_type: None` or `item_count: 0` are skipped.
+    pub station_slots: Vec<(StationId, Vec<Stack>)>,
 }
 
 impl ItemLossReport {
@@ -562,6 +566,7 @@ impl ItemLossReport {
             || !self.storage_items.is_empty()
             || !self.factory_buffers.is_empty()
             || !self.router_buffers.is_empty()
+            || !self.station_slots.is_empty()
     }
 
     /// Returns the total count of items lost.
@@ -589,7 +594,13 @@ impl ItemLossReport {
             .iter()
             .map(|(_, s)| s.item_count as u64)
             .sum();
-        belt_count + storage_count + factory_count + router_count
+        let station_count: u64 = self
+            .station_slots
+            .iter()
+            .flat_map(|(_, stacks)| stacks.iter())
+            .map(|s| s.item_count as u64)
+            .sum();
+        belt_count + storage_count + factory_count + router_count + station_count
     }
 }
 
@@ -727,6 +738,8 @@ pub struct CommitResult {
     /// Belts removed during this mutation (including cascade removals from
     /// factory/storage/router removal).
     pub removed_belts: Vec<BeltId>,
+    /// Stations removed during this mutation (including cascade removals).
+    pub removed_stations: Vec<StationId>,
 }
 
 impl CommitResult {
@@ -1055,6 +1068,8 @@ pub(crate) enum PendingOperation {
     RemoveStorage { id: StorageId, cascade: bool },
     /// Remove a router (cascade = remove referenced belts).
     RemoveRouter { id: RouterId, cascade: bool },
+    /// Remove a station (cascade = remove connected edges across every slot).
+    RemoveStation { id: StationId, cascade: bool },
     /// Remove a belt.
     RemoveBelt { id: BeltId },
     /// Reconnect a dangling edge to new endpoints.
@@ -1262,6 +1277,26 @@ impl<'a> SegmentMutation<'a> {
     pub fn remove_router_only(&mut self, id: RouterId) -> &mut Self {
         self.pending
             .push(PendingOperation::RemoveRouter { id, cascade: false });
+        self
+    }
+
+    /// Queues a station for removal with cascade — every belt connected to
+    /// any of the station's slots is removed and its items reported under
+    /// `CommitResult::item_loss.belt_items`. Items held in the station's
+    /// own slot buffers are reported under `item_loss.station_slots`.
+    pub fn remove_station(&mut self, id: StationId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveStation { id, cascade: true });
+        self
+    }
+
+    /// Queues a station for removal without cascade — belts connected to
+    /// the station's slots are disconnected and left alive with dangling
+    /// endpoints. Items held in the station's own slot buffers are still
+    /// reported under `item_loss.station_slots`.
+    pub fn remove_station_only(&mut self, id: StationId) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveStation { id, cascade: false });
         self
     }
 
@@ -2234,6 +2269,9 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             }
             PendingOperation::RemoveRouter { id, cascade } => {
                 removals.push((op_index, RemovalOp::Router(id, cascade)));
+            }
+            PendingOperation::RemoveStation { id, cascade } => {
+                removals.push((op_index, RemovalOp::Station(id, cascade)));
             }
             PendingOperation::RemoveBelt { id } => {
                 removals.push((op_index, RemovalOp::Belt(id)));
@@ -3256,6 +3294,117 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             }
             result.removed_routers.push(id);
         }
+        RemovalOp::Station(id, cascade) => {
+            if !segment.drone_state.station_arrays().is_valid(id) {
+                return; // Already removed or invalid
+            }
+
+            // Collect belts where either endpoint points at any of this
+            // station's slots. `GraphNode::StationSlot` includes a
+            // `StationSlotId`; we match on the station id and ignore the
+            // slot id so every connected slot is covered in one pass.
+            let node_matches_station = |node: GraphNode| -> bool {
+                matches!(node, GraphNode::StationSlot(sid, _) if sid == id)
+            };
+            let station_belts: Vec<BeltId> = segment
+                .graph_edges()
+                .iter()
+                .filter(|e| {
+                    e.from
+                        .as_ref()
+                        .is_some_and(|f| node_matches_station(f.node()))
+                        || e.to
+                            .as_ref()
+                            .is_some_and(|t| node_matches_station(t.node()))
+                })
+                .map(|e| e.belt)
+                .collect();
+
+            if cascade {
+                for belt_id in station_belts {
+                    if let Some(belt) = segment.belts().get(belt_id.idx()) {
+                        let items: Vec<MultiStack> =
+                            belt.items_iter().map(|(s, _, _)| *s).collect();
+                        if !items.is_empty() {
+                            result.item_loss.belt_items.push((belt_id, items));
+                        }
+                    }
+                    segment.belt_sleep_arrays.remove(belt_id);
+                    result.removed_belts.push(belt_id);
+                }
+            } else {
+                // Non-cascade: disconnect endpoints pointing to this
+                // station but leave belts alive with dangling ends. Wake
+                // affected belts so they don't stay permanently asleep.
+                let next_tick = segment.current_tick + 1;
+                for belt_id in station_belts {
+                    if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                        if edge
+                            .from
+                            .as_ref()
+                            .is_some_and(|f| node_matches_station(f.node()))
+                        {
+                            edge.disconnect_source();
+                        }
+                        if edge
+                            .to
+                            .as_ref()
+                            .is_some_and(|t| node_matches_station(t.node()))
+                        {
+                            edge.disconnect_sink();
+                        }
+                    }
+                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                }
+            }
+
+            // Collect items currently held in the station's slot buffers.
+            // Slots with no configured item_type or zero item count are
+            // skipped — there is nothing to displace.
+            {
+                let station_arrays = segment.drone_state.station_arrays();
+                if let (Some(config), Some(slots)) =
+                    (station_arrays.config(id), station_arrays.station_slots(id))
+                {
+                    let mut stacks = Vec::new();
+                    for (slot_idx, slot_cfg) in config.slots.iter().enumerate() {
+                        let Some(item_type) = slot_cfg.item_type else {
+                            continue;
+                        };
+                        let count = slots.item_count(slot_idx).unwrap_or(0);
+                        if count > 0 {
+                            stacks.push(Stack::new(item_type, count));
+                        }
+                    }
+                    if !stacks.is_empty() {
+                        result.item_loss.station_slots.push((id, stacks));
+                    }
+                }
+            }
+
+            // Report the consumer offline if it is currently reporting
+            // charging demand, then tombstone its power-buffer slot. The
+            // station never registers theoretical capacity via
+            // `register_consumer(charge_rate)`, so there is nothing to
+            // push into `power_consumers_removed` — only the dynamic
+            // online/offline transition needs to be mirrored here.
+            {
+                let power_consumer_id = segment.drone_state.station_arrays().power_consumer_id(id);
+                if segment.power_buffers.is_charging_online(power_consumer_id)
+                    && let Some(network_id) = segment.power_buffers.network_id(power_consumer_id)
+                {
+                    let rate = segment.power_buffers.charge_rate(power_consumer_id) as Power;
+                    result.power_consumers_offline.push((network_id, rate));
+                }
+                segment.power_buffers.remove_consumer(power_consumer_id);
+            }
+
+            // Tombstone the station slot. `SegmentStationArrays::remove_station`
+            // drops the per-station `StationSlots` heap and resets the cold
+            // `StationConfig` via `Default`, freeing `slots` in one step.
+            segment.drone_state.station_arrays_mut().remove_station(id);
+            result.removed_stations.push(id);
+        }
         RemovalOp::Belt(id) => {
             if !segment.belt_sleep_arrays().is_valid(id) {
                 return; // Already removed or invalid
@@ -4133,6 +4282,7 @@ enum RemovalOp {
     Factory(FactoryId, bool),
     Storage(StorageId, bool),
     Router(RouterId, bool),
+    Station(StationId, bool),
     Belt(BeltId),
 }
 
@@ -4523,6 +4673,176 @@ mod tests {
             // No item loss expected (empty belt and factory)
             assert!(!result.item_loss.has_losses());
         }
+    }
+
+    #[test]
+    fn test_remove_station_reports_slot_items() {
+        use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
+        use factory_types::{Coordinates, DroneNetworkId, ItemType};
+
+        let mut segment = empty_segment();
+
+        // Add a one-slot supply station with no power (buffer won't charge).
+        const ITEM: ItemType = 42;
+        let station_pending = {
+            let mut mutation = segment.begin_mutation();
+            let pending = mutation.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM, 100, false)],
+                    TEST_CONFIG_ID,
+                )
+                .with_local_drones(DroneModeConfig::new(1)),
+                coordinates: Coordinates::new(0, 0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+            });
+            mutation.commit_default().unwrap();
+            pending
+        };
+        let station_id = StationId::new(0);
+        assert!(segment.drone_state().station_arrays().is_valid(station_id));
+
+        // Directly stage items in the slot buffer so removal has
+        // something to displace.
+        {
+            let slot_states = segment
+                .drone_state_mut()
+                .station_arrays_mut()
+                .slot_states_mut();
+            slot_states[station_id.idx()].set_item_count(0, 37);
+        }
+
+        // Remove the station.
+        let result = {
+            let mut mutation = segment.begin_mutation();
+            mutation.remove_station(station_id);
+            mutation.commit_default().unwrap()
+        };
+
+        // Slot is tombstoned.
+        assert!(!segment.drone_state().station_arrays().is_valid(station_id));
+
+        // Removal is tracked.
+        assert_eq!(result.removed_stations, vec![station_id]);
+
+        // Item displacement is reported with the configured item type.
+        assert!(result.item_loss.has_losses());
+        assert_eq!(result.item_loss.station_slots.len(), 1);
+        let (reported_id, ref stacks) = result.item_loss.station_slots[0];
+        assert_eq!(reported_id, station_id);
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].item_type, ITEM);
+        assert_eq!(stacks[0].item_count, 37);
+
+        // The ignored `pending` handle maps to the same id.
+        assert_eq!(result.station(station_pending), None); // remove result has no new mapping
+    }
+
+    #[test]
+    fn test_remove_station_cascade_drops_connected_belts() {
+        use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
+        use factory_types::{Coordinates, DroneNetworkId, ItemType};
+
+        let mut segment = empty_segment();
+        const ITEM: ItemType = 7;
+
+        // Station with a supply slot and a belt pulling from it.
+        let station_pending = {
+            let mut mutation = segment.begin_mutation();
+            let station = mutation.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM, 100, false)],
+                    TEST_CONFIG_ID,
+                )
+                .with_local_drones(DroneModeConfig::new(1)),
+                coordinates: Coordinates::new(0, 0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+            });
+            let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BeltEndpointRef::pending_storage(storage),
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            mutation.commit_default().unwrap();
+            station
+        };
+        let _ = station_pending;
+        let station_id = StationId::new(0);
+        let belt_id = BeltId::new(0);
+        assert!(segment.belt_sleep_arrays().is_valid(belt_id));
+
+        // Cascade remove — the belt should be dropped alongside the station.
+        let result = {
+            let mut mutation = segment.begin_mutation();
+            mutation.remove_station(station_id);
+            mutation.commit_default().unwrap()
+        };
+
+        assert!(!segment.drone_state().station_arrays().is_valid(station_id));
+        assert!(!segment.belt_sleep_arrays().is_valid(belt_id));
+        assert_eq!(result.removed_stations, vec![station_id]);
+        assert!(result.removed_belts.contains(&belt_id));
+    }
+
+    #[test]
+    fn test_remove_station_only_leaves_belts_dangling() {
+        use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
+        use factory_types::{Coordinates, DroneNetworkId, ItemType};
+
+        let mut segment = empty_segment();
+        const ITEM: ItemType = 7;
+
+        let _ = {
+            let mut mutation = segment.begin_mutation();
+            let station = mutation.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM, 100, false)],
+                    TEST_CONFIG_ID,
+                )
+                .with_local_drones(DroneModeConfig::new(1)),
+                coordinates: Coordinates::new(0, 0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+            });
+            let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
+            mutation.add_edge(PendingEdgeSpec {
+                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BeltEndpointRef::pending_storage(storage),
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            mutation.commit_default().unwrap();
+            station
+        };
+        let station_id = StationId::new(0);
+        let belt_id = BeltId::new(0);
+
+        // Non-cascade remove — the belt should stay alive with a dangling
+        // source endpoint.
+        let result = {
+            let mut mutation = segment.begin_mutation();
+            mutation.remove_station_only(station_id);
+            mutation.commit_default().unwrap()
+        };
+
+        assert!(!segment.drone_state().station_arrays().is_valid(station_id));
+        assert!(segment.belt_sleep_arrays().is_valid(belt_id));
+        assert_eq!(result.removed_stations, vec![station_id]);
+        assert!(!result.removed_belts.contains(&belt_id));
+
+        // The belt's source end should now be dangling.
+        let edge = segment
+            .graph_edges()
+            .iter()
+            .find(|e| e.belt == belt_id)
+            .expect("belt edge still present");
+        assert!(
+            edge.from.is_none(),
+            "source endpoint should be disconnected after remove_station_only"
+        );
     }
 
     #[test]
