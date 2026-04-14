@@ -812,9 +812,10 @@ impl SegmentStationArrays {
     /// Heap-owning parallel columns at `idx` are reset per the lifecycle
     /// contract in [`crate::utils::soa_lifecycle`]: the station's
     /// `StationSlots` inner SoA is dropped (all per-slot Vecs freed) and
-    /// the `StationConfig.slots` Vec is cleared. Callers are responsible
-    /// for any cross-container cleanup (e.g., unlinking flights targeting
-    /// this station) *before* invoking this.
+    /// the `StationConfig` is swapped for `Default`, freeing `slots` and
+    /// any future heap-owning config fields in one step. Callers are
+    /// responsible for any cross-container cleanup (e.g., unlinking
+    /// flights targeting this station) *before* invoking this.
     pub fn remove_station(&mut self, id: StationId) -> bool {
         if !self.is_valid(id) {
             return false;
@@ -824,11 +825,10 @@ impl SegmentStationArrays {
         // as "awake" by awake_stations.
         self.is_awake[idx] = false;
         self.wake_at_tick[idx] = TICK_NEVER;
-        // Drop the StationSlots heap (all inner Vecs) and the cold
-        // StationConfig.slots Vec. `add` will overwrite both if the slot
-        // is reused.
+        // Drop all heap owned by this slot: StationSlots' inner Vecs and
+        // StationConfig.slots. `add` overwrites both on reuse.
         self.slot_states[idx] = StationSlots::default();
-        self.configs[idx].slots = Vec::new();
+        self.configs[idx] = StationConfig::default();
         self.mark_removed(id)
     }
 

@@ -224,7 +224,12 @@ impl DroneModeConfig {
 ///
 /// Cost parameters (energy per distance, drone speed) are per-network
 /// via `TransportCostConfig`, not per-station.
-#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+///
+/// `Default` is derived so that `SegmentStationArrays::remove_station` can
+/// swap in `StationConfig::default()` on tombstone, freeing the `slots`
+/// heap without needing to enumerate every field. Any future heap-owning
+/// field added here is automatically cleared on removal.
+#[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationConfig {
     /// Slot configurations for this station.
     pub slots: Vec<StationSlotConfig>,
