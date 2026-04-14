@@ -158,126 +158,26 @@ pub struct WorldSnapshot {
 /// Save file magic bytes. ASCII "FLIBSAVE".
 pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 
-/// Save file format version. Bump on any breaking change to any serialized type.
+/// Save file format version.
+///
+/// **Placeholder — pinned at `0` until there are downstream consumers of
+/// save/load.** While the library has no external persistence consumers,
+/// there is no value in tracking every schema change in a changelog here:
+/// breaking changes are free, and any saved blob older than the current
+/// build is discarded. Once a downstream consumer appears that needs to
+/// read blobs written by an older build, start bumping this on every
+/// breaking serialization change and reintroduce a `Version history`
+/// section documenting each bump.
+///
+/// `World::from_save_bytes` still compares the embedded version to this
+/// constant and returns `SaveError::VersionMismatch` on mismatch, so the
+/// version field remains load-bearing for the in-process magic/version
+/// check — it just doesn't need to encode historical migrations yet.
 ///
 /// Version history:
-/// - `1`: Initial format.
-/// - `2`: `Segment.fluid_networks` switched from `HashMap` to
-///   `DenseMap<FluidNetworkId, FluidNetwork>` (restoring the container type
-///   used before commit c9cdaac moved fluid networks from `World` to
-///   `Segment`). `FactoryArrays.network_groups_cache` switched from
-///   `HashMap` to `BTreeMap` (rkyv-skipped, layout change is transparent).
-///   `SegmentDroneState.pending_requests` and `SupplierCache.entries` are
-///   now serialized instead of skipped.
-/// - `3`: `DenseMap` gained a `free_list: BTreeSet<usize>` field for slot
-///   reuse via [`DenseMap::allocate`](crate::utils::DenseMap::allocate).
-///   Serialized instead of rebuilt-on-load so the archived form mirrors
-///   in-memory state exactly.
-/// - `4`: `Segment.next_fluid_network_id` field removed. Fluid network IDs
-///   are now minted through `FluidNetAlloc` (backed by `DenseMap::allocate`),
-///   so the segment-local counter is gone from the archived layout.
-/// - `5`: `Segment.fluid_network_generations: Vec<u16>` added as the
-///   per-slot generation sidecar for wire-ABA validation (#76). Bumps on
-///   slot reuse via `FluidNetAlloc::allocate`, does not bump on remove or
-///   merge. Consumed by `World::validate_fluid_network_ref`.
-/// - `6`: `Segment.storages` narrowed from `Vec<Storage>` to
-///   `StorageArrays` (tombstoned SoA container with per-slot
-///   generation sidecar). `StorageId` narrowed from `{u16, u16}` to a
-///   plain `u16`. Archived shape of `Segment` changes (#77).
-/// - `7`: `ConnectionBufferId` narrowed from `{u16 index, u16 generation}`
-///   to a plain `u16`. The `generations: Vec<u16>` sidecar inside
-///   `ConnectionBufferArrays` is unchanged in shape but is now consulted
-///   only at wire ingress via `World::validate_connection_buffer_ref`.
-///   Archived `BufferRef::Buffer` payloads inside routers, factories,
-///   stations, and segments shrink from 4 B to 2 B (#78).
-/// - `8`: `RouterId` narrowed from `{u16 index, u16 generation}` to a
-///   plain `u16`. The `generations: Vec<u16>` sidecar inside
-///   `RouterArrays` is unchanged in shape but is now consulted only at
-///   wire ingress via `World::validate_router_ref`. Archived
-///   `GraphNode::Router` and `ConnectionTarget::Router` payloads shrink
-///   from 4 B to 2 B (#79).
-/// - `9`: `BeltId` narrowed from `{u16 index, u16 generation}` to a
-///   plain `u16`. The `generations: Vec<u16>` sidecar inside
-///   `BeltSleepArrays` is unchanged in shape but is now consulted only
-///   at wire ingress via `World::validate_belt_ref`. Archived
-///   `ExecutionStep::Belt`, `GraphEdge.belt`, and other `BeltId`-bearing
-///   payloads shrink from 4 B to 2 B (#80).
-/// - `10`: `FactoryId` narrowed from `{u16 index, u16 generation}` to a
-///   plain `u16`. The `generations: Vec<u16>` sidecar inside
-///   `FactoryArrays` is unchanged in shape but is now consulted only at
-///   wire ingress via `World::validate_factory_ref`. Archived
-///   `ExecutionStep::Node(GraphNode::Factory(_))` and every
-///   `FactoryId`-bearing payload shrink from 4 B to 2 B (#81). Closes
-///   the bespoke-SoA track of umbrella #72.
-/// - `11`: `FluidTankId`, `PassiveFluidSourceId`, and `PowerConsumerId`
-///   narrowed from `{u16 index, u16 generation}` to plain `u16`. The
-///   `generations: Vec<u16>` sidecars inside `FluidTankArrays`,
-///   `PassiveFluidSourceArrays`, and `StationPowerBuffers` are
-///   unchanged in shape but are now consulted only at wire ingress via
-///   `World::validate_fluid_tank_ref`,
-///   `World::validate_passive_fluid_source_ref`, and
-///   `World::validate_power_consumer_ref` respectively. Every archived
-///   payload bearing one of these ids shrinks from 4 B to 2 B (#82).
-/// - `12`: `EnergyBufferId`, `PassiveConsumerId`, `ActivePowerBufferId`,
-///   `PassiveGeneratorId`, and `CyclicGeneratorId` narrowed from
-///   `{u32 index, u32 generation}` to plain `u32`. The sidecars inside
-///   `EnergyBufferArrays`, `PassiveConsumerArrays`,
-///   `ActivePowerBufferArrays`, `PassiveGeneratorArrays`, and
-///   `CyclicGeneratorArrays` shrink from `Vec<u32>` to `Vec<u16>` (per
-///   the drift-threshold precondition) and are consulted only at wire
-///   ingress via the corresponding `World::validate_*_ref` helpers.
-///   Each id shrinks from 8 B to 4 B, and each sidecar slot from 4 B to
-///   2 B (#83). Closes the bespoke-SoA track of umbrella #72 for
-///   world-level power.
-/// - `13`: `SegmentLocalStationId` renamed to `StationId` and narrowed
-///   from `u32` to `u16`. `SegmentStationArrays` gains a narrow-arm
-///   `impl_tombstoned_arrays!` with `is_alive`/`generations`/`free_list`/
-///   `dead_count` fields; its sidecar is consulted only at wire ingress
-///   via `World::validate_station_ref`. The dead world-level
-///   `StationId(u32)` and `GlobalSlotId` types are removed. Archived
-///   `StationRef`, `DroneFlightSchedule.origin_station`/`destination_station`,
-///   and every `StationId`-bearing payload shrink by 2 B per occurrence
-///   (#83 Part B).
-/// - `14`: `PowerNetworkId` and `DroneNetworkId` migrate from monotonic
-///   `u32` counters to `DenseMap::allocate` freelist reuse via
-///   `PowerNetAlloc` / `DroneNetAlloc` allocator wrappers. `World` gains
-///   `power_network_generations: Vec<u16>` and
-///   `drone_network_generations: Vec<u16>` sidecars that grow in
-///   lockstep with their respective DenseMaps and bump on slot reuse;
-///   they are consulted only at wire ingress via
-///   `World::validate_power_network_ref` /
-///   `validate_drone_network_ref`. The `connect_power_nodes` merge
-///   path now `remove`s the absorbed network from `power_networks`, so
-///   its slot reenters the free list — before this change absorbed
-///   networks leaked as dead memory on every merge. The
-///   `next_power_network_id` / `next_drone_network_id` counters are
-///   removed from both `World` and `WorldSnapshot` (#83 Part B).
-/// - `15`: `FluidBufferArrays` is split into `FluidConsumerBufferArrays` +
-///   `FluidProducerBufferArrays` bundled behind a new `FluidBuffers` wrapper
-///   on `Segment`. `FluidConsumerId` / `FluidProducerId` narrow from the
-///   legacy `{ index: u16, generation: u16 }` shape to plain `u16` tuple
-///   structs via `define_simple_id!`. The per-slot `generations: Vec<u16>`
-///   sidecars now live inside the two new tombstoned containers and are
-///   consulted only at wire ingress via
-///   `World::validate_fluid_consumer_ref` / `validate_fluid_producer_ref`.
-///   This closes out the narrow-id migration umbrella (#72).
-/// - `16`: `SlotStateArrays` (a flat base-offset SoA over all station
-///   slots) is replaced by `Vec<StationSlots>`, a parallel column on
-///   `SegmentStationArrays` where each live station owns its own inner
-///   SoA. `SegmentStationArrays` joins the standard
-///   `impl_tombstoned_arrays!` path (previously `compact = unsupported`)
-///   and gains real slot reuse: `add` now consumes `free_list` with a
-///   generation bump, and `compact_tail` drops trailing tombstones
-///   across every parallel column. The `Mismatch` branch of
-///   `validate_station_ref` becomes reachable.
-/// - `17`: `RequestId` gains a `segment_generation: u16` field so that
-///   in-flight drone messages targeting a tombstoned segment can't be
-///   misrouted to a later allocation that reuses the same
-///   `segment_index`. `DroneQueues::seed_request_id_counter` now takes
-///   the full `SegmentId` instead of just the index, and every emitted
-///   request carries its issuing segment's generation. The wire shape
-///   of `RequestId` (and every message that embeds it) grows by 2 B.
-pub const SAVE_VERSION: u32 = 17;
+/// - `0`: Placeholder. Reset from `17` after confirming no external
+///   consumers depended on the running counter.
+pub const SAVE_VERSION: u32 = 0;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///
