@@ -19,10 +19,9 @@
 /// The `columns` list names every parallel data column the container owns,
 /// including `wake_at_tick` for wakeable types. Each plain name is truncated
 /// via `Vec::truncate` + `shrink_to_fit`; wrap a name in `flat()` to route
-/// it through `FlatVecMap::truncate_entities`. Nested containers (e.g.
-/// `slot_states` on `SegmentStationArrays`) need a bespoke `truncate_*`
-/// method — wrap the name in `custom()` and implement that method on the
-/// container.
+/// it through `FlatVecMap::truncate_entities`. Wrap a name in `custom()`
+/// and implement a `truncate_<name>` method on the container if a column
+/// needs bespoke truncation logic.
 ///
 /// # Example
 ///
@@ -37,66 +36,6 @@
 /// );
 /// ```
 macro_rules! impl_tombstoned_arrays {
-    // Compaction-unsupported variant: containers that cannot support
-    // `compact_tail` because they own nested storage (e.g. flat per-station
-    // base-offset layouts) whose truncation would require downstream
-    // rewrites. `truncate_columns` panics — don't call `compact_tail` on
-    // these.
-    ($Type:ty, $IdType:ty, narrow, $Width:ty, compact = unsupported) => {
-        $crate::utils::soa_macros::impl_tombstoned_arrays!(
-            $Type,
-            $IdType,
-            narrow,
-            $Width,
-            columns = [__compact_unsupported]
-        );
-    };
-
-    ($Type:ty, $IdType:ty, narrow, $Width:ty, columns = [__compact_unsupported]) => {
-        impl $crate::utils::soa_lifecycle::TombstonedArrays for $Type {
-            type Id = $IdType;
-            type Width = $Width;
-
-            #[inline]
-            fn is_alive(&self) -> &$crate::utils::PackedBitmap { &self.is_alive }
-            #[inline]
-            fn is_alive_mut(&mut self) -> &mut $crate::utils::PackedBitmap { &mut self.is_alive }
-            #[inline]
-            fn generations(&self) -> &[u16] { &self.generations }
-            #[inline]
-            fn generations_mut(&mut self) -> &mut Vec<u16> { &mut self.generations }
-            #[inline]
-            fn dead_count(&self) -> usize { self.dead_count }
-            #[inline]
-            fn set_dead_count(&mut self, count: usize) { self.dead_count = count; }
-            #[inline]
-            fn free_list(&self) -> &std::collections::BTreeSet<$Width> { &self.free_list }
-            #[inline]
-            fn free_list_mut(&mut self) -> &mut std::collections::BTreeSet<$Width> {
-                &mut self.free_list
-            }
-            #[inline]
-            fn id_to_width(id: Self::Id) -> $Width {
-                <$IdType as factory_types::DenseId>::to_index(id) as $Width
-            }
-            fn truncate_columns(&mut self, _new_len: usize) {
-                panic!(
-                    "compact_tail is not supported on {} — the container's \
-                     nested storage layout needs a bespoke rewrite before \
-                     trailing slots can be dropped",
-                    stringify!($Type)
-                );
-            }
-        }
-
-        impl $Type {
-            #[inline]
-            pub fn generation(&self, idx: usize) -> Option<u16> {
-                self.generations.get(idx).copied()
-            }
-        }
-    };
-
     ($Type:ty, $IdType:ty, narrow, $Width:ty, columns = [$($col:tt)*]) => {
         impl $crate::utils::soa_lifecycle::TombstonedArrays for $Type {
             type Id = $IdType;

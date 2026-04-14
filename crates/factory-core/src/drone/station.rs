@@ -62,25 +62,40 @@ pub struct StationSlotInfo {
 }
 
 // =============================================================================
-// SlotStateArrays - Flat SoA Storage for Slot State
+// StationSlots - Per-Station SoA Storage for Slot State
 // =============================================================================
 
-/// Flat SoA storage for slot state across all stations.
+/// Per-station SoA storage for slot state. One `StationSlots` instance lives
+/// per live station in `SegmentStationArrays::slot_states`, indexed by
+/// `StationId`. Dead (tombstoned) stations hold an empty (default)
+/// `StationSlots` whose inner `Vec`s carry no heap.
 ///
-/// Instead of `Vec<Vec<StationSlotState>>`, this stores slot state in contiguous arrays
-/// indexed by a flat index computed from `station_base_offsets[station_id] + slot_id`.
+/// # Layout
 ///
-/// Benefits:
-/// - Cache-efficient phase-separated reads (demand vs supply phases access different field subsets)
-/// - Single bounds check via `try_flat_idx()` instead of repeated `.get()` chains
-/// - SIMD-friendly contiguous arrays
+/// Each station owns its own set of parallel `Vec`s — one entry per slot.
+/// All accessors take a single `slot_idx: usize` argument; the station
+/// dimension is implicit in whichever `StationSlots` reference the caller
+/// holds. For hot loops that touch multiple slot fields in a row, callers
+/// should borrow `&StationSlots` / `&mut StationSlots` once outside the
+/// loop and reuse it across all per-slot reads.
+///
+/// # History: flat layout → per-station indirection (gh#92 followup)
+///
+/// Previously, all slot state lived in a single `SlotStateArrays` struct with
+/// `station_base_offsets: Vec<usize>` plus flat parallel columns indexed by
+/// `base_offset + slot`. That flat layout was chosen for cache locality in
+/// demand/supply phase reads, but it made stable-id tombstone reuse
+/// architecturally impossible: reusing a freed station slot with a different
+/// `slot_count` would have required memmove-sliding the tail of every flat
+/// column. The flat layout has been replaced with this per-station indirection
+/// so that `SegmentStationArrays` can support real tombstone+reuse via
+/// `TombstonedArrays`. The extra pointer dereference per station is the
+/// accepted cost; if profiling shows pressure in phase-2 hot loops
+/// (`drain_input_buffers` / `fill_output_buffers`), the followup is to build
+/// an auxiliary flat cache rebuilt on segment tick, not to reintroduce the
+/// flat canonical form.
 #[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct SlotStateArrays {
-    /// Starting flat index for each station's slots.
-    /// `station_base_offsets[station_id]` gives the first slot's index.
-    station_base_offsets: Vec<usize>,
-
-    /// Flat SoA arrays (indexed by `station_base_offsets[station] + slot`).
+pub struct StationSlots {
     item_counts: Vec<u16>,
     reserved_outgoing: Vec<u16>,
     reserved_incoming: Vec<u16>,
@@ -90,120 +105,81 @@ pub struct SlotStateArrays {
     /// Transition flag: slot went from full to non-full since last check.
     became_non_full: Vec<bool>,
 
-    // === TOPOLOGY (rebuilt when edges change, indexed by flat_idx) ===
+    // === TOPOLOGY (rebuilt when edges change) ===
     /// Input buffer IDs for each slot (buffers that belts write into).
     slot_input_buffer_ids: Vec<Vec<ConnectionBufferId>>,
     /// Output buffer IDs for each slot (buffers that belts read from).
     slot_output_buffer_ids: Vec<Vec<ConnectionBufferId>>,
 }
 
-impl SlotStateArrays {
-    /// Creates a new empty slot state arrays structure.
-    pub fn new() -> Self {
-        Self::default()
+impl StationSlots {
+    /// Creates a new `StationSlots` with `slot_count` zero-initialized slots.
+    pub fn new(slot_count: usize) -> Self {
+        Self {
+            item_counts: vec![0; slot_count],
+            reserved_outgoing: vec![0; slot_count],
+            reserved_incoming: vec![0; slot_count],
+            became_non_empty: vec![false; slot_count],
+            became_non_full: vec![false; slot_count],
+            slot_input_buffer_ids: vec![Vec::new(); slot_count],
+            slot_output_buffer_ids: vec![Vec::new(); slot_count],
+        }
     }
 
-    /// Returns the total number of stations.
-    pub fn station_count(&self) -> usize {
-        self.station_base_offsets.len()
-    }
-
-    /// Returns the total number of slots across all stations.
-    pub fn total_slot_count(&self) -> usize {
+    /// Returns the number of slots owned by this station.
+    #[inline]
+    pub fn slot_count(&self) -> usize {
         self.item_counts.len()
     }
 
-    /// Returns the number of slots for a given station.
-    pub fn slot_count(&self, station_idx: usize) -> usize {
-        if station_idx >= self.station_base_offsets.len() {
-            return 0;
-        }
-        let base = self.station_base_offsets[station_idx];
-        let end = self
-            .station_base_offsets
-            .get(station_idx + 1)
-            .copied()
-            .unwrap_or(self.item_counts.len());
-        end - base
-    }
-
-    /// Adds a station with the given number of slots, all initialized to zero.
-    pub fn add_station(&mut self, slot_count: usize) {
-        let base = self.item_counts.len();
-        self.station_base_offsets.push(base);
-        self.item_counts.extend(std::iter::repeat_n(0, slot_count));
-        self.reserved_outgoing
-            .extend(std::iter::repeat_n(0, slot_count));
-        self.reserved_incoming
-            .extend(std::iter::repeat_n(0, slot_count));
-        self.became_non_empty
-            .extend(std::iter::repeat_n(false, slot_count));
-        self.became_non_full
-            .extend(std::iter::repeat_n(false, slot_count));
-        self.slot_input_buffer_ids
-            .extend(std::iter::repeat_n(Vec::new(), slot_count));
-        self.slot_output_buffer_ids
-            .extend(std::iter::repeat_n(Vec::new(), slot_count));
-    }
-
-    /// Returns the flat index for a (station, slot) pair, or `None` if out of bounds.
-    /// Use this for single bounds check before multiple field accesses.
+    /// Returns `true` if this station has no slots.
     #[inline]
-    pub fn try_flat_idx(&self, station_idx: usize, slot_idx: usize) -> Option<usize> {
-        let base = *self.station_base_offsets.get(station_idx)?;
-        let slot_count = self.slot_count(station_idx);
-        if slot_idx < slot_count {
-            Some(base + slot_idx)
-        } else {
-            None
-        }
+    pub fn is_empty(&self) -> bool {
+        self.item_counts.is_empty()
     }
 
     // -------------------------------------------------------------------------
     // Field Accessors (checked)
     // -------------------------------------------------------------------------
 
-    /// Returns the item count for a slot.
+    /// Returns the item count for a slot, or `None` if out of bounds.
     #[inline]
-    pub fn item_count(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
-        let idx = self.try_flat_idx(station_idx, slot_idx)?;
-        Some(self.item_counts[idx])
+    pub fn item_count(&self, slot_idx: usize) -> Option<u16> {
+        self.item_counts.get(slot_idx).copied()
     }
 
-    /// Returns the reserved outgoing count for a slot.
+    /// Returns the reserved outgoing count for a slot, or `None` if out of bounds.
     #[inline]
-    pub fn reserved_outgoing(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
-        let idx = self.try_flat_idx(station_idx, slot_idx)?;
-        Some(self.reserved_outgoing[idx])
+    pub fn reserved_outgoing(&self, slot_idx: usize) -> Option<u16> {
+        self.reserved_outgoing.get(slot_idx).copied()
     }
 
-    /// Returns the reserved incoming count for a slot.
+    /// Returns the reserved incoming count for a slot, or `None` if out of bounds.
     #[inline]
-    pub fn reserved_incoming(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
-        let idx = self.try_flat_idx(station_idx, slot_idx)?;
-        Some(self.reserved_incoming[idx])
+    pub fn reserved_incoming(&self, slot_idx: usize) -> Option<u16> {
+        self.reserved_incoming.get(slot_idx).copied()
     }
 
     // -------------------------------------------------------------------------
-    // Field Accessors (unchecked, for use after validation)
+    // Field Accessors (unchecked; callers must have validated bounds)
     // -------------------------------------------------------------------------
 
-    /// Returns the item count at a pre-validated flat index.
+    /// Returns the item count at a pre-validated slot index.
     #[inline]
-    pub fn item_count_at(&self, flat_idx: usize) -> u16 {
-        self.item_counts[flat_idx]
+    pub fn item_count_unchecked(&self, slot_idx: usize) -> u16 {
+        self.item_counts[slot_idx]
     }
 
-    /// Returns the reserved outgoing at a pre-validated flat index.
+    /// Returns the reserved outgoing at a pre-validated slot index.
     #[inline]
-    pub fn reserved_outgoing_at(&self, flat_idx: usize) -> u16 {
-        self.reserved_outgoing[flat_idx]
+    pub fn reserved_outgoing_unchecked(&self, slot_idx: usize) -> u16 {
+        self.reserved_outgoing[slot_idx]
     }
 
-    /// Returns the reserved incoming at a pre-validated flat index.
+    /// Returns the reserved incoming at a pre-validated slot index.
     #[inline]
-    pub fn reserved_incoming_at(&self, flat_idx: usize) -> u16 {
-        self.reserved_incoming[flat_idx]
+    pub fn reserved_incoming_unchecked(&self, slot_idx: usize) -> u16 {
+        self.reserved_incoming[slot_idx]
     }
 
     // -------------------------------------------------------------------------
@@ -213,54 +189,50 @@ impl SlotStateArrays {
     /// Returns items available to supply (for supply slots).
     /// `available = item_count - reserved_outgoing`
     #[inline]
-    pub fn available_to_supply(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
-        let idx = self.try_flat_idx(station_idx, slot_idx)?;
-        Some(self.item_counts[idx].saturating_sub(self.reserved_outgoing[idx]))
+    pub fn available_to_supply(&self, slot_idx: usize) -> Option<u16> {
+        let items = self.item_counts.get(slot_idx)?;
+        let reserved = self.reserved_outgoing[slot_idx];
+        Some(items.saturating_sub(reserved))
     }
 
     /// Returns space available to receive (for demand slots).
     /// `available = capacity - (item_count + reserved_incoming)`
     #[inline]
-    pub fn available_to_receive(
-        &self,
-        station_idx: usize,
-        slot_idx: usize,
-        capacity: u16,
-    ) -> Option<u16> {
-        let idx = self.try_flat_idx(station_idx, slot_idx)?;
-        let committed = self.item_counts[idx].saturating_add(self.reserved_incoming[idx]);
+    pub fn available_to_receive(&self, slot_idx: usize, capacity: u16) -> Option<u16> {
+        let items = self.item_counts.get(slot_idx)?;
+        let committed = items.saturating_add(self.reserved_incoming[slot_idx]);
         Some(capacity.saturating_sub(committed))
     }
 
     /// Returns space needed to fill this slot to capacity.
     /// `needed = capacity - item_count`
     #[inline]
-    pub fn space_needed(&self, station_idx: usize, slot_idx: usize, capacity: u16) -> Option<u16> {
-        let idx = self.try_flat_idx(station_idx, slot_idx)?;
-        Some(capacity.saturating_sub(self.item_counts[idx]))
+    pub fn space_needed(&self, slot_idx: usize, capacity: u16) -> Option<u16> {
+        let items = self.item_counts.get(slot_idx)?;
+        Some(capacity.saturating_sub(*items))
     }
 
     // -------------------------------------------------------------------------
-    // Derived Values (unchecked, for use after validation)
+    // Derived Values (unchecked; callers must have validated bounds)
     // -------------------------------------------------------------------------
 
-    /// Returns items available to supply at a pre-validated flat index.
+    /// Returns items available to supply at a pre-validated slot index.
     #[inline]
-    pub fn available_to_supply_at(&self, flat_idx: usize) -> u16 {
-        self.item_counts[flat_idx].saturating_sub(self.reserved_outgoing[flat_idx])
+    pub fn available_to_supply_unchecked(&self, slot_idx: usize) -> u16 {
+        self.item_counts[slot_idx].saturating_sub(self.reserved_outgoing[slot_idx])
     }
 
-    /// Returns space available to receive at a pre-validated flat index.
+    /// Returns space available to receive at a pre-validated slot index.
     #[inline]
-    pub fn available_to_receive_at(&self, flat_idx: usize, capacity: u16) -> u16 {
-        let committed = self.item_counts[flat_idx].saturating_add(self.reserved_incoming[flat_idx]);
+    pub fn available_to_receive_unchecked(&self, slot_idx: usize, capacity: u16) -> u16 {
+        let committed = self.item_counts[slot_idx].saturating_add(self.reserved_incoming[slot_idx]);
         capacity.saturating_sub(committed)
     }
 
-    /// Returns space needed at a pre-validated flat index.
+    /// Returns space needed at a pre-validated slot index.
     #[inline]
-    pub fn space_needed_at(&self, flat_idx: usize, capacity: u16) -> u16 {
-        capacity.saturating_sub(self.item_counts[flat_idx])
+    pub fn space_needed_unchecked(&self, slot_idx: usize, capacity: u16) -> u16 {
+        capacity.saturating_sub(self.item_counts[slot_idx])
     }
 
     // -------------------------------------------------------------------------
@@ -269,121 +241,93 @@ impl SlotStateArrays {
 
     /// Adds items to a slot.
     #[inline]
-    pub fn add_items(&mut self, station_idx: usize, slot_idx: usize, quantity: u16) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.item_counts[idx] += quantity;
+    pub fn add_items(&mut self, slot_idx: usize, quantity: u16) {
+        if let Some(slot) = self.item_counts.get_mut(slot_idx) {
+            *slot += quantity;
         }
     }
 
     /// Removes items from a slot (item count only, does not touch reservations).
     #[inline]
-    pub fn remove_items(&mut self, station_idx: usize, slot_idx: usize, quantity: u16) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.item_counts[idx] = self.item_counts[idx].saturating_sub(quantity);
+    pub fn remove_items(&mut self, slot_idx: usize, quantity: u16) {
+        if let Some(slot) = self.item_counts.get_mut(slot_idx) {
+            *slot = slot.saturating_sub(quantity);
         }
     }
 
     /// Removes items from a slot and clears the corresponding outgoing reservation.
     /// Used for drone pickup (reservation is fulfilled when items depart).
     #[inline]
-    pub fn remove_items_with_reservation(
-        &mut self,
-        station_idx: usize,
-        slot_idx: usize,
-        quantity: u16,
-    ) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.item_counts[idx] = self.item_counts[idx].saturating_sub(quantity);
-            self.reserved_outgoing[idx] = self.reserved_outgoing[idx].saturating_sub(quantity);
+    pub fn remove_items_with_reservation(&mut self, slot_idx: usize, quantity: u16) {
+        if slot_idx < self.item_counts.len() {
+            self.item_counts[slot_idx] = self.item_counts[slot_idx].saturating_sub(quantity);
+            self.reserved_outgoing[slot_idx] =
+                self.reserved_outgoing[slot_idx].saturating_sub(quantity);
         }
     }
 
     /// Reserves items for an outbound flight.
     #[inline]
-    pub fn reserve_outgoing(&mut self, station_idx: usize, slot_idx: usize, quantity: u16) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.reserved_outgoing[idx] += quantity;
+    pub fn reserve_outgoing(&mut self, slot_idx: usize, quantity: u16) {
+        if let Some(slot) = self.reserved_outgoing.get_mut(slot_idx) {
+            *slot += quantity;
         }
     }
 
     /// Reserves space for an inbound flight.
     #[inline]
-    pub fn reserve_incoming(&mut self, station_idx: usize, slot_idx: usize, quantity: u16) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.reserved_incoming[idx] += quantity;
+    pub fn reserve_incoming(&mut self, slot_idx: usize, quantity: u16) {
+        if let Some(slot) = self.reserved_incoming.get_mut(slot_idx) {
+            *slot += quantity;
         }
     }
 
     /// Clears incoming reservation (after drone delivers).
     #[inline]
-    pub fn clear_incoming_reservation(
-        &mut self,
-        station_idx: usize,
-        slot_idx: usize,
-        quantity: u16,
-    ) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.reserved_incoming[idx] = self.reserved_incoming[idx].saturating_sub(quantity);
+    pub fn clear_incoming_reservation(&mut self, slot_idx: usize, quantity: u16) {
+        if let Some(slot) = self.reserved_incoming.get_mut(slot_idx) {
+            *slot = slot.saturating_sub(quantity);
         }
     }
 
     /// Sets item count directly (for reconfiguration/reset).
     #[inline]
-    pub fn set_item_count(&mut self, station_idx: usize, slot_idx: usize, value: u16) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.item_counts[idx] = value;
+    pub fn set_item_count(&mut self, slot_idx: usize, value: u16) {
+        if let Some(slot) = self.item_counts.get_mut(slot_idx) {
+            *slot = value;
         }
     }
 
     /// Sets reserved incoming directly (for reconfiguration/reset).
     #[inline]
-    pub fn set_reserved_incoming(&mut self, station_idx: usize, slot_idx: usize, value: u16) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.reserved_incoming[idx] = value;
+    pub fn set_reserved_incoming(&mut self, slot_idx: usize, value: u16) {
+        if let Some(slot) = self.reserved_incoming.get_mut(slot_idx) {
+            *slot = value;
         }
     }
 
     /// Sets reserved outgoing directly (for reconfiguration/reset).
     #[inline]
-    pub fn set_reserved_outgoing(&mut self, station_idx: usize, slot_idx: usize, value: u16) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.reserved_outgoing[idx] = value;
+    pub fn set_reserved_outgoing(&mut self, slot_idx: usize, value: u16) {
+        if let Some(slot) = self.reserved_outgoing.get_mut(slot_idx) {
+            *slot = value;
         }
     }
 
     // -------------------------------------------------------------------------
-    // Mutations (unchecked, for use after validation)
+    // Mutations (unchecked; callers must have validated bounds)
     // -------------------------------------------------------------------------
 
-    /// Adds items at a pre-validated flat index.
+    /// Adds items at a pre-validated slot index.
     #[inline]
-    pub fn add_items_at(&mut self, flat_idx: usize, quantity: u16) {
-        self.item_counts[flat_idx] += quantity;
+    pub fn add_items_unchecked(&mut self, slot_idx: usize, quantity: u16) {
+        self.item_counts[slot_idx] += quantity;
     }
 
-    /// Removes items at a pre-validated flat index (item count only, no reservation clearing).
+    /// Removes items at a pre-validated slot index (item count only).
     #[inline]
-    pub fn remove_items_at(&mut self, flat_idx: usize, quantity: u16) {
-        self.item_counts[flat_idx] = self.item_counts[flat_idx].saturating_sub(quantity);
-    }
-
-    /// Reserves outgoing at a pre-validated flat index.
-    #[inline]
-    pub fn reserve_outgoing_at(&mut self, flat_idx: usize, quantity: u16) {
-        self.reserved_outgoing[flat_idx] += quantity;
-    }
-
-    /// Reserves incoming at a pre-validated flat index.
-    #[inline]
-    pub fn reserve_incoming_at(&mut self, flat_idx: usize, quantity: u16) {
-        self.reserved_incoming[flat_idx] += quantity;
-    }
-
-    /// Clears incoming reservation at a pre-validated flat index.
-    #[inline]
-    pub fn clear_incoming_reservation_at(&mut self, flat_idx: usize, quantity: u16) {
-        self.reserved_incoming[flat_idx] =
-            self.reserved_incoming[flat_idx].saturating_sub(quantity);
+    pub fn remove_items_unchecked(&mut self, slot_idx: usize, quantity: u16) {
+        self.item_counts[slot_idx] = self.item_counts[slot_idx].saturating_sub(quantity);
     }
 
     // -------------------------------------------------------------------------
@@ -392,13 +336,13 @@ impl SlotStateArrays {
 
     /// Clears all state for a slot (counts, reservations, and transition flags).
     #[inline]
-    pub fn clear_slot(&mut self, station_idx: usize, slot_idx: usize) {
-        if let Some(idx) = self.try_flat_idx(station_idx, slot_idx) {
-            self.item_counts[idx] = 0;
-            self.reserved_outgoing[idx] = 0;
-            self.reserved_incoming[idx] = 0;
-            self.became_non_empty[idx] = false;
-            self.became_non_full[idx] = false;
+    pub fn clear_slot(&mut self, slot_idx: usize) {
+        if slot_idx < self.item_counts.len() {
+            self.item_counts[slot_idx] = 0;
+            self.reserved_outgoing[slot_idx] = 0;
+            self.reserved_incoming[slot_idx] = 0;
+            self.became_non_empty[slot_idx] = false;
+            self.became_non_full[slot_idx] = false;
         }
     }
 
@@ -408,29 +352,27 @@ impl SlotStateArrays {
 
     /// Marks that a slot transitioned from empty to non-empty.
     #[inline]
-    pub fn set_became_non_empty(&mut self, flat_idx: usize) {
-        self.became_non_empty[flat_idx] = true;
+    pub fn set_became_non_empty(&mut self, slot_idx: usize) {
+        self.became_non_empty[slot_idx] = true;
     }
 
     /// Marks that a slot transitioned from full to non-full.
     #[inline]
-    pub fn set_became_non_full(&mut self, flat_idx: usize) {
-        self.became_non_full[flat_idx] = true;
+    pub fn set_became_non_full(&mut self, slot_idx: usize) {
+        self.became_non_full[slot_idx] = true;
     }
 
     /// Checks and clears transition flags for a slot.
     /// Returns `(became_non_empty, became_non_full)`, or `None` if out of bounds.
     #[inline]
-    pub fn check_and_clear_transitions(
-        &mut self,
-        station_idx: usize,
-        slot_idx: usize,
-    ) -> Option<(bool, bool)> {
-        let idx = self.try_flat_idx(station_idx, slot_idx)?;
-        let non_empty = self.became_non_empty[idx];
-        let non_full = self.became_non_full[idx];
-        self.became_non_empty[idx] = false;
-        self.became_non_full[idx] = false;
+    pub fn check_and_clear_transitions(&mut self, slot_idx: usize) -> Option<(bool, bool)> {
+        if slot_idx >= self.became_non_empty.len() {
+            return None;
+        }
+        let non_empty = self.became_non_empty[slot_idx];
+        let non_full = self.became_non_full[slot_idx];
+        self.became_non_empty[slot_idx] = false;
+        self.became_non_full[slot_idx] = false;
         Some((non_empty, non_full))
     }
 
@@ -448,28 +390,28 @@ impl SlotStateArrays {
         }
     }
 
-    /// Registers an input buffer ID for a slot at the given flat index.
+    /// Registers an input buffer ID for a slot.
     #[inline]
-    pub fn add_input_buffer_at(&mut self, flat_idx: usize, buf_id: ConnectionBufferId) {
-        self.slot_input_buffer_ids[flat_idx].push(buf_id);
+    pub fn add_input_buffer(&mut self, slot_idx: usize, buf_id: ConnectionBufferId) {
+        self.slot_input_buffer_ids[slot_idx].push(buf_id);
     }
 
-    /// Registers an output buffer ID for a slot at the given flat index.
+    /// Registers an output buffer ID for a slot.
     #[inline]
-    pub fn add_output_buffer_at(&mut self, flat_idx: usize, buf_id: ConnectionBufferId) {
-        self.slot_output_buffer_ids[flat_idx].push(buf_id);
+    pub fn add_output_buffer(&mut self, slot_idx: usize, buf_id: ConnectionBufferId) {
+        self.slot_output_buffer_ids[slot_idx].push(buf_id);
     }
 
-    /// Returns the input buffer IDs for a slot at the given flat index.
+    /// Returns the input buffer IDs for a slot.
     #[inline]
-    pub fn input_buffer_ids_at(&self, flat_idx: usize) -> &[ConnectionBufferId] {
-        &self.slot_input_buffer_ids[flat_idx]
+    pub fn input_buffer_ids(&self, slot_idx: usize) -> &[ConnectionBufferId] {
+        &self.slot_input_buffer_ids[slot_idx]
     }
 
-    /// Returns the output buffer IDs for a slot at the given flat index.
+    /// Returns the output buffer IDs for a slot.
     #[inline]
-    pub fn output_buffer_ids_at(&self, flat_idx: usize) -> &[ConnectionBufferId] {
-        &self.slot_output_buffer_ids[flat_idx]
+    pub fn output_buffer_ids(&self, slot_idx: usize) -> &[ConnectionBufferId] {
+        &self.slot_output_buffer_ids[slot_idx]
     }
 
     // -------------------------------------------------------------------------
@@ -511,21 +453,6 @@ impl SlotStateArrays {
             "slot_output_buffer_ids length mismatch"
         );
 
-        // station_base_offsets must be monotonically non-decreasing and in bounds
-        for i in 0..self.station_base_offsets.len() {
-            let base = self.station_base_offsets[i];
-            debug_assert!(
-                base <= len,
-                "station_base_offsets[{i}] = {base} out of bounds (len={len})"
-            );
-            if i > 0 {
-                debug_assert!(
-                    base >= self.station_base_offsets[i - 1],
-                    "station_base_offsets not monotonically non-decreasing at index {i}"
-                );
-            }
-        }
-
         // Per-slot invariants
         for i in 0..len {
             debug_assert!(
@@ -550,38 +477,49 @@ impl SlotStateArrays {
 /// Trait for station types that provide slot operations.
 ///
 /// This trait abstracts common slot operation methods for station array types.
-/// Implementors provide their station ID type and access to `SlotStateArrays`,
-/// getting all slot query and mutation methods as defaults.
+/// Implementors provide their station ID type and access to a slice of
+/// `StationSlots` (one per station), getting all slot query and mutation
+/// methods as defaults.
 ///
 /// # Required Methods
 ///
 /// Implementors must provide:
 /// - `station_idx(id)`: Convert station ID to usize for indexing
-/// - `slot_states()` / `slot_states_mut()`: Access to underlying SlotStateArrays
+/// - `slot_states()` / `slot_states_mut()`: Access to the per-station slot slice
 ///
 /// # Default Implementations
 ///
-/// All slot query and mutation methods are provided as defaults.
+/// All slot query and mutation methods are provided as defaults. The defaults
+/// index into the per-station slice by `station_idx` then delegate to the
+/// inner `StationSlots` method by `slot_idx`.
 pub trait StationSlotOps {
-    /// The station ID type (StationId or StationId).
+    /// The station ID type.
     type StationId: Copy;
 
     /// Converts the station ID to a usize index.
     fn station_idx(&self, id: Self::StationId) -> usize;
 
-    /// Returns a reference to the slot state arrays.
-    fn slot_states(&self) -> &SlotStateArrays;
+    /// Returns the per-station slot slice.
+    fn slot_states(&self) -> &[StationSlots];
 
-    /// Returns a mutable reference to the slot state arrays.
-    fn slot_states_mut(&mut self) -> &mut SlotStateArrays;
+    /// Returns the per-station slot slice (mutable).
+    fn slot_states_mut(&mut self) -> &mut [StationSlots];
 
     // === Default Implementations ===
 
-    /// Returns the flat index for a (station, slot) pair.
+    /// Returns a reference to one station's slots, or `None` if the station
+    /// index is out of bounds.
     #[inline]
-    fn slot_flat_idx(&self, station_id: Self::StationId, slot_id: StationSlotId) -> Option<usize> {
-        self.slot_states()
-            .try_flat_idx(self.station_idx(station_id), slot_id.idx())
+    fn station_slots(&self, station_id: Self::StationId) -> Option<&StationSlots> {
+        self.slot_states().get(self.station_idx(station_id))
+    }
+
+    /// Returns a mutable reference to one station's slots, or `None` if the
+    /// station index is out of bounds.
+    #[inline]
+    fn station_slots_mut(&mut self, station_id: Self::StationId) -> Option<&mut StationSlots> {
+        let idx = self.station_idx(station_id);
+        self.slot_states_mut().get_mut(idx)
     }
 
     /// Returns items available to supply for a slot.
@@ -591,8 +529,8 @@ pub trait StationSlotOps {
         station_id: Self::StationId,
         slot_id: StationSlotId,
     ) -> Option<u16> {
-        self.slot_states()
-            .available_to_supply(self.station_idx(station_id), slot_id.idx())
+        self.station_slots(station_id)?
+            .available_to_supply(slot_id.idx())
     }
 
     /// Returns space available to receive for a slot.
@@ -603,11 +541,8 @@ pub trait StationSlotOps {
         slot_id: StationSlotId,
         capacity: u16,
     ) -> Option<u16> {
-        self.slot_states().available_to_receive(
-            self.station_idx(station_id),
-            slot_id.idx(),
-            capacity,
-        )
+        self.station_slots(station_id)?
+            .available_to_receive(slot_id.idx(), capacity)
     }
 
     /// Returns space needed for a slot.
@@ -618,8 +553,8 @@ pub trait StationSlotOps {
         slot_id: StationSlotId,
         capacity: u16,
     ) -> Option<u16> {
-        self.slot_states()
-            .space_needed(self.station_idx(station_id), slot_id.idx(), capacity)
+        self.station_slots(station_id)?
+            .space_needed(slot_id.idx(), capacity)
     }
 
     /// Reserves items for an outbound flight.
@@ -630,9 +565,9 @@ pub trait StationSlotOps {
         slot_id: StationSlotId,
         quantity: u16,
     ) {
-        let idx = self.station_idx(station_id);
-        self.slot_states_mut()
-            .reserve_outgoing(idx, slot_id.idx(), quantity);
+        if let Some(slots) = self.station_slots_mut(station_id) {
+            slots.reserve_outgoing(slot_id.idx(), quantity);
+        }
     }
 
     /// Reserves space for an inbound flight.
@@ -643,9 +578,9 @@ pub trait StationSlotOps {
         slot_id: StationSlotId,
         quantity: u16,
     ) {
-        let idx = self.station_idx(station_id);
-        self.slot_states_mut()
-            .reserve_incoming(idx, slot_id.idx(), quantity);
+        if let Some(slots) = self.station_slots_mut(station_id) {
+            slots.reserve_incoming(slot_id.idx(), quantity);
+        }
     }
 
     /// Clears incoming reservation (after drone delivers).
@@ -656,9 +591,9 @@ pub trait StationSlotOps {
         slot_id: StationSlotId,
         quantity: u16,
     ) {
-        let idx = self.station_idx(station_id);
-        self.slot_states_mut()
-            .clear_incoming_reservation(idx, slot_id.idx(), quantity);
+        if let Some(slots) = self.station_slots_mut(station_id) {
+            slots.clear_incoming_reservation(slot_id.idx(), quantity);
+        }
     }
 
     /// Adds items to a station slot.
@@ -669,9 +604,9 @@ pub trait StationSlotOps {
         slot_id: StationSlotId,
         quantity: u16,
     ) {
-        let idx = self.station_idx(station_id);
-        self.slot_states_mut()
-            .add_items(idx, slot_id.idx(), quantity);
+        if let Some(slots) = self.station_slots_mut(station_id) {
+            slots.add_items(slot_id.idx(), quantity);
+        }
     }
 
     /// Removes items from a station slot and clears outgoing reservation.
@@ -683,9 +618,9 @@ pub trait StationSlotOps {
         slot_id: StationSlotId,
         quantity: u16,
     ) {
-        let idx = self.station_idx(station_id);
-        self.slot_states_mut()
-            .remove_items_with_reservation(idx, slot_id.idx(), quantity);
+        if let Some(slots) = self.station_slots_mut(station_id) {
+            slots.remove_items_with_reservation(slot_id.idx(), quantity);
+        }
     }
 }
 
@@ -703,10 +638,18 @@ pub trait StationSlotOps {
 ///
 /// ## Slot lifecycle invariants
 ///
-/// `StationId` is a narrow `u16` slot index (post-#83 Part B); the per-slot
-/// `generations: Vec<u16>` sidecar lives inside this struct and is consulted
-/// only at wire ingress via `World::validate_station_ref` +
-/// `ValidatedStationRef`. Internal `is_valid` checks are pure liveness.
+/// `StationId` is a narrow `u16` slot index. The per-slot `generations:
+/// Vec<u16>` sidecar is consulted only at wire ingress via
+/// `World::validate_station_ref` + `ValidatedStationRef`. Internal `is_valid`
+/// checks are pure liveness.
+///
+/// Stations participate in the standard `TombstonedArrays` lifecycle:
+/// `add` consumes freed slots from `free_list` (bumping the per-slot
+/// generation on reuse) and `remove_station` tombstones in place. Slot
+/// reuse works because `slot_states: Vec<StationSlots>` is a plain
+/// parallel column — each station owns its own `StationSlots`, so a
+/// reused slot simply overwrites the previous inhabitant's inner SoA
+/// without disturbing other stations' layouts.
 ///
 /// The hand-rolled `add` and `remove_station` are the only sanctioned
 /// slot-lifecycle mutators and must honor the atomicity contract documented
@@ -729,8 +672,9 @@ pub struct SegmentStationArrays {
     available_global_drones: Vec<u16>,
     /// Number of global drones currently in flight from this station.
     in_flight_global_drones: Vec<u16>,
-    /// Flat SoA storage for slot state (item_counts, reserved_outgoing, reserved_incoming).
-    slot_states: SlotStateArrays,
+    /// Per-station slot state. One `StationSlots` entry per slot (live or
+    /// tombstoned). Dead slots hold an empty `StationSlots::default()`.
+    slot_states: Vec<StationSlots>,
 
     // === WARM PATH (scheduling decisions) ===
     /// 2D coordinates for distance calculation.
@@ -762,7 +706,20 @@ impl_tombstoned_arrays!(
     StationId,
     narrow,
     u16,
-    compact = unsupported
+    columns = [
+        wake_at_tick,
+        is_awake,
+        available_local_drones,
+        in_flight_local_drones,
+        available_global_drones,
+        in_flight_global_drones,
+        slot_states,
+        coordinates,
+        network_ids,
+        power_consumer_ids,
+        configs,
+        global_ids
+    ]
 );
 
 impl SegmentStationArrays {
@@ -783,13 +740,11 @@ impl SegmentStationArrays {
 
     /// Adds a station and returns its segment-local ID.
     ///
-    /// Always appends a new slot. The tombstone `free_list` is populated by
-    /// `remove_station` for future wire-ABA defense, but `add` does not
-    /// consume from it yet: `SlotStateArrays` uses a flat per-station
-    /// base-offset layout that would require rewriting downstream offsets on
-    /// in-place reuse. Until that refactor lands, live ids stay monotonic and
-    /// the sidecar exercises the `NotFound` path only. TODO(#83B): enable
-    /// free-list reuse here once `SlotStateArrays::reset_station` exists.
+    /// Reuses a freed slot from `free_list` if one exists (bumping the
+    /// per-slot generation sidecar for wire-ABA defense); otherwise
+    /// appends a new slot at the tail. All parallel columns are written
+    /// atomically in one function body per the lifecycle contract in
+    /// [`crate::utils::soa_lifecycle`].
     pub fn add(
         &mut self,
         segment: SegmentId,
@@ -801,35 +756,58 @@ impl SegmentStationArrays {
         let local_drones = config.local_drones.drone_count;
         let global_drones = config.global_drones.drone_count;
         let slot_count = config.slots.len();
+        let station_slots = StationSlots::new(slot_count);
 
-        let idx = self.is_awake.len();
-        let local = StationId::new(idx as u16);
-        self.is_alive.resize(idx + 1);
-        self.is_alive.set(idx);
-        self.generations.push(0);
-        self.is_awake.push(true); // Start awake
-        self.wake_at_tick.push(TICK_NEVER);
-        self.available_local_drones.push(local_drones);
-        self.in_flight_local_drones.push(0);
-        self.available_global_drones.push(global_drones);
-        self.in_flight_global_drones.push(0);
-        self.slot_states.add_station(slot_count);
-        self.coordinates.push(coordinates);
-        self.network_ids.push(network_id);
-        self.power_consumer_ids.push(power_consumer_id);
-        self.configs.push(config);
-        self.global_ids.push(StationRef { segment, local });
-        local
+        if let Some(reuse_idx) = self.free_list.pop_first() {
+            let idx = reuse_idx as usize;
+            let local = StationId::new(reuse_idx);
+            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.is_alive.set(idx);
+            self.is_awake[idx] = true;
+            self.wake_at_tick[idx] = TICK_NEVER;
+            self.available_local_drones[idx] = local_drones;
+            self.in_flight_local_drones[idx] = 0;
+            self.available_global_drones[idx] = global_drones;
+            self.in_flight_global_drones[idx] = 0;
+            self.slot_states[idx] = station_slots;
+            self.coordinates[idx] = coordinates;
+            self.network_ids[idx] = network_id;
+            self.power_consumer_ids[idx] = power_consumer_id;
+            self.configs[idx] = config;
+            self.global_ids[idx] = StationRef { segment, local };
+            self.dead_count -= 1;
+            local
+        } else {
+            let idx = self.is_awake.len();
+            let local = StationId::new(idx as u16);
+            self.is_alive.resize(idx + 1);
+            self.is_alive.set(idx);
+            self.generations.push(0);
+            self.is_awake.push(true); // Start awake
+            self.wake_at_tick.push(TICK_NEVER);
+            self.available_local_drones.push(local_drones);
+            self.in_flight_local_drones.push(0);
+            self.available_global_drones.push(global_drones);
+            self.in_flight_global_drones.push(0);
+            self.slot_states.push(station_slots);
+            self.coordinates.push(coordinates);
+            self.network_ids.push(network_id);
+            self.power_consumer_ids.push(power_consumer_id);
+            self.configs.push(config);
+            self.global_ids.push(StationRef { segment, local });
+            local
+        }
     }
 
     /// Tombstones a station slot.
     ///
-    /// Returns `true` if the slot was alive and has been marked dead. The
-    /// slot's flat `SlotStateArrays` rows remain in place; `add` does not
-    /// currently reuse free-list slots (see `add` docs). Callers are
-    /// responsible for any cross-container cleanup (e.g., unlinking flights
-    /// targeting this station) *before* invoking this.
-    #[cfg_attr(not(test), allow(dead_code))] // TODO(#86)
+    /// Returns `true` if the slot was alive and has been marked dead.
+    /// Heap-owning parallel columns at `idx` are reset per the lifecycle
+    /// contract in [`crate::utils::soa_lifecycle`]: the station's
+    /// `StationSlots` inner SoA is dropped (all per-slot Vecs freed) and
+    /// the `StationConfig.slots` Vec is cleared. Callers are responsible
+    /// for any cross-container cleanup (e.g., unlinking flights targeting
+    /// this station) *before* invoking this.
     pub fn remove_station(&mut self, id: StationId) -> bool {
         if !self.is_valid(id) {
             return false;
@@ -839,12 +817,10 @@ impl SegmentStationArrays {
         // as "awake" by awake_stations.
         self.is_awake[idx] = false;
         self.wake_at_tick[idx] = TICK_NEVER;
-        // Drop the `StationSlotConfig` Vec per the heap-clearing contract
-        // in `soa_lifecycle.rs` — it's the largest heap owner in the cold
-        // `configs` column. `slot_states` rows stay in place until
-        // TODO(#83B) adds `SlotStateArrays::reset_station`; until then
-        // `add` never reuses free-list slots so the retained flat rows
-        // don't accumulate across add+remove cycles.
+        // Drop the StationSlots heap (all inner Vecs) and the cold
+        // StationConfig.slots Vec. `add` will overwrite both if the slot
+        // is reused.
+        self.slot_states[idx] = StationSlots::default();
         self.configs[idx].slots = Vec::new();
         self.mark_removed(id)
     }
@@ -1120,28 +1096,72 @@ impl SegmentStationArrays {
         self.configs.get(id.idx())
     }
 
-    /// Returns a reference to the slot state arrays for direct access.
+    /// Returns the per-station slot slice for direct access.
     #[inline]
-    pub fn slot_states(&self) -> &SlotStateArrays {
+    pub fn slot_states(&self) -> &[StationSlots] {
         &self.slot_states
     }
 
-    /// Returns a mutable reference to the slot state arrays for direct access.
+    /// Returns the per-station slot slice for direct mutable access.
     #[inline]
-    pub fn slot_states_mut(&mut self) -> &mut SlotStateArrays {
+    pub fn slot_states_mut(&mut self) -> &mut [StationSlots] {
         &mut self.slot_states
+    }
+
+    /// Returns a reference to the `StationSlots` for one station, or
+    /// `None` if the station index is out of range.
+    #[inline]
+    pub fn station_slots(&self, station_id: StationId) -> Option<&StationSlots> {
+        self.slot_states.get(station_id.idx())
+    }
+
+    /// Convenience: item count for a station slot by raw `usize` indices.
+    ///
+    /// Returns `None` if either index is out of range. Callers holding
+    /// typed `StationId` / `StationSlotId` values should prefer
+    /// [`Self::station_slots`] followed by the per-slot accessors on
+    /// `StationSlots`.
+    #[inline]
+    pub fn slot_state_item_count(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
+        self.slot_states
+            .get(station_idx)
+            .and_then(|slots| slots.item_count(slot_idx))
+    }
+
+    /// Convenience: reserved incoming for a station slot by raw indices.
+    #[inline]
+    pub fn slot_state_reserved_incoming(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
+        self.slot_states
+            .get(station_idx)
+            .and_then(|slots| slots.reserved_incoming(slot_idx))
+    }
+
+    /// Convenience: reserved outgoing for a station slot by raw indices.
+    #[inline]
+    pub fn slot_state_reserved_outgoing(&self, station_idx: usize, slot_idx: usize) -> Option<u16> {
+        self.slot_states
+            .get(station_idx)
+            .and_then(|slots| slots.reserved_outgoing(slot_idx))
+    }
+
+    /// Returns a mutable reference to the `StationSlots` for one station,
+    /// or `None` if the station index is out of range.
+    #[inline]
+    pub fn station_slots_mut(&mut self, station_id: StationId) -> Option<&mut StationSlots> {
+        self.slot_states.get_mut(station_id.idx())
     }
 
     /// Adds items to a station slot.
     /// Sets the `became_non_empty` transition flag if the slot was empty.
     pub fn add_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
-        let si = station_id.idx();
         let sl = slot_id.idx();
-        if let Some(flat_idx) = self.slot_states.try_flat_idx(si, sl) {
-            let was_empty = self.slot_states.item_count_at(flat_idx) == 0;
-            self.slot_states.add_items(si, sl, quantity);
+        if let Some(slots) = self.slot_states.get_mut(station_id.idx())
+            && sl < slots.slot_count()
+        {
+            let was_empty = slots.item_count_unchecked(sl) == 0;
+            slots.add_items(sl, quantity);
             if was_empty && quantity > 0 {
-                self.slot_states.set_became_non_empty(flat_idx);
+                slots.set_became_non_empty(sl);
             }
         }
     }
@@ -1152,17 +1172,18 @@ impl SegmentStationArrays {
     pub fn remove_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
         let si = station_id.idx();
         let sl = slot_id.idx();
-        if let Some(flat_idx) = self.slot_states.try_flat_idx(si, sl) {
-            let capacity = self
-                .configs
-                .get(si)
-                .and_then(|c| c.slots.get(sl))
-                .map_or(0, |s| s.capacity);
-            let was_full = self.slot_states.item_count_at(flat_idx) >= capacity;
-            self.slot_states
-                .remove_items_with_reservation(si, sl, quantity);
-            if was_full && self.slot_states.item_count_at(flat_idx) < capacity {
-                self.slot_states.set_became_non_full(flat_idx);
+        let capacity = self
+            .configs
+            .get(si)
+            .and_then(|c| c.slots.get(sl))
+            .map_or(0, |s| s.capacity);
+        if let Some(slots) = self.slot_states.get_mut(si)
+            && sl < slots.slot_count()
+        {
+            let was_full = slots.item_count_unchecked(sl) >= capacity;
+            slots.remove_items_with_reservation(sl, quantity);
+            if was_full && slots.item_count_unchecked(sl) < capacity {
+                slots.set_became_non_full(sl);
             }
         }
     }
@@ -1198,6 +1219,10 @@ impl SegmentStationArrays {
             Some(c) => c,
             None => return vec![],
         };
+        let slots = match self.slot_states.get(idx) {
+            Some(s) => s,
+            None => return vec![],
+        };
 
         let mut result = Vec::new();
         for (i, slot_config) in config.slots.iter().enumerate() {
@@ -1208,9 +1233,8 @@ impl SegmentStationArrays {
             if !slot_config.is_demand() {
                 continue;
             }
-            let available_space = self
-                .slot_states
-                .available_to_receive(idx, i, slot_config.capacity)
+            let available_space = slots
+                .available_to_receive(i, slot_config.capacity)
                 .expect("slot_states out of sync with configs");
             if available_space >= slot_config.min_batch_size {
                 result.push((StationSlotId(i as u32), item_type, available_space));
@@ -1227,6 +1251,10 @@ impl SegmentStationArrays {
             Some(c) => c,
             None => return vec![],
         };
+        let slots = match self.slot_states.get(idx) {
+            Some(s) => s,
+            None => return vec![],
+        };
 
         let mut result = Vec::new();
         for (i, slot_config) in config.slots.iter().enumerate() {
@@ -1237,9 +1265,8 @@ impl SegmentStationArrays {
             if !slot_config.is_supply() {
                 continue;
             }
-            let available = self
-                .slot_states
-                .available_to_supply(idx, i)
+            let available = slots
+                .available_to_supply(i)
                 .expect("slot_states out of sync with configs");
             if available > 0 {
                 result.push((StationSlotId(i as u32), item_type, available));
@@ -1254,7 +1281,9 @@ impl SegmentStationArrays {
 
     /// Clears precomputed buffer topology (called before rebuilding).
     pub fn clear_buffer_topology(&mut self) {
-        self.slot_states.clear_buffer_topology();
+        for slots in &mut self.slot_states {
+            slots.clear_buffer_topology();
+        }
     }
 
     /// Registers an input buffer ID for a station slot.
@@ -1264,11 +1293,11 @@ impl SegmentStationArrays {
         slot_id: StationSlotId,
         buf_id: ConnectionBufferId,
     ) {
-        if let Some(flat_idx) = self
-            .slot_states
-            .try_flat_idx(station_id.idx(), slot_id.idx())
+        let sl = slot_id.idx();
+        if let Some(slots) = self.slot_states.get_mut(station_id.idx())
+            && sl < slots.slot_count()
         {
-            self.slot_states.add_input_buffer_at(flat_idx, buf_id);
+            slots.add_input_buffer(sl, buf_id);
         }
     }
 
@@ -1279,11 +1308,11 @@ impl SegmentStationArrays {
         slot_id: StationSlotId,
         buf_id: ConnectionBufferId,
     ) {
-        if let Some(flat_idx) = self
-            .slot_states
-            .try_flat_idx(station_id.idx(), slot_id.idx())
+        let sl = slot_id.idx();
+        if let Some(slots) = self.slot_states.get_mut(station_id.idx())
+            && sl < slots.slot_count()
         {
-            self.slot_states.add_output_buffer_at(flat_idx, buf_id);
+            slots.add_output_buffer(sl, buf_id);
         }
     }
 
@@ -1302,32 +1331,31 @@ impl SegmentStationArrays {
         capacity: u16,
         buffers: &mut ConnectionBufferArrays,
     ) {
-        let flat_idx = match self
-            .slot_states
-            .try_flat_idx(station_id.idx(), slot_id.idx())
-        {
-            Some(idx) => idx,
-            None => return,
+        let sl = slot_id.idx();
+        let slots = match self.slot_states.get_mut(station_id.idx()) {
+            Some(s) if sl < s.slot_count() => s,
+            _ => return,
         };
 
-        for i in 0..self.slot_states.input_buffer_ids_at(flat_idx).len() {
-            let current_count = self.slot_states.item_count_at(flat_idx);
-            let reserved = self.slot_states.reserved_incoming_at(flat_idx);
+        let buffer_count = slots.input_buffer_ids(sl).len();
+        for i in 0..buffer_count {
+            let current_count = slots.item_count_unchecked(sl);
+            let reserved = slots.reserved_incoming_unchecked(sl);
             let space = capacity.saturating_sub(current_count.saturating_add(reserved));
             if space == 0 {
                 break;
             }
-            let buf_id = self.slot_states.input_buffer_ids_at(flat_idx)[i];
+            let buf_id = slots.input_buffer_ids(sl)[i];
             if let Some(buf) = buffers.get_mut(buf_id)
                 && let Some(input_buf) = buf.as_input_item_mut()
             {
                 let remainder = input_buf.dec_item_count(space);
                 let drained = space - remainder;
                 if drained > 0 {
-                    let was_empty = self.slot_states.item_count_at(flat_idx) == 0;
-                    self.slot_states.add_items_at(flat_idx, drained);
+                    let was_empty = slots.item_count_unchecked(sl) == 0;
+                    slots.add_items_unchecked(sl, drained);
                     if was_empty {
-                        self.slot_states.set_became_non_empty(flat_idx);
+                        slots.set_became_non_empty(sl);
                     }
                 }
             }
@@ -1347,30 +1375,29 @@ impl SegmentStationArrays {
         item_type: ItemType,
         buffers: &mut ConnectionBufferArrays,
     ) {
-        let flat_idx = match self
-            .slot_states
-            .try_flat_idx(station_id.idx(), slot_id.idx())
-        {
-            Some(idx) => idx,
-            None => return,
+        let sl = slot_id.idx();
+        let slots = match self.slot_states.get_mut(station_id.idx()) {
+            Some(s) if sl < s.slot_count() => s,
+            _ => return,
         };
 
-        for i in 0..self.slot_states.output_buffer_ids_at(flat_idx).len() {
-            let current_count = self.slot_states.item_count_at(flat_idx);
+        let buffer_count = slots.output_buffer_ids(sl).len();
+        for i in 0..buffer_count {
+            let current_count = slots.item_count_unchecked(sl);
             if current_count == 0 {
                 break;
             }
-            let buf_id = self.slot_states.output_buffer_ids_at(flat_idx)[i];
+            let buf_id = slots.output_buffer_ids(sl)[i];
             if let Some(buf) = buffers.get_mut(buf_id)
                 && let Some(output_buf) = buf.as_output_item_mut()
             {
                 let remainder = output_buf.inc_item_count(item_type, current_count);
                 let pushed = current_count - remainder;
                 if pushed > 0 {
-                    let was_full = self.slot_states.item_count_at(flat_idx) >= capacity;
-                    self.slot_states.remove_items_at(flat_idx, pushed);
-                    if was_full && self.slot_states.item_count_at(flat_idx) < capacity {
-                        self.slot_states.set_became_non_full(flat_idx);
+                    let was_full = slots.item_count_unchecked(sl) >= capacity;
+                    slots.remove_items_unchecked(sl, pushed);
+                    if was_full && slots.item_count_unchecked(sl) < capacity {
+                        slots.set_became_non_full(sl);
                     }
                 }
             }
@@ -1415,11 +1442,12 @@ impl SegmentStationArrays {
         );
         debug_assert_eq!(self.configs.len(), len, "configs length mismatch");
         debug_assert_eq!(self.global_ids.len(), len, "global_ids length mismatch");
+        debug_assert_eq!(self.slot_states.len(), len, "slot_states length mismatch");
 
         // Tombstone invariants: generations length, bitmap capacity, free_list.
         self.sanity_check_tombstone_invariants(len);
 
-        // Per-station drone bookkeeping: available + in_flight == config total.
+        // Per-station drone bookkeeping and slot state sanity.
         // Only check live slots — tombstoned slots' parallel rows are stale.
         for i in self.is_alive.iter_set_bits() {
             let local_total = self.available_local_drones[i] + self.in_flight_local_drones[i];
@@ -1437,10 +1465,17 @@ impl SegmentStationArrays {
                 "station {i}: global drones available ({}) + in_flight ({}) != config ({})",
                 self.available_global_drones[i], self.in_flight_global_drones[i], config_global
             );
-        }
 
-        // Delegate to slot state sanity check
-        self.slot_states.sanity_check();
+            // Live station's slot_states slot count must match the config's slot count.
+            debug_assert_eq!(
+                self.slot_states[i].slot_count(),
+                self.configs[i].slots.len(),
+                "station {i}: slot_states slot_count ({}) != config slots.len() ({})",
+                self.slot_states[i].slot_count(),
+                self.configs[i].slots.len(),
+            );
+            self.slot_states[i].sanity_check();
+        }
     }
 
     /// No-op when sanity-check feature is disabled.
@@ -1462,12 +1497,12 @@ impl StationSlotOps for SegmentStationArrays {
     }
 
     #[inline]
-    fn slot_states(&self) -> &SlotStateArrays {
+    fn slot_states(&self) -> &[StationSlots] {
         &self.slot_states
     }
 
     #[inline]
-    fn slot_states_mut(&mut self) -> &mut SlotStateArrays {
+    fn slot_states_mut(&mut self) -> &mut [StationSlots] {
         &mut self.slot_states
     }
 }
@@ -1477,167 +1512,126 @@ mod tests {
     use super::*;
 
     // =========================================================================
-    // SlotStateArrays Tests
+    // StationSlots Tests
     // =========================================================================
 
     #[test]
-    fn slot_state_arrays_basic() {
-        let mut arrays = SlotStateArrays::new();
-        assert_eq!(arrays.station_count(), 0);
-        assert_eq!(arrays.total_slot_count(), 0);
+    fn station_slots_basic() {
+        let slots = StationSlots::new(3);
+        assert_eq!(slots.slot_count(), 3);
+        assert!(!slots.is_empty());
 
-        // Add a station with 3 slots
-        arrays.add_station(3);
-        assert_eq!(arrays.station_count(), 1);
-        assert_eq!(arrays.total_slot_count(), 3);
-        assert_eq!(arrays.slot_count(0), 3);
-
-        // All values should be zero initially
-        assert_eq!(arrays.item_count(0, 0), Some(0));
-        assert_eq!(arrays.item_count(0, 1), Some(0));
-        assert_eq!(arrays.item_count(0, 2), Some(0));
+        // All values should be zero initially.
+        assert_eq!(slots.item_count(0), Some(0));
+        assert_eq!(slots.item_count(1), Some(0));
+        assert_eq!(slots.item_count(2), Some(0));
     }
 
     #[test]
-    fn slot_state_arrays_multiple_stations() {
-        let mut arrays = SlotStateArrays::new();
-
-        // Add stations with different slot counts
-        arrays.add_station(2); // Station 0: slots 0-1, flat indices 0-1
-        arrays.add_station(3); // Station 1: slots 0-2, flat indices 2-4
-        arrays.add_station(1); // Station 2: slot 0, flat index 5
-
-        assert_eq!(arrays.station_count(), 3);
-        assert_eq!(arrays.total_slot_count(), 6);
-        assert_eq!(arrays.slot_count(0), 2);
-        assert_eq!(arrays.slot_count(1), 3);
-        assert_eq!(arrays.slot_count(2), 1);
-
-        // Verify flat index calculation
-        assert_eq!(arrays.try_flat_idx(0, 0), Some(0));
-        assert_eq!(arrays.try_flat_idx(0, 1), Some(1));
-        assert_eq!(arrays.try_flat_idx(1, 0), Some(2));
-        assert_eq!(arrays.try_flat_idx(1, 1), Some(3));
-        assert_eq!(arrays.try_flat_idx(1, 2), Some(4));
-        assert_eq!(arrays.try_flat_idx(2, 0), Some(5));
-
-        // Modify and verify values are isolated
-        arrays.set_item_count(0, 0, 10);
-        arrays.set_item_count(1, 1, 20);
-        arrays.set_item_count(2, 0, 30);
-
-        assert_eq!(arrays.item_count(0, 0), Some(10));
-        assert_eq!(arrays.item_count(0, 1), Some(0)); // Unchanged
-        assert_eq!(arrays.item_count(1, 0), Some(0)); // Unchanged
-        assert_eq!(arrays.item_count(1, 1), Some(20));
-        assert_eq!(arrays.item_count(2, 0), Some(30));
+    fn station_slots_default_is_empty() {
+        let slots = StationSlots::default();
+        assert_eq!(slots.slot_count(), 0);
+        assert!(slots.is_empty());
+        assert_eq!(slots.item_count(0), None);
     }
 
     #[test]
-    fn slot_state_arrays_invalid_indices() {
-        let mut arrays = SlotStateArrays::new();
-        arrays.add_station(2);
-        arrays.add_station(3);
-
-        // Invalid station index
-        assert_eq!(arrays.try_flat_idx(5, 0), None);
-        assert_eq!(arrays.item_count(5, 0), None);
-        assert_eq!(arrays.available_to_supply(5, 0), None);
-
-        // Invalid slot index for station 0 (has 2 slots)
-        assert_eq!(arrays.try_flat_idx(0, 2), None);
-        assert_eq!(arrays.try_flat_idx(0, 10), None);
-        assert_eq!(arrays.item_count(0, 5), None);
-
-        // Invalid slot index for station 1 (has 3 slots)
-        assert_eq!(arrays.try_flat_idx(1, 3), None);
-        assert_eq!(arrays.item_count(1, 3), None);
-
-        // Empty arrays
-        let empty = SlotStateArrays::new();
-        assert_eq!(empty.try_flat_idx(0, 0), None);
-        assert_eq!(empty.slot_count(0), 0);
+    fn station_slots_out_of_bounds_returns_none() {
+        let slots = StationSlots::new(2);
+        assert_eq!(slots.item_count(2), None);
+        assert_eq!(slots.item_count(10), None);
+        assert_eq!(slots.available_to_supply(5), None);
+        assert_eq!(slots.available_to_receive(5, 100), None);
+        assert_eq!(slots.space_needed(5, 100), None);
     }
 
     #[test]
-    fn slot_state_arrays_derived_values() {
-        let mut arrays = SlotStateArrays::new();
-        arrays.add_station(2);
+    fn station_slots_derived_values() {
+        let mut slots = StationSlots::new(2);
 
         // Set up: item_count=50, reserved_outgoing=10, reserved_incoming=5
-        arrays.set_item_count(0, 0, 50);
-        arrays.reserve_outgoing(0, 0, 10);
-        arrays.reserve_incoming(0, 0, 5);
+        slots.set_item_count(0, 50);
+        slots.reserve_outgoing(0, 10);
+        slots.reserve_incoming(0, 5);
 
         // available_to_supply = item_count - reserved_outgoing = 50 - 10 = 40
-        assert_eq!(arrays.available_to_supply(0, 0), Some(40));
+        assert_eq!(slots.available_to_supply(0), Some(40));
 
         // available_to_receive (capacity=100) = 100 - (50 + 5) = 45
-        assert_eq!(arrays.available_to_receive(0, 0, 100), Some(45));
+        assert_eq!(slots.available_to_receive(0, 100), Some(45));
 
         // space_needed (capacity=100) = 100 - 50 = 50
-        assert_eq!(arrays.space_needed(0, 0, 100), Some(50));
+        assert_eq!(slots.space_needed(0, 100), Some(50));
     }
 
     #[test]
-    fn slot_state_arrays_mutations() {
-        let mut arrays = SlotStateArrays::new();
-        arrays.add_station(1);
+    fn station_slots_mutations() {
+        let mut slots = StationSlots::new(1);
 
         // Test add_items
-        arrays.add_items(0, 0, 50);
-        assert_eq!(arrays.item_count(0, 0), Some(50));
+        slots.add_items(0, 50);
+        assert_eq!(slots.item_count(0), Some(50));
 
         // Test reserve_outgoing
-        arrays.reserve_outgoing(0, 0, 20);
-        assert_eq!(arrays.reserved_outgoing(0, 0), Some(20));
+        slots.reserve_outgoing(0, 20);
+        assert_eq!(slots.reserved_outgoing(0), Some(20));
 
         // Test remove_items (item count only, no reservation clearing)
-        arrays.remove_items(0, 0, 15);
-        assert_eq!(arrays.item_count(0, 0), Some(35));
-        assert_eq!(arrays.reserved_outgoing(0, 0), Some(20)); // unchanged
+        slots.remove_items(0, 15);
+        assert_eq!(slots.item_count(0), Some(35));
+        assert_eq!(slots.reserved_outgoing(0), Some(20)); // unchanged
 
         // Test remove_items_with_reservation (clears reserved_outgoing)
-        arrays.remove_items_with_reservation(0, 0, 10);
-        assert_eq!(arrays.item_count(0, 0), Some(25));
-        assert_eq!(arrays.reserved_outgoing(0, 0), Some(10));
+        slots.remove_items_with_reservation(0, 10);
+        assert_eq!(slots.item_count(0), Some(25));
+        assert_eq!(slots.reserved_outgoing(0), Some(10));
 
         // Test reserve_incoming
-        arrays.reserve_incoming(0, 0, 10);
-        assert_eq!(arrays.reserved_incoming(0, 0), Some(10));
+        slots.reserve_incoming(0, 10);
+        assert_eq!(slots.reserved_incoming(0), Some(10));
 
         // Test clear_incoming_reservation
-        arrays.clear_incoming_reservation(0, 0, 7);
-        assert_eq!(arrays.reserved_incoming(0, 0), Some(3));
+        slots.clear_incoming_reservation(0, 7);
+        assert_eq!(slots.reserved_incoming(0), Some(3));
 
         // Test clear_slot
-        arrays.clear_slot(0, 0);
-        assert_eq!(arrays.item_count(0, 0), Some(0));
-        assert_eq!(arrays.reserved_outgoing(0, 0), Some(0));
-        assert_eq!(arrays.reserved_incoming(0, 0), Some(0));
+        slots.clear_slot(0);
+        assert_eq!(slots.item_count(0), Some(0));
+        assert_eq!(slots.reserved_outgoing(0), Some(0));
+        assert_eq!(slots.reserved_incoming(0), Some(0));
     }
 
     #[test]
-    fn slot_state_arrays_unchecked_access() {
-        let mut arrays = SlotStateArrays::new();
-        arrays.add_station(2);
-        arrays.add_station(3);
+    fn station_slots_unchecked_access() {
+        let mut slots = StationSlots::new(3);
 
-        // Validate once, then use unchecked access
-        let flat_idx = arrays.try_flat_idx(1, 1).unwrap();
-        assert_eq!(flat_idx, 3);
+        slots.add_items_unchecked(1, 100);
+        assert_eq!(slots.item_count_unchecked(1), 100);
 
-        // Use _at methods
-        arrays.add_items_at(flat_idx, 100);
-        assert_eq!(arrays.item_count_at(flat_idx), 100);
+        slots.set_reserved_outgoing(1, 30);
+        assert_eq!(slots.reserved_outgoing_unchecked(1), 30);
+        assert_eq!(slots.available_to_supply_unchecked(1), 70);
 
-        arrays.reserve_outgoing_at(flat_idx, 30);
-        assert_eq!(arrays.reserved_outgoing_at(flat_idx), 30);
-        assert_eq!(arrays.available_to_supply_at(flat_idx), 70);
+        slots.set_reserved_incoming(1, 20);
+        assert_eq!(slots.reserved_incoming_unchecked(1), 20);
+        assert_eq!(slots.available_to_receive_unchecked(1, 200), 80);
+    }
 
-        arrays.reserve_incoming_at(flat_idx, 20);
-        assert_eq!(arrays.reserved_incoming_at(flat_idx), 20);
-        assert_eq!(arrays.available_to_receive_at(flat_idx, 200), 80);
+    #[test]
+    fn station_slots_independent_per_station() {
+        // Two separate StationSlots instances are entirely independent
+        // heaps; mutating one never touches the other.
+        let mut a = StationSlots::new(2);
+        let mut b = StationSlots::new(3);
+
+        a.set_item_count(0, 10);
+        b.set_item_count(1, 20);
+
+        assert_eq!(a.item_count(0), Some(10));
+        assert_eq!(a.item_count(1), Some(0));
+        assert_eq!(b.item_count(0), Some(0));
+        assert_eq!(b.item_count(1), Some(20));
+        assert_eq!(b.item_count(2), Some(0));
     }
 
     // =========================================================================
@@ -1744,10 +1738,11 @@ mod tests {
         );
 
         // Slot states should have 3 slots for this station, all zero.
-        assert_eq!(arrays.slot_states().slot_count(id.idx()), 3);
-        assert_eq!(arrays.slot_states().item_count(id.idx(), 0), Some(0));
-        assert_eq!(arrays.slot_states().item_count(id.idx(), 1), Some(0));
-        assert_eq!(arrays.slot_states().item_count(id.idx(), 2), Some(0));
+        let slots = arrays.station_slots(id).expect("station slots exist");
+        assert_eq!(slots.slot_count(), 3);
+        assert_eq!(slots.item_count(0), Some(0));
+        assert_eq!(slots.item_count(1), Some(0));
+        assert_eq!(slots.item_count(2), Some(0));
     }
 
     #[test]

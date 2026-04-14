@@ -607,8 +607,7 @@ fn drone_logistics_end_to_end() {
             .unwrap()
             .drone_state()
             .station_arrays()
-            .slot_states()
-            .item_count(demander_global_id.local.0 as usize, 0)
+            .slot_state_item_count(demander_global_id.local.0 as usize, 0)
             .unwrap(),
         0
     );
@@ -628,8 +627,7 @@ fn drone_logistics_end_to_end() {
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(demander_global_id.local.0 as usize, 0)
+        .slot_state_item_count(demander_global_id.local.0 as usize, 0)
         .unwrap();
     assert!(
         demander_items > 0,
@@ -645,8 +643,7 @@ fn drone_logistics_end_to_end() {
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(supplier_global_id.local.0 as usize, 0)
+        .slot_state_item_count(supplier_global_id.local.0 as usize, 0)
         .unwrap();
     assert!(
         supplier_items < 50,

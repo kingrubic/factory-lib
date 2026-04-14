@@ -261,7 +261,16 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   consulted only at wire ingress via
 ///   `World::validate_fluid_consumer_ref` / `validate_fluid_producer_ref`.
 ///   This closes out the narrow-id migration umbrella (#72).
-pub const SAVE_VERSION: u32 = 15;
+/// - `16`: `SlotStateArrays` (a flat base-offset SoA over all station
+///   slots) is replaced by `Vec<StationSlots>`, a parallel column on
+///   `SegmentStationArrays` where each live station owns its own inner
+///   SoA. `SegmentStationArrays` joins the standard
+///   `impl_tombstoned_arrays!` path (previously `compact = unsupported`)
+///   and gains real slot reuse: `add` now consumes `free_list` with a
+///   generation bump, and `compact_tail` drops trailing tombstones
+///   across every parallel column. The `Mismatch` branch of
+///   `validate_station_ref` becomes reachable.
+pub const SAVE_VERSION: u32 = 16;
 
 /// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
 ///

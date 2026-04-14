@@ -3700,20 +3700,14 @@ mod power_consumer_sidecar_tests {
 #[cfg(test)]
 mod station_sidecar_tests {
     //! Tests for the `SegmentStationArrays` per-slot generation sidecar
-    //! and `World::validate_station_ref` (#83 Part B). `StationId` is a
-    //! narrow `u16` segment-local slot index.
+    //! and `World::validate_station_ref`. `StationId` is a narrow `u16`
+    //! segment-local slot index.
     //!
-    //! **Known gap, intentional for this migration**: `add` is currently
-    //! append-only and does not consume the `free_list`. The flat
-    //! per-station base-offset layout of `SlotStateArrays` would need a
-    //! `reset_station` splice to safely rewrite a tombstoned slot's
-    //! storage in place. Until that lands, `add` never bumps the
-    //! generation sidecar and the `Mismatch` branch of
-    //! `validate_station_ref` is unreachable via the normal flow. The
-    //! scaffolding is still valuable: the `NotFound` branch catches
-    //! stale refs to tombstoned slots today, and when slot reuse lands
-    //! it will pick up the generation-bump automatically via the
-    //! existing `mark_removed`/`add` pair.
+    //! Stations use the standard `TombstonedArrays` lifecycle: `add`
+    //! consumes freed slots from `free_list` (bumping the per-slot
+    //! generation on reuse) and `remove_station` tombstones in place.
+    //! The `NotFound` branch catches stale refs to tombstoned slots and
+    //! the `Mismatch` branch catches stale refs to reused slots.
     use super::*;
     use crate::drone::config::{StationConfig, StationSlotConfig};
     use crate::utils::builders::SegmentBuilder;
@@ -3778,9 +3772,8 @@ mod station_sidecar_tests {
     #[test]
     fn remove_tombstones_slot_without_bumping() {
         // `remove_station` marks the slot dead but does not bump the
-        // sidecar — the bump happens on reuse. Since `add` is currently
-        // append-only, tombstoned slots keep their pre-remove generation
-        // indefinitely.
+        // sidecar — the bump happens on reuse. A tombstoned-but-unreused
+        // slot keeps its pre-remove generation.
         let (world, seg_id) = make_world_with_segment();
         let r = alloc_station(&world, seg_id);
         assert!(remove_station(&world, r));
@@ -3788,6 +3781,31 @@ mod station_sidecar_tests {
             current_generation(&world, r),
             Some(0),
             "tombstoned slot should keep its pre-remove generation until reuse",
+        );
+    }
+
+    #[test]
+    fn reuse_bumps_generation_and_reuses_slot_index() {
+        // After remove + add, `add` pops the freed slot from the
+        // `free_list` and bumps `generations[idx]` via `wrapping_add(1)`.
+        // The reused slot has the same index as the removed slot but a
+        // distinct generation, enabling wire-ABA detection through
+        // `validate_station_ref`.
+        let (world, seg_id) = make_world_with_segment();
+        let r = alloc_station(&world, seg_id);
+        assert_eq!(current_generation(&world, r), Some(0));
+
+        assert!(remove_station(&world, r));
+
+        let r2 = alloc_station(&world, seg_id);
+        assert_eq!(
+            r2.local, r.local,
+            "min-first reuse should hand back the same slot index",
+        );
+        assert_eq!(
+            current_generation(&world, r2),
+            Some(1),
+            "reuse should bump the generation sidecar",
         );
     }
 
@@ -3825,13 +3843,23 @@ mod station_sidecar_tests {
     }
 
     #[test]
-    fn validate_rejects_generation_mismatch_on_live_slot() {
-        // With no reuse path today, we synthesize a generation mismatch
-        // by claiming a non-zero generation on a freshly-allocated slot.
-        // Exercises the `Mismatch` branch without relying on slot reuse.
+    fn validate_rejects_generation_mismatch_on_reused_slot() {
+        // Real ABA path: allocate a slot, capture its generation, remove
+        // it, allocate a new station (which reuses the slot and bumps
+        // the generation), then try to validate the old ref. The slot
+        // index still matches but the claimed generation is stale, so
+        // validation hits `Mismatch`.
         let (world, seg_id) = make_world_with_segment();
         let r = alloc_station(&world, seg_id);
-        let err = world.validate_station_ref(r, 7).unwrap_err();
+        let stale_generation = current_generation(&world, r).unwrap();
+        assert!(remove_station(&world, r));
+        let r2 = alloc_station(&world, seg_id);
+        assert_eq!(
+            r2.local, r.local,
+            "min-first reuse should hand back the same slot index",
+        );
+
+        let err = world.validate_station_ref(r, stale_generation).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -3839,11 +3867,46 @@ mod station_sidecar_tests {
                 current_generation,
             } => {
                 assert_eq!(got_r, r);
-                assert_eq!(claimed_generation, 7);
-                assert_eq!(current_generation, 0);
+                assert_eq!(claimed_generation, 0);
+                assert_eq!(current_generation, 1);
             }
             StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
         }
+
+        // The new ref with the current generation validates cleanly.
+        assert!(world.validate_station_ref(r2, 1).is_ok());
+    }
+
+    #[test]
+    fn compact_tail_drops_trailing_tombstones() {
+        // Previously unreachable: `SegmentStationArrays` used
+        // `compact = unsupported`, which panicked. After the stations
+        // refactor, `compact_tail` walks every parallel column (including
+        // the per-station `Vec<StationSlots>`) and drops trailing dead
+        // slots.
+        let (world, seg_id) = make_world_with_segment();
+        let r0 = alloc_station(&world, seg_id);
+        let r1 = alloc_station(&world, seg_id);
+        let r2 = alloc_station(&world, seg_id);
+
+        // Tombstone the trailing two.
+        assert!(remove_station(&world, r1));
+        assert!(remove_station(&world, r2));
+
+        {
+            let seg_arc = world.segment(seg_id).unwrap();
+            let mut seg = seg_arc.lock().unwrap();
+            let arrays = seg.drone_state_mut().station_arrays_mut();
+            arrays.compact_tail();
+            assert_eq!(arrays.len(), 1);
+            assert_eq!(arrays.alive_count(), 1);
+            assert_eq!(arrays.dead_count(), 0);
+        }
+
+        // r0 still validates; r1/r2 are now out of range.
+        assert!(world.validate_station_ref(r0, 0).is_ok());
+        let err = world.validate_station_ref(r1, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]

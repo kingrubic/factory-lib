@@ -405,8 +405,7 @@ fn drone_transfers_items_between_segments() {
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(0, 0)
+        .slot_state_item_count(0, 0)
         .unwrap_or(0);
 
     assert!(
@@ -513,14 +512,12 @@ fn multi_segment_production_chain() {
     let demander_c_items = segment_2_guard
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(0, 0)
+        .slot_state_item_count(0, 0)
         .unwrap_or(0);
     let demander_f_items = segment_2_guard
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(1, 0)
+        .slot_state_item_count(1, 0)
         .unwrap_or(0);
 
     assert!(
@@ -675,8 +672,7 @@ fn get_station_slot_items(
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(station_idx as usize, slot_idx)
+        .slot_state_item_count(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
 
@@ -2696,11 +2692,15 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 
         let seg_2_ref = world.segment(seg_2_id).unwrap();
         let guard = seg_2_ref.lock().unwrap();
-        let slot_states = guard.drone_state().station_arrays().slot_states();
+        let station_arrays = guard.drone_state().station_arrays();
 
         for station_idx in 0..2usize {
-            let items = slot_states.item_count(station_idx, 0).unwrap_or(0);
-            let reserved = slot_states.reserved_incoming(station_idx, 0).unwrap_or(0);
+            let items = station_arrays
+                .slot_state_item_count(station_idx, 0)
+                .unwrap_or(0);
+            let reserved = station_arrays
+                .slot_state_reserved_incoming(station_idx, 0)
+                .unwrap_or(0);
             assert!(
                 items + reserved <= SLOT_CAPACITY,
                 "Tick {tick}: station {station_idx} items ({items}) + reserved ({reserved}) \

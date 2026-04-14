@@ -1714,10 +1714,9 @@ impl<'a> SegmentMutation<'a> {
         slot: StationSlotId,
         quantity: u16,
     ) -> Option<u16> {
-        let si = id.0 as usize;
         let sl = slot.0 as usize;
         let arrays = self.segment.drone_state.station_arrays_mut();
-        let count_before = arrays.slot_states().item_count(si, sl)?;
+        let count_before = arrays.station_slots(id)?.item_count(sl)?;
         arrays.add_items(id, slot, quantity);
         arrays.wake(id);
         Some(count_before + quantity)
@@ -1731,10 +1730,9 @@ impl<'a> SegmentMutation<'a> {
         slot: StationSlotId,
         quantity: u16,
     ) -> Option<u16> {
-        let si = id.0 as usize;
         let sl = slot.0 as usize;
         let arrays = self.segment.drone_state.station_arrays_mut();
-        let count = arrays.slot_states().item_count(si, sl)?;
+        let count = arrays.station_slots(id)?.item_count(sl)?;
         let removed = quantity.min(count);
         arrays.remove_items(id, slot, removed);
         arrays.wake(id);
@@ -3896,15 +3894,13 @@ fn resolve_buffered_node_ref(
         }
         BufferedNodeRef::ExistingStationSlot(station_id, slot_id) => {
             let slot_arrays = segment.drone_state().station_arrays().slot_states();
-            let station_count = slot_arrays.station_count();
-            if (station_id.0 as usize) >= station_count {
+            let Some(station_slots) = slot_arrays.get(station_id.0 as usize) else {
                 return Err(MutationError::StationSlotNotFound {
                     station: station_id,
                     slot: slot_id,
                 });
-            }
-            let slot_count = slot_arrays.slot_count(station_id.0 as usize);
-            if slot_id.0 as usize >= slot_count {
+            };
+            if slot_id.0 as usize >= station_slots.slot_count() {
                 return Err(MutationError::StationSlotNotFound {
                     station: station_id,
                     slot: slot_id,
@@ -3942,8 +3938,13 @@ fn resolve_buffered_node_ref(
                 },
             )?;
             let slot_arrays = segment.drone_state().station_arrays().slot_states();
-            let slot_count = slot_arrays.slot_count(local_id.0 as usize);
-            if slot_id.0 as usize >= slot_count {
+            let Some(station_slots) = slot_arrays.get(local_id.0 as usize) else {
+                return Err(MutationError::StationSlotNotFound {
+                    station: local_id,
+                    slot: slot_id,
+                });
+            };
+            if slot_id.0 as usize >= station_slots.slot_count() {
                 return Err(MutationError::StationSlotNotFound {
                     station: local_id,
                     slot: slot_id,

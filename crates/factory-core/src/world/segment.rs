@@ -1523,11 +1523,10 @@ impl Segment {
         let si = station_id.0 as usize;
         let sl = slot_id.0 as usize;
 
-        let (wake_downstream, wake_upstream) = match self
-            .drone_state
-            .station_arrays_mut()
-            .slot_states_mut()
-            .check_and_clear_transitions(si, sl)
+        let slot_states = self.drone_state.station_arrays_mut().slot_states_mut();
+        let (wake_downstream, wake_upstream) = match slot_states
+            .get_mut(si)
+            .and_then(|slots| slots.check_and_clear_transitions(sl))
         {
             Some(flags) => flags,
             None => return,
@@ -1588,15 +1587,17 @@ impl Segment {
         let config = arrays.config(id)?.clone();
         let consumer_id = arrays.power_consumer_id(id);
 
+        let station_slots = arrays.station_slots(id);
         let slots: Vec<StationSlotInfo> = (0..config.slots.len())
-            .map(|i| {
-                let slot_states = arrays.slot_states();
-                StationSlotInfo {
-                    config: config.slots[i].clone(),
-                    item_count: slot_states.item_count(id.0 as usize, i).unwrap_or(0),
-                    reserved_outgoing: slot_states.reserved_outgoing(id.0 as usize, i).unwrap_or(0),
-                    reserved_incoming: slot_states.reserved_incoming(id.0 as usize, i).unwrap_or(0),
-                }
+            .map(|i| StationSlotInfo {
+                config: config.slots[i].clone(),
+                item_count: station_slots.and_then(|s| s.item_count(i)).unwrap_or(0),
+                reserved_outgoing: station_slots
+                    .and_then(|s| s.reserved_outgoing(i))
+                    .unwrap_or(0),
+                reserved_incoming: station_slots
+                    .and_then(|s| s.reserved_incoming(i))
+                    .unwrap_or(0),
             })
             .collect();
 

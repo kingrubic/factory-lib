@@ -649,11 +649,12 @@ impl ValidatedCyclicGeneratorRef {
 /// `world` can consume it.
 //
 // No wire handler consumes `ValidatedStationRef` yet — this is
-// infrastructure for #83 Part B so the pattern shape is settled before
-// the protocol migration (#75) lands wire-reachable station mutations.
-// Suppress dead-code in non-test builds; the inline
-// `station_sidecar_tests` module in `orchestrator.rs` exercises every
-// item.
+// infrastructure for the protocol migration (#75), which will land
+// wire-reachable station mutations. The underlying ABA defense is
+// load-bearing today because `SegmentStationArrays` reuses slots and
+// bumps the generation sidecar on reuse. Suppress dead-code in
+// non-test builds; the inline `station_sidecar_tests` module in
+// `orchestrator.rs` exercises every item.
 // TODO(#86): remove this gate when the first wire handler consumes
 // `ValidatedStationRef`.
 #[cfg_attr(not(test), allow(dead_code))]

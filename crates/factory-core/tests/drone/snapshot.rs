@@ -278,8 +278,7 @@ fn drone_mid_flight_roundtrip() {
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(0, 0)
+        .slot_state_item_count(0, 0)
         .unwrap_or(0);
     assert!(
         orig_demander > 0,

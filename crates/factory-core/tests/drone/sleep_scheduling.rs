@@ -56,8 +56,7 @@ fn station_slot_items(
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(station_idx as usize, slot_idx)
+        .slot_state_item_count(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
 
@@ -75,8 +74,7 @@ fn station_slot_reserved_incoming(
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .reserved_incoming(station_idx as usize, slot_idx)
+        .slot_state_reserved_incoming(station_idx as usize, slot_idx)
         .unwrap_or(0)
 }
 

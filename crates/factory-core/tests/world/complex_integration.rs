@@ -163,8 +163,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(0, 0)
+        .slot_state_item_count(0, 0)
         .unwrap_or(0);
 
     assert!(
@@ -1456,8 +1455,7 @@ fn three_segment_drone_relay_chain() {
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(0, 0)
+        .slot_state_item_count(0, 0)
         .unwrap_or(0);
 
     assert!(
@@ -1489,8 +1487,7 @@ fn three_segment_drone_relay_chain() {
         .unwrap()
         .drone_state()
         .station_arrays()
-        .slot_states()
-        .item_count(0, 0)
+        .slot_state_item_count(0, 0)
         .unwrap_or(0);
 
     assert!(
