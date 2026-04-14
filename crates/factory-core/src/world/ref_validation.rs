@@ -15,11 +15,105 @@
 //! complete.
 
 use factory_types::{
-    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DroneNetworkId,
+    ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DenseId, DroneNetworkId,
     EnergyBufferId, FactoryRef, FluidConsumerRef, FluidNetworkRef, FluidProducerRef, FluidTankRef,
     PassiveConsumerId, PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId,
     RouterRef, StationRef, StorageRef,
 };
+
+use crate::utils::dense_map::DenseMap;
+use crate::utils::soa_lifecycle::TombstonedArrays;
+
+/// Generic five-step ABA validation primitive.
+///
+/// Every `World::validate_*_ref` method runs the same dance: bounds-check the
+/// slot, check liveness, compare generations. This collapses the three
+/// branches into one place so the `NotFound` / `Mismatch` policy lives once.
+///
+/// Callers that already have a tombstoned-SoA container should prefer
+/// [`check_tombstoned_generation`]; this primitive exists for the lookup
+/// shapes that don't fit (segment-local fluid networks, world-level
+/// `DenseMap` + bare-`Vec<u16>` sidecars).
+#[inline]
+pub(super) fn check_generation_parts<R: Copy>(
+    current_generation: Option<u16>,
+    is_alive: bool,
+    r: R,
+    claimed_generation: u16,
+) -> Result<(), StaleRefError<R>> {
+    let Some(current_generation) = current_generation else {
+        return Err(StaleRefError::NotFound {
+            r,
+            claimed_generation,
+        });
+    };
+    if !is_alive {
+        return Err(StaleRefError::NotFound {
+            r,
+            claimed_generation,
+        });
+    }
+    if current_generation != claimed_generation {
+        return Err(StaleRefError::Mismatch {
+            r,
+            claimed_generation,
+            current_generation,
+        });
+    }
+    Ok(())
+}
+
+/// Validates the ABA generation of a slot in a tombstoned SoA container.
+///
+/// Wraps [`check_generation_parts`] for any container that impls
+/// [`TombstonedArrays`] — i.e. every segment-local and world-level
+/// bespoke-SoA storage. Used by both `validate_*_ref` cohorts (segment-local
+/// and world-level) so the only thing each call site has to provide is the
+/// container reference and the typed id.
+#[inline]
+pub(super) fn check_tombstoned_generation<C, R>(
+    container: &C,
+    r: R,
+    id: C::Id,
+    claimed_generation: u16,
+) -> Result<(), StaleRefError<R>>
+where
+    C: TombstonedArrays,
+    R: Copy,
+{
+    check_generation_parts(
+        container.generation(id.to_index()),
+        container.is_valid(id),
+        r,
+        claimed_generation,
+    )
+}
+
+/// Validates the ABA generation of a `DenseMap` slot against a parallel
+/// `Vec<u16>` sidecar. Used by the world-level `PowerNetworkId` and
+/// `DroneNetworkId` validates, which don't have a `TombstonedArrays` impl
+/// because their storage shape (DenseMap of structs + sibling generations
+/// vec) predates the bespoke-SoA umbrella.
+#[inline]
+pub(super) fn check_dense_map_generation<K, V, R>(
+    map: &DenseMap<K, V>,
+    generations: &[u16],
+    r: R,
+    id: K,
+    claimed_generation: u16,
+) -> Result<(), StaleRefError<R>>
+where
+    K: DenseId,
+    R: Copy,
+{
+    let current_generation = generations.get(id.to_index()).copied();
+    check_generation_parts(
+        current_generation,
+        map.contains_key(id),
+        r,
+        claimed_generation,
+    )
+}
 
 /// Generic stale-ref error.
 ///

@@ -153,16 +153,6 @@ macro_rules! impl_tombstoned_arrays {
             }
         }
 
-        impl $Type {
-            /// Returns the stored generation counter for a slot, if the index
-            /// is in bounds. Consulted only at wire ingress via
-            /// `World::validate_*_ref`; internal `is_valid` is a pure liveness
-            /// bitmap check.
-            #[inline]
-            pub fn generation(&self, idx: usize) -> Option<u16> {
-                self.generations.get(idx).copied()
-            }
-        }
     };
 }
 

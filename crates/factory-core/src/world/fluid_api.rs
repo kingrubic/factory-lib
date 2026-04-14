@@ -599,6 +599,7 @@ impl World {
         r: FluidNetworkRef,
         claimed_generation: u16,
     ) -> Result<ValidatedFluidNetworkRef, StaleRefError<FluidNetworkRef>> {
+        use super::ref_validation::check_generation_parts;
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -606,25 +607,12 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        if segment.fluid_network(r.local).is_none() {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        let Some(current_generation) = segment.fluid_network_generation(r.local) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_generation_parts(
+            segment.fluid_network_generation(r.local),
+            segment.fluid_network(r.local).is_some(),
+            r,
+            claimed_generation,
+        )?;
         Ok(ValidatedFluidNetworkRef::new(r))
     }
 
@@ -645,6 +633,7 @@ impl World {
         r: FluidTankRef,
         claimed_generation: u16,
     ) -> Result<ValidatedFluidTankRef, StaleRefError<FluidTankRef>> {
+        use super::ref_validation::check_tombstoned_generation;
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -652,26 +641,7 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.fluid_tanks();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(segment.fluid_tanks(), r, r.local, claimed_generation)?;
         Ok(ValidatedFluidTankRef::new(r))
     }
 
@@ -694,6 +664,7 @@ impl World {
         r: PassiveFluidSourceRef,
         claimed_generation: u16,
     ) -> Result<ValidatedPassiveFluidSourceRef, StaleRefError<PassiveFluidSourceRef>> {
+        use super::ref_validation::check_tombstoned_generation;
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -701,26 +672,7 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.fluid_sources();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(segment.fluid_sources(), r, r.local, claimed_generation)?;
         Ok(ValidatedPassiveFluidSourceRef::new(r))
     }
 
@@ -733,6 +685,7 @@ impl World {
         r: FluidConsumerRef,
         claimed_generation: u16,
     ) -> Result<ValidatedFluidConsumerRef, StaleRefError<FluidConsumerRef>> {
+        use super::ref_validation::check_tombstoned_generation;
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -740,26 +693,12 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = &segment.fluid_buffers().consumers;
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(
+            &segment.fluid_buffers().consumers,
+            r,
+            r.local,
+            claimed_generation,
+        )?;
         Ok(ValidatedFluidConsumerRef::new(r))
     }
 
@@ -772,6 +711,7 @@ impl World {
         r: FluidProducerRef,
         claimed_generation: u16,
     ) -> Result<ValidatedFluidProducerRef, StaleRefError<FluidProducerRef>> {
+        use super::ref_validation::check_tombstoned_generation;
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -779,26 +719,12 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = &segment.fluid_buffers().producers;
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(
+            &segment.fluid_buffers().producers,
+            r,
+            r.local,
+            claimed_generation,
+        )?;
         Ok(ValidatedFluidProducerRef::new(r))
     }
 

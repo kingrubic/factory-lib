@@ -190,6 +190,16 @@ pub trait TombstonedArrays {
         idx < self.generations().len() && self.is_alive().get(idx)
     }
 
+    /// Returns the stored generation counter for a slot, or `None` if `idx`
+    /// is out of range. Wire-ingress validates use
+    /// `world::ref_validation::check_tombstoned_generation`, which calls
+    /// this; tests and the few public `*_generation()` accessors on `World`
+    /// also call it directly.
+    #[inline]
+    fn generation(&self, idx: usize) -> Option<u16> {
+        self.generations().get(idx).copied()
+    }
+
     /// Marks a slot as removed (tombstoned).
     ///
     /// This performs the common tombstone bookkeeping:

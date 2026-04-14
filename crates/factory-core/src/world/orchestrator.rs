@@ -714,7 +714,9 @@ impl World {
         super::ref_validation::ValidatedStorageRef,
         super::ref_validation::StaleRefError<StorageRef>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedStorageRef};
+        use super::ref_validation::{
+            StaleRefError, ValidatedStorageRef, check_tombstoned_generation,
+        };
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -722,26 +724,7 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.storage_arrays();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(segment.storage_arrays(), r, r.local, claimed_generation)?;
         Ok(ValidatedStorageRef::new(r))
     }
 
@@ -772,7 +755,9 @@ impl World {
         super::ref_validation::ValidatedConnectionBufferRef,
         super::ref_validation::StaleRefError<ConnectionBufferRef>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedConnectionBufferRef};
+        use super::ref_validation::{
+            StaleRefError, ValidatedConnectionBufferRef, check_tombstoned_generation,
+        };
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -780,26 +765,7 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.connection_buffers();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(segment.connection_buffers(), r, r.local, claimed_generation)?;
         Ok(ValidatedConnectionBufferRef::new(r))
     }
 
@@ -828,7 +794,9 @@ impl World {
         super::ref_validation::ValidatedRouterRef,
         super::ref_validation::StaleRefError<RouterRef>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedRouterRef};
+        use super::ref_validation::{
+            StaleRefError, ValidatedRouterRef, check_tombstoned_generation,
+        };
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -836,26 +804,7 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.router_arrays();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(segment.router_arrays(), r, r.local, claimed_generation)?;
         Ok(ValidatedRouterRef::new(r))
     }
 
@@ -884,7 +833,7 @@ impl World {
         super::ref_validation::ValidatedBeltRef,
         super::ref_validation::StaleRefError<BeltRef>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedBeltRef};
+        use super::ref_validation::{StaleRefError, ValidatedBeltRef, check_tombstoned_generation};
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -892,26 +841,7 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.belt_sleep_arrays();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(segment.belt_sleep_arrays(), r, r.local, claimed_generation)?;
         Ok(ValidatedBeltRef::new(r))
     }
 
@@ -940,7 +870,9 @@ impl World {
         super::ref_validation::ValidatedFactoryRef,
         super::ref_validation::StaleRefError<FactoryRef>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedFactoryRef};
+        use super::ref_validation::{
+            StaleRefError, ValidatedFactoryRef, check_tombstoned_generation,
+        };
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -948,26 +880,7 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.factory_arrays();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(segment.factory_arrays(), r, r.local, claimed_generation)?;
         Ok(ValidatedFactoryRef::new(r))
     }
 
@@ -994,7 +907,9 @@ impl World {
         super::ref_validation::ValidatedPowerConsumerRef,
         super::ref_validation::StaleRefError<PowerConsumerRef>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedPowerConsumerRef};
+        use super::ref_validation::{
+            StaleRefError, ValidatedPowerConsumerRef, check_tombstoned_generation,
+        };
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1002,26 +917,7 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.power_buffers();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(segment.power_buffers(), r, r.local, claimed_generation)?;
         Ok(ValidatedPowerConsumerRef::new(r))
     }
 
@@ -1045,7 +941,9 @@ impl World {
         super::ref_validation::ValidatedStationRef,
         super::ref_validation::StaleRefError<StationRef>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedStationRef};
+        use super::ref_validation::{
+            StaleRefError, ValidatedStationRef, check_tombstoned_generation,
+        };
         let Some(segment_arc) = self.segments.get(&r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1053,26 +951,12 @@ impl World {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        let arrays = segment.drone_state().station_arrays();
-        let Some(current_generation) = arrays.generation(r.local.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        check_tombstoned_generation(
+            segment.drone_state().station_arrays(),
+            r,
+            r.local,
+            claimed_generation,
+        )?;
         Ok(ValidatedStationRef::new(r))
     }
 
@@ -1099,27 +983,8 @@ impl World {
         super::ref_validation::ValidatedEnergyBufferRef,
         super::ref_validation::StaleRefError<EnergyBufferId>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedEnergyBufferRef};
-        let arrays = &self.energy_buffer_arrays;
-        let Some(current_generation) = arrays.generation(id.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(id) {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r: id,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        use super::ref_validation::{ValidatedEnergyBufferRef, check_tombstoned_generation};
+        check_tombstoned_generation(&self.energy_buffer_arrays, id, id, claimed_generation)?;
         Ok(ValidatedEnergyBufferRef::new(id))
     }
 
@@ -1139,27 +1004,8 @@ impl World {
         super::ref_validation::ValidatedPassiveConsumerRef,
         super::ref_validation::StaleRefError<PassiveConsumerId>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedPassiveConsumerRef};
-        let arrays = &self.passive_consumer_arrays;
-        let Some(current_generation) = arrays.generation(id.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(id) {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r: id,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        use super::ref_validation::{ValidatedPassiveConsumerRef, check_tombstoned_generation};
+        check_tombstoned_generation(&self.passive_consumer_arrays, id, id, claimed_generation)?;
         Ok(ValidatedPassiveConsumerRef::new(id))
     }
 
@@ -1180,27 +1026,8 @@ impl World {
         super::ref_validation::ValidatedActivePowerBufferRef,
         super::ref_validation::StaleRefError<ActivePowerBufferId>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedActivePowerBufferRef};
-        let arrays = &self.active_power_buffer_arrays;
-        let Some(current_generation) = arrays.generation(id.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(id) {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r: id,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        use super::ref_validation::{ValidatedActivePowerBufferRef, check_tombstoned_generation};
+        check_tombstoned_generation(&self.active_power_buffer_arrays, id, id, claimed_generation)?;
         Ok(ValidatedActivePowerBufferRef::new(id))
     }
 
@@ -1221,27 +1048,8 @@ impl World {
         super::ref_validation::ValidatedPassiveGeneratorRef,
         super::ref_validation::StaleRefError<PassiveGeneratorId>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedPassiveGeneratorRef};
-        let arrays = &self.passive_generator_arrays;
-        let Some(current_generation) = arrays.generation(id.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(id) {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r: id,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        use super::ref_validation::{ValidatedPassiveGeneratorRef, check_tombstoned_generation};
+        check_tombstoned_generation(&self.passive_generator_arrays, id, id, claimed_generation)?;
         Ok(ValidatedPassiveGeneratorRef::new(id))
     }
 
@@ -1261,27 +1069,8 @@ impl World {
         super::ref_validation::ValidatedCyclicGeneratorRef,
         super::ref_validation::StaleRefError<CyclicGeneratorId>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedCyclicGeneratorRef};
-        let arrays = &self.cyclic_generator_arrays;
-        let Some(current_generation) = arrays.generation(id.idx()) else {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        };
-        if !arrays.is_valid(id) {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r: id,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        use super::ref_validation::{ValidatedCyclicGeneratorRef, check_tombstoned_generation};
+        check_tombstoned_generation(&self.cyclic_generator_arrays, id, id, claimed_generation)?;
         Ok(ValidatedCyclicGeneratorRef::new(id))
     }
 
@@ -1310,27 +1099,14 @@ impl World {
         super::ref_validation::ValidatedPowerNetworkRef,
         super::ref_validation::StaleRefError<PowerNetworkId>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedPowerNetworkRef};
-        let idx = id.idx();
-        let Some(&current_generation) = self.power_network_generations.get(idx) else {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        };
-        if !self.power_networks.contains_key(id) {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r: id,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        use super::ref_validation::{ValidatedPowerNetworkRef, check_dense_map_generation};
+        check_dense_map_generation(
+            &self.power_networks,
+            &self.power_network_generations,
+            id,
+            id,
+            claimed_generation,
+        )?;
         Ok(ValidatedPowerNetworkRef::new(id))
     }
 
@@ -1355,27 +1131,14 @@ impl World {
         super::ref_validation::ValidatedDroneNetworkRef,
         super::ref_validation::StaleRefError<DroneNetworkId>,
     > {
-        use super::ref_validation::{StaleRefError, ValidatedDroneNetworkRef};
-        let idx = id.idx();
-        let Some(&current_generation) = self.drone_network_generations.get(idx) else {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        };
-        if !self.drone_networks.contains_key(id) {
-            return Err(StaleRefError::NotFound {
-                r: id,
-                claimed_generation,
-            });
-        }
-        if current_generation != claimed_generation {
-            return Err(StaleRefError::Mismatch {
-                r: id,
-                claimed_generation,
-                current_generation,
-            });
-        }
+        use super::ref_validation::{ValidatedDroneNetworkRef, check_dense_map_generation};
+        check_dense_map_generation(
+            &self.drone_networks,
+            &self.drone_network_generations,
+            id,
+            id,
+            claimed_generation,
+        )?;
         Ok(ValidatedDroneNetworkRef::new(id))
     }
 
