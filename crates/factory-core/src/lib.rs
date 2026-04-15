@@ -24,6 +24,23 @@ pub mod world;
 pub use factory_types;
 
 use crate::world::World;
+use factory_types::Ticks;
+
+/// Cadence at which `ServerTick` broadcasts a per-world [`World::state_hash`]
+/// for client-side desync detection.
+///
+/// Clients compare their locally-computed `state_hash` to the broadcast; a
+/// mismatch triggers a client-initiated resync. 32 ticks = 1 second at 32
+/// TPS, which bounds detection latency without paying the full-snapshot
+/// hash cost on every tick. Tuning knob, not a protocol constant —
+/// changing it is backwards-compatible.
+///
+/// See gh #67 for the incremental (Merkle-style) hash optimisation that
+/// will eventually make per-tick hashing cheap enough to drop this
+/// cadence to 1.
+///
+/// [`World::state_hash`]: crate::world::World::state_hash
+pub const CHECKSUM_INTERVAL_TICKS: Ticks = 32;
 
 /// Owns a `World`. The single point of `World` ownership for every deployment
 /// mode — `NetworkedClient`, `DedicatedServer`, and `ListenHost` all hold exactly
