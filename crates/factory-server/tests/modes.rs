@@ -1,10 +1,10 @@
-//! Integration tests for ServerSubsystem.
+//! Integration tests for DedicatedServer.
 
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
-use factory_server::{ClientHandle, ServerInput, ServerOutput, ServerSubsystem};
+use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::SegmentId;
 
 /// Creates an empty segment for testing.
@@ -34,7 +34,7 @@ fn test_world() -> World {
 #[test]
 fn subsystem_creates_with_world() {
     let world = test_world();
-    let subsystem = ServerSubsystem::new(world);
+    let subsystem = DedicatedServer::new(world);
 
     assert_eq!(subsystem.current_tick(), 0);
     assert_eq!(subsystem.client_count(), 0);
@@ -43,7 +43,7 @@ fn subsystem_creates_with_world() {
 
 #[test]
 fn subsystem_empty_creates_new_world() {
-    let subsystem = ServerSubsystem::empty();
+    let subsystem = DedicatedServer::empty();
 
     assert_eq!(subsystem.current_tick(), 0);
     assert_eq!(subsystem.client_count(), 0);
@@ -52,7 +52,7 @@ fn subsystem_empty_creates_new_world() {
 
 #[test]
 fn subsystem_tick_produces_outputs() {
-    let mut subsystem = ServerSubsystem::new(test_world());
+    let mut subsystem = DedicatedServer::new(test_world());
 
     // Assign a client
     subsystem.process(ServerInput::AssignClient {
@@ -80,7 +80,7 @@ fn subsystem_tick_produces_outputs() {
 
 #[test]
 fn lockstep_waits_for_all_clients() {
-    let mut subsystem = ServerSubsystem::new(test_world());
+    let mut subsystem = DedicatedServer::new(test_world());
 
     // Add two clients
     subsystem.process(ServerInput::AssignClient {
@@ -119,7 +119,7 @@ fn lockstep_waits_for_all_clients() {
 
 #[test]
 fn force_tick_ignores_ack_requirement() {
-    let mut subsystem = ServerSubsystem::new(test_world());
+    let mut subsystem = DedicatedServer::new(test_world());
 
     // Add a client that won't ack
     subsystem.process(ServerInput::AssignClient {
@@ -138,21 +138,8 @@ fn force_tick_ignores_ack_requirement() {
 }
 
 #[test]
-fn world_mutable_access() {
-    let mut subsystem = ServerSubsystem::empty();
-
-    // Can mutate the world directly
-    subsystem
-        .world_mut()
-        .insert_segment(SegmentId::new(0, 0), empty_segment())
-        .unwrap();
-
-    assert_eq!(subsystem.world().segment_count(), 1);
-}
-
-#[test]
 fn tick_completed_contains_entities_to_sync() {
-    let mut subsystem = ServerSubsystem::new(test_world());
+    let mut subsystem = DedicatedServer::new(test_world());
 
     let outputs = subsystem.force_tick();
 

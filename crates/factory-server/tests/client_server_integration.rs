@@ -1,6 +1,6 @@
 //! Integration tests: server + client(s) running in-process without serialization.
 //!
-//! Validates end-to-end mutation flow between `ServerSubsystem` (server) and
+//! Validates end-to-end mutation flow between `DedicatedServer` (server) and
 //! `NetworkedClient` (client) by passing `ServerInput`/`ServerOutput`/
 //! `ClientInput`/`ClientOutput` directly.
 
@@ -9,12 +9,12 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{StorageSpec, World};
 use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
-use factory_server::{ClientHandle, ClientSyncState, ServerInput, ServerOutput, ServerSubsystem};
+use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
 
 /// A test harness that runs a server and multiple clients in-process.
 struct TestHarness {
-    server: ServerSubsystem,
+    server: DedicatedServer,
     clients: Vec<(ClientHandle, NetworkedClient)>,
     segment_id: SegmentId,
     cfg: SlotLimitConfigId,
@@ -36,7 +36,7 @@ impl TestHarness {
             .build_with_world(&world);
         let segment_id = world.add_segment(segment).unwrap();
 
-        let mut server = ServerSubsystem::new(world);
+        let mut server = DedicatedServer::new(world);
 
         let mut clients = Vec::new();
         for i in 0..num_clients {
@@ -363,7 +363,7 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 // =============================================================================
 
 /// Helper to create a server with a production chain that produces items.
-fn setup_production_server() -> (ServerSubsystem, SegmentId, SlotLimitConfigId) {
+fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
     let mut world = World::new();
     let power_node = world.add_power_node();
     let _network = world.network_for_node(power_node).unwrap();
@@ -379,13 +379,13 @@ fn setup_production_server() -> (ServerSubsystem, SegmentId, SlotLimitConfigId) 
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
 
-    let server = ServerSubsystem::new(world);
+    let server = DedicatedServer::new(world);
     (server, segment_id, cfg)
 }
 
 /// Helper to join a client via world snapshot (the Phase 6 flow).
 fn join_client_via_snapshot(
-    server: &mut ServerSubsystem,
+    server: &mut DedicatedServer,
     client_handle: ClientHandle,
     segment_id: SegmentId,
 ) -> NetworkedClient {
@@ -649,7 +649,7 @@ fn multiple_segments_snapshot_sync() {
         .build_with_world(&world);
     let seg_id_2 = world.add_segment(segment2).unwrap();
 
-    let mut server = ServerSubsystem::new(world);
+    let mut server = DedicatedServer::new(world);
 
     // Run 200 ticks
     for _ in 0..200 {
@@ -832,7 +832,7 @@ fn dispatch_to_client_no_ack(
 
 /// Dispatch server outputs to a single client, forwarding acks back to the server.
 fn dispatch_to_client(
-    server: &mut ServerSubsystem,
+    server: &mut DedicatedServer,
     outputs: &[ServerOutput],
     handle: ClientHandle,
     client: &mut NetworkedClient,
