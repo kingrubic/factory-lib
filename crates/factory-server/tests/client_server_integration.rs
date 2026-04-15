@@ -48,8 +48,10 @@ impl TestHarness {
                 segments: vec![segment_id],
             });
 
-            // Set up client with matching initial state (offline mode, manually driven)
-            let mut client = NetworkedClient::new_offline();
+            // Set up client with matching initial state (manually driven,
+            // bypassing the welcome handshake — this is NOT a listen-host,
+            // just a detached networked client stub for harness testing).
+            let mut client = NetworkedClient::new_standalone();
             client.add_slot_limit_config(SlotLimitConfig::unlimited());
             let client_segment = SegmentBuilder::new()
                 .storage(100, cfg)

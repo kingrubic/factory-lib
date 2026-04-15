@@ -354,6 +354,32 @@ impl DedicatedServer {
 }
 
 impl ServerSubsystem {
+    /// Constructs a bare `ServerSubsystem` sidecar (no `World` ownership)
+    /// with a caller-supplied apply-delay function. Used by
+    /// `factory-host::ListenHost` which owns the shared `SimHost` externally.
+    ///
+    /// `apply_delay_fn` returns the number of ticks to delay before applying
+    /// a scheduled mutation. `ListenHost::new` passes a minimum-delay
+    /// closure (`|_| 1`): `execute_tick_impl` drains the pending-mutations
+    /// queue at `current_tick + 1`, so a delay of 1 is the smallest value
+    /// that causes the mutation to apply during the very next `tick()`
+    /// call (delay 0 would land at `current_tick` which the drain never
+    /// revisits, stranding the mutation forever). This preserves the
+    /// synchronous-mutation feel of the old `ClientSubsystem::new_offline`
+    /// path.
+    pub fn new_bare(apply_delay_fn: Box<dyn Fn(&MutationRequest) -> Ticks>) -> Self {
+        Self {
+            clients: HashMap::new(),
+            pending_mutations: BTreeMap::new(),
+            apply_delay_fn,
+        }
+    }
+
+    /// Replaces the apply-delay function.
+    pub fn set_apply_delay_fn(&mut self, f: Box<dyn Fn(&MutationRequest) -> Ticks>) {
+        self.apply_delay_fn = f;
+    }
+
     /// Returns whether all clients have acknowledged the current tick.
     ///
     /// Returns `true` if there are no clients (allows single-player mode).
@@ -399,6 +425,20 @@ impl ServerSubsystem {
         self.clients.get(&client).map(|c| c.acked_tick)
     }
 
+    /// Acknowledge `tick` on behalf of a registered client, for use by
+    /// [`factory_host::ListenHost::tick`]. Listen-host has no real network
+    /// peers, so any `ClientHandle` registered via `AssignClient` would
+    /// never send a real `ClientTickAck` and would progressively drift into
+    /// `NeedsResync` / `DisconnectClient` over ~600 ticks. This helper
+    /// pre-acks a client at the current tick so drift stays zero.
+    ///
+    /// Must only be called on clients synthesized in a single-process
+    /// listen-host: faking acks for a real remote client would silence its
+    /// real drift signal.
+    pub fn ack_client_for_listen_host(&mut self, client: ClientHandle, tick: Ticks) {
+        self.handle_tick_ack(tick, client, tick);
+    }
+
     fn handle_tick_ack(&mut self, current: Ticks, client: ClientHandle, tick: Ticks) {
         if let Some(state) = self.clients.get_mut(&client) {
             if tick > state.acked_tick && tick <= current {
@@ -423,6 +463,14 @@ impl ServerSubsystem {
 }
 
 impl<'a> ServerView<'a> {
+    /// Constructs a `ServerView` from disjoint borrows. Used by
+    /// `DedicatedServer::view_mut` and by `factory-host::ListenHost` to drive
+    /// the authoritative tick path against a world borrowed from an external
+    /// `SimHost`.
+    pub fn new(world: &'a mut World, server: &'a mut ServerSubsystem) -> Self {
+        Self { world, server }
+    }
+
     /// Processes an input event and returns output events.
     pub fn process(&mut self, input: ServerInput) -> Vec<ServerOutput> {
         match input {

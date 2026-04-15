@@ -11,7 +11,7 @@ use factory_client::{SlotLimitConfig, Stack};
 use factory_client::factory_types::{StorageRef, StorageId};
 
 // Create an offline client (single-player, no networking)
-let mut client = ClientSubsystem::new_offline();
+let mut client = ListenHost::new();
 
 // Power setup
 let power_node = client.add_power_node();
@@ -55,7 +55,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 
 | Use Case | Layer | Key Methods |
 |----------|-------|-------------|
-| All game client code | `ClientSubsystem` | `new_offline()`, `tick()`, `mutate_segment()` |
+| All game client code | `ClientSubsystem` | `ListenHost::new()`, `tick()`, `mutate_segment()` |
 | Queries (via client) | `ClientSubsystem` | `storage_item_count()`, `power_satisfaction()`, `factory_status()` |
 | Rendering caches | `ClientSubsystem` | `belt_cache_mut()`, `factory_cache()`, `fluid_buffer_cache()` |
 | Read-only world access | `client.world()` | `segment_count()`, `segment_ids()` |

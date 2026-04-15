@@ -1,0 +1,24 @@
+[package]
+name = "factory-host"
+description = "Listen-host deployment: single-process authoritative server + local client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+sanity-check = [
+    "factory-core/sanity-check",
+    "factory-client/sanity-check",
+]
+
+[dependencies]
+factory-types = { workspace = true }
+factory-core = { workspace = true }
+factory-protocol = { workspace = true }
+factory-client = { workspace = true }
+factory-server = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+factory-core = { workspace = true, features = ["testing"] }

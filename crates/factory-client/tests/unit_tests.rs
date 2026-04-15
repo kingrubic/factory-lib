@@ -1,0 +1,1466 @@
+//! Unit-style integration tests for `factory-client`.
+//!
+//! These tests were previously an in-crate `#[cfg(test)] mod tests` block
+//! inside `crates/factory-client/src/lib.rs`. They were moved here so that
+//! listen-host cases can use `factory_host::ListenHost` without the dev-dep
+//! cycle that blocks in-crate tests from importing `factory-host` (factory-host
+//! depends on factory-client, so a factory-client test that imports
+//! factory-host would pull factory-client in twice with distinct type
+//! identities — concrete error: "two versions of `RenderTick`"). Integration
+//! tests are a separate compile target and are not affected.
+//!
+//! Every test that previously used `NetworkedClient::new_for_listen_host()` —
+//! a constructor that built a `NetworkedClient` in `Running` state without
+//! going through a networked welcome handshake — now uses
+//! `factory_host::ListenHost::new()`, so the old "offline" tests actually
+//! exercise the listen-host tick path (server tick → cache sink → client
+//! cache sync). Networked-mode tests (those that used `NetworkedClient::new()`
+//! plus a synthetic welcome) are unchanged.
+
+use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+use factory_client::factory_core::production::FactoryArrays;
+use factory_client::factory_core::utils::builders::SegmentBuilder;
+use factory_client::factory_core::world::StorageSpec;
+use factory_client::factory_core::world::segment::Segment;
+use factory_client::{
+    ClientInput, ClientOutput, ClientState, NetworkedClient, RenderTick, SlotLimitConfig,
+};
+use factory_host::ListenHost;
+use factory_protocol::mutation::{
+    AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
+    MutationRequest, MutationScheduled,
+};
+use factory_server::{ClientHandle, ServerInput};
+use factory_types::{FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId};
+
+/// Creates an empty segment for testing.
+fn empty_segment() -> Segment {
+    Segment::new(
+        vec![],
+        FactoryArrays::new(),
+        RouterArrays::new(),
+        vec![],
+        ConnectionBufferArrays::new(),
+        vec![],
+    )
+}
+
+#[test]
+fn new_client_starts_in_awaiting_welcome() {
+    let client = NetworkedClient::new();
+    assert_eq!(client.state(), ClientState::AwaitingWelcome);
+    assert_eq!(client.current_tick(), 0);
+}
+
+#[test]
+fn offline_client_starts_in_running() {
+    let client = ListenHost::new();
+    assert_eq!(client.state(), ClientState::Running);
+    assert_eq!(client.current_tick(), 0);
+}
+
+#[test]
+fn receive_welcome_transitions_to_loading() {
+    let mut client = NetworkedClient::new();
+
+    let outputs = client.process(ClientInput::ReceiveWelcome {
+        assigned_segments: vec![SegmentId::new(0, 0), SegmentId::new(1, 0)],
+        initial_tick: 0,
+    });
+
+    assert_eq!(
+        client.state(),
+        ClientState::LoadingSegments {
+            loaded: 0,
+            total: 2
+        }
+    );
+    assert_eq!(outputs.len(), 1);
+    assert!(matches!(
+        outputs[0],
+        ClientOutput::NeedSegment {
+            segment_id: SegmentId { .. }
+        }
+    ));
+}
+
+#[test]
+fn receive_welcome_with_no_segments_transitions_to_running() {
+    let mut client = NetworkedClient::new();
+
+    let outputs = client.process(ClientInput::ReceiveWelcome {
+        assigned_segments: vec![],
+        initial_tick: 0,
+    });
+
+    assert_eq!(client.state(), ClientState::Running);
+    assert_eq!(outputs.len(), 1);
+    assert!(matches!(outputs[0], ClientOutput::Ready));
+}
+
+#[test]
+fn load_segment_updates_state() {
+    let mut client = NetworkedClient::new();
+
+    client.process(ClientInput::ReceiveWelcome {
+        assigned_segments: vec![SegmentId::new(0, 0)],
+        initial_tick: 0,
+    });
+
+    let outputs = client.process(ClientInput::LoadSegment {
+        segment_id: SegmentId::new(0, 0),
+        segment: Box::new(empty_segment()),
+    });
+
+    assert_eq!(client.state(), ClientState::Running);
+    assert!(outputs.iter().any(|o| matches!(o, ClientOutput::Ready)));
+    assert_eq!(client.world().segment_count(), 1);
+}
+
+#[test]
+fn receive_tick_produces_ack_and_completed() {
+    let mut client = ListenHost::new();
+    client
+        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .unwrap();
+
+    // Switch to networked-style tick handling
+    let mut networked_client = NetworkedClient::new();
+    networked_client.process(ClientInput::ReceiveWelcome {
+        assigned_segments: vec![SegmentId::new(0, 0)],
+        initial_tick: 0,
+    });
+    networked_client.process(ClientInput::LoadSegment {
+        segment_id: SegmentId::new(0, 0),
+        segment: Box::new(empty_segment()),
+    });
+
+    let outputs = networked_client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        incoming_flights: vec![],
+        mutations_applied: vec![],
+    });
+
+    assert!(
+        outputs
+            .iter()
+            .any(|o| matches!(o, ClientOutput::SendTickAck { .. }))
+    );
+    assert!(
+        outputs
+            .iter()
+            .any(|o| matches!(o, ClientOutput::TickCompleted { .. }))
+    );
+}
+
+#[test]
+fn offline_tick_only_produces_completed() {
+    let mut client = ListenHost::new();
+    client
+        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .unwrap();
+
+    let outputs = client.tick();
+
+    // Should have TickCompleted but NOT SendTickAck (no server)
+    assert!(
+        outputs
+            .iter()
+            .any(|o| matches!(o, ClientOutput::TickCompleted { .. }))
+    );
+    assert!(
+        !outputs
+            .iter()
+            .any(|o| matches!(o, ClientOutput::SendTickAck { .. }))
+    );
+}
+
+#[test]
+fn disconnected_input_changes_state() {
+    let mut client = NetworkedClient::new();
+
+    client.process(ClientInput::Disconnected);
+
+    assert_eq!(client.state(), ClientState::Disconnected);
+}
+
+#[test]
+fn tick_does_nothing_before_running() {
+    let mut client = NetworkedClient::new();
+
+    // Still in AwaitingWelcome
+    let outputs = client.tick();
+    assert!(outputs.is_empty());
+}
+
+#[test]
+fn services_accessible() {
+    let client = ListenHost::new();
+    assert_eq!(client.services().belt_cache_count(), 0);
+    assert_eq!(client.services().factory_cache_count(), 0);
+}
+
+#[test]
+fn insert_segment_adds_to_world() {
+    let mut client = ListenHost::new();
+
+    client
+        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .unwrap();
+
+    assert_eq!(client.world().segment_count(), 1);
+}
+
+// =========================================================================
+// Power Mutation Cache Sync Tests
+// =========================================================================
+
+#[test]
+fn detach_from_power_syncs_cache_immediately() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Create power node with a generator
+    let power_node = client.add_power_node();
+    let pg = client.add_passive_generator(1000);
+    client.attach_passive_generator(pg, power_node).unwrap();
+
+    // Create segment with a consumer factory on the power node
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 10, 1).with_power_consumer(power_node, 100))
+        .build_with_world(client.world());
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Observe the factory and run one tick to populate network satisfactions
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    client.tick();
+
+    // Verify factory has full power satisfaction in cache
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 1024);
+
+    // Detach from power — should immediately sync cache
+    client
+        .detach_from_power(PoweredEntityId::Factory(factory_ref))
+        .unwrap();
+
+    // Without calling tick(), the cache should reflect no power (satisfaction = 0)
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 0);
+}
+
+#[test]
+fn attach_to_power_syncs_cache_immediately() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Create power node with a generator
+    let power_node = client.add_power_node();
+    let pg = client.add_passive_generator(1000);
+    client.attach_passive_generator(pg, power_node).unwrap();
+
+    // Create segment with an unpowered consumer factory
+    let mut fb = FactoryBuilder::source(1, 1, 1);
+    fb.power_role = factory_client::factory_types::PowerRole::consumer(100);
+    let segment = SegmentBuilder::new().factory(fb).build();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Observe the factory and run one tick to populate network satisfactions
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    client.tick();
+
+    // Verify factory has 0 satisfaction (consumer, no network)
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 0);
+
+    // Attach to power — should immediately sync cache
+    client
+        .attach_to_power_node(PoweredEntityId::Factory(factory_ref), power_node)
+        .unwrap();
+
+    // Without calling tick(), the cache should reflect the network's satisfaction
+    // (1024 = full power, since generator produces more than the single consumer needs)
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 1024);
+}
+
+#[test]
+fn network_stats_consumption_reflects_attached_consumers() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Create power node with a generator
+    let power_node = client.add_power_node();
+    let pg = client.add_passive_generator(1000);
+    client.attach_passive_generator(pg, power_node).unwrap();
+
+    // Verify initial stats: no consumption
+    let stats = client.power_node_stats(power_node).unwrap();
+    assert_eq!(stats.consumption, 0, "no consumers attached yet");
+
+    // Add a consumer factory (unpowered initially)
+    let mut fb = FactoryBuilder::source(1, 1, 1);
+    fb.power_role = factory_client::factory_types::PowerRole::consumer(100);
+    let segment = SegmentBuilder::new().factory(fb).build();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Attach consumer to power — stats should now show consumption
+    client
+        .attach_to_power_node(PoweredEntityId::Factory(factory_ref), power_node)
+        .unwrap();
+
+    let stats = client.power_node_stats(power_node).unwrap();
+    assert_eq!(
+        stats.consumption, 100,
+        "consumption should reflect the attached consumer's power demand"
+    );
+
+    // Detach consumer — stats should return to 0
+    client
+        .detach_from_power(PoweredEntityId::Factory(factory_ref))
+        .unwrap();
+
+    let stats = client.power_node_stats(power_node).unwrap();
+    assert_eq!(
+        stats.consumption, 0,
+        "consumption should be 0 after detaching the consumer"
+    );
+}
+
+#[test]
+fn network_stats_consumption_via_add_segment() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Create power node with a generator
+    let power_node = client.add_power_node();
+    let pg = client.add_passive_generator(1000);
+    client.attach_passive_generator(pg, power_node).unwrap();
+
+    // Add segment with a consumer factory attached to the power node
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 200))
+        .build_with_world(client.world());
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    // Stats should show consumption from the factory added via add_segment
+    let stats = client.power_node_stats(power_node).unwrap();
+    assert_eq!(
+        stats.consumption, 200,
+        "consumption should reflect consumer added via add_segment"
+    );
+}
+
+#[test]
+fn network_stats_consumption_transfers_on_merge() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Network A: generator + no consumers
+    let node_a = client.add_power_node();
+    let pg = client.add_passive_generator(1000);
+    client.attach_passive_generator(pg, node_a).unwrap();
+
+    // Network B: consumer factory
+    let node_b = client.add_power_node();
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(node_b, 300))
+        .build_with_world(client.world());
+    client
+        .insert_segment(SegmentId::new(0, 0), segment)
+        .unwrap();
+
+    // Before merge: network A has 0 consumption, network B has 300
+    let stats_a = client.power_node_stats(node_a).unwrap();
+    assert_eq!(stats_a.consumption, 0);
+    let stats_b = client.power_node_stats(node_b).unwrap();
+    assert_eq!(stats_b.consumption, 300);
+
+    // Connect networks — merge B into A
+    client.connect_power_nodes(node_a, node_b).unwrap();
+
+    // After merge: merged network should have 300 consumption
+    let stats = client.power_node_stats(node_a).unwrap();
+    assert_eq!(
+        stats.consumption, 300,
+        "consumption should transfer during network merge"
+    );
+}
+
+#[test]
+fn connect_power_nodes_syncs_cache_immediately() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Network A: has a generator (powered)
+    let node_a = client.add_power_node();
+    let pg = client.add_passive_generator(1000);
+    client.attach_passive_generator(pg, node_a).unwrap();
+
+    // Network B: no generator (unpowered)
+    let node_b = client.add_power_node();
+
+    // Create segment with a consumer factory on network B (no power)
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 1).with_power_consumer(node_b, 100))
+        .build_with_world(client.world());
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+
+    // Observe and tick to populate cache with 0 satisfaction
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    client.tick();
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 0);
+
+    // Connect networks — factory merges into powered network
+    client.connect_power_nodes(node_a, node_b).unwrap();
+
+    // Without calling tick(), cache should reflect full satisfaction
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 1024);
+}
+
+#[test]
+fn disconnect_power_nodes_syncs_cache_immediately() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Two connected nodes forming one network
+    let node_a = client.add_power_node();
+    let node_b = client.add_power_node();
+    client.connect_power_nodes(node_a, node_b).unwrap();
+
+    // Generator only on node A's side
+    let pg = client.add_passive_generator(1000);
+    client.attach_passive_generator(pg, node_a).unwrap();
+
+    // Factory as a consumer — no power_node_id yet (will attach to node B)
+    let mut fb = FactoryBuilder::source(1, 1, 1);
+    fb.power_role = factory_client::factory_types::PowerRole::consumer(100);
+    let segment = SegmentBuilder::new().factory(fb).build();
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+
+    // Attach factory to node B (on the merged powered network)
+    client
+        .attach_to_power_node(PoweredEntityId::Factory(factory_ref), node_b)
+        .unwrap();
+
+    // Observe and tick to populate cache with full satisfaction
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    client.tick();
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 1024);
+
+    // Disconnect — splits network, factory on node_b side loses generator
+    client.disconnect_power_nodes(node_a, node_b).unwrap();
+
+    // Without calling tick(), cache should reflect 0 satisfaction
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 0);
+}
+
+// =========================================================================
+// Power Topology + Execution Cache Sync Tests
+// =========================================================================
+// These tests verify that the factory cache reports correct power satisfaction
+// after topology mutations with actively running (mid-cycle) factories.
+
+#[test]
+fn split_cache_reports_correct_satisfaction_after_execution() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Two connected nodes, generator only on A
+    let node_a = client.add_power_node();
+    let node_b = client.add_power_node();
+    client.connect_power_nodes(node_a, node_b).unwrap();
+
+    let pg = client.add_passive_generator(200);
+    client.attach_passive_generator(pg, node_a).unwrap();
+
+    // Consumer factory on node_b
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_b, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(client.world());
+
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+
+    // Observe and run several ticks so factory is mid-cycle
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    // Verify factory is running with full power
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(entry.power_satisfaction(), 1024);
+
+    // Split — factory on node_b loses generator
+    client.disconnect_power_nodes(node_a, node_b).unwrap();
+
+    // Without calling tick(): cache should immediately show 0
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(
+        entry.power_satisfaction(),
+        0,
+        "Cache should immediately reflect 0 satisfaction after split"
+    );
+
+    // After one more tick: still 0
+    client.tick();
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(
+        entry.power_satisfaction(),
+        0,
+        "Cache should still show 0 after tick post-split"
+    );
+}
+
+/// Merging a well-powered network into an underpowered one should
+/// immediately update the factory cache to reflect improved satisfaction.
+///
+/// Note: `sync_network_merge` does not transfer passive generators from
+/// the absorbed network. The lower-ID network survives. We create the
+/// generator-rich node first so its network survives with its generators.
+#[test]
+fn merge_cache_reports_improved_satisfaction_after_execution() {
+    use factory_client::factory_core::power::POWER_SCALE;
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Create node_b FIRST so it gets the lower PowerNetworkId.
+    // Its network will survive the merge, preserving its 100W generator.
+    let node_b = client.add_power_node();
+    let pg = client.add_passive_generator(100);
+    client.attach_passive_generator(pg, node_b).unwrap();
+
+    // Node A: weak generator (50W), consumer needs 100W → 50%
+    let node_a = client.add_power_node();
+    let pg = client.add_passive_generator(50);
+    client.attach_passive_generator(pg, node_a).unwrap();
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(client.world());
+
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+
+    // Observe and run — factory at 50% satisfaction
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(
+        entry.power_satisfaction(),
+        POWER_SCALE / 2,
+        "Should be at 50% before merge"
+    );
+
+    // Merge: net_b (lower ID, 100W gen) absorbs net_a (higher ID, 50W gen lost).
+    // Surviving network has 100W gen, 100W consumption → 100%.
+    client.connect_power_nodes(node_a, node_b).unwrap();
+
+    // Without calling tick(): cache should immediately reflect 100%
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(
+        entry.power_satisfaction(),
+        POWER_SCALE,
+        "Cache should immediately reflect 100% after merge"
+    );
+
+    // After tick: still 100%
+    client.tick();
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(
+        entry.power_satisfaction(),
+        POWER_SCALE,
+        "Cache should still show 100% after tick post-merge"
+    );
+}
+
+// =========================================================================
+// Tick-Based Satisfaction Cache Sync Tests
+// =========================================================================
+// These tests verify that the factory cache updates within one tick when
+// power satisfaction changes via generator add/remove (NOT topology mutation).
+// This exercises the World::run() → satisfaction_changed_factories →
+// sync_entities() path, which is distinct from the immediate sync path
+// used by connect/disconnect_power_nodes.
+
+/// Adding a generator between ticks should update the factory cache
+/// on the very next tick (no stale data for more than 1 tick).
+#[test]
+fn cache_updates_within_one_tick_on_satisfaction_increase() {
+    use factory_client::factory_core::power::POWER_SCALE;
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let power_node = client.add_power_node();
+
+    // Start with 50% satisfaction
+    let pg = client.add_passive_generator(50);
+    client.attach_passive_generator(pg, power_node).unwrap();
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(client.world());
+
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+
+    // Observe and run until factory is mid-cycle at 50%
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    assert_eq!(
+        cache.get(factory_id).unwrap().power_satisfaction(),
+        POWER_SCALE / 2,
+        "Should be at 50% before generator add"
+    );
+
+    // Add generator → satisfaction should jump to 100%
+    let pg = client.add_passive_generator(50);
+    client.attach_passive_generator(pg, power_node).unwrap();
+
+    // ONE tick should be enough to update the cache
+    client.tick();
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    assert_eq!(
+        cache.get(factory_id).unwrap().power_satisfaction(),
+        POWER_SCALE,
+        "Cache must reflect 100% satisfaction within one tick of generator add"
+    );
+}
+
+/// Removing a generator between ticks should update the factory cache
+/// on the very next tick (no stale data for more than 1 tick).
+#[test]
+fn cache_updates_within_one_tick_on_satisfaction_decrease() {
+    use factory_client::factory_core::power::POWER_SCALE;
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let power_node = client.add_power_node();
+
+    // Start with 100% satisfaction (two 50W generators = 100W total)
+    let pg = client.add_passive_generator(50);
+    client.attach_passive_generator(pg, power_node).unwrap();
+    let gen_to_remove = client.add_passive_generator(50);
+    client
+        .attach_passive_generator(gen_to_remove, power_node)
+        .unwrap();
+
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(client.world());
+
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_id = FactoryId::new(0);
+
+    // Observe and run at 100%
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    assert_eq!(
+        cache.get(factory_id).unwrap().power_satisfaction(),
+        POWER_SCALE,
+        "Should be at 100% before generator removal"
+    );
+
+    // Remove one 50W generator → satisfaction drops to 50%
+    client.remove_passive_generator(gen_to_remove).unwrap();
+
+    // ONE tick should be enough to update the cache
+    client.tick();
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    assert_eq!(
+        cache.get(factory_id).unwrap().power_satisfaction(),
+        POWER_SCALE / 2,
+        "Cache must reflect 50% satisfaction within one tick of generator removal"
+    );
+}
+
+/// After a split, factory cache should report correct satisfaction for
+/// both sides: 100% for the side with the generator, 0% for the side
+/// without.
+///
+/// Passive generators live on the PowerNetwork object. After a split,
+/// the original network (node_a's side) keeps its generators while the
+/// new network (node_b's side) starts with none.
+#[test]
+fn split_cache_reports_correct_satisfaction_both_sides() {
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Two nodes, connected into one network
+    let node_a = client.add_power_node();
+    let node_b = client.add_power_node();
+    client.connect_power_nodes(node_a, node_b).unwrap();
+
+    // Generator on node_a (stays on node_a's side after split)
+    let pg = client.add_passive_generator(200);
+    client.attach_passive_generator(pg, node_a).unwrap();
+
+    // Two consumers, one on each node
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
+        .factory(FactoryBuilder::source(2, 1, 10).with_power_consumer(node_b, 100))
+        .storage(1000, cfg)
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(client.world());
+
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let factory_a = FactoryId::new(0);
+    let factory_b = FactoryId::new(1);
+
+    // Observe both and run
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_a, factory_b]);
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    // Both at 100% (200W gen / 200W cons)
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    assert_eq!(cache.get(factory_a).unwrap().power_satisfaction(), 1024);
+    assert_eq!(cache.get(factory_b).unwrap().power_satisfaction(), 1024);
+
+    // Split — node_a keeps generator, node_b gets nothing
+    client.disconnect_power_nodes(node_a, node_b).unwrap();
+
+    // Cache should immediately reflect the correct satisfaction for each side
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    assert_eq!(
+        cache.get(factory_a).unwrap().power_satisfaction(),
+        1024,
+        "Factory A should have 100% after split (has generator)"
+    );
+    assert_eq!(
+        cache.get(factory_b).unwrap().power_satisfaction(),
+        0,
+        "Factory B should have 0% after split (lost generator)"
+    );
+
+    // After tick: same values
+    client.tick();
+
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    assert_eq!(
+        cache.get(factory_a).unwrap().power_satisfaction(),
+        1024,
+        "Factory A still 100% after tick"
+    );
+    assert_eq!(
+        cache.get(factory_b).unwrap().power_satisfaction(),
+        0,
+        "Factory B still 0% after tick"
+    );
+}
+
+/// When a fuel generator's network is absorbed into a consumer's network,
+/// the consumer's cache should immediately reflect the improved satisfaction.
+///
+/// This is the tricky case: the consumer's network (lower ID) survives but
+/// had 0% satisfaction. The merge transfers online_fuel_capacity, but
+/// `satisfaction()` is a cached value that hasn't been recalculated yet.
+/// The cache sync must see the updated satisfaction, not the stale value.
+#[test]
+fn fuel_generator_merge_cache_syncs_when_consumer_network_survives() {
+    use factory_client::factory_core::power::POWER_SCALE;
+    use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+
+    let mut client = ListenHost::new();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Consumer's node created FIRST → lower PowerNetworkId → survives merge
+    let consumer_node = client.add_power_node();
+    // Generator's node created second → higher PowerNetworkId → absorbed
+    let generator_node = client.add_power_node();
+
+    // Segment: fuel storage → generator (on generator_node)
+    //          consumer (on consumer_node) → output storage
+    let segment = SegmentBuilder::new()
+        .storage_with_items(cfg, 100, 50) // fuel
+        .factory(FactoryBuilder::sink(vec![(100, 1)], 5).with_power_producer(generator_node, 500))
+        .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(consumer_node, 100))
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_factory_to_storage(1, 1)
+        .build_with_world(client.world());
+
+    let segment_id = SegmentId::new(0, 0);
+    client.insert_segment(segment_id, segment).unwrap();
+
+    let consumer_factory_id = FactoryId::new(1);
+
+    // Observe and run — generator starts consuming fuel on its isolated network
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[consumer_factory_id]);
+    for _ in 0..20 {
+        client.tick();
+    }
+
+    // Consumer should have 0% (no generator on its network)
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(consumer_factory_id).unwrap();
+    assert_eq!(
+        entry.power_satisfaction(),
+        0,
+        "Consumer should have 0% before merge"
+    );
+
+    // Connect nodes — consumer's network survives, gains generator's fuel capacity
+    client
+        .connect_power_nodes(consumer_node, generator_node)
+        .unwrap();
+
+    // Without tick: cache should reflect improved satisfaction immediately
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(consumer_factory_id).unwrap();
+    assert_eq!(
+        entry.power_satisfaction(),
+        POWER_SCALE,
+        "Cache should immediately reflect 100% after fuel generator merge"
+    );
+}
+
+// =========================================================================
+// Fluid Network Cache Tests
+// =========================================================================
+
+/// When a fluid consumer network merges with a producer network,
+/// the client cache should immediately reflect the improved satisfaction
+/// without requiring an intervening tick.
+#[test]
+fn fluid_merge_cache_syncs_when_consumer_network_survives() {
+    use factory_client::factory_core::fluid::FLUID_SCALE;
+    use factory_client::factory_core::utils::builders::FactoryBuilder;
+
+    let mut client = ListenHost::new();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment_id = SegmentId::new(0, 0);
+
+    let power_node = client.add_power_node();
+    let pg = client.add_passive_generator(10_000);
+    client.attach_passive_generator(pg, power_node).unwrap();
+
+    // Segment: source factory with fluid input on consumer_node → output storage
+    let tpc = 10u16;
+    let vpc = 100u16;
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(1, 1, tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(1 /* WATER */, vpc, 500),
+        )
+        .storage(1000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_with_world(client.world());
+
+    client.insert_segment(segment_id, segment).unwrap();
+
+    // Consumer's node created FIRST → lower FluidNetworkId → survives merge
+    let (consumer_node, _consumer_net) = client.add_fluid_node(segment_id).unwrap();
+    client.add_tank(consumer_node, 100_000).unwrap();
+
+    // Producer's node created second → higher FluidNetworkId → absorbed
+    let (producer_node, _producer_net) = client.add_fluid_node(segment_id).unwrap();
+    let src = client.add_passive_fluid_source(segment_id, 500).unwrap();
+    client
+        .attach_passive_fluid_source(segment_id, src, producer_node.local)
+        .unwrap();
+    client.add_tank(producer_node, 100_000).unwrap();
+
+    let factory_id = FactoryId::new(0);
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+    client
+        .connect_fluid_input(factory_ref, 0, consumer_node)
+        .unwrap();
+
+    // Observe and run — factory is on consumer network (no source)
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    for _ in 0..20 {
+        client.tick();
+    }
+
+    // Consumer should have 0% fluid satisfaction (no source on its network)
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(
+        entry.fluid_satisfaction(),
+        0,
+        "Consumer should have 0% fluid satisfaction before merge"
+    );
+
+    // Connect nodes — consumer's network survives, gains producer's passive source + pool
+    client
+        .connect_fluid_nodes(consumer_node, producer_node)
+        .unwrap();
+
+    // Without tick: cache should reflect improved satisfaction immediately
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(
+        entry.fluid_satisfaction(),
+        FLUID_SCALE,
+        "Cache should immediately reflect 100% fluid satisfaction after merge"
+    );
+}
+
+/// A mixed-input factory observable via client cache should not show
+/// production when fluid is unavailable.
+#[test]
+fn mixed_input_factory_no_progress_without_fluid_client() {
+    use factory_client::factory_core::utils::builders::FactoryBuilder;
+
+    let mut client = ListenHost::new();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment_id = SegmentId::new(0, 0);
+
+    let power_node = client.add_power_node();
+    let pg = client.add_passive_generator(10_000);
+    client.attach_passive_generator(pg, power_node).unwrap();
+
+    // Segment: item storage → processor (needs items + fluid) → output storage
+    let tpc = 5u16;
+    let vpc = 50u16;
+    let segment = SegmentBuilder::new()
+        .storage_with_items(cfg, 100, 50) // item input
+        .factory(
+            FactoryBuilder::processor(vec![(100, 1)], vec![(200, 1)], tpc)
+                .with_power_consumer(power_node, 100)
+                .with_fluid_input(1 /* WATER */, vpc, 500),
+        )
+        .storage(1000, cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_factory_to_storage(0, 1)
+        .build_with_world(client.world());
+
+    client.insert_segment(segment_id, segment).unwrap();
+
+    // Fluid network with tank but NO source and NO pool
+    let (fluid_node, _fluid_net) = client.add_fluid_node(segment_id).unwrap();
+    client.add_tank(fluid_node, 10_000).unwrap();
+
+    let factory_id = FactoryId::new(0);
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+    client
+        .connect_fluid_input(factory_ref, 0, fluid_node)
+        .unwrap();
+
+    // Observe and run
+    client
+        .services_mut()
+        .set_observed_factories(segment_id, &[factory_id]);
+    for _ in 0..100 {
+        client.tick();
+    }
+
+    // Factory should have 0% fluid satisfaction
+    let cache = client.services().factory_cache(segment_id).unwrap();
+    let entry = cache.get(factory_id).unwrap();
+    assert_eq!(
+        entry.fluid_satisfaction(),
+        0,
+        "Factory should have 0% fluid satisfaction with no source"
+    );
+
+    // Output storage should be empty — factory shouldn't have produced
+    let seg = client.world().segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let output_items = seg.storages()[1].total_item_count();
+    assert_eq!(
+        output_items, 0,
+        "Factory with items but NO fluid should not produce, got {output_items}"
+    );
+}
+
+// =========================================================================
+// Active Power Buffer Cache Tests
+// =========================================================================
+
+#[test]
+fn observe_active_buffer_populates_cache() {
+    let mut client = ListenHost::new();
+
+    let node = client.add_power_node();
+    let pg = client.add_passive_generator(1000);
+    client.attach_passive_generator(pg, node).unwrap();
+
+    let buf = client.add_active_power_buffer(10240, 100);
+    client.attach_active_power_buffer(buf, node).unwrap();
+
+    // Observe — should immediately sync
+    client.observe_active_power_buffer(buf);
+
+    let cache = client.active_power_buffer_cache();
+    let entry = cache.get(buf).unwrap();
+    assert_eq!(entry.capacity(), 10240);
+    // Before any tick runs, charge is 0
+    assert_eq!(entry.charge(RenderTick::at_tick(0)) as u64, 0);
+}
+
+#[test]
+fn active_buffer_cache_syncs_on_tick() {
+    let mut client = ListenHost::new();
+
+    let node = client.add_power_node();
+    let pg = client.add_passive_generator(10000);
+    client.attach_passive_generator(pg, node).unwrap();
+
+    let buf = client.add_active_power_buffer(10240, 100);
+    client.attach_active_power_buffer(buf, node).unwrap();
+    client.observe_active_power_buffer(buf);
+
+    // Run one tick — buffer charges
+    client.tick();
+
+    let cache = client.active_power_buffer_cache();
+    let entry = cache.get(buf).unwrap();
+    let charge = entry.charge(RenderTick::at_tick(client.current_tick()));
+    assert!(charge > 0.0, "Buffer should have charged after one tick");
+}
+
+#[test]
+fn active_buffer_cache_interpolates_between_ticks() {
+    let mut client = ListenHost::new();
+
+    let node = client.add_power_node();
+    let pg = client.add_passive_generator(10000);
+    client.attach_passive_generator(pg, node).unwrap();
+
+    let buf = client.add_active_power_buffer(10240, 100);
+    client.attach_active_power_buffer(buf, node).unwrap();
+    client.observe_active_power_buffer(buf);
+
+    client.tick();
+
+    let tick = client.current_tick();
+    let cache = client.active_power_buffer_cache();
+    let entry = cache.get(buf).unwrap();
+
+    let at_tick = entry.charge(RenderTick::at_tick(tick));
+    let mid_tick = entry.charge(RenderTick::new(tick, 0.5));
+
+    // Mid-tick should be higher than at-tick (buffer is charging)
+    assert!(
+        mid_tick > at_tick,
+        "Interpolated charge at mid-tick ({mid_tick}) should exceed charge at tick ({at_tick})"
+    );
+}
+
+#[test]
+fn drain_resyncs_active_buffer_cache() {
+    let mut client = ListenHost::new();
+
+    let node = client.add_power_node();
+    let pg = client.add_passive_generator(10000);
+    client.attach_passive_generator(pg, node).unwrap();
+
+    let buf = client.add_active_power_buffer(10240, 100);
+    client.attach_active_power_buffer(buf, node).unwrap();
+    client.observe_active_power_buffer(buf);
+
+    // Run several ticks to accumulate charge
+    for _ in 0..20 {
+        client.tick();
+    }
+
+    let tick = client.current_tick();
+    let charge_before = client
+        .active_power_buffer_cache()
+        .get(buf)
+        .unwrap()
+        .charge(RenderTick::at_tick(tick));
+    assert!(
+        charge_before > 500.0,
+        "Should have accumulated significant charge"
+    );
+
+    // Drain some energy
+    client.drain_active_power_buffer(buf, 500).unwrap();
+
+    // Cache should immediately reflect the lower charge
+    let charge_after = client
+        .active_power_buffer_cache()
+        .get(buf)
+        .unwrap()
+        .charge(RenderTick::at_tick(tick));
+    assert!(
+        charge_after < charge_before - 400.0,
+        "Cache charge ({charge_after}) should be ~500 less than before ({charge_before})"
+    );
+}
+
+#[test]
+fn remove_active_buffer_cleans_up_cache() {
+    let mut client = ListenHost::new();
+
+    let buf = client.add_active_power_buffer(10240, 100);
+    client.observe_active_power_buffer(buf);
+
+    assert!(client.active_power_buffer_cache().get(buf).is_some());
+
+    client.remove_active_power_buffer(buf).unwrap();
+
+    assert!(client.active_power_buffer_cache().get(buf).is_none());
+    assert!(!client.active_power_buffer_cache().is_observed(buf));
+}
+
+#[test]
+fn unobserved_buffer_not_in_cache() {
+    let mut client = ListenHost::new();
+
+    let node = client.add_power_node();
+    let pg = client.add_passive_generator(10000);
+    client.attach_passive_generator(pg, node).unwrap();
+
+    let buf = client.add_active_power_buffer(10240, 100);
+    client.attach_active_power_buffer(buf, node).unwrap();
+
+    // Don't observe — run ticks
+    client.tick();
+    client.tick();
+
+    // Cache should have no entry for this buffer
+    assert!(client.active_power_buffer_cache().get(buf).is_none());
+}
+
+#[test]
+fn set_observed_replaces_observation_set() {
+    let mut client = ListenHost::new();
+
+    let buf_a = client.add_active_power_buffer(1000, 10);
+    let buf_b = client.add_active_power_buffer(2000, 20);
+
+    client.set_observed_active_power_buffers(&[buf_a, buf_b]);
+    assert!(client.active_power_buffer_cache().is_observed(buf_a));
+    assert!(client.active_power_buffer_cache().is_observed(buf_b));
+
+    // Replace with only buf_b
+    client.set_observed_active_power_buffers(&[buf_b]);
+    assert!(!client.active_power_buffer_cache().is_observed(buf_a));
+    assert!(client.active_power_buffer_cache().is_observed(buf_b));
+}
+
+// =========================================================================
+// Mutation Request Tests
+// =========================================================================
+
+fn setup_networked_client() -> (NetworkedClient, SegmentId) {
+    let mut client = NetworkedClient::new();
+    let segment_id = SegmentId::new(0, 0);
+
+    client.process(ClientInput::ReceiveWelcome {
+        assigned_segments: vec![segment_id],
+        initial_tick: 0,
+    });
+    client.process(ClientInput::LoadSegment {
+        segment_id,
+        segment: Box::new(empty_segment()),
+    });
+
+    (client, segment_id)
+}
+
+#[test]
+fn request_mutation_emits_send_request() {
+    let (mut client, segment_id) = setup_networked_client();
+
+    let (request_id, outputs) = client.request_mutation(
+        segment_id,
+        vec![MutationOp::AddStorage {
+            spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+        }],
+        vec![None],
+    );
+
+    assert_eq!(request_id, 0);
+    assert_eq!(outputs.len(), 1);
+    assert!(matches!(
+        &outputs[0],
+        ClientOutput::SendMutationRequest(req) if req.request_id == 0
+    ));
+    assert_eq!(client.pending_mutation_count(), 1);
+}
+
+#[test]
+fn request_mutation_increments_ids() {
+    let (mut client, segment_id) = setup_networked_client();
+
+    let (id1, _) = client.request_mutation(segment_id, vec![], vec![]);
+    let (id2, _) = client.request_mutation(segment_id, vec![], vec![]);
+    let (id3, _) = client.request_mutation(segment_id, vec![], vec![]);
+
+    assert_eq!(id1, 0);
+    assert_eq!(id2, 1);
+    assert_eq!(id3, 2);
+    assert_eq!(client.pending_mutation_count(), 3);
+}
+
+#[test]
+fn mutation_scheduled_emits_accepted_for_own_request() {
+    let (mut client, segment_id) = setup_networked_client();
+
+    let (request_id, _) = client.request_mutation(segment_id, vec![], vec![]);
+
+    let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id,
+        segment_id,
+        operations: vec![],
+        operation_metadata: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 2,
+        commit_mode: CommitMode::Atomic,
+    }));
+
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        ClientOutput::MutationAccepted {
+            request_id: rid,
+            apply_at_tick: 2,
+        } if *rid == request_id
+    )));
+    assert_eq!(client.pending_mutation_count(), 0);
+    assert_eq!(client.scheduled_mutation_count(), 1);
+}
+
+#[test]
+fn mutation_scheduled_no_output_for_others_request() {
+    let (mut client, segment_id) = setup_networked_client();
+
+    // Receive a scheduled mutation we didn't request (from another client)
+    let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id: 999,
+        segment_id,
+        operations: vec![],
+        operation_metadata: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 2,
+        commit_mode: CommitMode::Atomic,
+    }));
+
+    // No MutationAccepted output since this isn't our request
+    assert!(outputs.is_empty());
+    // But still queued for application
+    assert_eq!(client.scheduled_mutation_count(), 1);
+}
+
+#[test]
+fn mutation_rejected_emits_rejected_output() {
+    let (mut client, segment_id) = setup_networked_client();
+
+    let (request_id, _) = client.request_mutation(segment_id, vec![], vec![]);
+
+    let outputs = client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
+        request_id,
+        error: MutationErrorKind::SegmentNotAssigned,
+    }));
+
+    assert!(outputs.iter().any(|o| matches!(
+        o,
+        ClientOutput::MutationRejected { request_id: rid, .. } if *rid == request_id
+    )));
+    assert_eq!(client.pending_mutation_count(), 0);
+}
+
+#[test]
+fn mutation_rejected_for_unknown_request_ignored() {
+    let (mut client, _segment_id) = setup_networked_client();
+
+    let outputs = client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
+        request_id: 999,
+        error: MutationErrorKind::SegmentNotAssigned,
+    }));
+
+    assert!(outputs.is_empty());
+}
+
+/// Verifies that a mutation submitted via the server with a 2-tick apply
+/// delay is applied on the second tick and not earlier. Exercises the
+/// server-side `pending_mutations` queue (the `ListenHost` equivalent of
+/// the old client-side `scheduled_mutations` path).
+#[test]
+fn scheduled_mutation_applied_at_correct_tick() {
+    let mut client = ListenHost::with_apply_delay(Box::new(|_| 2));
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .storage(100, cfg)
+        .build_with_world(client.world());
+    let segment_id = client.add_segment(segment).unwrap();
+
+    assert_eq!(client.storage_count(segment_id), Some(1));
+
+    // Assign a synthetic client so the server accepts mutations on this
+    // segment (mutation gating requires client ownership).
+    let handle = ClientHandle(1);
+    client.server_view().process(ServerInput::AssignClient {
+        client: handle,
+        segments: vec![segment_id],
+    });
+
+    // Submit a mutation via the server path. With apply_delay = 2 it
+    // will be scheduled for apply_at_tick = current + 2.
+    client.server_view().process(ServerInput::ClientMutation {
+        client: handle,
+        request: MutationRequest {
+            request_id: 0,
+            segment_id,
+            operations: vec![MutationOp::AddStorage {
+                spec: StorageSpec::new(500, cfg),
+            }],
+            operation_metadata: vec![None],
+            commit_mode: CommitMode::Atomic,
+        },
+    });
+
+    // Tick 1: mutation should NOT be applied yet (apply_at_tick = 2, drain
+    // point is current+1 = 1).
+    client.tick();
+    assert_eq!(client.storage_count(segment_id), Some(1));
+
+    // Tick 2: drain point is 2, mutation applies.
+    client.tick();
+    assert_eq!(client.storage_count(segment_id), Some(2));
+}
+
+#[test]
+fn mutations_applied_output_forwarded_from_server() {
+    let (mut client, segment_id) = setup_networked_client();
+
+    let applied = AppliedMutation {
+        request_id: 42,
+        segment_id,
+        operations: vec![],
+        operation_metadata: vec![],
+        id_mappings: IdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![],
+    };
+
+    let outputs = client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        incoming_flights: vec![],
+        mutations_applied: vec![applied],
+    });
+
+    assert!(
+        outputs
+            .iter()
+            .any(|o| matches!(o, ClientOutput::MutationApplied(a) if a.request_id == 42))
+    );
+}

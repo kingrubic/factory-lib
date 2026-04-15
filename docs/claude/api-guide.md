@@ -18,7 +18,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
-| Game engine integration | `ClientSubsystem` | `new_offline()`, `tick()`, `belt_cache_mut()` |
+| Game engine integration | `ClientSubsystem` | `ListenHost::new()`, `tick()`, `belt_cache_mut()` |
 | All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
 | Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
 | Power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()`, `attach_passive_generator()` |
@@ -55,7 +55,7 @@ let stats = world.factory_network_stats(FactoryRef::new(segment_id, factory_id))
 
 ```rust
 // Create offline client for single-player
-let mut client = ClientSubsystem::new_offline();
+let mut client = ListenHost::new();
 
 // Add segments and power networks
 let segment_id = client.add_segment(segment)?;
@@ -348,7 +348,7 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 
 | Operation | Crate | API |
 |-----------|-------|-----|
-| Create offline game | factory-client | `ClientSubsystem::new_offline()` |
+| Create offline game | factory-client | `ListenHost::new()` |
 | Run one tick | factory-client | `client.tick()` |
 | Run one tick (direct) | factory-core | `world.run()` |
 | Get current tick | both | `client.current_tick()` / `world.current_tick()` |

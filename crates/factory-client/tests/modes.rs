@@ -1,10 +1,11 @@
 //! Integration tests for offline client mode.
 
-use factory_client::{ClientOutput, NetworkedClient, RenderTick, SlotLimitConfig};
+use factory_client::{ClientOutput, RenderTick, SlotLimitConfig};
 use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+use factory_host::ListenHost;
 
-fn slot_cfg(client: &mut NetworkedClient, limit: u16) -> SlotLimitConfigId {
+fn slot_cfg(client: &mut ListenHost, limit: u16) -> SlotLimitConfigId {
     client.add_slot_limit_config(SlotLimitConfig::new(limit))
 }
 use factory_core::production::FactoryArrays;
@@ -36,7 +37,7 @@ fn empty_segment() -> Segment {
 
 #[test]
 fn offline_client_runs_ticks() {
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
 
     // Add a segment
     client
@@ -57,7 +58,7 @@ fn offline_client_runs_ticks() {
 
 #[test]
 fn offline_client_multiple_segments() {
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
 
     // Add multiple segments
     client
@@ -79,7 +80,7 @@ fn offline_client_multiple_segments() {
 
 #[test]
 fn offline_client_services_integration() {
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
 
     // Add a segment
     let segment_id = SegmentId::new(42, 0);
@@ -105,7 +106,7 @@ fn offline_client_services_integration() {
 
 #[test]
 fn offline_client_world_access() {
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
 
     // Add segment via client
     client
@@ -158,7 +159,7 @@ fn belt_observation_sees_items_moving() {
     let cycle_ticks: u16 = 3;
     let belt_slots = 5;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -181,7 +182,7 @@ fn belt_observation_sees_items_moving() {
     let belt_id = BeltId::new(0);
 
     // Helper to get current belt display (interpolated cache state)
-    let get_display = |client: &mut NetworkedClient, tick: u32| -> String {
+    let get_display = |client: &mut ListenHost, tick: u32| -> String {
         let belt_cache = client.services_mut().belt_cache_mut(segment_id).unwrap();
         let state = belt_cache.get_mut(belt_id).unwrap();
         state.distances(RenderTick::at_tick(tick));
@@ -309,7 +310,7 @@ fn belt_observation_shows_backup_when_full() {
     let cycle_ticks: u16 = 2;
     let belt_slots = 5;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let config_id = slot_cfg(&mut client, 1);
 
     // Create segment with a fast factory, short belt, and tiny storage
@@ -459,7 +460,7 @@ fn factory_stalls_when_belt_backed_up() {
     let cycle_ticks: u16 = 1;
     let belt_slots = 3;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let config_id = slot_cfg(&mut client, 1);
 
     let segment = SegmentBuilder::new()
@@ -857,7 +858,7 @@ fn slow_belt_backup_maintains_invariants() {
         .edge(EdgeSpec::factory_to_factory(0, 0, 1, 0).with_belt(BELT_LENGTH, BELT_SPEED))
         .build();
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -892,7 +893,7 @@ fn factory_status_source_in_cycle() {
     // Source produces 1 item every 10 ticks (long enough to reliably observe InCycle)
     let cycle_ticks: u16 = 10;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -949,7 +950,7 @@ fn factory_status_waiting_for_inputs() {
 
     // Processor that requires item type 1 to produce item type 2
     // With no input source, it will always be WaitingForInputs
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -996,7 +997,7 @@ fn factory_status_outputs_full() {
 
     // Source factory with a 2-tick cycle and very small output buffer (capacity 1)
     // After first cycle completes, output buffer fills, then factory can't start new cycle
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let limited_cfg = client.add_slot_limit_config(SlotLimitConfig::new(1));
 
     let segment = SegmentBuilder::new()
@@ -1048,7 +1049,7 @@ fn factory_status_transitions_to_outputs_full() {
     use factory_types::FactoryId;
 
     // Source with 3-tick cycle and small output buffer (capacity 1)
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let limited_cfg = client.add_slot_limit_config(SlotLimitConfig::new(1));
 
     let segment = SegmentBuilder::new()
@@ -1122,7 +1123,7 @@ fn factory_status_sink_waiting_for_inputs() {
         .factory(FactoryBuilder::sink(vec![(1, 1)], 5))
         .build();
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1162,7 +1163,7 @@ fn factory_status_processor_transitions() {
     // Source feeds processor through a belt (adds travel time)
     // Source cycle = 10 ticks, belt = 5 slots at 1 slot/tick = 5 ticks travel
     // So processor won't get first item until tick ~15
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -1248,7 +1249,7 @@ fn factory_status_no_power_when_network_empty() {
     use factory_core::production::FactoryStatus;
     use factory_types::FactoryId;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
 
     // Create power node with NO generators
     let power_node_id = client.add_power_node();
@@ -1296,7 +1297,7 @@ fn factory_status_producer_has_full_satisfaction() {
 
     const FUEL: u16 = 50;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let power_node_id = client.add_power_node();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1364,7 +1365,7 @@ fn factory_status_transitions_no_power_to_in_cycle() {
     const FUEL: u16 = 50;
     const ITEM_A: u16 = 1;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let power_node_id = client.add_power_node();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1435,7 +1436,7 @@ fn factory_status_unpowered_has_full_satisfaction() {
     use factory_types::FactoryId;
 
     // Factory with no power configuration (default PowerRole::None)
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -1495,7 +1496,7 @@ fn no_recipe_factory_syncs_on_observation() {
         result.factory(pending).unwrap()
     };
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1542,7 +1543,7 @@ fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
     const FUEL: u16 = 50;
     const ITEM_A: u16 = 1;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let power_node_id = client.add_power_node();
     let network_id = client
         .network_for_node(power_node_id)
@@ -1726,7 +1727,7 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
     const FUEL: u16 = 50;
     const ITEM_A: u16 = 1;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
 
     // Power pole for the miner (consumer) — generator will be attached here later
     let miner_node = client.add_power_node();
@@ -1919,7 +1920,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     };
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2041,7 +2042,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
     };
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2146,7 +2147,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
     };
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2237,7 +2238,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     };
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2349,7 +2350,7 @@ fn belt_cache_after_belt_removal() {
     };
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2425,7 +2426,7 @@ fn factory_cache_after_factory_removal() {
     };
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2509,7 +2510,7 @@ fn belt_cache_after_reconnect_edge() {
     };
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2612,7 +2613,7 @@ fn factory_cache_after_set_recipe_with_buffers() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::{ItemBatch, PowerRole};
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2698,7 +2699,7 @@ fn add_factory_then_observe_cache_syncs() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2762,7 +2763,7 @@ fn belt_cache_after_shrink_belt() {
     };
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2862,7 +2863,7 @@ fn factory_buffer_push_pull_via_port() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::{FactoryRef, ItemBatch};
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2941,7 +2942,7 @@ fn factory_buffer_push_out_of_range_port() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::{FactoryRef, ItemBatch};
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -2986,7 +2987,7 @@ fn observe_factory_enables_buffer_port_count() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::ItemBatch;
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -3037,7 +3038,7 @@ fn factory_slot_reuse_buffer_correctness() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::{FactoryRef, ItemBatch};
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -3177,7 +3178,7 @@ fn recipe_change_buffer_correctness() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::{FactoryRef, ItemBatch, PowerRole};
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 
@@ -3268,7 +3269,7 @@ fn factory_buffer_slot_info_returns_correct_port() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::{FactoryRef, ItemBatch};
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, empty_segment()).unwrap();
 

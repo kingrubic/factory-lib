@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 use factory_client::factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_client::factory_types::{FactoryId, FactoryRef, PowerNetworkId, SegmentId};
 use factory_client::{FactoryStatus, NetworkedClient};
+use factory_host::ListenHost;
 
 /// Simulation tick rate (Hz).
 const TICK_RATE: u16 = 32;
@@ -56,7 +57,7 @@ const FACTORY_COUNT: u16 = 6;
 /// ```
 fn main() {
     // Create the client — all setup goes through NetworkedClient
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
 
     // Create a power node and get its network
     let power_node_id = client.add_power_node();
@@ -137,7 +138,7 @@ fn main() {
 
         // Periodic stats output
         if now.duration_since(last_stats) >= stats_interval {
-            print_stats(&client, segment_id, power_network_id, tick_count);
+            print_stats(client.client(), segment_id, power_network_id, tick_count);
             last_stats = now;
 
             // Run for 10 seconds then exit

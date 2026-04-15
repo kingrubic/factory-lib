@@ -145,7 +145,7 @@ ServerInput                          ServerOutput
 
 Two modes:
 - **Networked**: `new()` → starts in `AwaitingWelcome`, processes `ClientInput` events
-- **Offline**: `new_offline()` → starts in `Running`, direct mutation via `mutate_segment()`
+- **Offline**: `ListenHost::new()` → starts in `Running`, direct mutation via `mutate_segment()`
 
 ### State Machine (Networked)
 

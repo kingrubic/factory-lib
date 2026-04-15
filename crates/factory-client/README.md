@@ -10,7 +10,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
 // Create an offline client (single-player, no networking)
-let mut client = ClientSubsystem::new_offline();
+let mut client = ListenHost::new();
 
 // Register slot limit config in the client's world
 let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -75,7 +75,7 @@ The `ClientSubsystem` is the main entry point for game engines. It owns:
 
 ```rust
 // Offline mode (single-player, no networking)
-let mut client = ClientSubsystem::new_offline();
+let mut client = ListenHost::new();
 
 // Add segments and power networks
 let segment_id = client.add_segment(segment)?;
@@ -352,7 +352,7 @@ All mutations should go through `ClientSubsystem` which keeps render caches in s
 
 | Method | Description |
 |--------|-------------|
-| `new_offline()` | Create client for single-player (no networking) |
+| `ListenHost::new()` | Create client for single-player (no networking) |
 | `add_segment(segment)` | Add a segment with auto-generated ID |
 | `insert_segment(id, segment)` | Insert a segment with a specific ID |
 | `remove_segment(id)` | Remove segment and clear its caches |

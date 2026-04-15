@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use factory_client::factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_client::factory_types::{FactoryId, FactoryRef, SegmentId};
 use factory_client::{FactoryStatus, NetworkedClient, RenderTick};
+use factory_host::ListenHost;
 
 /// Simulation tick rate (Hz).
 const TICK_RATE: u16 = 32;
@@ -79,7 +80,7 @@ fn main() {
         .merger((1..=4).map(Endpoint::factory), 1, Endpoint::factory(5))
         .build();
 
-    let mut client = NetworkedClient::new_offline();
+    let mut client = ListenHost::new();
     let segment_id = client.add_segment(segment).unwrap();
 
     // Timing configuration
@@ -126,7 +127,7 @@ fn main() {
 
         // Periodic stats output
         if now.duration_since(last_stats) >= stats_interval {
-            print_stats(&client, segment_id, tick_count);
+            print_stats(client.client(), segment_id, tick_count);
             last_stats = now;
 
             // Run for 10 seconds then exit
