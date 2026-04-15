@@ -1,10 +1,10 @@
-//! Integration tests for FactorySubsystem.
+//! Integration tests for ServerSubsystem.
 
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
 use factory_core::world::World;
 use factory_core::world::segment::Segment;
-use factory_server::{ClientHandle, FactoryInput, FactoryOutput, FactorySubsystem};
+use factory_server::{ClientHandle, ServerInput, ServerOutput, ServerSubsystem};
 use factory_types::SegmentId;
 
 /// Creates an empty segment for testing.
@@ -34,7 +34,7 @@ fn test_world() -> World {
 #[test]
 fn subsystem_creates_with_world() {
     let world = test_world();
-    let subsystem = FactorySubsystem::new(world);
+    let subsystem = ServerSubsystem::new(world);
 
     assert_eq!(subsystem.current_tick(), 0);
     assert_eq!(subsystem.client_count(), 0);
@@ -43,7 +43,7 @@ fn subsystem_creates_with_world() {
 
 #[test]
 fn subsystem_empty_creates_new_world() {
-    let subsystem = FactorySubsystem::empty();
+    let subsystem = ServerSubsystem::empty();
 
     assert_eq!(subsystem.current_tick(), 0);
     assert_eq!(subsystem.client_count(), 0);
@@ -52,10 +52,10 @@ fn subsystem_empty_creates_new_world() {
 
 #[test]
 fn subsystem_tick_produces_outputs() {
-    let mut subsystem = FactorySubsystem::new(test_world());
+    let mut subsystem = ServerSubsystem::new(test_world());
 
     // Assign a client
-    subsystem.process(FactoryInput::AssignClient {
+    subsystem.process(ServerInput::AssignClient {
         client: ClientHandle(1),
         segments: vec![SegmentId::new(0, 0)],
     });
@@ -67,11 +67,11 @@ fn subsystem_tick_produces_outputs() {
     assert!(
         outputs
             .iter()
-            .any(|o| matches!(o, FactoryOutput::TickCompleted { .. }))
+            .any(|o| matches!(o, ServerOutput::TickCompleted { .. }))
     );
     assert!(outputs.iter().any(|o| matches!(
         o,
-        FactoryOutput::SendTick {
+        ServerOutput::SendTick {
             client: ClientHandle(1),
             ..
         }
@@ -80,14 +80,14 @@ fn subsystem_tick_produces_outputs() {
 
 #[test]
 fn lockstep_waits_for_all_clients() {
-    let mut subsystem = FactorySubsystem::new(test_world());
+    let mut subsystem = ServerSubsystem::new(test_world());
 
     // Add two clients
-    subsystem.process(FactoryInput::AssignClient {
+    subsystem.process(ServerInput::AssignClient {
         client: ClientHandle(1),
         segments: vec![],
     });
-    subsystem.process(FactoryInput::AssignClient {
+    subsystem.process(ServerInput::AssignClient {
         client: ClientHandle(2),
         segments: vec![],
     });
@@ -97,7 +97,7 @@ fn lockstep_waits_for_all_clients() {
     assert_eq!(subsystem.current_tick(), 1);
 
     // Only one client acks
-    subsystem.process(FactoryInput::ClientTickAck {
+    subsystem.process(ServerInput::ClientTickAck {
         client: ClientHandle(1),
         tick: subsystem.current_tick(),
     });
@@ -107,7 +107,7 @@ fn lockstep_waits_for_all_clients() {
     assert_eq!(subsystem.current_tick(), 1);
 
     // Second client acks
-    subsystem.process(FactoryInput::ClientTickAck {
+    subsystem.process(ServerInput::ClientTickAck {
         client: ClientHandle(2),
         tick: subsystem.current_tick(),
     });
@@ -119,10 +119,10 @@ fn lockstep_waits_for_all_clients() {
 
 #[test]
 fn force_tick_ignores_ack_requirement() {
-    let mut subsystem = FactorySubsystem::new(test_world());
+    let mut subsystem = ServerSubsystem::new(test_world());
 
     // Add a client that won't ack
-    subsystem.process(FactoryInput::AssignClient {
+    subsystem.process(ServerInput::AssignClient {
         client: ClientHandle(1),
         segments: vec![],
     });
@@ -139,7 +139,7 @@ fn force_tick_ignores_ack_requirement() {
 
 #[test]
 fn world_mutable_access() {
-    let mut subsystem = FactorySubsystem::empty();
+    let mut subsystem = ServerSubsystem::empty();
 
     // Can mutate the world directly
     subsystem
@@ -152,17 +152,17 @@ fn world_mutable_access() {
 
 #[test]
 fn tick_completed_contains_entities_to_sync() {
-    let mut subsystem = FactorySubsystem::new(test_world());
+    let mut subsystem = ServerSubsystem::new(test_world());
 
     let outputs = subsystem.force_tick();
 
     // Find TickCompleted output
     let tick_completed = outputs
         .iter()
-        .find(|o| matches!(o, FactoryOutput::TickCompleted { .. }));
+        .find(|o| matches!(o, ServerOutput::TickCompleted { .. }));
 
     assert!(tick_completed.is_some());
-    if let Some(FactoryOutput::TickCompleted { tick }) = tick_completed {
+    if let Some(ServerOutput::TickCompleted { tick }) = tick_completed {
         assert_eq!(*tick, 1);
     }
 }

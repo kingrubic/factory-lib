@@ -1,22 +1,22 @@
 //! Synchronous state machine for factory simulation.
 //!
-//! This crate provides `FactorySubsystem`, a pure synchronous API for running
+//! This crate provides `ServerSubsystem`, a pure synchronous API for running
 //! factory simulation ticks. It is transport-agnostic - networking is handled
 //! by the embedding application.
 //!
 //! # Usage
 //!
 //! ```ignore
-//! let mut subsystem = FactorySubsystem::new(world);
+//! let mut subsystem = ServerSubsystem::new(world);
 //!
 //! // Client connects (your networking layer handles this)
-//! let outputs = subsystem.process(FactoryInput::AssignClient {
+//! let outputs = subsystem.process(ServerInput::AssignClient {
 //!     client: ClientHandle(1),
 //!     segments: vec![SegmentId::new(0, 0)],
 //! });
 //!
 //! // Client sends mutation
-//! let outputs = subsystem.process(FactoryInput::ClientMutation {
+//! let outputs = subsystem.process(ServerInput::ClientMutation {
 //!     client: ClientHandle(1),
 //!     request: MutationRequest { .. },
 //! });
@@ -25,8 +25,8 @@
 //! let outputs = subsystem.try_tick(); // or force_tick()
 //! for output in outputs {
 //!     match output {
-//!         FactoryOutput::SendTick { client, .. } => { /* send via your network */ }
-//!         FactoryOutput::TickCompleted { tick } => { /* tick completed */ }
+//!         ServerOutput::SendTick { client, .. } => { /* send via your network */ }
+//!         ServerOutput::TickCompleted { tick } => { /* tick completed */ }
 //!         _ => {}
 //!     }
 //! }
@@ -52,7 +52,7 @@ pub struct ClientHandle(pub u64);
 
 /// Input events processed by the factory subsystem.
 #[derive(Debug, Clone)]
-pub enum FactoryInput {
+pub enum ServerInput {
     /// Client acknowledged a tick.
     ClientTickAck { client: ClientHandle, tick: Ticks },
     /// Client disconnected.
@@ -71,7 +71,7 @@ pub enum FactoryInput {
 
 /// Output events produced by the factory subsystem.
 #[derive(Debug, Clone)]
-pub enum FactoryOutput {
+pub enum ServerOutput {
     /// Send tick data to a client.
     SendTick {
         client: ClientHandle,
@@ -189,7 +189,7 @@ const RESYNC_TIMEOUT: Ticks = 600;
 ///
 /// Mutations flow: client request → validate → schedule → broadcast scheduled →
 /// apply at `apply_at_tick` → include `AppliedMutation` in `SendTick`.
-pub struct FactorySubsystem {
+pub struct ServerSubsystem {
     /// The simulation world (authoritative state).
     world: World,
     /// Connected clients and their state.
@@ -201,7 +201,7 @@ pub struct FactorySubsystem {
     apply_delay_fn: Box<dyn Fn(&MutationRequest) -> Ticks>,
 }
 
-impl FactorySubsystem {
+impl ServerSubsystem {
     /// Creates a new subsystem with the given world.
     pub fn new(world: World) -> Self {
         Self {
@@ -242,21 +242,21 @@ impl FactorySubsystem {
     }
 
     /// Processes an input event and returns output events.
-    pub fn process(&mut self, input: FactoryInput) -> Vec<FactoryOutput> {
+    pub fn process(&mut self, input: ServerInput) -> Vec<ServerOutput> {
         match input {
-            FactoryInput::ClientTickAck { client, tick } => {
+            ServerInput::ClientTickAck { client, tick } => {
                 self.handle_tick_ack(client, tick);
                 vec![]
             }
-            FactoryInput::ClientDisconnected { client } => {
+            ServerInput::ClientDisconnected { client } => {
                 self.clients.remove(&client);
                 info!("Client {:?} disconnected", client);
                 vec![]
             }
-            FactoryInput::AssignClient { client, segments } => {
+            ServerInput::AssignClient { client, segments } => {
                 self.handle_assign_client(client, segments)
             }
-            FactoryInput::ClientMutation { client, request } => {
+            ServerInput::ClientMutation { client, request } => {
                 self.handle_client_mutation(client, request)
             }
         }
@@ -266,7 +266,7 @@ impl FactorySubsystem {
     ///
     /// Returns empty if not all clients have acknowledged the current tick.
     /// Returns `TickCompleted` and `SendTick` outputs on success.
-    pub fn try_tick(&mut self) -> Vec<FactoryOutput> {
+    pub fn try_tick(&mut self) -> Vec<ServerOutput> {
         if !self.all_clients_ready() {
             debug!(
                 "Waiting for client acks before tick {}",
@@ -280,7 +280,7 @@ impl FactorySubsystem {
     /// Forces a tick to advance regardless of client acknowledgments.
     ///
     /// Use this for single-player mode or when clients are considered optional.
-    pub fn force_tick(&mut self) -> Vec<FactoryOutput> {
+    pub fn force_tick(&mut self) -> Vec<ServerOutput> {
         self.execute_tick()
     }
 
@@ -360,7 +360,7 @@ impl FactorySubsystem {
         &mut self,
         client: ClientHandle,
         segments: Vec<SegmentId>,
-    ) -> Vec<FactoryOutput> {
+    ) -> Vec<ServerOutput> {
         let current = self.current_tick();
 
         info!("Client {:?} assigned {} segments", client, segments.len());
@@ -399,12 +399,12 @@ impl FactorySubsystem {
             .collect();
 
         vec![
-            FactoryOutput::SendWelcome {
+            ServerOutput::SendWelcome {
                 client,
                 assigned_segments: segments,
                 initial_tick: current,
             },
-            FactoryOutput::SendWorldSnapshot {
+            ServerOutput::SendWorldSnapshot {
                 client,
                 snapshot: Box::new(snapshot),
                 pending_mutations,
@@ -416,7 +416,7 @@ impl FactorySubsystem {
         &mut self,
         client: ClientHandle,
         request: MutationRequest,
-    ) -> Vec<FactoryOutput> {
+    ) -> Vec<ServerOutput> {
         // Check client exists and is assigned to the segment
         let client_state = match self.clients.get(&client) {
             Some(state) => state,
@@ -430,7 +430,7 @@ impl FactorySubsystem {
         };
 
         if !client_state.assigned_segments.contains(&request.segment_id) {
-            return vec![FactoryOutput::RejectMutation {
+            return vec![ServerOutput::RejectMutation {
                 client,
                 rejection: MutationRejected {
                     request_id: request.request_id,
@@ -445,7 +445,7 @@ impl FactorySubsystem {
         if let Err(error) =
             self.validate_against_projected_state(request.segment_id, &request.operations)
         {
-            return vec![FactoryOutput::RejectMutation {
+            return vec![ServerOutput::RejectMutation {
                 client,
                 rejection: MutationRejected {
                     request_id: request.request_id,
@@ -487,10 +487,10 @@ impl FactorySubsystem {
             scheduled.request_id, client, apply_at_tick, delay
         );
 
-        vec![FactoryOutput::BroadcastMutationScheduled(scheduled)]
+        vec![ServerOutput::BroadcastMutationScheduled(scheduled)]
     }
 
-    fn execute_tick(&mut self) -> Vec<FactoryOutput> {
+    fn execute_tick(&mut self) -> Vec<ServerOutput> {
         // Apply pending mutations before running the simulation
         let applied = self.apply_pending_mutations();
 
@@ -505,7 +505,7 @@ impl FactorySubsystem {
         for (&client, state) in &self.clients {
             let incoming_flights = self.collect_incoming_flights(&state.assigned_segments);
 
-            outputs.push(FactoryOutput::SendTick {
+            outputs.push(ServerOutput::SendTick {
                 client,
                 tick: current,
                 incoming_flights,
@@ -519,7 +519,7 @@ impl FactorySubsystem {
         outputs.extend(drift_outputs);
 
         // TickCompleted event
-        outputs.push(FactoryOutput::TickCompleted { tick: current });
+        outputs.push(ServerOutput::TickCompleted { tick: current });
 
         debug!("Tick {} complete", current);
         outputs
@@ -664,7 +664,7 @@ impl FactorySubsystem {
     }
 
     /// Check all clients for drift and emit resync/disconnect outputs as needed.
-    fn check_client_drift(&mut self, current: Ticks) -> Vec<FactoryOutput> {
+    fn check_client_drift(&mut self, current: Ticks) -> Vec<ServerOutput> {
         let mut outputs = Vec::new();
 
         // Collect client handles to avoid borrow conflict with &mut self
@@ -709,7 +709,7 @@ impl FactorySubsystem {
                             "Client {:?} failed to resync within {} ticks, disconnecting",
                             handle, RESYNC_TIMEOUT
                         );
-                        outputs.push(FactoryOutput::DisconnectClient {
+                        outputs.push(ServerOutput::DisconnectClient {
                             client: handle,
                             reason: format!(
                                 "resync timeout: no ack within {} ticks",
@@ -726,7 +726,7 @@ impl FactorySubsystem {
         let timed_out: Vec<ClientHandle> = outputs
             .iter()
             .filter_map(|o| {
-                if let FactoryOutput::DisconnectClient { client, .. } = o {
+                if let ServerOutput::DisconnectClient { client, .. } = o {
                     Some(*client)
                 } else {
                     None
@@ -773,7 +773,7 @@ impl FactorySubsystem {
                 })
                 .collect();
 
-            outputs.push(FactoryOutput::SendWorldSnapshot {
+            outputs.push(ServerOutput::SendWorldSnapshot {
                 client: handle,
                 snapshot: Box::new(shared_snapshot.clone().unwrap()),
                 pending_mutations,
@@ -965,7 +965,7 @@ mod tests {
     use factory_core::world::StorageSpec;
     use factory_types::SlotLimitConfigId;
 
-    fn setup_with_segment() -> (FactorySubsystem, SegmentId, SlotLimitConfigId) {
+    fn setup_with_segment() -> (ServerSubsystem, SegmentId, SlotLimitConfigId) {
         let mut world = World::new();
         let power_node = world.add_power_node();
         let _network = world.network_for_node(power_node).unwrap();
@@ -978,10 +978,10 @@ mod tests {
             .build_with_world(&world);
         let segment_id = world.add_segment(segment).unwrap();
 
-        let mut subsystem = FactorySubsystem::new(world);
+        let mut subsystem = ServerSubsystem::new(world);
 
         // Assign client 1 to this segment
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![segment_id],
         });
@@ -995,28 +995,28 @@ mod tests {
 
     #[test]
     fn new_subsystem_starts_at_tick_zero() {
-        let subsystem = FactorySubsystem::empty();
+        let subsystem = ServerSubsystem::empty();
         assert_eq!(subsystem.current_tick(), 0);
         assert_eq!(subsystem.client_count(), 0);
     }
 
     #[test]
     fn all_clients_ready_with_no_clients() {
-        let subsystem = FactorySubsystem::empty();
+        let subsystem = ServerSubsystem::empty();
         assert!(subsystem.all_clients_ready());
     }
 
     #[test]
     fn assign_client_produces_welcome_and_snapshot() {
-        let mut subsystem = FactorySubsystem::empty();
-        let outputs = subsystem.process(FactoryInput::AssignClient {
+        let mut subsystem = ServerSubsystem::empty();
+        let outputs = subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![SegmentId::new(0, 0)],
         });
 
         assert_eq!(outputs.len(), 2);
         match &outputs[0] {
-            FactoryOutput::SendWelcome {
+            ServerOutput::SendWelcome {
                 client,
                 assigned_segments,
                 initial_tick,
@@ -1028,7 +1028,7 @@ mod tests {
             _ => panic!("Expected SendWelcome"),
         }
         match &outputs[1] {
-            FactoryOutput::SendWorldSnapshot {
+            ServerOutput::SendWorldSnapshot {
                 client,
                 snapshot,
                 pending_mutations,
@@ -1043,9 +1043,9 @@ mod tests {
 
     #[test]
     fn try_tick_waits_for_ack() {
-        let mut subsystem = FactorySubsystem::empty();
+        let mut subsystem = ServerSubsystem::empty();
 
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![],
         });
@@ -1056,7 +1056,7 @@ mod tests {
         let outputs = subsystem.try_tick();
         assert!(outputs.is_empty());
 
-        subsystem.process(FactoryInput::ClientTickAck {
+        subsystem.process(ServerInput::ClientTickAck {
             client: ClientHandle(1),
             tick: subsystem.current_tick(),
         });
@@ -1066,9 +1066,9 @@ mod tests {
 
     #[test]
     fn force_tick_ignores_acks() {
-        let mut subsystem = FactorySubsystem::empty();
+        let mut subsystem = ServerSubsystem::empty();
 
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![],
         });
@@ -1081,15 +1081,15 @@ mod tests {
 
     #[test]
     fn client_disconnect_removes_state() {
-        let mut subsystem = FactorySubsystem::empty();
+        let mut subsystem = ServerSubsystem::empty();
 
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![],
         });
         assert_eq!(subsystem.client_count(), 1);
 
-        subsystem.process(FactoryInput::ClientDisconnected {
+        subsystem.process(ServerInput::ClientDisconnected {
             client: ClientHandle(1),
         });
         assert_eq!(subsystem.client_count(), 0);
@@ -1097,13 +1097,13 @@ mod tests {
 
     #[test]
     fn tick_produces_outputs_for_each_client() {
-        let mut subsystem = FactorySubsystem::empty();
+        let mut subsystem = ServerSubsystem::empty();
 
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![],
         });
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(2),
             segments: vec![],
         });
@@ -1114,12 +1114,12 @@ mod tests {
         assert!(
             outputs
                 .iter()
-                .any(|o| matches!(o, FactoryOutput::TickCompleted { .. }))
+                .any(|o| matches!(o, ServerOutput::TickCompleted { .. }))
         );
         assert_eq!(
             outputs
                 .iter()
-                .filter(|o| matches!(o, FactoryOutput::SendTick { .. }))
+                .filter(|o| matches!(o, ServerOutput::SendTick { .. }))
                 .count(),
             2
         );
@@ -1127,10 +1127,10 @@ mod tests {
 
     #[test]
     fn client_segments_returns_assigned() {
-        let mut subsystem = FactorySubsystem::empty();
+        let mut subsystem = ServerSubsystem::empty();
 
         let segments = vec![SegmentId::new(0, 0), SegmentId::new(1, 0)];
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: segments.clone(),
         });
@@ -1144,13 +1144,13 @@ mod tests {
 
     #[test]
     fn clients_iterator() {
-        let mut subsystem = FactorySubsystem::empty();
+        let mut subsystem = ServerSubsystem::empty();
 
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![],
         });
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(2),
             segments: vec![],
         });
@@ -1167,8 +1167,8 @@ mod tests {
 
     #[test]
     fn mutation_from_unknown_client_ignored() {
-        let mut subsystem = FactorySubsystem::empty();
-        let outputs = subsystem.process(FactoryInput::ClientMutation {
+        let mut subsystem = ServerSubsystem::empty();
+        let outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(99),
             request: MutationRequest {
                 request_id: 1,
@@ -1183,13 +1183,13 @@ mod tests {
 
     #[test]
     fn mutation_on_unassigned_segment_rejected() {
-        let mut subsystem = FactorySubsystem::empty();
-        subsystem.process(FactoryInput::AssignClient {
+        let mut subsystem = ServerSubsystem::empty();
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![SegmentId::new(0, 0)],
         });
 
-        let outputs = subsystem.process(FactoryInput::ClientMutation {
+        let outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: MutationRequest {
                 request_id: 1,
@@ -1202,7 +1202,7 @@ mod tests {
 
         assert_eq!(outputs.len(), 1);
         match &outputs[0] {
-            FactoryOutput::RejectMutation { client, rejection } => {
+            ServerOutput::RejectMutation { client, rejection } => {
                 assert_eq!(*client, ClientHandle(1));
                 assert_eq!(rejection.request_id, 1);
                 assert!(matches!(
@@ -1216,15 +1216,15 @@ mod tests {
 
     #[test]
     fn mutation_on_nonexistent_segment_rejected() {
-        let mut subsystem = FactorySubsystem::empty();
+        let mut subsystem = ServerSubsystem::empty();
         // Assign a segment that doesn't exist in the world
         let seg = SegmentId::new(42, 0);
-        subsystem.process(FactoryInput::AssignClient {
+        subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
             segments: vec![seg],
         });
 
-        let outputs = subsystem.process(FactoryInput::ClientMutation {
+        let outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: MutationRequest {
                 request_id: 1,
@@ -1238,7 +1238,7 @@ mod tests {
         assert_eq!(outputs.len(), 1);
         assert!(matches!(
             &outputs[0],
-            FactoryOutput::RejectMutation { rejection, .. }
+            ServerOutput::RejectMutation { rejection, .. }
             if matches!(rejection.error, MutationErrorKind::NodeNotFound { .. })
         ));
     }
@@ -1247,7 +1247,7 @@ mod tests {
     fn valid_mutation_produces_broadcast() {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
 
-        let outputs = subsystem.process(FactoryInput::ClientMutation {
+        let outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: MutationRequest {
                 request_id: 42,
@@ -1262,7 +1262,7 @@ mod tests {
 
         assert_eq!(outputs.len(), 1);
         match &outputs[0] {
-            FactoryOutput::BroadcastMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastMutationScheduled(scheduled) => {
                 assert_eq!(scheduled.request_id, 42);
                 assert_eq!(scheduled.segment_id, segment_id);
                 assert_eq!(scheduled.operations.len(), 1);
@@ -1287,7 +1287,7 @@ mod tests {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
 
         // Submit mutation (will be scheduled for tick 1)
-        subsystem.process(FactoryInput::ClientMutation {
+        subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: MutationRequest {
                 request_id: 1,
@@ -1330,10 +1330,10 @@ mod tests {
         // SendTick should contain the applied mutation
         let send_tick = outputs
             .iter()
-            .find(|o| matches!(o, FactoryOutput::SendTick { .. }))
+            .find(|o| matches!(o, ServerOutput::SendTick { .. }))
             .unwrap();
         match send_tick {
-            FactoryOutput::SendTick {
+            ServerOutput::SendTick {
                 mutations_applied, ..
             } => {
                 assert_eq!(mutations_applied.len(), 1);
@@ -1354,10 +1354,10 @@ mod tests {
         let outputs = subsystem.force_tick();
         let send_tick = outputs
             .iter()
-            .find(|o| matches!(o, FactoryOutput::SendTick { .. }))
+            .find(|o| matches!(o, ServerOutput::SendTick { .. }))
             .unwrap();
         match send_tick {
-            FactoryOutput::SendTick {
+            ServerOutput::SendTick {
                 mutations_applied, ..
             } => {
                 assert!(mutations_applied.is_empty());
@@ -1373,7 +1373,7 @@ mod tests {
         // Set a 3-tick delay
         subsystem.set_apply_delay(|_| 3);
 
-        subsystem.process(FactoryInput::ClientMutation {
+        subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: MutationRequest {
                 request_id: 1,
@@ -1404,7 +1404,7 @@ mod tests {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
 
         // Submit two mutations at the same tick
-        subsystem.process(FactoryInput::ClientMutation {
+        subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: MutationRequest {
                 request_id: 1,
@@ -1416,7 +1416,7 @@ mod tests {
                 commit_mode: CommitMode::Atomic,
             },
         });
-        subsystem.process(FactoryInput::ClientMutation {
+        subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: MutationRequest {
                 request_id: 2,
@@ -1450,7 +1450,7 @@ mod tests {
     fn id_mappings_populated_for_add_ops() {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
 
-        subsystem.process(FactoryInput::ClientMutation {
+        subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: MutationRequest {
                 request_id: 1,
@@ -1486,9 +1486,9 @@ mod tests {
     // Helpers
     // =========================================================================
 
-    fn get_applied_mutations(outputs: &[FactoryOutput]) -> &[AppliedMutation] {
+    fn get_applied_mutations(outputs: &[ServerOutput]) -> &[AppliedMutation] {
         for output in outputs {
-            if let FactoryOutput::SendTick {
+            if let ServerOutput::SendTick {
                 mutations_applied, ..
             } = output
             {

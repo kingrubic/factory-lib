@@ -7,7 +7,7 @@ Client-server networking for multiplayer factory simulation. Transport-agnostic 
 | Crate | Role |
 |-------|------|
 | **factory-protocol** | Wire format: message types with rkyv serialization |
-| **factory-server** | `FactorySubsystem` — authoritative simulation, mutation validation, drift detection |
+| **factory-server** | `ServerSubsystem` — authoritative simulation, mutation validation, drift detection |
 | **factory-client** | `ClientSubsystem` — local simulation, mutation request/apply flow, render caches |
 
 ## Design Principles
@@ -76,9 +76,9 @@ Initial sync and resync use `factory_core::WorldSnapshot` directly (not a protoc
 
 ## Server (`factory-server`)
 
-### `FactorySubsystem`
+### `ServerSubsystem`
 
-Synchronous state machine. Processes `FactoryInput` events, emits `FactoryOutput` events.
+Synchronous state machine. Processes `ServerInput` events, emits `ServerOutput` events.
 
 **Constructor & config:**
 - `new(world)` / `empty()`
@@ -126,10 +126,10 @@ Per-client sync state machine:
 | `AwaitingResync` | snapshot sent | Wait for any tick ack → `Healthy` |
 | *(disconnect)* | 600 ticks since resync sent | Emit `DisconnectClient` |
 
-### FactoryInput / FactoryOutput
+### ServerInput / ServerOutput
 
 ```
-FactoryInput                          FactoryOutput
+ServerInput                          ServerOutput
 ├── ClientTickAck { client, tick }    ├── SendTick { client, tick, flights, mutations_applied, game_state_delta }
 ├── ClientDisconnected { client }     ├── SendWelcome { client, segments, initial_tick }
 ├── AssignClient { client, segments } ├── BroadcastMutationScheduled(MutationScheduled)

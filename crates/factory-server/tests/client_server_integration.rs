@@ -1,7 +1,7 @@
 //! Integration tests: server + client(s) running in-process without serialization.
 //!
-//! Validates end-to-end mutation flow between `FactorySubsystem` (server) and
-//! `ClientSubsystem` (client) by passing `FactoryInput`/`FactoryOutput`/
+//! Validates end-to-end mutation flow between `ServerSubsystem` (server) and
+//! `ClientSubsystem` (client) by passing `ServerInput`/`ServerOutput`/
 //! `ClientInput`/`ClientOutput` directly.
 
 use factory_client::{ClientInput, ClientOutput, ClientSubsystem};
@@ -9,14 +9,12 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{StorageSpec, World};
 use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
-use factory_server::{
-    ClientHandle, ClientSyncState, FactoryInput, FactoryOutput, FactorySubsystem,
-};
+use factory_server::{ClientHandle, ClientSyncState, ServerInput, ServerOutput, ServerSubsystem};
 use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
 
 /// A test harness that runs a server and multiple clients in-process.
 struct TestHarness {
-    server: FactorySubsystem,
+    server: ServerSubsystem,
     clients: Vec<(ClientHandle, ClientSubsystem)>,
     segment_id: SegmentId,
     cfg: SlotLimitConfigId,
@@ -38,14 +36,14 @@ impl TestHarness {
             .build_with_world(&world);
         let segment_id = world.add_segment(segment).unwrap();
 
-        let mut server = FactorySubsystem::new(world);
+        let mut server = ServerSubsystem::new(world);
 
         let mut clients = Vec::new();
         for i in 0..num_clients {
             let handle = ClientHandle(i as u64 + 1);
 
             // Assign client on server side
-            server.process(FactoryInput::AssignClient {
+            server.process(ServerInput::AssignClient {
                 client: handle,
                 segments: vec![segment_id],
             });
@@ -91,7 +89,7 @@ impl TestHarness {
             commit_mode: CommitMode::Atomic,
         };
 
-        let outputs = self.server.process(FactoryInput::ClientMutation {
+        let outputs = self.server.process(ServerInput::ClientMutation {
             client: handle,
             request,
         });
@@ -104,13 +102,13 @@ impl TestHarness {
     /// Returns `(client_handle, client_outputs)` pairs for further processing.
     fn dispatch_server_outputs(
         &mut self,
-        outputs: &[FactoryOutput],
+        outputs: &[ServerOutput],
     ) -> Vec<(ClientHandle, Vec<ClientOutput>)> {
         let mut all_client_outputs = Vec::new();
 
         for output in outputs {
             match output {
-                FactoryOutput::SendTick {
+                ServerOutput::SendTick {
                     client,
                     tick,
                     incoming_flights,
@@ -126,20 +124,20 @@ impl TestHarness {
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                FactoryOutput::BroadcastMutationScheduled(scheduled) => {
+                ServerOutput::BroadcastMutationScheduled(scheduled) => {
                     for (handle, client) in &mut self.clients {
                         let co = client
                             .process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                FactoryOutput::RejectMutation { client, rejection } => {
+                ServerOutput::RejectMutation { client, rejection } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveMutationRejected(rejection.clone()));
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                FactoryOutput::SendWorldSnapshot {
+                ServerOutput::SendWorldSnapshot {
                     client,
                     snapshot,
                     pending_mutations,
@@ -164,7 +162,7 @@ impl TestHarness {
         for (handle, outputs) in client_outputs {
             for output in outputs {
                 if let ClientOutput::SendTickAck { tick } = output {
-                    self.server.process(FactoryInput::ClientTickAck {
+                    self.server.process(ServerInput::ClientTickAck {
                         client: *handle,
                         tick: *tick,
                     });
@@ -240,7 +238,7 @@ fn invalid_mutation_rejected_no_state_change() {
         commit_mode: CommitMode::Atomic,
     };
 
-    let outputs = h.server.process(FactoryInput::ClientMutation {
+    let outputs = h.server.process(ServerInput::ClientMutation {
         client: handle,
         request,
     });
@@ -249,7 +247,7 @@ fn invalid_mutation_rejected_no_state_change() {
     assert!(
         outputs
             .iter()
-            .any(|o| matches!(o, FactoryOutput::RejectMutation { .. }))
+            .any(|o| matches!(o, ServerOutput::RejectMutation { .. }))
     );
 
     // No state change
@@ -365,7 +363,7 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 // =============================================================================
 
 /// Helper to create a server with a production chain that produces items.
-fn setup_production_server() -> (FactorySubsystem, SegmentId, SlotLimitConfigId) {
+fn setup_production_server() -> (ServerSubsystem, SegmentId, SlotLimitConfigId) {
     let mut world = World::new();
     let power_node = world.add_power_node();
     let _network = world.network_for_node(power_node).unwrap();
@@ -381,17 +379,17 @@ fn setup_production_server() -> (FactorySubsystem, SegmentId, SlotLimitConfigId)
         .build_with_world(&world);
     let segment_id = world.add_segment(segment).unwrap();
 
-    let server = FactorySubsystem::new(world);
+    let server = ServerSubsystem::new(world);
     (server, segment_id, cfg)
 }
 
 /// Helper to join a client via world snapshot (the Phase 6 flow).
 fn join_client_via_snapshot(
-    server: &mut FactorySubsystem,
+    server: &mut ServerSubsystem,
     client_handle: ClientHandle,
     segment_id: SegmentId,
 ) -> ClientSubsystem {
-    let outputs = server.process(FactoryInput::AssignClient {
+    let outputs = server.process(ServerInput::AssignClient {
         client: client_handle,
         segments: vec![segment_id],
     });
@@ -401,7 +399,7 @@ fn join_client_via_snapshot(
     // Process all server outputs (welcome + snapshot)
     for output in &outputs {
         match output {
-            FactoryOutput::SendWelcome {
+            ServerOutput::SendWelcome {
                 assigned_segments,
                 initial_tick,
                 ..
@@ -411,7 +409,7 @@ fn join_client_via_snapshot(
                     initial_tick: *initial_tick,
                 });
             }
-            FactoryOutput::SendWorldSnapshot {
+            ServerOutput::SendWorldSnapshot {
                 snapshot,
                 pending_mutations,
                 ..
@@ -528,13 +526,13 @@ fn snapshot_includes_pending_mutations() {
         operation_metadata: vec![None],
         commit_mode: CommitMode::Atomic,
     };
-    let outputs = server.process(FactoryInput::ClientMutation {
+    let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
         request,
     });
     // Dispatch broadcast to client A
     for output in &outputs {
-        if let FactoryOutput::BroadcastMutationScheduled(scheduled) = output {
+        if let ServerOutput::BroadcastMutationScheduled(scheduled) = output {
             client_a.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
         }
     }
@@ -577,14 +575,14 @@ fn snapshot_replaces_load_segment_flow() {
     let mut client = ClientSubsystem::new();
     assert_eq!(client.state(), factory_client::ClientState::AwaitingWelcome);
 
-    let outputs = server.process(FactoryInput::AssignClient {
+    let outputs = server.process(ServerInput::AssignClient {
         client: ClientHandle(1),
         segments: vec![segment_id],
     });
 
     // Process welcome first
     for output in &outputs {
-        if let FactoryOutput::SendWelcome {
+        if let ServerOutput::SendWelcome {
             assigned_segments,
             initial_tick,
             ..
@@ -605,7 +603,7 @@ fn snapshot_replaces_load_segment_flow() {
 
     // Process the world snapshot — should transition directly to Running
     for output in &outputs {
-        if let FactoryOutput::SendWorldSnapshot {
+        if let ServerOutput::SendWorldSnapshot {
             snapshot,
             pending_mutations,
             ..
@@ -651,7 +649,7 @@ fn multiple_segments_snapshot_sync() {
         .build_with_world(&world);
     let seg_id_2 = world.add_segment(segment2).unwrap();
 
-    let mut server = FactorySubsystem::new(world);
+    let mut server = ServerSubsystem::new(world);
 
     // Run 200 ticks
     for _ in 0..200 {
@@ -660,7 +658,7 @@ fn multiple_segments_snapshot_sync() {
 
     // Late-join client with both segments
     let handle = ClientHandle(1);
-    let outputs = server.process(FactoryInput::AssignClient {
+    let outputs = server.process(ServerInput::AssignClient {
         client: handle,
         segments: vec![seg_id_1, seg_id_2],
     });
@@ -668,7 +666,7 @@ fn multiple_segments_snapshot_sync() {
     let mut client = ClientSubsystem::new();
     for output in &outputs {
         match output {
-            FactoryOutput::SendWelcome {
+            ServerOutput::SendWelcome {
                 assigned_segments,
                 initial_tick,
                 ..
@@ -678,7 +676,7 @@ fn multiple_segments_snapshot_sync() {
                     initial_tick: *initial_tick,
                 });
             }
-            FactoryOutput::SendWorldSnapshot {
+            ServerOutput::SendWorldSnapshot {
                 snapshot,
                 pending_mutations,
                 ..
@@ -764,12 +762,12 @@ fn snapshot_sync_after_mutations_applied() {
             operation_metadata: vec![],
             commit_mode: CommitMode::Atomic,
         };
-        let outputs = server.process(FactoryInput::ClientMutation {
+        let outputs = server.process(ServerInput::ClientMutation {
             client: handle_a,
             request,
         });
         for output in &outputs {
-            if let FactoryOutput::BroadcastMutationScheduled(scheduled) = output {
+            if let ServerOutput::BroadcastMutationScheduled(scheduled) = output {
                 client_a.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
             }
         }
@@ -795,13 +793,13 @@ fn snapshot_sync_after_mutations_applied() {
 /// Dispatch server outputs to a single client WITHOUT forwarding acks (simulates
 /// a client that processes ticks but whose acks are lost/delayed).
 fn dispatch_to_client_no_ack(
-    outputs: &[FactoryOutput],
+    outputs: &[ServerOutput],
     handle: ClientHandle,
     client: &mut ClientSubsystem,
 ) {
     for output in outputs {
         match output {
-            FactoryOutput::SendTick {
+            ServerOutput::SendTick {
                 client: c,
                 tick,
                 incoming_flights,
@@ -814,10 +812,10 @@ fn dispatch_to_client_no_ack(
                     mutations_applied: mutations_applied.clone(),
                 });
             }
-            FactoryOutput::BroadcastMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastMutationScheduled(scheduled) => {
                 client.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
             }
-            FactoryOutput::SendWorldSnapshot {
+            ServerOutput::SendWorldSnapshot {
                 client: c,
                 snapshot,
                 pending_mutations,
@@ -834,14 +832,14 @@ fn dispatch_to_client_no_ack(
 
 /// Dispatch server outputs to a single client, forwarding acks back to the server.
 fn dispatch_to_client(
-    server: &mut FactorySubsystem,
-    outputs: &[FactoryOutput],
+    server: &mut ServerSubsystem,
+    outputs: &[ServerOutput],
     handle: ClientHandle,
     client: &mut ClientSubsystem,
 ) {
     for output in outputs {
         match output {
-            FactoryOutput::SendTick {
+            ServerOutput::SendTick {
                 client: c,
                 tick,
                 incoming_flights,
@@ -855,23 +853,23 @@ fn dispatch_to_client(
                 });
                 for co in &client_outputs {
                     if let ClientOutput::SendTickAck { tick } = co {
-                        server.process(FactoryInput::ClientTickAck {
+                        server.process(ServerInput::ClientTickAck {
                             client: handle,
                             tick: *tick,
                         });
                     }
                 }
             }
-            FactoryOutput::BroadcastMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastMutationScheduled(scheduled) => {
                 client.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
             }
-            FactoryOutput::RejectMutation {
+            ServerOutput::RejectMutation {
                 client: c,
                 rejection,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveMutationRejected(rejection.clone()));
             }
-            FactoryOutput::SendWorldSnapshot {
+            ServerOutput::SendWorldSnapshot {
                 client: c,
                 snapshot,
                 pending_mutations,
@@ -945,7 +943,7 @@ fn drifting_client_recovers_to_healthy() {
 
     // Manually ack the current tick to bring drift below threshold
     let current = server.current_tick();
-    server.process(FactoryInput::ClientTickAck {
+    server.process(ServerInput::ClientTickAck {
         client: handle,
         tick: current,
     });
@@ -974,7 +972,7 @@ fn client_transitions_to_needs_resync_and_receives_snapshot() {
         for output in &outputs {
             if matches!(
                 output,
-                FactoryOutput::SendWorldSnapshot {
+                ServerOutput::SendWorldSnapshot {
                     client: c,
                     ..
                 } if *c == handle
@@ -1048,7 +1046,7 @@ fn resync_timeout_disconnects_client() {
         for output in &outputs {
             if matches!(
                 output,
-                FactoryOutput::DisconnectClient {
+                ServerOutput::DisconnectClient {
                     client: c,
                     ..
                 } if *c == handle
