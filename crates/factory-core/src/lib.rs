@@ -23,5 +23,30 @@ pub mod world;
 // Re-export factory-types for convenience
 pub use factory_types;
 
+use crate::world::World;
+
+/// Owns a `World`. The single point of `World` ownership for every deployment
+/// mode — `NetworkedClient`, `DedicatedServer`, and `ListenHost` all hold exactly
+/// one `SimHost` and borrow `&mut World` from it through transient view wrappers
+/// so that only one subsystem can mutate the world at a time (enforced at compile
+/// time, not via locks).
+pub struct SimHost {
+    world: World,
+}
+
+impl SimHost {
+    pub fn new(world: World) -> Self {
+        Self { world }
+    }
+
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    pub fn world_mut(&mut self) -> &mut World {
+        &mut self.world
+    }
+}
+
 #[cfg(test)]
 mod tests;
