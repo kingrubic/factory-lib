@@ -80,6 +80,24 @@ pub enum ServerInput {
         client: ClientHandle,
         request: MutationRequest,
     },
+    /// Client requests a resync because its locally-computed state hash
+    /// diverged from a server-broadcast [`World::state_hash`] checksum (or
+    /// for any other reason the client considers its local world
+    /// untrustworthy). The server responds with a [`ServerOutput::SendWorldSnapshot`]
+    /// and marks the client [`ClientSyncState::AwaitingResync`] until the
+    /// next ack arrives or [`RESYNC_TIMEOUT`] elapses.
+    ///
+    /// `at_tick` is the client's local tick at the time it noticed the
+    /// mismatch; `local_checksum` is the client's hash at that tick.
+    /// Both are passed through for logging / future delta-resync optimisations
+    /// and are not load-bearing for the snapshot response itself.
+    ///
+    /// [`World::state_hash`]: factory_core::world::World::state_hash
+    ClientRequestResync {
+        client: ClientHandle,
+        at_tick: Ticks,
+        local_checksum: u64,
+    },
 }
 
 /// Output events produced by the factory subsystem.
@@ -122,18 +140,28 @@ pub enum ServerOutput {
     TickCompleted { tick: Ticks },
 }
 
-/// Drift detection sync state for a connected client.
+/// Observable sync state for a connected client.
+///
+/// Two orthogonal concerns share this enum for API shape, but internally
+/// they are separate: `last_ack_tick` (liveness, monotonic) and
+/// `awaiting_resync` (transient recovery flag) live as independent fields
+/// on `ClientState`. `Healthy` is "no resync in flight"; `AwaitingResync`
+/// is "we've shipped a snapshot in response to a `ClientRequestResync`
+/// and are waiting for the next ack to confirm recovery."
+///
+/// Drift-based intermediate states (`Drifting` / `NeedsResync`) from the
+/// pre-Refactor-A server-initiated resync machine are gone. Resync is
+/// now client-initiated via [`ServerInput::ClientRequestResync`], so the
+/// server no longer speculates about when a client should resync — it
+/// only responds when asked. Liveness enforcement is a single hard
+/// timeout ([`LIVENESS_TIMEOUT_TICKS`]) on the last observed ack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientSyncState {
-    /// Client is keeping up (drift ≤ DRIFT_WARNING_THRESHOLD).
+    /// Client is in normal operation. No resync in flight.
     Healthy,
-    /// Client is falling behind (drift > DRIFT_WARNING_THRESHOLD).
-    /// Logged as a warning but no action taken yet.
-    Drifting,
-    /// Client has fallen too far behind (drift > DRIFT_RESYNC_THRESHOLD).
-    /// Server will send a world snapshot to resync.
-    NeedsResync,
-    /// Resync snapshot has been sent, waiting for client to ack.
+    /// Client requested a resync and the server has shipped a snapshot.
+    /// Stays in this state until the client acks any tick post-snapshot
+    /// or hits [`RESYNC_TIMEOUT`] and is disconnected.
     AwaitingResync,
 }
 
@@ -163,10 +191,15 @@ struct ScheduledMutation {
 /// Default apply delay: apply on the very next tick.
 const DEFAULT_APPLY_DELAY: Ticks = 1;
 
-/// Drift > this threshold transitions to `Drifting` (warning logged).
-const DRIFT_WARNING_THRESHOLD: Ticks = 30;
-
-/// Drift > this threshold transitions to `NeedsResync` (snapshot sent).
+/// Ticks of silence (no `ClientTickAck`) after which the server
+/// unilaterally disconnects a client.
+///
+/// This is a pure liveness timeout: it is independent of drift-based
+/// resync (which is now client-initiated via
+/// [`ServerInput::ClientRequestResync`]). A client that is falling
+/// behind but still acking ticks will never hit this; a client that has
+/// gone silent for any reason (crash, network partition, buggy
+/// implementation) will.
 ///
 /// # u16 generation sidecar precondition (#76)
 ///
@@ -176,22 +209,27 @@ const DRIFT_WARNING_THRESHOLD: Ticks = 30;
 /// value. Concretely:
 ///
 /// ```text
-/// DRIFT_RESYNC_THRESHOLD × max_per_slot_reuse_per_tick < u16::MAX / 2 (= 32767)
+/// LIVENESS_TIMEOUT_TICKS × max_per_slot_reuse_per_tick < u16::MAX / 2 (= 32767)
 /// ```
 ///
-/// At the current value `300`, this allows up to ~109 reuses of the
+/// At the current value `600`, this allows up to ~54 reuses of the
 /// same slot per tick before the precondition breaks — wildly above any
 /// realistic factory-sim workload.
 ///
-/// **If you raise `DRIFT_RESYNC_THRESHOLD`, re-check this math.** If
+/// **If you raise `LIVENESS_TIMEOUT_TICKS`, re-check this math.** If
 /// the product ever approaches `u16::MAX / 2`, widen the sidecar fields
 /// (currently `Segment::fluid_network_generations: Vec<u16>`) to
 /// `u32` — and the matching wire types
 /// (`factory_protocol::WireFluidNetworkRef::generation`) with them —
 /// *before* bumping the threshold.
-const DRIFT_RESYNC_THRESHOLD: Ticks = 300;
+const LIVENESS_TIMEOUT_TICKS: Ticks = 600;
 
-/// Ticks to wait for resync ack before disconnecting.
+/// Ticks to wait for resync ack before disconnecting a client that is
+/// in [`ClientSyncState::AwaitingResync`].
+///
+/// Distinct from [`LIVENESS_TIMEOUT_TICKS`]: a healthy-but-silent
+/// client hits the liveness timeout; a client that asked for resync but
+/// never acked the snapshot hits this one.
 const RESYNC_TIMEOUT: Ticks = 600;
 
 /// Synchronous factory simulation state machine.
@@ -424,39 +462,53 @@ impl ServerSubsystem {
         self.clients.get(&client).map(|c| c.acked_tick)
     }
 
-    /// Acknowledge `tick` on behalf of a registered client, for use by
-    /// [`factory_host::ListenHost::tick`]. Listen-host has no real network
-    /// peers, so any `ClientHandle` registered via `AssignClient` would
-    /// never send a real `ClientTickAck` and would progressively drift into
-    /// `NeedsResync` / `DisconnectClient` over ~600 ticks. This helper
-    /// pre-acks a client at the current tick so drift stays zero.
+    /// Stamp `tick` as the last-ack timestamp for a registered client
+    /// without going through the full `ClientTickAck` input path.
+    /// Intended for `factory_host::ListenHost::tick`, which has no real
+    /// network peers and needs its in-process local client to count as
+    /// "live" for the liveness timeout ([`LIVENESS_TIMEOUT_TICKS`]).
+    ///
+    /// Unlike [`handle_tick_ack`], this is a silent monotonic write:
+    /// ticks older than the current stamp are absorbed without warning,
+    /// and future ticks are capped by the caller. No state transition
+    /// side effects.
     ///
     /// Must only be called on clients synthesized in a single-process
-    /// listen-host: faking acks for a real remote client would silence its
-    /// real drift signal.
+    /// listen-host: faking acks for a real remote client would silence
+    /// its real liveness signal.
+    ///
+    /// [`handle_tick_ack`]: Self::handle_tick_ack
     pub fn ack_client_for_listen_host(&mut self, client: ClientHandle, tick: Ticks) {
-        self.handle_tick_ack(tick, client, tick);
+        if let Some(state) = self.clients.get_mut(&client)
+            && tick > state.acked_tick
+        {
+            state.acked_tick = tick;
+        }
     }
 
     fn handle_tick_ack(&mut self, current: Ticks, client: ClientHandle, tick: Ticks) {
-        if let Some(state) = self.clients.get_mut(&client) {
-            if tick > state.acked_tick && tick <= current {
-                state.acked_tick = tick;
-                debug!("Client {:?} acked tick {}", client, tick);
-
-                // If awaiting resync, receiving any ack means the client
-                // has applied the snapshot and is back in sync.
-                if state.sync_state == ClientSyncState::AwaitingResync {
-                    info!("Client {:?} resynced at tick {}", client, tick);
-                    state.sync_state = ClientSyncState::Healthy;
-                    state.resync_sent_at = None;
-                }
-            } else {
-                warn!(
-                    "Client {:?} acked out-of-range tick: current={}, last_acked={}, got={}",
-                    client, current, state.acked_tick, tick
-                );
-            }
+        let Some(state) = self.clients.get_mut(&client) else {
+            return;
+        };
+        if tick > current {
+            warn!(
+                "Client {:?} acked future tick: current={}, got={}",
+                client, current, tick
+            );
+            return;
+        }
+        if tick > state.acked_tick {
+            state.acked_tick = tick;
+            debug!("Client {:?} acked tick {}", client, tick);
+        }
+        // A retransmitted or stale ack (tick <= acked_tick) is silently
+        // absorbed — it's not a protocol error, just a duplicate. Still
+        // clears `AwaitingResync` because any ack post-snapshot means the
+        // client has applied the snapshot and is back in sync.
+        if state.sync_state == ClientSyncState::AwaitingResync {
+            info!("Client {:?} resynced at tick {}", client, tick);
+            state.sync_state = ClientSyncState::Healthy;
+            state.resync_sent_at = None;
         }
     }
 }
@@ -489,6 +541,17 @@ impl<'a> ServerView<'a> {
             ServerInput::ClientMutation { client, request } => {
                 handle_client_mutation_impl(self.world, self.server, client, request)
             }
+            ServerInput::ClientRequestResync {
+                client,
+                at_tick,
+                local_checksum,
+            } => handle_client_request_resync_impl(
+                self.world,
+                self.server,
+                client,
+                at_tick,
+                local_checksum,
+            ),
         }
     }
 
@@ -537,6 +600,34 @@ impl<'a> ServerView<'a> {
     }
 }
 
+/// Builds a `WorldSnapshot` + the subset of pending mutations that belong
+/// to `segments`. Shared between initial-assign (`handle_assign_client_impl`)
+/// and client-initiated resync (`handle_client_request_resync_impl`).
+fn build_snapshot_and_pending_mutations(
+    world: &World,
+    server: &ServerSubsystem,
+    segments: &[SegmentId],
+) -> (factory_core::world::WorldSnapshot, Vec<MutationScheduled>) {
+    let snapshot = world.snapshot();
+    let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
+    let pending_mutations: Vec<MutationScheduled> = server
+        .pending_mutations
+        .iter()
+        .flat_map(|(_, mutations)| mutations.iter())
+        .filter(|m| segment_set.contains(&m.segment_id))
+        .map(|m| MutationScheduled {
+            request_id: m.request_id,
+            segment_id: m.segment_id,
+            operations: m.operations.clone(),
+            operation_metadata: m.operation_metadata.clone(),
+            accepted_at_tick: m.accepted_at_tick,
+            apply_at_tick: m.apply_at_tick,
+            commit_mode: m.commit_mode,
+        })
+        .collect();
+    (snapshot, pending_mutations)
+}
+
 /// Free-function helper: assign a client and produce the welcome + snapshot outputs.
 fn handle_assign_client_impl(
     world: &World,
@@ -560,26 +651,8 @@ fn handle_assign_client_impl(
         },
     );
 
-    // Generate world snapshot for initial sync
-    let snapshot = world.snapshot();
-
-    // Collect pending mutations for the client's segments (HashSet for O(1) lookup)
-    let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
-    let pending_mutations: Vec<MutationScheduled> = server
-        .pending_mutations
-        .iter()
-        .flat_map(|(_, mutations)| mutations.iter())
-        .filter(|m| segment_set.contains(&m.segment_id))
-        .map(|m| MutationScheduled {
-            request_id: m.request_id,
-            segment_id: m.segment_id,
-            operations: m.operations.clone(),
-            operation_metadata: m.operation_metadata.clone(),
-            accepted_at_tick: m.accepted_at_tick,
-            apply_at_tick: m.apply_at_tick,
-            commit_mode: m.commit_mode,
-        })
-        .collect();
+    let (snapshot, pending_mutations) =
+        build_snapshot_and_pending_mutations(world, server, &segments);
 
     vec![
         ServerOutput::SendWelcome {
@@ -593,6 +666,72 @@ fn handle_assign_client_impl(
             pending_mutations,
         },
     ]
+}
+
+/// Free-function helper: handle a [`ServerInput::ClientRequestResync`].
+///
+/// Ships a fresh `WorldSnapshot` for the client's assigned segments plus
+/// the subset of `pending_mutations` that target those segments, and
+/// marks the client [`ClientSyncState::AwaitingResync`]. The next ack
+/// from the client clears the flag (handled in
+/// [`ServerSubsystem::handle_tick_ack`]); if the client never acks,
+/// [`check_client_drift_impl`] disconnects it after [`RESYNC_TIMEOUT`].
+///
+/// Requests from clients already in `AwaitingResync` are rate-limited:
+/// we do not ship another snapshot until the current one is acked or
+/// times out. Requests from unknown clients are dropped with a warning.
+fn handle_client_request_resync_impl(
+    world: &World,
+    server: &mut ServerSubsystem,
+    client: ClientHandle,
+    at_tick: Ticks,
+    local_checksum: u64,
+) -> Vec<ServerOutput> {
+    let current = world.current_tick();
+    let Some(state) = server.clients.get(&client) else {
+        warn!(
+            "Resync request from unknown client {:?} (at_tick={}, checksum={:016x})",
+            client, at_tick, local_checksum
+        );
+        return vec![];
+    };
+
+    if state.sync_state == ClientSyncState::AwaitingResync {
+        debug!(
+            "Client {:?} already AwaitingResync; dropping duplicate resync request \
+             (at_tick={}, checksum={:016x})",
+            client, at_tick, local_checksum
+        );
+        return vec![];
+    }
+
+    warn!(
+        "Client {:?} requested resync: client_tick={}, client_checksum={:016x}, \
+         server_tick={}, server_checksum={:016x}",
+        client,
+        at_tick,
+        local_checksum,
+        current,
+        world.state_hash(),
+    );
+
+    let assigned_segments = state.assigned_segments.clone();
+    let (snapshot, pending_mutations) =
+        build_snapshot_and_pending_mutations(world, server, &assigned_segments);
+
+    // Transition to AwaitingResync after the snapshot is built.
+    let state = server
+        .clients
+        .get_mut(&client)
+        .expect("existence rechecked");
+    state.sync_state = ClientSyncState::AwaitingResync;
+    state.resync_sent_at = Some(current);
+
+    vec![ServerOutput::SendWorldSnapshot {
+        client,
+        snapshot: Box::new(snapshot),
+        pending_mutations,
+    }]
 }
 
 /// Free-function helper: validate and schedule a client mutation.
@@ -866,54 +1005,43 @@ fn collect_incoming_flights(_segments: &[SegmentId]) -> Vec<DroneFlightSchedule>
     vec![]
 }
 
-/// Check all clients for drift and emit resync/disconnect outputs as needed.
+/// Liveness enforcement: check all clients against [`LIVENESS_TIMEOUT_TICKS`]
+/// and [`RESYNC_TIMEOUT`], emit `DisconnectClient` for those that have
+/// gone silent. No speculative resync — resync is strictly client-initiated
+/// via [`ServerInput::ClientRequestResync`].
 fn check_client_drift_impl(
-    world: &World,
+    _world: &World,
     server: &mut ServerSubsystem,
     current: Ticks,
 ) -> Vec<ServerOutput> {
     let mut outputs = Vec::new();
 
-    // Collect client handles to avoid borrow conflict with &mut
-    let client_handles: Vec<ClientHandle> = server.clients.keys().copied().collect();
-
-    for handle in client_handles {
-        let state = server.clients.get_mut(&handle).unwrap();
+    for (&handle, state) in &server.clients {
         let drift = current.saturating_sub(state.acked_tick);
-
         match state.sync_state {
             ClientSyncState::Healthy => {
-                if drift > DRIFT_RESYNC_THRESHOLD {
+                if drift > LIVENESS_TIMEOUT_TICKS {
                     warn!(
-                        "Client {:?} drift {} exceeds resync threshold, sending snapshot",
-                        handle, drift
+                        "Client {:?} silent for {} ticks, exceeding liveness timeout {}; \
+                         disconnecting",
+                        handle, drift, LIVENESS_TIMEOUT_TICKS
                     );
-                    state.sync_state = ClientSyncState::NeedsResync;
-                } else if drift > DRIFT_WARNING_THRESHOLD {
-                    debug!("Client {:?} drifting: {} ticks behind", handle, drift);
-                    state.sync_state = ClientSyncState::Drifting;
+                    outputs.push(ServerOutput::DisconnectClient {
+                        client: handle,
+                        reason: format!(
+                            "liveness timeout: no ack within {} ticks",
+                            LIVENESS_TIMEOUT_TICKS
+                        ),
+                    });
                 }
-            }
-            ClientSyncState::Drifting => {
-                if drift > DRIFT_RESYNC_THRESHOLD {
-                    warn!(
-                        "Client {:?} drift {} exceeds resync threshold, sending snapshot",
-                        handle, drift
-                    );
-                    state.sync_state = ClientSyncState::NeedsResync;
-                } else if drift <= DRIFT_WARNING_THRESHOLD {
-                    state.sync_state = ClientSyncState::Healthy;
-                }
-            }
-            ClientSyncState::NeedsResync => {
-                // Will send snapshot below after releasing the borrow
             }
             ClientSyncState::AwaitingResync => {
                 if let Some(sent_at) = state.resync_sent_at
                     && current.saturating_sub(sent_at) > RESYNC_TIMEOUT
                 {
                     warn!(
-                        "Client {:?} failed to resync within {} ticks, disconnecting",
+                        "Client {:?} failed to ack resync snapshot within {} ticks, \
+                         disconnecting",
                         handle, RESYNC_TIMEOUT
                     );
                     outputs.push(ServerOutput::DisconnectClient {
@@ -925,67 +1053,12 @@ fn check_client_drift_impl(
         }
     }
 
-    // Remove timed-out clients so DisconnectClient is not re-emitted each tick.
-    // The transport layer may also send ClientDisconnected (which is idempotent).
-    let timed_out: Vec<ClientHandle> = outputs
-        .iter()
-        .filter_map(|o| {
-            if let ServerOutput::DisconnectClient { client, .. } = o {
-                Some(*client)
-            } else {
-                None
-            }
-        })
-        .collect();
-    for handle in timed_out {
-        server.clients.remove(&handle);
-    }
-
-    // Send snapshots for clients that need resync (separate pass to avoid borrow issues).
-    let needs_resync: Vec<ClientHandle> = server
-        .clients
-        .iter()
-        .filter(|(_, s)| s.sync_state == ClientSyncState::NeedsResync)
-        .map(|(&h, _)| h)
-        .collect();
-
-    // Snapshot once — all resyncing clients share the same world state.
-    let shared_snapshot = if !needs_resync.is_empty() {
-        Some(world.snapshot())
-    } else {
-        None
-    };
-
-    for handle in needs_resync {
-        let state = server.clients.get(&handle).unwrap();
-        let segment_set: std::collections::HashSet<SegmentId> =
-            state.assigned_segments.iter().copied().collect();
-
-        let pending_mutations: Vec<MutationScheduled> = server
-            .pending_mutations
-            .iter()
-            .flat_map(|(_, mutations)| mutations.iter())
-            .filter(|m| segment_set.contains(&m.segment_id))
-            .map(|m| MutationScheduled {
-                request_id: m.request_id,
-                segment_id: m.segment_id,
-                operations: m.operations.clone(),
-                operation_metadata: m.operation_metadata.clone(),
-                accepted_at_tick: m.accepted_at_tick,
-                apply_at_tick: m.apply_at_tick,
-                commit_mode: m.commit_mode,
-            })
-            .collect();
-
-        outputs.push(ServerOutput::SendWorldSnapshot {
-            client: handle,
-            snapshot: Box::new(shared_snapshot.clone().unwrap()),
-            pending_mutations,
-        });
-
-        let state = server.clients.get_mut(&handle).unwrap();
-        state.sync_state = ClientSyncState::AwaitingResync;
-        state.resync_sent_at = Some(current);
+    // Remove timed-out clients so `DisconnectClient` is not re-emitted each tick.
+    // The transport layer may also send `ClientDisconnected` (which is idempotent).
+    for output in &outputs {
+        if let ServerOutput::DisconnectClient { client, .. } = output {
+            server.clients.remove(client);
+        }
     }
 
     outputs

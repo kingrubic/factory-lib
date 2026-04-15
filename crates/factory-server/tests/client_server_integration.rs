@@ -908,92 +908,95 @@ fn healthy_client_stays_healthy() {
     );
 }
 
+// -----------------------------------------------------------------------------
+// Resync + liveness tests
+//
+// Resync is client-initiated as of Refactor A Phase 2+4: the server never
+// sends a snapshot speculatively based on drift. Liveness is enforced as a
+// hard timeout (`LIVENESS_TIMEOUT_TICKS`) independent of resync state; a
+// separate `RESYNC_TIMEOUT` governs how long the server waits for the ack
+// after shipping a resync snapshot.
+// -----------------------------------------------------------------------------
+
+/// Submitting a `ClientRequestResync` triggers a `SendWorldSnapshot` for that
+/// client and transitions it to `AwaitingResync`.
 #[test]
-fn client_transitions_to_drifting_after_warning_threshold() {
+fn client_request_resync_emits_snapshot() {
     let (mut server, segment_id, _cfg) = setup_production_server();
 
     let handle = ClientHandle(1);
     let _client = join_client_via_snapshot(&mut server, handle, segment_id);
 
-    // Run 31 ticks without acking (DRIFT_WARNING_THRESHOLD = 30)
-    for _ in 0..31 {
+    // Run a few ticks so the client's last-ack tick is non-zero.
+    for _ in 0..5 {
         server.force_tick();
     }
 
-    assert_eq!(
-        server.client_sync_state(handle),
-        Some(ClientSyncState::Drifting)
-    );
-}
-
-#[test]
-fn drifting_client_recovers_to_healthy() {
-    let (mut server, segment_id, _cfg) = setup_production_server();
-
-    let handle = ClientHandle(1);
-    let mut client = join_client_via_snapshot(&mut server, handle, segment_id);
-
-    // Run 31 ticks without acking to enter Drifting
-    for _ in 0..31 {
-        server.force_tick();
-    }
-    assert_eq!(
-        server.client_sync_state(handle),
-        Some(ClientSyncState::Drifting)
-    );
-
-    // Manually ack the current tick to bring drift below threshold
-    let current = server.current_tick();
-    server.process(ServerInput::ClientTickAck {
+    let outputs = server.process(ServerInput::ClientRequestResync {
         client: handle,
-        tick: current,
+        at_tick: server.current_tick(),
+        local_checksum: 0xDEADBEEF,
     });
 
-    // Run one more tick with ack forwarded — drift should now be 1 (Healthy)
-    let outputs = server.force_tick();
-    dispatch_to_client(&mut server, &outputs, handle, &mut client);
-
+    let saw_snapshot = outputs.iter().any(|o| {
+        matches!(
+            o,
+            ServerOutput::SendWorldSnapshot { client: c, .. } if *c == handle
+        )
+    });
+    assert!(
+        saw_snapshot,
+        "ClientRequestResync should produce a SendWorldSnapshot for the requesting client"
+    );
     assert_eq!(
         server.client_sync_state(handle),
-        Some(ClientSyncState::Healthy)
+        Some(ClientSyncState::AwaitingResync),
+        "client should be AwaitingResync after receiving snapshot"
     );
 }
 
+/// A duplicate `ClientRequestResync` from a client that is already
+/// `AwaitingResync` is silently dropped: no additional snapshot is shipped
+/// until the first one is acked or times out.
 #[test]
-fn client_transitions_to_needs_resync_and_receives_snapshot() {
+fn duplicate_resync_request_while_awaiting_is_rate_limited() {
     let (mut server, segment_id, _cfg) = setup_production_server();
 
     let handle = ClientHandle(1);
     let _client = join_client_via_snapshot(&mut server, handle, segment_id);
 
-    // Run 301 ticks without acking (DRIFT_RESYNC_THRESHOLD = 300)
-    let mut saw_snapshot = false;
-    for _ in 0..301 {
-        let outputs = server.force_tick();
-        for output in &outputs {
-            if matches!(
-                output,
-                ServerOutput::SendWorldSnapshot {
-                    client: c,
-                    ..
-                } if *c == handle
-            ) {
-                saw_snapshot = true;
-            }
-        }
-        if saw_snapshot {
-            // Dispatch the snapshot to the client (without ack)
-            break;
-        }
-    }
-
-    assert!(saw_snapshot, "server should have sent a resync snapshot");
+    // First request ships a snapshot.
+    let first = server.process(ServerInput::ClientRequestResync {
+        client: handle,
+        at_tick: 0,
+        local_checksum: 0,
+    });
+    assert!(first.iter().any(|o| matches!(
+        o,
+        ServerOutput::SendWorldSnapshot { client: c, .. } if *c == handle
+    )));
     assert_eq!(
         server.client_sync_state(handle),
         Some(ClientSyncState::AwaitingResync)
     );
+
+    // Second request (while still AwaitingResync) must be dropped.
+    let second = server.process(ServerInput::ClientRequestResync {
+        client: handle,
+        at_tick: 0,
+        local_checksum: 0,
+    });
+    assert!(
+        !second.iter().any(|o| matches!(
+            o,
+            ServerOutput::SendWorldSnapshot { client: c, .. } if *c == handle
+        )),
+        "duplicate resync request should not produce a second snapshot"
+    );
 }
 
+/// After a client-initiated resync + client ack, the client transitions back
+/// to `Healthy` and the server resumes normal operation.
 #[test]
 fn resync_recovers_client_to_healthy() {
     let (mut server, segment_id, _cfg) = setup_production_server();
@@ -1001,19 +1004,26 @@ fn resync_recovers_client_to_healthy() {
     let handle = ClientHandle(1);
     let mut client = join_client_via_snapshot(&mut server, handle, segment_id);
 
-    // Run 301 ticks without acking to trigger resync
-    for _ in 0..301 {
+    // Run a few ticks acking normally.
+    for _ in 0..10 {
         let outputs = server.force_tick();
-        // Dispatch snapshots to client but no acks
-        dispatch_to_client_no_ack(&outputs, handle, &mut client);
+        dispatch_to_client(&mut server, &outputs, handle, &mut client);
     }
+
+    // Client requests resync, dispatch the snapshot to the client (no ack yet).
+    let outputs = server.process(ServerInput::ClientRequestResync {
+        client: handle,
+        at_tick: server.current_tick(),
+        local_checksum: 0,
+    });
+    dispatch_to_client_no_ack(&outputs, handle, &mut client);
 
     assert_eq!(
         server.client_sync_state(handle),
         Some(ClientSyncState::AwaitingResync)
     );
 
-    // Now start acking — any ack while AwaitingResync transitions to Healthy
+    // Next normal tick: client acks, transitions back to Healthy.
     let outputs = server.force_tick();
     dispatch_to_client(&mut server, &outputs, handle, &mut client);
 
@@ -1023,6 +1033,8 @@ fn resync_recovers_client_to_healthy() {
     );
 }
 
+/// If a client requests resync but then never acks, the server disconnects
+/// it after `RESYNC_TIMEOUT` ticks.
 #[test]
 fn resync_timeout_disconnects_client() {
     let (mut server, segment_id, _cfg) = setup_production_server();
@@ -1030,42 +1042,39 @@ fn resync_timeout_disconnects_client() {
     let handle = ClientHandle(1);
     let _client = join_client_via_snapshot(&mut server, handle, segment_id);
 
-    // Run past resync threshold (301 ticks) to trigger NeedsResync + snapshot
-    for _ in 0..301 {
-        server.force_tick();
-    }
-
+    // Trigger resync.
+    server.process(ServerInput::ClientRequestResync {
+        client: handle,
+        at_tick: 0,
+        local_checksum: 0,
+    });
     assert_eq!(
         server.client_sync_state(handle),
         Some(ClientSyncState::AwaitingResync)
     );
 
-    // Run 601 more ticks without acking (RESYNC_TIMEOUT = 600)
+    // Advance well past RESYNC_TIMEOUT (= 600).
     let mut saw_disconnect = false;
     for _ in 0..601 {
         let outputs = server.force_tick();
-        for output in &outputs {
-            if matches!(
-                output,
-                ServerOutput::DisconnectClient {
-                    client: c,
-                    ..
-                } if *c == handle
-            ) {
-                saw_disconnect = true;
-            }
-        }
-        if saw_disconnect {
+        if outputs.iter().any(|o| {
+            matches!(
+                o,
+                ServerOutput::DisconnectClient { client: c, .. } if *c == handle
+            )
+        }) {
+            saw_disconnect = true;
             break;
         }
     }
-
     assert!(
         saw_disconnect,
         "server should have emitted DisconnectClient after resync timeout"
     );
 }
 
+/// After a client-initiated resync and subsequent recovery, world state stays
+/// in sync between server and client across continued ticks.
 #[test]
 fn resync_state_correctness_after_recovery() {
     let (mut server, segment_id, _cfg) = setup_production_server();
@@ -1073,46 +1082,44 @@ fn resync_state_correctness_after_recovery() {
     let handle = ClientHandle(1);
     let mut client = join_client_via_snapshot(&mut server, handle, segment_id);
 
-    // Run 100 ticks normally (acking)
+    // Run 100 ticks normally.
     for _ in 0..100 {
         let outputs = server.force_tick();
         dispatch_to_client(&mut server, &outputs, handle, &mut client);
     }
 
-    let server_items_before_drift = server
+    let server_items_before = server
         .world()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
-    assert!(server_items_before_drift > 0);
+    assert!(server_items_before > 0);
 
-    // Run 301 ticks without acking to trigger resync
-    for _ in 0..301 {
-        let outputs = server.force_tick();
-        // Dispatch snapshots but no acks
-        dispatch_to_client_no_ack(&outputs, handle, &mut client);
-    }
-
+    // Client requests resync, gets snapshot, transitions AwaitingResync.
+    let outputs = server.process(ServerInput::ClientRequestResync {
+        client: handle,
+        at_tick: server.current_tick(),
+        local_checksum: 0,
+    });
+    dispatch_to_client_no_ack(&outputs, handle, &mut client);
     assert_eq!(
         server.client_sync_state(handle),
         Some(ClientSyncState::AwaitingResync)
     );
 
-    // Client acks to recover
+    // Client acks to recover.
     let outputs = server.force_tick();
     dispatch_to_client(&mut server, &outputs, handle, &mut client);
-
     assert_eq!(
         server.client_sync_state(handle),
         Some(ClientSyncState::Healthy)
     );
 
-    // Run 100 more ticks in sync
+    // Continue in sync.
     for _ in 0..100 {
         let outputs = server.force_tick();
         dispatch_to_client(&mut server, &outputs, handle, &mut client);
     }
 
-    // Verify state matches
     let server_items = server
         .world()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -1120,41 +1127,51 @@ fn resync_state_correctness_after_recovery() {
     let client_items = client
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
-
     assert_eq!(
         client_items, server_items,
         "client and server should be in sync after resync recovery"
     );
     assert!(
-        server_items > server_items_before_drift,
-        "production should have continued during and after drift"
+        server_items > server_items_before,
+        "production should have continued during and after resync"
     );
 }
 
+/// A client that goes silent (no acks, no resync requests) is disconnected
+/// after `LIVENESS_TIMEOUT_TICKS`. Another client that is acking normally
+/// stays healthy and is not affected.
 #[test]
-fn two_clients_one_drifts_other_stays_healthy() {
+fn liveness_timeout_disconnects_silent_client_without_affecting_others() {
     let (mut server, segment_id, _cfg) = setup_production_server();
 
-    let handle_a = ClientHandle(1);
-    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let handle_live = ClientHandle(1);
+    let mut client_live = join_client_via_snapshot(&mut server, handle_live, segment_id);
 
-    let handle_b = ClientHandle(2);
-    let _client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    let handle_silent = ClientHandle(2);
+    let _client_silent = join_client_via_snapshot(&mut server, handle_silent, segment_id);
 
-    // Run 35 ticks — client A acks, client B doesn't
-    for _ in 0..35 {
+    // Run 601 ticks. The live client acks every tick; the silent one never does.
+    let mut saw_disconnect_silent = false;
+    for _ in 0..601 {
         let outputs = server.force_tick();
-        dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
-        // Don't dispatch to client B (no acks)
+        dispatch_to_client(&mut server, &outputs, handle_live, &mut client_live);
+        if outputs.iter().any(|o| {
+            matches!(
+                o,
+                ServerOutput::DisconnectClient { client: c, .. } if *c == handle_silent
+            )
+        }) {
+            saw_disconnect_silent = true;
+        }
     }
 
-    // Client A should be Healthy, client B should be Drifting
-    assert_eq!(
-        server.client_sync_state(handle_a),
-        Some(ClientSyncState::Healthy)
+    assert!(
+        saw_disconnect_silent,
+        "silent client should be disconnected on liveness timeout"
     );
     assert_eq!(
-        server.client_sync_state(handle_b),
-        Some(ClientSyncState::Drifting)
+        server.client_sync_state(handle_live),
+        Some(ClientSyncState::Healthy),
+        "live client should remain Healthy while the silent one times out"
     );
 }
