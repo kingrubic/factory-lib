@@ -248,6 +248,20 @@ pub struct ClientSubsystem {
     next_request_id: u64,
 }
 
+/// Transient bundle of disjoint `&mut` borrows into a `ClientSubsystem` plus the
+/// `World` it operates on. Methods that need to mutate `World` and `ClientServices`
+/// at the same time live here instead of on `ClientSubsystem`, so the borrow checker
+/// can split the borrow cleanly.
+///
+/// In Phase 2 this view borrows its `world` from the containing `ClientSubsystem`
+/// (via `ClientSubsystem::view_mut`). In Phase 4 once `ClientSubsystem` no longer
+/// owns `World`, the same view type will be constructed by `NetworkedClient` /
+/// `ListenHost` with `world` borrowed from an external `SimHost`.
+pub struct ClientView<'a> {
+    world: &'a mut World,
+    services: &'a mut ClientServices,
+}
+
 impl ClientSubsystem {
     /// Creates a new client subsystem in networked mode.
     ///
@@ -277,6 +291,15 @@ impl ClientSubsystem {
             pending_requests: HashMap::new(),
             scheduled_mutations: BTreeMap::new(),
             next_request_id: 0,
+        }
+    }
+
+    /// Returns a transient `ClientView` bundling `&mut World` with `&mut ClientServices`
+    /// as disjoint field borrows, for methods that need both.
+    pub fn view_mut(&mut self) -> ClientView<'_> {
+        ClientView {
+            world: &mut self.world,
+            services: &mut self.services,
         }
     }
 
@@ -527,40 +550,7 @@ impl ClientSubsystem {
     where
         F: FnOnce(&mut SegmentMutation<'_>),
     {
-        let result = self.world.mutate_segment(segment_id, f);
-
-        if let Some(Ok(ref commit)) = result {
-            self.prune_caches_for_commit(segment_id, commit);
-
-            // Re-sync fluid buffer cache entries whose slot counts changed.
-            // This is only needed on the direct mutation path (game-initiated);
-            // the scheduled mutation path skips this because execute_tick()
-            // runs immediately after and syncs caches naturally.
-            let fluid_resized: Vec<FactoryId> = commit
-                .recipe_changes
-                .iter()
-                .filter_map(|change| match change {
-                    RecipeChangeInfo::FluidBufferResize { factory, .. } => Some(*factory),
-                    _ => None,
-                })
-                .collect();
-            if !fluid_resized.is_empty()
-                && let Some(segment_arc) = self.world.segment(segment_id)
-            {
-                let segment = segment_arc.lock().expect("segment lock poisoned");
-                let tick = segment.current_tick();
-                if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id) {
-                    for &factory_id in &fluid_resized {
-                        if cache.is_observed(factory_id) {
-                            let entry = cache.get_or_create(factory_id);
-                            entry.sync(factory_id, &segment, tick);
-                        }
-                    }
-                }
-            }
-        }
-
-        result
+        self.view_mut().mutate_segment(segment_id, f)
     }
 
     /// Returns an Arc to a local segment for locking.
@@ -1884,45 +1874,118 @@ impl ClientSubsystem {
 
     /// Prune render caches after a mutation commit (same logic as `mutate_segment`).
     fn prune_caches_for_commit(&mut self, segment_id: SegmentId, commit: &CommitResult) {
-        if !commit.removed_belts.is_empty()
-            && let Some(cache) = self.services.belt_cache_mut(segment_id)
-        {
-            for &belt_id in &commit.removed_belts {
-                cache.remove(belt_id);
-            }
-        }
-        if !commit.removed_factories.is_empty() {
-            if let Some(cache) = self.services.factory_cache_mut(segment_id) {
-                for &factory_id in &commit.removed_factories {
-                    cache.unobserve(factory_id);
-                }
-                cache.cleanup_stale();
-            }
-            if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id) {
-                for &factory_id in &commit.removed_factories {
-                    cache.unobserve(factory_id);
-                }
-                cache.cleanup_stale();
-            }
-        }
-        for &factory_id in &commit.removed_factories {
-            self.services
-                .invalidate_factory_buffer_cache(segment_id, factory_id);
-        }
-        for change in &commit.recipe_changes {
-            match change {
-                RecipeChangeInfo::BufferResize { factory, .. } => {
-                    self.services
-                        .invalidate_factory_buffer_cache(segment_id, *factory);
-                }
-                RecipeChangeInfo::FluidBufferResize { factory, .. } => {
-                    self.services
-                        .invalidate_factory_buffer_cache(segment_id, *factory);
-                }
-                _ => {}
-            }
+        prune_commit_caches(&mut self.services, segment_id, commit);
+    }
+}
+
+/// Prune render caches in response to a `CommitResult`: removes cache entries
+/// for removed belts/factories and invalidates buffer caches for resized factories.
+///
+/// Free function so it can be called from `ClientView` methods that hold disjoint
+/// field borrows, without needing `&mut ClientSubsystem`.
+fn prune_commit_caches(
+    services: &mut ClientServices,
+    segment_id: SegmentId,
+    commit: &CommitResult,
+) {
+    if !commit.removed_belts.is_empty()
+        && let Some(cache) = services.belt_cache_mut(segment_id)
+    {
+        for &belt_id in &commit.removed_belts {
+            cache.remove(belt_id);
         }
     }
+    if !commit.removed_factories.is_empty() {
+        if let Some(cache) = services.factory_cache_mut(segment_id) {
+            for &factory_id in &commit.removed_factories {
+                cache.unobserve(factory_id);
+            }
+            cache.cleanup_stale();
+        }
+        if let Some(cache) = services.fluid_buffer_cache_mut(segment_id) {
+            for &factory_id in &commit.removed_factories {
+                cache.unobserve(factory_id);
+            }
+            cache.cleanup_stale();
+        }
+    }
+    for &factory_id in &commit.removed_factories {
+        services.invalidate_factory_buffer_cache(segment_id, factory_id);
+    }
+    for change in &commit.recipe_changes {
+        match change {
+            RecipeChangeInfo::BufferResize { factory, .. } => {
+                services.invalidate_factory_buffer_cache(segment_id, *factory);
+            }
+            RecipeChangeInfo::FluidBufferResize { factory, .. } => {
+                services.invalidate_factory_buffer_cache(segment_id, *factory);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<'a> ClientView<'a> {
+    /// Mutates a segment and synchronizes render caches in a single step.
+    ///
+    /// This is the primary mutation entry point that touches both `World` and
+    /// `ClientServices`. It's on `ClientView` rather than `ClientSubsystem` so the
+    /// borrow checker can see that `&mut World` and `&mut ClientServices` are
+    /// disjoint field borrows from the same owner.
+    ///
+    /// See `ClientSubsystem::mutate_segment` for the full semantics; this method
+    /// has identical behavior and is called through that forwarder.
+    pub fn mutate_segment<F>(
+        &mut self,
+        segment_id: SegmentId,
+        f: F,
+    ) -> Option<Result<CommitResult, MutationError>>
+    where
+        F: FnOnce(&mut SegmentMutation<'_>),
+    {
+        let result = self.world.mutate_segment(segment_id, f);
+
+        if let Some(Ok(ref commit)) = result {
+            prune_commit_caches(self.services, segment_id, commit);
+
+            // Re-sync fluid buffer cache entries whose slot counts changed.
+            // This is only needed on the direct mutation path (game-initiated);
+            // the scheduled mutation path skips this because execute_tick()
+            // runs immediately after and syncs caches naturally.
+            let fluid_resized: Vec<FactoryId> = commit
+                .recipe_changes
+                .iter()
+                .filter_map(|change| match change {
+                    RecipeChangeInfo::FluidBufferResize { factory, .. } => Some(*factory),
+                    _ => None,
+                })
+                .collect();
+            if !fluid_resized.is_empty()
+                && let Some(segment_arc) = self.world.segment(segment_id)
+            {
+                let segment = segment_arc.lock().expect("segment lock poisoned");
+                let tick = segment.current_tick();
+                if let Some(cache) = self.services.fluid_buffer_cache_mut(segment_id) {
+                    for &factory_id in &fluid_resized {
+                        if cache.is_observed(factory_id) {
+                            let entry = cache.get_or_create(factory_id);
+                            entry.sync(factory_id, &segment, tick);
+                        }
+                    }
+                }
+            }
+        }
+
+        result
+    }
+}
+
+impl ClientSubsystem {
+    // Placeholder to re-open the impl block after the free fn + ClientView impl above.
+    // This keeps the rest of ClientSubsystem's methods in place without restructuring
+    // the file. Will be dissolved when Phase 2's bulk method move happens.
+    #[allow(dead_code)]
+    const _PHASE_2_PROTOTYPE_SPLIT_MARKER: () = ();
 
     fn handle_mutation_scheduled(&mut self, scheduled: MutationScheduled) -> Vec<ClientOutput> {
         let request_id = scheduled.request_id;
