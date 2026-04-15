@@ -91,7 +91,6 @@ pub enum ServerOutput {
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
         mutations_applied: Vec<AppliedMutation>,
-        game_state_delta: Option<Vec<u8>>,
     },
     /// Send welcome message to a newly assigned client.
     SendWelcome {
@@ -705,7 +704,6 @@ fn execute_tick_impl(
             tick: current,
             incoming_flights,
             mutations_applied: applied.clone(),
-            game_state_delta: None,
         });
     }
 

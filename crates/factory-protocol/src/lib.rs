@@ -27,7 +27,6 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// Contains data the client cannot compute locally:
 /// - Cross-segment drone flights entering the client's segment graph
 /// - Mutations scheduled and applied this tick
-/// - Opaque game state deltas
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
     /// Current simulation tick.
@@ -41,9 +40,6 @@ pub struct ServerTick {
     /// Mutations newly accepted by the server this tick, scheduled for a future `apply_at_tick`.
     /// Broadcast to all clients so they can queue them for deterministic application.
     pub mutations_scheduled: Vec<MutationScheduled>,
-    /// Opaque game-layer state delta. Core protocol passes through without interpreting.
-    /// Game layer encodes/decodes positions, visuals, scores, etc.
-    pub game_state_delta: Option<Vec<u8>>,
 }
 
 /// Schedule for a drone flight crossing segment boundaries.
@@ -458,7 +454,6 @@ mod tests {
             incoming_drone_flights: vec![],
             mutations_applied: vec![],
             mutations_scheduled: vec![],
-            game_state_delta: None,
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&tick).unwrap();

@@ -115,7 +115,6 @@ impl TestHarness {
                     tick,
                     incoming_flights,
                     mutations_applied,
-                    game_state_delta: _,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveTick {

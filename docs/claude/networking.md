@@ -33,7 +33,7 @@ Client-server networking for multiplayer factory simulation. Transport-agnostic 
 | Message | Purpose |
 |---------|---------|
 | `ServerWelcome` | Assigns segments and initial tick |
-| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled`, `game_state_delta` |
+| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled` |
 | `MutationScheduled` | Broadcast: mutation accepted, apply at `apply_at_tick` |
 | `MutationRejected` | Unicast to originator: mutation failed with `MutationErrorKind` |
 
@@ -130,7 +130,7 @@ Per-client sync state machine:
 
 ```
 ServerInput                          ServerOutput
-├── ClientTickAck { client, tick }    ├── SendTick { client, tick, flights, mutations_applied, game_state_delta }
+├── ClientTickAck { client, tick }    ├── SendTick { client, tick, flights, mutations_applied }
 ├── ClientDisconnected { client }     ├── SendWelcome { client, segments, initial_tick }
 ├── AssignClient { client, segments } ├── BroadcastMutationScheduled(MutationScheduled)
 └── ClientMutation { client, req }    ├── SendWorldSnapshot { client, snapshot, pending_mutations }
