@@ -147,7 +147,7 @@ use factory_types::{
     RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
     TransportCostConfigId, TransportMode,
 };
-use tracing::info;
+use tracing::{info, warn};
 
 /// Current state of the client subsystem.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +188,12 @@ pub enum ClientInput {
         /// Mutations that were applied at this tick (from `ServerTick::mutations_applied`).
         /// Client uses these for ID mapping confirmations.
         mutations_applied: Vec<AppliedMutation>,
+        /// Authoritative `World::state_hash` for this tick if the server
+        /// emitted one (only non-`None` on `CHECKSUM_INTERVAL_TICKS`
+        /// cadence ticks). Client compares against its own post-tick
+        /// `state_hash` and emits `ClientOutput::RequestResync` on
+        /// mismatch.
+        world_checksum: Option<u64>,
     },
     /// Received a mutation scheduled broadcast from server.
     ReceiveMutationScheduled(MutationScheduled),
@@ -229,6 +235,13 @@ pub enum ClientOutput {
     MutationApplied(Box<AppliedMutation>),
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
+    /// Local `World::state_hash` diverged from the authoritative checksum
+    /// broadcast in `ServerTick::world_checksum`. Game layer should forward
+    /// this to the server as `ServerInput::ClientRequestResync { at_tick,
+    /// local_checksum }` so the server ships a fresh `WorldSnapshot`.
+    /// The client auto-rate-limits: no further `RequestResync` outputs
+    /// fire until the snapshot arrives and clears the in-flight flag.
+    RequestResync { at_tick: Ticks, local_checksum: u64 },
 }
 
 /// Synchronous client simulation state machine.
@@ -248,6 +261,12 @@ pub struct ClientSubsystem {
     scheduled_mutations: BTreeMap<Ticks, Vec<MutationScheduled>>,
     /// Next request ID to assign (monotonically increasing).
     next_request_id: u64,
+    /// Set when `handle_tick` detected a checksum mismatch and emitted a
+    /// `RequestResync` output. Suppresses further resync requests until a
+    /// `WorldSnapshot` arrives (which clears the flag in
+    /// `handle_world_snapshot`). Rate-limit fallback so a persistent
+    /// desync can't spam the server.
+    awaiting_resync: bool,
 }
 
 /// Owns a `SimHost` plus a `ClientSubsystem` sidecar. Top-level container
@@ -286,6 +305,7 @@ impl NetworkedClient {
                 pending_requests: HashMap::new(),
                 scheduled_mutations: BTreeMap::new(),
                 next_request_id: 0,
+                awaiting_resync: false,
             },
         }
     }
@@ -309,6 +329,7 @@ impl NetworkedClient {
                 pending_requests: HashMap::new(),
                 scheduled_mutations: BTreeMap::new(),
                 next_request_id: 0,
+                awaiting_resync: false,
             },
         }
     }
@@ -466,7 +487,8 @@ impl NetworkedClient {
                 tick,
                 incoming_flights,
                 mutations_applied,
-            } => self.handle_tick(tick, incoming_flights, mutations_applied),
+                world_checksum,
+            } => self.handle_tick(tick, incoming_flights, mutations_applied, world_checksum),
             ClientInput::ReceiveMutationScheduled(scheduled) => {
                 self.handle_mutation_scheduled(scheduled)
             }
@@ -2001,6 +2023,11 @@ impl NetworkedClient {
         // Clear in-flight requests (stale after snapshot)
         self.client.pending_requests.clear();
 
+        // Snapshot delivery clears any in-flight resync request: the local
+        // world is now authoritative and the next checksum comparison
+        // starts from a clean slate.
+        self.client.awaiting_resync = false;
+
         // Clear and rebuild render caches for the new world state
         self.client.services = ClientServices::new();
 
@@ -2068,6 +2095,7 @@ impl NetworkedClient {
         _tick: Ticks, // TODO(netcode): Validate server tick matches expected next tick
         incoming_flights: Vec<DroneFlightSchedule>,
         mutations_applied: Vec<AppliedMutation>,
+        world_checksum: Option<u64>,
     ) -> Vec<ClientOutput> {
         if !matches!(self.client.state, ClientState::Running) {
             return vec![];
@@ -2078,6 +2106,31 @@ impl NetworkedClient {
         // Emit MutationApplied outputs for each applied mutation (ID mapping confirmation)
         for applied in mutations_applied {
             outputs.push(ClientOutput::MutationApplied(Box::new(applied)));
+        }
+
+        // Desync detection: if the server broadcast an authoritative checksum
+        // for this tick, hash the local world and compare. Mismatch emits a
+        // single `RequestResync` output; the client then suppresses further
+        // resync requests (via `awaiting_resync`) until a `WorldSnapshot`
+        // arrives and clears the flag, so a persistent mismatch can't spam
+        // the server.
+        if let Some(server_hash) = world_checksum
+            && !self.client.awaiting_resync
+        {
+            let local_hash = self.host.world().state_hash();
+            if local_hash != server_hash {
+                let at_tick = self.host.world().current_tick();
+                warn!(
+                    "Client-side desync detected at tick {}: local={:016x}, \
+                     server={:016x}; requesting resync",
+                    at_tick, local_hash, server_hash
+                );
+                self.client.awaiting_resync = true;
+                outputs.push(ClientOutput::RequestResync {
+                    at_tick,
+                    local_checksum: local_hash,
+                });
+            }
         }
 
         // In networked mode, also send ack

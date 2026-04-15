@@ -109,6 +109,12 @@ pub enum ServerOutput {
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
         mutations_applied: Vec<AppliedMutation>,
+        /// Authoritative `World::state_hash` at the end of this tick.
+        /// `Some` on every `CHECKSUM_INTERVAL_TICKS`-th tick, `None` otherwise.
+        /// Shared across all clients for the same tick (the server computes
+        /// it once). Clients compare against their local hash and issue a
+        /// [`ServerInput::ClientRequestResync`] on mismatch.
+        world_checksum: Option<u64>,
     },
     /// Send welcome message to a newly assigned client.
     SendWelcome {
@@ -834,6 +840,14 @@ fn execute_tick_impl(
     // Build outputs
     let mut outputs = Vec::with_capacity(server.clients.len() + 1);
 
+    // Compute the world checksum once per cadence tick and share it across
+    // all clients. Off-cadence ticks skip the (O(full-snapshot)) hash.
+    let world_checksum = if current.is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS) {
+        Some(world.state_hash())
+    } else {
+        None
+    };
+
     // SendTick for each client
     for (&client, state) in &server.clients {
         let incoming_flights = collect_incoming_flights(&state.assigned_segments);
@@ -843,6 +857,7 @@ fn execute_tick_impl(
             tick: current,
             incoming_flights,
             mutations_applied: applied.clone(),
+            world_checksum,
         });
     }
 

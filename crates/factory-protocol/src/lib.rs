@@ -27,6 +27,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// Contains data the client cannot compute locally:
 /// - Cross-segment drone flights entering the client's segment graph
 /// - Mutations scheduled and applied this tick
+/// - Periodic world-state checksum for desync detection
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
     /// Current simulation tick.
@@ -40,6 +41,16 @@ pub struct ServerTick {
     /// Mutations newly accepted by the server this tick, scheduled for a future `apply_at_tick`.
     /// Broadcast to all clients so they can queue them for deterministic application.
     pub mutations_scheduled: Vec<MutationScheduled>,
+    /// Authoritative `World::state_hash` at the end of this tick, emitted
+    /// every `CHECKSUM_INTERVAL_TICKS` ticks (`None` on off-cadence ticks).
+    /// The client compares this against its own post-tick `World::state_hash`
+    /// and emits a `ClientRequestResync` on mismatch.
+    ///
+    /// Under Refactor B (segment groups → per-`World` replication) this
+    /// becomes a `Vec<(WorldId, u64)>` keyed by the client's subscribed
+    /// worlds. For Refactor A the simulation has a single monolithic
+    /// `World` and a single `Option<u64>` is sufficient.
+    pub world_checksum: Option<u64>,
 }
 
 /// Schedule for a drone flight crossing segment boundaries.
@@ -454,6 +465,7 @@ mod tests {
             incoming_drone_flights: vec![],
             mutations_applied: vec![],
             mutations_scheduled: vec![],
+            world_checksum: None,
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&tick).unwrap();

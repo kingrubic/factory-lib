@@ -115,12 +115,14 @@ impl TestHarness {
                     tick,
                     incoming_flights,
                     mutations_applied,
+                    world_checksum,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveTick {
                             tick: *tick,
                             incoming_flights: incoming_flights.clone(),
                             mutations_applied: mutations_applied.clone(),
+                            world_checksum: *world_checksum,
                         });
                         all_client_outputs.push((*handle, co));
                     }
@@ -805,12 +807,13 @@ fn dispatch_to_client_no_ack(
                 tick,
                 incoming_flights,
                 mutations_applied,
-                ..
+                world_checksum,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
                     mutations_applied: mutations_applied.clone(),
+                    world_checksum: *world_checksum,
                 });
             }
             ServerOutput::BroadcastMutationScheduled(scheduled) => {
@@ -845,12 +848,13 @@ fn dispatch_to_client(
                 tick,
                 incoming_flights,
                 mutations_applied,
-                ..
+                world_checksum,
             } if *c == handle => {
                 let client_outputs = client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
                     mutations_applied: mutations_applied.clone(),
+                    world_checksum: *world_checksum,
                 });
                 for co in &client_outputs {
                     if let ClientOutput::SendTickAck { tick } = co {
