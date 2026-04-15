@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 // through its re-exports.
 use factory_client::factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_client::factory_types::{FactoryId, FactoryRef, SegmentId};
-use factory_client::{ClientSubsystem, FactoryStatus, RenderTick};
+use factory_client::{FactoryStatus, NetworkedClient, RenderTick};
 
 /// Simulation tick rate (Hz).
 const TICK_RATE: u16 = 32;
@@ -79,7 +79,7 @@ fn main() {
         .merger((1..=4).map(Endpoint::factory), 1, Endpoint::factory(5))
         .build();
 
-    let mut client = ClientSubsystem::new_offline();
+    let mut client = NetworkedClient::new_offline();
     let segment_id = client.add_segment(segment).unwrap();
 
     // Timing configuration
@@ -144,8 +144,8 @@ fn main() {
     }
 }
 
-/// Prints statistics about the current state of the pipeline using ClientSubsystem APIs.
-fn print_stats(client: &ClientSubsystem, segment_id: SegmentId, tick: u32) {
+/// Prints statistics about the current state of the pipeline using NetworkedClient APIs.
+fn print_stats(client: &NetworkedClient, segment_id: SegmentId, tick: u32) {
     let factory_count = client.factory_count(segment_id).unwrap_or(0);
     let belt_count = client.belt_count(segment_id).unwrap_or(0);
 

@@ -6,7 +6,7 @@
 //! - 32 Hz engine tick rate
 //! - Configurable client refresh rate using RenderTick interpolation
 //!
-//! This example shows how to use the power node API through ClientSubsystem.
+//! This example shows how to use the power node API through NetworkedClient.
 //!
 //! Run with: `cargo run --example simple_powered_pipeline`
 
@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 // through its re-exports.
 use factory_client::factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_client::factory_types::{FactoryId, FactoryRef, PowerNetworkId, SegmentId};
-use factory_client::{ClientSubsystem, FactoryStatus};
+use factory_client::{FactoryStatus, NetworkedClient};
 
 /// Simulation tick rate (Hz).
 const TICK_RATE: u16 = 32;
@@ -55,8 +55,8 @@ const FACTORY_COUNT: u16 = 6;
 ///             Passive Generator (200 J/tick)
 /// ```
 fn main() {
-    // Create the client — all setup goes through ClientSubsystem
-    let mut client = ClientSubsystem::new_offline();
+    // Create the client — all setup goes through NetworkedClient
+    let mut client = NetworkedClient::new_offline();
 
     // Create a power node and get its network
     let power_node_id = client.add_power_node();
@@ -155,9 +155,9 @@ fn main() {
     }
 }
 
-/// Prints statistics about the current state of the pipeline using ClientSubsystem APIs.
+/// Prints statistics about the current state of the pipeline using NetworkedClient APIs.
 fn print_stats(
-    client: &ClientSubsystem,
+    client: &NetworkedClient,
     segment_id: SegmentId,
     power_network_id: PowerNetworkId,
     tick: u64,

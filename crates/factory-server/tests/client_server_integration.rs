@@ -1,10 +1,10 @@
 //! Integration tests: server + client(s) running in-process without serialization.
 //!
 //! Validates end-to-end mutation flow between `ServerSubsystem` (server) and
-//! `ClientSubsystem` (client) by passing `ServerInput`/`ServerOutput`/
+//! `NetworkedClient` (client) by passing `ServerInput`/`ServerOutput`/
 //! `ClientInput`/`ClientOutput` directly.
 
-use factory_client::{ClientInput, ClientOutput, ClientSubsystem};
+use factory_client::{ClientInput, ClientOutput, NetworkedClient};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{StorageSpec, World};
@@ -15,7 +15,7 @@ use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
 /// A test harness that runs a server and multiple clients in-process.
 struct TestHarness {
     server: ServerSubsystem,
-    clients: Vec<(ClientHandle, ClientSubsystem)>,
+    clients: Vec<(ClientHandle, NetworkedClient)>,
     segment_id: SegmentId,
     cfg: SlotLimitConfigId,
     next_request_id: u64,
@@ -49,7 +49,7 @@ impl TestHarness {
             });
 
             // Set up client with matching initial state (offline mode, manually driven)
-            let mut client = ClientSubsystem::new_offline();
+            let mut client = NetworkedClient::new_offline();
             client.add_slot_limit_config(SlotLimitConfig::unlimited());
             let client_segment = SegmentBuilder::new()
                 .storage(100, cfg)
@@ -388,13 +388,13 @@ fn join_client_via_snapshot(
     server: &mut ServerSubsystem,
     client_handle: ClientHandle,
     segment_id: SegmentId,
-) -> ClientSubsystem {
+) -> NetworkedClient {
     let outputs = server.process(ServerInput::AssignClient {
         client: client_handle,
         segments: vec![segment_id],
     });
 
-    let mut client = ClientSubsystem::new();
+    let mut client = NetworkedClient::new();
 
     // Process all server outputs (welcome + snapshot)
     for output in &outputs {
@@ -572,7 +572,7 @@ fn snapshot_replaces_load_segment_flow() {
     let (mut server, segment_id, _cfg) = setup_production_server();
 
     // Client joins in networked mode
-    let mut client = ClientSubsystem::new();
+    let mut client = NetworkedClient::new();
     assert_eq!(client.state(), factory_client::ClientState::AwaitingWelcome);
 
     let outputs = server.process(ServerInput::AssignClient {
@@ -663,7 +663,7 @@ fn multiple_segments_snapshot_sync() {
         segments: vec![seg_id_1, seg_id_2],
     });
 
-    let mut client = ClientSubsystem::new();
+    let mut client = NetworkedClient::new();
     for output in &outputs {
         match output {
             ServerOutput::SendWelcome {
@@ -795,7 +795,7 @@ fn snapshot_sync_after_mutations_applied() {
 fn dispatch_to_client_no_ack(
     outputs: &[ServerOutput],
     handle: ClientHandle,
-    client: &mut ClientSubsystem,
+    client: &mut NetworkedClient,
 ) {
     for output in outputs {
         match output {
@@ -835,7 +835,7 @@ fn dispatch_to_client(
     server: &mut ServerSubsystem,
     outputs: &[ServerOutput],
     handle: ClientHandle,
-    client: &mut ClientSubsystem,
+    client: &mut NetworkedClient,
 ) {
     for output in outputs {
         match output {
