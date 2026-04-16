@@ -519,7 +519,7 @@ impl Universe {
         // Theoretical (registered) counts include ALL networked factories.
         // Online counts only include mid-cycle factories.
         // Also includes station charging demand and active buffer charging demand.
-        for segment_arc in self.segments.values() {
+        for segment_arc in self.all_segment_arcs() {
             let seg = segment_arc.lock().expect("segment lock poisoned");
             let fa = seg.factory_arrays();
             for fid in fa.alive_factory_ids() {
@@ -877,7 +877,7 @@ impl Universe {
         }
 
         // Remap all factories on the heir network (old_network → heir_network)
-        for segment in self.segments.values() {
+        for segment in self.all_segment_arcs() {
             let mut seg = segment.lock().expect("segment lock poisoned");
             seg.factory_arrays
                 .remap_power_network(old_network, heir_network);
@@ -1131,7 +1131,7 @@ impl Universe {
             // Collect ALL consumers on the merged network (both sides).
             // Consumers from the absorbed side may have been stalled at 0%, and
             // consumers on the surviving side may benefit from new production.
-            for segment in self.segments.values() {
+            for segment in self.all_segment_arcs() {
                 let seg = segment.lock().expect("segment lock poisoned");
                 let segment_id = seg.id();
                 for fid in seg.consumer_factories_on_networks(&[result.resulting_network]) {
@@ -1148,7 +1148,7 @@ impl Universe {
                 .is_some_and(|n| n.read().expect("network lock poisoned").total_production() > 0);
             if merged_has_power {
                 for factory_ref in &affected_factories {
-                    if let Some(segment_arc) = self.segments.get(&factory_ref.segment) {
+                    if let Some(segment_arc) = self.segment_arc(factory_ref.segment) {
                         let mut seg = segment_arc.lock().expect("segment lock poisoned");
                         let next_tick = seg.current_tick() + 1;
                         seg.factory_arrays.wake(factory_ref.local, next_tick);
@@ -1451,7 +1451,7 @@ impl Universe {
         }
 
         // Snapshot the old network BEFORE attachment (needed for cleanup after success).
-        let old_network = self.segments.get(&factory_ref.segment).and_then(|s| {
+        let old_network = self.segment_arc(factory_ref.segment).and_then(|s| {
             let seg = s.lock().expect("segment lock poisoned");
             seg.factory_arrays()
                 .config(factory_ref.local)
@@ -1782,7 +1782,7 @@ impl Universe {
         );
 
         // Remap factory configs
-        for segment in self.segments.values() {
+        for segment in self.all_segment_arcs() {
             let mut seg = segment.lock().expect("segment lock poisoned");
             seg.factory_arrays
                 .remap_power_network(old_network, new_network);
@@ -1804,7 +1804,7 @@ impl Universe {
         network: Option<PowerNetworkId>,
     ) {
         // Direct O(1) lookup using the segment ID from the FactoryRef
-        if let Some(segment) = self.segments.get(&factory_ref.segment) {
+        if let Some(segment) = self.segment_arc(factory_ref.segment) {
             segment
                 .lock()
                 .expect("segment lock poisoned")
@@ -1816,7 +1816,7 @@ impl Universe {
     /// Returns the power consumption per tick for a factory (consumers only).
     /// Returns None if the segment or factory doesn't exist, or if it's not a consumer.
     pub(super) fn get_factory_consumption(&self, factory_ref: FactoryRef) -> Option<Power> {
-        let segment = self.segments.get(&factory_ref.segment)?;
+        let segment = self.segment_arc(factory_ref.segment)?;
         let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         match config.power_role {
@@ -1828,7 +1828,7 @@ impl Universe {
     /// Returns the power production per tick for a factory (producers only).
     /// Returns None if the segment or factory doesn't exist, or if it's not a producer.
     pub(super) fn get_factory_production(&self, factory_ref: FactoryRef) -> Option<Power> {
-        let segment = self.segments.get(&factory_ref.segment)?;
+        let segment = self.segment_arc(factory_ref.segment)?;
         let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         match config.power_role {
@@ -1840,7 +1840,7 @@ impl Universe {
     /// Returns whether a factory is currently mid-cycle (online).
     /// Returns false if the segment or factory doesn't exist.
     pub(super) fn is_factory_online(&self, factory_ref: FactoryRef) -> bool {
-        self.segments.get(&factory_ref.segment).is_some_and(|s| {
+        self.segment_arc(factory_ref.segment).is_some_and(|s| {
             s.lock()
                 .expect("segment lock poisoned")
                 .factory_arrays()
@@ -1853,7 +1853,7 @@ impl Universe {
     /// Returns `Some(false)` if factory doesn't participate.
     /// Returns `None` if the factory/segment doesn't exist.
     fn factory_participates_in_power(&self, factory_ref: FactoryRef) -> Option<bool> {
-        let segment = self.segments.get(&factory_ref.segment)?;
+        let segment = self.segment_arc(factory_ref.segment)?;
         let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         Some(config.power_role.participates())
@@ -2740,7 +2740,7 @@ impl Universe {
         networks_to_wake: &HashSet<PowerNetworkId>,
         networks_changed: &HashSet<PowerNetworkId>,
     ) {
-        for segment_arc in self.segments.values() {
+        for segment_arc in self.all_segment_arcs() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             segment.wake_and_collect_power_changed(networks_to_wake, networks_changed);
         }

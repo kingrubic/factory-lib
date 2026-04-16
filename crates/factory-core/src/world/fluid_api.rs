@@ -517,8 +517,7 @@ impl Universe {
         segment_id: SegmentId,
     ) -> Result<FluidNetworkRef, FluidNodeError> {
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let mut network = FluidNetwork::new();
@@ -534,7 +533,7 @@ impl Universe {
         network: FluidNetwork,
         segment_id: SegmentId,
     ) -> Result<(), InsertError<FluidNetworkId>> {
-        let Some(segment_arc) = self.segments.get(&segment_id) else {
+        let Some(segment_arc) = self.segment_arc(segment_id) else {
             return Err(InsertError { id });
         };
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
@@ -557,8 +556,7 @@ impl Universe {
         let segment_id = network.segment;
         let id = network.local;
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
@@ -600,7 +598,7 @@ impl Universe {
         claimed_generation: u16,
     ) -> Result<ValidatedFluidNetworkRef, StaleRefError<FluidNetworkRef>> {
         use super::ref_validation::check_generation_parts;
-        let Some(segment_arc) = self.segments.get(&r.segment) else {
+        let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
                 claimed_generation,
@@ -634,7 +632,7 @@ impl Universe {
         claimed_generation: u16,
     ) -> Result<ValidatedFluidTankRef, StaleRefError<FluidTankRef>> {
         use super::ref_validation::check_tombstoned_generation;
-        let Some(segment_arc) = self.segments.get(&r.segment) else {
+        let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
                 claimed_generation,
@@ -665,7 +663,7 @@ impl Universe {
         claimed_generation: u16,
     ) -> Result<ValidatedPassiveFluidSourceRef, StaleRefError<PassiveFluidSourceRef>> {
         use super::ref_validation::check_tombstoned_generation;
-        let Some(segment_arc) = self.segments.get(&r.segment) else {
+        let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
                 claimed_generation,
@@ -686,7 +684,7 @@ impl Universe {
         claimed_generation: u16,
     ) -> Result<ValidatedFluidConsumerRef, StaleRefError<FluidConsumerRef>> {
         use super::ref_validation::check_tombstoned_generation;
-        let Some(segment_arc) = self.segments.get(&r.segment) else {
+        let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
                 claimed_generation,
@@ -712,7 +710,7 @@ impl Universe {
         claimed_generation: u16,
     ) -> Result<ValidatedFluidProducerRef, StaleRefError<FluidProducerRef>> {
         use super::ref_validation::check_tombstoned_generation;
-        let Some(segment_arc) = self.segments.get(&r.segment) else {
+        let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
                 claimed_generation,
@@ -732,8 +730,7 @@ impl Universe {
     /// `None` if the segment or slot doesn't exist.
     pub fn fluid_consumer_generation(&self, r: FluidConsumerRef) -> Option<u16> {
         let segment = self
-            .segments
-            .get(&r.segment)?
+            .segment_arc(r.segment)?
             .lock()
             .expect("segment lock poisoned");
         segment.fluid_buffers().consumers.generation(r.local.idx())
@@ -743,8 +740,7 @@ impl Universe {
     /// `None` if the segment or slot doesn't exist.
     pub fn fluid_producer_generation(&self, r: FluidProducerRef) -> Option<u16> {
         let segment = self
-            .segments
-            .get(&r.segment)?
+            .segment_arc(r.segment)?
             .lock()
             .expect("segment lock poisoned");
         segment.fluid_buffers().producers.generation(r.local.idx())
@@ -755,8 +751,7 @@ impl Universe {
     /// for tests and for callers that need to stamp a wire ref.
     pub fn fluid_network_generation(&self, r: FluidNetworkRef) -> Option<u16> {
         let segment = self
-            .segments
-            .get(&r.segment)?
+            .segment_arc(r.segment)?
             .lock()
             .expect("segment lock poisoned");
         segment.fluid_network_generation(r.local)
@@ -764,8 +759,7 @@ impl Universe {
 
     /// Returns the number of fluid networks across all segments.
     pub fn fluid_network_count(&self) -> usize {
-        self.segments
-            .values()
+        self.all_segment_arcs()
             .map(|arc| {
                 arc.lock()
                     .expect("segment lock poisoned")
@@ -787,8 +781,7 @@ impl Universe {
         let segment_id = network.segment;
         let id = network.local;
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let network = segment
@@ -813,8 +806,7 @@ impl Universe {
         segment_id: SegmentId,
     ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         // `FluidNetAlloc` materializes the `FluidNetwork` in `fluid_networks`
@@ -841,8 +833,7 @@ impl Universe {
         let segment_id = node.segment;
         let node_id = node.local;
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
@@ -941,8 +932,7 @@ impl Universe {
         let a = a.local;
         let b = b.local;
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
@@ -1090,8 +1080,7 @@ impl Universe {
         let a = a.local;
         let b = b.local;
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
@@ -1217,7 +1206,7 @@ impl Universe {
 
     /// Returns the network ref for a fluid node.
     pub fn network_for_fluid_node(&self, node: FluidNodeRef) -> Option<FluidNetworkRef> {
-        let segment_arc = self.segments.get(&node.segment)?;
+        let segment_arc = self.segment_arc(node.segment)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment
             .fluid_node_graph
@@ -1227,7 +1216,7 @@ impl Universe {
 
     /// Returns all nodes in a fluid network.
     pub fn fluid_nodes_in_network(&self, network: FluidNetworkRef) -> Vec<FluidNodeId> {
-        let Some(segment_arc) = self.segments.get(&network.segment) else {
+        let Some(segment_arc) = self.segment_arc(network.segment) else {
             return Vec::new();
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1236,7 +1225,7 @@ impl Universe {
 
     /// Returns all entities attached to a fluid node.
     pub fn entities_on_fluid_node(&self, node: FluidNodeRef) -> Vec<FluidEntityId> {
-        let Some(segment_arc) = self.segments.get(&node.segment) else {
+        let Some(segment_arc) = self.segment_arc(node.segment) else {
             return Vec::new();
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1245,7 +1234,7 @@ impl Universe {
 
     /// Returns all entities in a fluid network (across all nodes).
     pub fn entities_in_fluid_network(&self, network: FluidNetworkRef) -> Vec<FluidEntityId> {
-        let Some(segment_arc) = self.segments.get(&network.segment) else {
+        let Some(segment_arc) = self.segment_arc(network.segment) else {
             return Vec::new();
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1255,7 +1244,7 @@ impl Universe {
     /// Returns all fluid network refs currently in use across all segments.
     pub fn fluid_network_ids(&self) -> Vec<FluidNetworkRef> {
         let mut refs = Vec::new();
-        for (&seg_id, arc) in &self.segments {
+        for (seg_id, arc) in self.all_segments_with_ids() {
             let segment = arc.lock().expect("segment lock poisoned");
             refs.extend(
                 segment
@@ -1282,8 +1271,7 @@ impl Universe {
         let segment_id = node.segment;
         let node = node.local;
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
@@ -1319,8 +1307,7 @@ impl Universe {
     ) -> Result<FluidVolume, FluidNodeError> {
         let entity = FluidEntityId::Tank(tank_id);
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
@@ -1358,14 +1345,14 @@ impl Universe {
         segment_id: SegmentId,
         tank_id: FluidTankId,
     ) -> Option<FluidVolume> {
-        let segment_arc = self.segments.get(&segment_id)?;
+        let segment_arc = self.segment_arc(segment_id)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment.fluid_tanks().capacity(tank_id)
     }
 
     /// Returns the node a tank is attached to.
     pub fn tank_node(&self, segment_id: SegmentId, tank_id: FluidTankId) -> Option<FluidNodeId> {
-        let segment_arc = self.segments.get(&segment_id)?;
+        let segment_arc = self.segment_arc(segment_id)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment.fluid_tanks().node(tank_id)
     }
@@ -1376,7 +1363,7 @@ impl Universe {
         segment_id: SegmentId,
         nodes: &HashSet<FluidNodeId>,
     ) -> FluidVolume {
-        let Some(segment_arc) = self.segments.get(&segment_id) else {
+        let Some(segment_arc) = self.segment_arc(segment_id) else {
             return 0;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1396,8 +1383,7 @@ impl Universe {
         rate: FluidRate,
     ) -> Result<PassiveFluidSourceId, FluidNodeError> {
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         Ok(segment.fluid_sources_mut().add(rate))
@@ -1411,7 +1397,7 @@ impl Universe {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<FluidRate, PassiveFluidSourceError> {
-        let Some(segment_arc) = self.segments.get(&segment_id) else {
+        let Some(segment_arc) = self.segment_arc(segment_id) else {
             return Err(PassiveFluidSourceError::SourceNotFound(source_id));
         };
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1453,8 +1439,7 @@ impl Universe {
         node: FluidNodeId,
     ) -> Result<(), FluidNodeError> {
         let segment_arc = self
-            .segments
-            .get(&segment_id)
+            .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
@@ -1494,7 +1479,7 @@ impl Universe {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<(), PassiveFluidSourceError> {
-        let Some(segment_arc) = self.segments.get(&segment_id) else {
+        let Some(segment_arc) = self.segment_arc(segment_id) else {
             return Err(PassiveFluidSourceError::SourceNotFound(source_id));
         };
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1532,7 +1517,7 @@ impl Universe {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Option<FluidRate> {
-        let segment_arc = self.segments.get(&segment_id)?;
+        let segment_arc = self.segment_arc(segment_id)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment.fluid_sources().rate(source_id)
     }
@@ -1543,7 +1528,7 @@ impl Universe {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Option<FluidNodeId> {
-        let segment_arc = self.segments.get(&segment_id)?;
+        let segment_arc = self.segment_arc(segment_id)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment.fluid_sources().node(source_id)
     }
@@ -1554,7 +1539,7 @@ impl Universe {
         segment_id: SegmentId,
         nodes: &HashSet<FluidNodeId>,
     ) -> FluidRate {
-        let Some(segment_arc) = self.segments.get(&segment_id) else {
+        let Some(segment_arc) = self.segment_arc(segment_id) else {
             return 0;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1612,8 +1597,7 @@ impl Universe {
         let entity = FluidEntityId::FactoryInput(factory.local, input_index as u8);
         let implicit_node = {
             let segment_arc = self
-                .segments
-                .get(&factory.segment)
+                .segment_arc(factory.segment)
                 .ok_or(FluidNodeError::SegmentNotFound)?;
             let segment = segment_arc.lock().expect("segment lock poisoned");
             segment
@@ -1675,8 +1659,7 @@ impl Universe {
         let entity = FluidEntityId::FactoryOutput(factory.local, output_index as u8);
         let implicit_node = {
             let segment_arc = self
-                .segments
-                .get(&factory.segment)
+                .segment_arc(factory.segment)
                 .ok_or(FluidNodeError::SegmentNotFound)?;
             let segment = segment_arc.lock().expect("segment lock poisoned");
             segment
@@ -1776,8 +1759,7 @@ impl Universe {
         // Get network for the node
         let network_id = {
             let segment_arc = self
-                .segments
-                .get(&factory.segment)
+                .segment_arc(factory.segment)
                 .ok_or(FluidNodeError::SegmentNotFound)?;
             let segment = segment_arc.lock().expect("segment lock poisoned");
             segment
@@ -1795,8 +1777,7 @@ impl Universe {
         // Register entity in node graph; roll back network attach on failure
         let entity = FluidEntityId::FactoryInput(factory.local, input_index as u8);
         let segment_arc = self
-            .segments
-            .get(&factory.segment)
+            .segment_arc(factory.segment)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         if let Err(e) = segment.fluid_node_graph.attach_entity(entity, node) {
@@ -1821,8 +1802,7 @@ impl Universe {
         // Save the node before detaching so we can roll back
         let node = {
             let segment_arc = self
-                .segments
-                .get(&factory.segment)
+                .segment_arc(factory.segment)
                 .ok_or(FluidNodeError::SegmentNotFound)?;
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             let node = segment
@@ -1838,7 +1818,7 @@ impl Universe {
             Ok(result) => Ok(result),
             Err(_) => {
                 // Re-attach to graph to maintain consistency
-                let segment_arc = self.segments.get(&factory.segment).unwrap();
+                let segment_arc = self.segment_arc(factory.segment).unwrap();
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 let _ = segment.fluid_node_graph.attach_entity(entity, node);
                 Err(FluidNodeError::EntityNotFound)
@@ -1859,8 +1839,7 @@ impl Universe {
         // Get network for the node
         let network_id = {
             let segment_arc = self
-                .segments
-                .get(&factory.segment)
+                .segment_arc(factory.segment)
                 .ok_or(FluidNodeError::SegmentNotFound)?;
             let segment = segment_arc.lock().expect("segment lock poisoned");
             segment
@@ -1878,8 +1857,7 @@ impl Universe {
         // Register entity in node graph; roll back network attach on failure
         let entity = FluidEntityId::FactoryOutput(factory.local, output_index as u8);
         let segment_arc = self
-            .segments
-            .get(&factory.segment)
+            .segment_arc(factory.segment)
             .ok_or(FluidNodeError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         if let Err(e) = segment.fluid_node_graph.attach_entity(entity, node) {
@@ -1904,8 +1882,7 @@ impl Universe {
         // Save the node before detaching so we can roll back
         let node = {
             let segment_arc = self
-                .segments
-                .get(&factory.segment)
+                .segment_arc(factory.segment)
                 .ok_or(FluidNodeError::SegmentNotFound)?;
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             let node = segment
@@ -1921,7 +1898,7 @@ impl Universe {
             Ok(result) => Ok(result),
             Err(_) => {
                 // Re-attach to graph to maintain consistency
-                let segment_arc = self.segments.get(&factory.segment).unwrap();
+                let segment_arc = self.segment_arc(factory.segment).unwrap();
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 let _ = segment.fluid_node_graph.attach_entity(entity, node);
                 Err(FluidNodeError::EntityNotFound)
@@ -1967,7 +1944,7 @@ impl Universe {
         input_index: usize,
     ) -> Option<FluidNodeRef> {
         let entity = FluidEntityId::FactoryInput(factory.local, input_index as u8);
-        let segment_arc = self.segments.get(&factory.segment)?;
+        let segment_arc = self.segment_arc(factory.segment)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment
             .fluid_node_graph
@@ -1982,7 +1959,7 @@ impl Universe {
         output_index: usize,
     ) -> Option<FluidNodeRef> {
         let entity = FluidEntityId::FactoryOutput(factory.local, output_index as u8);
-        let segment_arc = self.segments.get(&factory.segment)?;
+        let segment_arc = self.segment_arc(factory.segment)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         segment
             .fluid_node_graph
@@ -1998,7 +1975,7 @@ impl Universe {
     ///
     /// Returns 0 if the network doesn't exist.
     pub fn fluid_satisfaction(&self, network: FluidNetworkRef) -> u64 {
-        let Some(segment_arc) = self.segments.get(&network.segment) else {
+        let Some(segment_arc) = self.segment_arc(network.segment) else {
             return 0;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -2015,7 +1992,7 @@ impl Universe {
         &self,
     ) -> std::collections::HashMap<FluidNetworkRef, u64> {
         let mut satisfactions = std::collections::HashMap::new();
-        for (&seg_id, arc) in &self.segments {
+        for (seg_id, arc) in self.all_segments_with_ids() {
             let segment = arc.lock().expect("segment lock poisoned");
             for id in segment.fluid_network_ids() {
                 if let Some(network) = segment.fluid_network(id) {
@@ -2030,7 +2007,7 @@ impl Universe {
     ///
     /// Returns `None` if the network doesn't exist.
     pub fn fluid_pool_level(&self, network: FluidNetworkRef) -> Option<(FluidVolume, FluidVolume)> {
-        let segment_arc = self.segments.get(&network.segment)?;
+        let segment_arc = self.segment_arc(network.segment)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let net = segment.fluid_network(network.local)?;
         Some((net.pool_level(), net.pool_capacity()))
@@ -2040,7 +2017,7 @@ impl Universe {
     ///
     /// Returns `None` if the network doesn't exist.
     pub fn fluid_network_stats(&self, network: FluidNetworkRef) -> Option<FluidNetworkStats> {
-        let segment_arc = self.segments.get(&network.segment)?;
+        let segment_arc = self.segment_arc(network.segment)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let net = segment.fluid_network(network.local)?;
         Some(net.stats())
@@ -2051,7 +2028,7 @@ impl Universe {
     /// Passive sources stall when the pool is at capacity and passive production
     /// exceeds consumption. Returns `None` if the network doesn't exist.
     pub fn fluid_network_passive_stalled(&self, network: FluidNetworkRef) -> Option<bool> {
-        let segment_arc = self.segments.get(&network.segment)?;
+        let segment_arc = self.segment_arc(network.segment)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let net = segment.fluid_network(network.local)?;
         Some(net.passive_stalled())
@@ -2066,7 +2043,7 @@ impl Universe {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Option<bool> {
-        let segment_arc = self.segments.get(&segment_id)?;
+        let segment_arc = self.segment_arc(segment_id)?;
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let node = segment.fluid_sources().node(source_id)?;
         let network_id = segment.fluid_node_graph.network_for_node(node)?;
@@ -2087,8 +2064,7 @@ impl Universe {
         fluid_type: FluidType,
     ) -> Result<(), FluidNetworkError> {
         let segment_arc = self
-            .segments
-            .get(&network.segment)
+            .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let network = segment
@@ -2123,8 +2099,7 @@ impl Universe {
         rate: FluidRate,
     ) -> Result<(), FluidNetworkError> {
         let segment_arc = self
-            .segments
-            .get(&network.segment)
+            .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let network = segment
@@ -2144,8 +2119,7 @@ impl Universe {
         rate: FluidRate,
     ) -> Result<(), FluidNetworkError> {
         let segment_arc = self
-            .segments
-            .get(&network.segment)
+            .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let network = segment
@@ -2163,8 +2137,7 @@ impl Universe {
         capacity: FluidVolume,
     ) -> Result<(), FluidNetworkError> {
         let segment_arc = self
-            .segments
-            .get(&network.segment)
+            .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let network = segment
@@ -2181,8 +2154,7 @@ impl Universe {
         capacity: FluidVolume,
     ) -> Result<(), FluidNetworkError> {
         let segment_arc = self
-            .segments
-            .get(&network.segment)
+            .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let network = segment
@@ -2201,8 +2173,7 @@ impl Universe {
         amount: FluidVolume,
     ) -> Result<FluidVolume, FluidNetworkError> {
         let segment_arc = self
-            .segments
-            .get(&network.segment)
+            .segment_arc(network.segment)
             .ok_or(FluidNetworkError::SegmentNotFound)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         let network = segment
@@ -2220,8 +2191,7 @@ impl Universe {
         &self,
         segment_id: SegmentId,
     ) -> Result<Arc<Mutex<Segment>>, FluidNetworkError> {
-        self.segments
-            .get(&segment_id)
+        self.segment_arc(segment_id)
             .cloned()
             .ok_or(FluidNetworkError::SegmentNotFound)
     }
@@ -2583,7 +2553,7 @@ mod sidecar_tests {
         // Exactly one of (net_a, net_b) survives; the other's slot is on
         // the free list. Check liveness on the segment directly.
         let (a_live, b_live) = {
-            let segment = universe.segments.get(&seg_id).unwrap().lock().unwrap();
+            let segment = universe.segment_arc(seg_id).unwrap().lock().unwrap();
             (
                 segment.fluid_network(net_a.local).is_some(),
                 segment.fluid_network(net_b.local).is_some(),
@@ -2649,7 +2619,7 @@ mod fluid_tank_sidecar_tests {
     }
 
     fn current_generation(universe: &Universe, r: FluidTankRef) -> Option<u16> {
-        let seg = universe.segments.get(&r.segment)?.lock().unwrap();
+        let seg = universe.segment_arc(r.segment)?.lock().unwrap();
         seg.fluid_tanks().generation(r.local.idx())
     }
 
@@ -2768,7 +2738,7 @@ mod passive_fluid_source_sidecar_tests {
     }
 
     fn current_generation(universe: &Universe, r: PassiveFluidSourceRef) -> Option<u16> {
-        let seg = universe.segments.get(&r.segment)?.lock().unwrap();
+        let seg = universe.segment_arc(r.segment)?.lock().unwrap();
         seg.fluid_sources().generation(r.local.idx())
     }
 
@@ -2898,14 +2868,14 @@ mod fluid_consumer_sidecar_tests {
     }
 
     fn alloc_consumer(universe: &mut Universe, seg_id: SegmentId) -> FluidConsumerRef {
-        let seg_arc = universe.segments.get(&seg_id).unwrap().clone();
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let id = seg.fluid_buffers_mut().add_consumer(1000, 100, 10, WATER);
         FluidConsumerRef::new(seg_id, id)
     }
 
     fn tombstone_consumer(universe: &mut Universe, r: FluidConsumerRef) {
-        let seg_arc = universe.segments.get(&r.segment).unwrap().clone();
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.fluid_buffers_mut().tombstone_consumer(r.local);
     }
@@ -3009,14 +2979,14 @@ mod fluid_producer_sidecar_tests {
     }
 
     fn alloc_producer(universe: &mut Universe, seg_id: SegmentId) -> FluidProducerRef {
-        let seg_arc = universe.segments.get(&seg_id).unwrap().clone();
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let id = seg.fluid_buffers_mut().add_producer(500, 0, WATER);
         FluidProducerRef::new(seg_id, id)
     }
 
     fn tombstone_producer(universe: &mut Universe, r: FluidProducerRef) {
-        let seg_arc = universe.segments.get(&r.segment).unwrap().clone();
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.fluid_buffers_mut().tombstone_producer(r.local);
     }
