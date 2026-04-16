@@ -7,8 +7,8 @@ Client-server networking for multiplayer factory simulation. Transport-agnostic 
 `factory-lib` runs on a **deterministic copy-replication** model:
 
 - The **server** holds an authoritative `Universe` and ticks it forward.
-- Each **client** holds a local *copy* of the `Universe` (or, in the near future, of one or more `Universe`s it is subscribed to) and ticks it forward **independently** using the same deterministic simulation.
-- The only traffic the server streams per-tick is the payload a client **cannot** compute locally: cross-segment drone arrivals, mutation broadcasts (accept / reject), and a periodic `world_checksum` for desync detection.
+- Each **client** holds a local *copy* of its assigned `World`(s) (a World is a power-closed segment group within the Universe) and ticks them forward **independently** using the same deterministic simulation.
+- The only traffic the server streams per-tick is the payload a client **cannot** compute locally: cross-segment drone arrivals, mutation broadcasts (accept / reject), and periodic per-World checksums (`world_checksums: Vec<(WorldId, u64)>`) for desync detection.
 - All gameplay changes to the universe go through **mutations**. Clients submit `MutationRequest`s; the server validates, schedules, and broadcasts them back for all clients (including the originator) to apply at a known future `apply_at_tick`.
 
 This is the classical lockstep/RTS model: both sides compute the same sequence of universe states from the same initial snapshot plus the same ordered mutation stream. The checksum is the backstop — determinism is now a **protocol contract**, not just a design philosophy. The existing `world_state_hash_determinism_*` tests in `crates/factory-core/tests/execution/determinism.rs` enforce it per commit.
@@ -41,14 +41,14 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 | `ClientHello` | Connection request with `requested_home_segment` and `protocol_version` |
 | `ClientTickAck` | Acknowledges tick completion (`tick`). Used by the server as the liveness signal. |
 | `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`, `operation_metadata`, `commit_mode`) |
-| `ClientRequestResync` | Client notices a `world_checksum` mismatch and asks the server to ship a fresh `UniverseSnapshot`. Carries `at_tick` and `local_checksum` for diagnostics. |
+| `ClientRequestResync` | Client notices a `world_checksums` mismatch and asks the server to ship a fresh `UniverseSnapshot`. Carries `at_tick` and `local_checksum` for diagnostics. |
 
 ### Server → Client
 
 | Message | Purpose |
 |---------|---------|
 | `ServerWelcome` | Assigns segments and initial tick |
-| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled`, and `world_checksum: Option<u64>` (Some every `CHECKSUM_INTERVAL_TICKS` ticks) |
+| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled`, and `world_checksums: Vec<(WorldId, u64)>` (populated every `CHECKSUM_INTERVAL_TICKS` ticks, empty otherwise) |
 | `MutationScheduled` | Broadcast: mutation accepted, apply at `apply_at_tick` |
 | `MutationRejected` | Unicast to originator: mutation failed with `MutationErrorKind` |
 | `UniverseSnapshot` (delivered via `SendUniverseSnapshot`) | Full-universe payload sent in response to `ClientHello` (initial sync) or `ClientRequestResync` (recovery) |
@@ -110,7 +110,7 @@ Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsy
 The `cache_sink: &mut dyn FnMut(SegmentId, &CommitResult)` parameter fires for every successful per-segment `CommitResult` produced during mutation application, before the per-client `AppliedMutation` is extracted. It is the mechanism by which `ListenHost` routes server-side commits into the client sidecar's cache layer. `DedicatedServer` passes a no-op sink internally.
 
 **Client management:**
-- `AssignClient` → emits `SendWelcome` + `SendUniverseSnapshot` (with pending mutations). Inserts the client into the registry with `sync_state = Healthy` and `acked_tick = current`.
+- `AssignClient { client, worlds: Vec<WorldId> }` → server resolves each world's segments, emits `SendWelcome { assigned_segments, ... }` + `SendUniverseSnapshot` (with pending mutations). Inserts the client into the registry with `sync_state = Healthy` and `acked_tick = current`.
 - `ClientRequestResync` → emits `SendUniverseSnapshot` (with pending mutations for the client's assigned segments), transitions to `AwaitingResync`.
 - Liveness timeout → emits `DisconnectClient` when `current - acked_tick > LIVENESS_TIMEOUT_TICKS`.
 - Resync timeout → emits `DisconnectClient` when a client has been `AwaitingResync` for more than `RESYNC_TIMEOUT` ticks.
@@ -153,28 +153,28 @@ The state enum has exactly two variants:
 
 Drift-based intermediate states (`Drifting`, `NeedsResync`) from the pre-Refactor-A server-initiated model are gone. The server no longer speculates about when a client needs resync — the client knows better, because only the client has the actual local state to hash.
 
-### Desync detection via `world_checksum`
+### Desync detection via `world_checksums`
 
-On every `CHECKSUM_INTERVAL_TICKS`-th tick (currently `32`, defined in `factory_core::CHECKSUM_INTERVAL_TICKS`), the server computes `Universe::state_hash()` once and embeds it in every outgoing `ServerTick.world_checksum`. Clients hash their local universe after `tick_local` and compare against the broadcast:
+On every `CHECKSUM_INTERVAL_TICKS`-th tick (currently `32`, defined in `factory_core::CHECKSUM_INTERVAL_TICKS`), the server computes a per-World checksum for each assigned world and embeds the `Vec<(WorldId, u64)>` in every outgoing `ServerTick.world_checksums`. Clients hash their local world(s) after `tick_local` and compare against the broadcast:
 
 - Match → nothing happens; the client is deterministically in sync.
-- Mismatch → the client emits `ClientOutput::RequestResync { at_tick, local_checksum }`. The game layer forwards it to the server as `ClientRequestResync`. The server ships a fresh `UniverseSnapshot` + the pending-mutation subset for the client's assigned segments, and marks the client `AwaitingResync`. The next ack after the client applies the snapshot transitions it back to `Healthy`.
+- Mismatch on any World → the client emits `ClientOutput::RequestResync { at_tick, local_checksum }`. The game layer forwards it to the server as `ClientRequestResync { world, at_tick, local_checksum }`. The server ships a fresh `UniverseSnapshot` + the pending-mutation subset for the client's assigned segments, and marks the client `AwaitingResync`. The next ack after the client applies the snapshot transitions it back to `Healthy`.
 
-Client-side rate-limit: after emitting a `RequestResync`, the client sets an internal `awaiting_resync` flag and suppresses further resync outputs until the snapshot arrives (cleared in `handle_world_snapshot`). This prevents a persistent desync from spamming the server every cadence tick. The fallback if the snapshot never arrives is the server-side `RESYNC_TIMEOUT` hard disconnect.
+Client-side rate-limit: after emitting a `RequestResync`, the client sets an internal `awaiting_resync` flag and suppresses further resync outputs until the snapshot arrives. This prevents a persistent desync from spamming the server every cadence tick. The fallback if the snapshot never arrives is the server-side `RESYNC_TIMEOUT` hard disconnect.
 
-`Universe::state_hash()` is implemented via `UniverseSnapshot + xxh3` (see `crates/factory-core/src/universe/orchestrator.rs`). A Merkle-style incremental hash is tracked as gh #67 follow-up; the naive implementation is cheap enough at the 32-tick cadence for current universe sizes.
+Today the single default World lets the server compute `Universe::state_hash()` once and emit a single-entry vec. When multi-World support lands, checksums become per-World hashes computed from each `World`'s segments + power state. Drone state is Universe-level and excluded from per-World checksums (server broadcasts drone arrivals explicitly via `incoming_drone_flights`).
 
 ### ServerInput / ServerOutput
 
 ```
 ServerInput                             ServerOutput
-├── ClientTickAck { client, tick }       ├── SendTick { client, tick, flights, mutations_applied, world_checksum }
+├── ClientTickAck { client, tick }       ├── SendTick { client, tick, flights, mutations_applied, world_checksums }
 ├── ClientDisconnected { client }        ├── SendWelcome { client, segments, initial_tick }
-├── AssignClient { client, segments }    ├── BroadcastMutationScheduled(MutationScheduled)
+├── AssignClient { client, worlds }      ├── BroadcastMutationScheduled(MutationScheduled)
 ├── ClientMutation { client, req }       ├── SendUniverseSnapshot { client, snapshot, pending_mutations }
 └── ClientRequestResync {                ├── RejectMutation { client, rejection }
-      client, at_tick, local_checksum }  ├── DisconnectClient { client, reason }
-                                         └── TickCompleted { tick }
+      client, world, at_tick,            ├── DisconnectClient { client, reason }
+      local_checksum }                   └── TickCompleted { tick }
 ```
 
 ## Client (`factory-client`)
@@ -210,7 +210,7 @@ ClientInput                                    ClientOutput
 ├── ReceiveWelcome { segments, initial_tick }  ├── NeedSegment { segment_id }
 ├── LoadSegment { segment_id, segment }        ├── Ready
 ├── ReceiveTick { tick, flights, applied,      ├── SendTickAck { tick }
-│     world_checksum }                         ├── SendMutationRequest(MutationRequest)
+│     world_checksums }                         ├── SendMutationRequest(MutationRequest)
 ├── ReceiveMutationScheduled(MutationScheduled)├── MutationAccepted { request_id, apply_at_tick }
 ├── ReceiveMutationRejected(MutationRejected)  ├── MutationRejected { request_id, error }
 ├── ReceiveUniverseSnapshot { snapshot, pending } ├── MutationApplied(AppliedMutation)

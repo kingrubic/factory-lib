@@ -84,12 +84,26 @@ The fluid system uses segment-local networks and node topology with pool-based d
 - **Segment-local execution**: Fluid networks execute within their owning segment's `run_batched()` call via `run_fluid_post_execution()`. This replaces the old Universe-level fluid phases. The execution has two phases: (1) producer drain — sum producer buffer levels, deposit to pools; (2) surplus distribution — distribute excess production to consumer buffers proportionally. Satisfaction ratios are rebuilt from owned networks at the start of each tick.
 - **Universe routing**: Universe-level fluid APIs take `segment_id` as a parameter and route to the correct segment directly. No reverse index is needed since the graph is segment-local. Fluid networks cannot span segments — cross-segment connections are rejected with `SegmentMismatch` at the `connect_factory_fluid_ports` level.
 
-## Universe and Segment Structure
+## Universe, World, and Segment Hierarchy
 
-- **`Universe`**: Contains segments, power networks, and drone networks. Orchestrates execution phases.
-  - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_passive_generator()`, `add_power_cycle()`, `add_cyclic_generator()`, `add_energy_buffer()`, `add_passive_consumer()`, `power_satisfaction()`, `add_fluid_node()`, `connect_fluid_nodes()`, `add_tank()`, `fluid_satisfaction()`, `storage_item_count()`, `mutate_segment()`, `mutate_segment_best_effort()`
-  - **Segment access**: `universe.segment(id)` returns `Option<Arc<Mutex<Segment>>>` - lock immediately and release quickly
-  - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the segment. No Universe-level fluid state exists.
+The simulation is organized in a three-level hierarchy:
+
+```
+Universe            ← global state: research, registries, power cycles, drone networks, tick
+  └── World         ← power-closed segment group: segments, power networks, power SoA arrays
+       └── Segment  ← execution unit: factories, belts, routers, storages, fluid networks
+```
+
+- **`Universe`**: Top-level container holding worlds + global state.
+  - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, `drone_networks`, research state, config registries (slot_limit, transport_cost, stack_size), `current_tick`, `ThreadPool`.
+  - **Key methods**: `run()`, `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment()` (convenience → default world), `add_segment_to(world_id, ...)`, `segment(id)` (transparent lookup via reverse index), `mutate_segment()`, `state_hash()`, `snapshot()`.
+  - **Power API forwarding**: `add_power_node()`, `connect_power_nodes()`, `add_passive_generator()`, `power_satisfaction()`, etc. are forwarded to the default world for backward-compatible single-World code (see `world/power_forwarding.rs`).
+  - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the owning segment. No Universe-level fluid state exists.
+
+- **`World`**: Power-closed segment group. Cross-World power connections are a type error.
+  - **Owns:** `segments: BTreeMap<SegmentId, Arc<Mutex<Segment>>>`, all power state (power_networks, power_node_graph, energy_buffer_arrays, passive_consumer_arrays, active_power_buffer_arrays, passive_generator_arrays, cyclic_generator_arrays + reverse indexes), `power_cycles`, `coords: WorldCoords`.
+  - **Key methods**: `id()`, `coords()`, `segments()`, `segment(id)` (within-world lookup), plus all the power API methods moved here from Universe (see `world/power_api.rs`).
+  - **Construction**: Each Universe auto-creates a default world at `WorldId(0)` in `Universe::new()`. Additional worlds via `Universe::add_world(coords)`.
 
 - **`Segment`**: Self-contained execution unit with internal SoA storage.
   - **Key methods**: `factory_count()`, `belt_count()`, `storage_count()`, `alive_belts()`, `begin_mutation()`

@@ -1,16 +1,21 @@
 # API Usage Best Practices
 
-**Prefer high-level APIs over direct internal access.** The library has a three-layer hierarchy:
+**Prefer high-level APIs over direct internal access.** The library has a four-layer hierarchy:
 
 ```
 ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
        │
        ▼
-    Universe (factory-core)          ← Orchestration, power networks, queries
-       │
+    Universe (factory-core)       ← Global state: research, registries, drone networks,
+       │                             current_tick, ThreadPool, worlds: DenseMap<WorldId, World>
        ▼
-   Segment (factory-core)         ← Self-contained simulation unit
+    World (factory-core)          ← Power-closed segment group: segments + power networks
+       │                             + power SoA arrays + power_cycles + WorldCoords
+       ▼
+   Segment (factory-core)         ← Self-contained simulation unit (factories, belts, fluid, ...)
 ```
+
+**Universe owns Worlds.** A `World` is a power-closed segment group. Cross-World power connections are a type error. Each `Universe::new()` creates a default world at `WorldId(0)`; additional worlds come from `Universe::add_world(coords)`. Most public APIs on Universe forward to the default world for backward-compatible single-World code.
 
 ## Layer Selection Guide
 
