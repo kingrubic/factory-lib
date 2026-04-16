@@ -5,7 +5,7 @@ use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitCon
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, World};
+use factory_core::world::{StationSpec, Universe};
 use factory_types::{Coordinates, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId};
 
 const ITEM_A: ItemType = 1;
@@ -23,15 +23,15 @@ const ITEM_A: ItemType = 1;
 /// - Buffer fills over 10 ticks, then station goes offline → satisfaction recovers
 #[test]
 fn station_charging_counts_as_demand() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network_id = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(100);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network_id = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(100);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let _drone_network = world.add_drone_network();
+    let _drone_network = universe.add_drone_network();
 
     let mut segment = Segment::with_id(
         SegmentId::new(0, 0),
@@ -56,23 +56,23 @@ fn station_charging_counts_as_demand() {
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id),
     });
-    mutation.commit(world.slot_limit_registry()).unwrap();
+    mutation.commit(universe.slot_limit_registry()).unwrap();
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     // Tick 1: satisfaction calculated (no consumption yet → 100%),
     //         station buffer charges and reports 100W online.
-    world.run();
+    universe.run();
     assert_eq!(
-        world.power_satisfaction(network_id),
+        universe.power_satisfaction(network_id),
         POWER_SCALE,
         "first tick: no consumption reported yet"
     );
 
     // Tick 2: satisfaction recalculated with 100W station consumption.
     // 100W production / 100W consumption = 100%.
-    world.run();
-    let satisfaction = world.power_satisfaction(network_id);
+    universe.run();
+    let satisfaction = universe.power_satisfaction(network_id);
     assert_eq!(
         satisfaction, POWER_SCALE,
         "100W prod / 100W station demand = 100%"
@@ -81,14 +81,14 @@ fn station_charging_counts_as_demand() {
     // Fill the buffer completely (charge rate = 100/tick, capacity = 1000 → 10 ticks from start).
     // We've already done 2 ticks, need 8 more.
     for _ in 0..8 {
-        world.run();
+        universe.run();
     }
 
     // Buffer should be full. Station reports offline after this tick.
     // One more tick for the offline report to take effect on satisfaction.
-    world.run();
-    world.run();
-    let satisfaction = world.power_satisfaction(network_id);
+    universe.run();
+    universe.run();
+    let satisfaction = universe.power_satisfaction(network_id);
     assert_eq!(satisfaction, POWER_SCALE, "no demand when buffer full");
 }
 
@@ -103,15 +103,15 @@ fn station_charging_counts_as_demand() {
 /// - After station goes online: 100W prod / 1000W cons → ~10% satisfaction
 #[test]
 fn station_demand_causes_brownout() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network_id = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(100);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network_id = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(100);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let _drone_network = world.add_drone_network();
+    let _drone_network = universe.add_drone_network();
 
     let mut segment = Segment::with_id(
         SegmentId::new(0, 0),
@@ -137,16 +137,16 @@ fn station_demand_causes_brownout() {
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id),
     });
-    mutation.commit(world.slot_limit_registry()).unwrap();
+    mutation.commit(universe.slot_limit_registry()).unwrap();
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     // Tick 1: station charges, reports 1000W online
-    world.run();
+    universe.run();
     // Tick 2: satisfaction recalculated with 1000W consumption
-    world.run();
+    universe.run();
 
-    let satisfaction = world.power_satisfaction(network_id);
+    let satisfaction = universe.power_satisfaction(network_id);
     // 100W production / 1000W consumption = 10.24% → floor to 102 (out of 1024)
     assert!(
         satisfaction < POWER_SCALE,
@@ -160,15 +160,15 @@ fn station_demand_causes_brownout() {
 /// phantom demand from the power network.
 #[test]
 fn remove_segment_cleans_up_station_demand() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network_id = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(100);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network_id = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(100);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let _drone_network = world.add_drone_network();
+    let _drone_network = universe.add_drone_network();
 
     let mut segment = Segment::with_id(
         SegmentId::new(0, 0),
@@ -194,22 +194,22 @@ fn remove_segment_cleans_up_station_demand() {
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id),
     });
-    mutation.commit(world.slot_limit_registry()).unwrap();
+    mutation.commit(universe.slot_limit_registry()).unwrap();
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run a couple ticks so station goes online
-    world.run();
-    world.run();
-    let satisfaction = world.power_satisfaction(network_id);
+    universe.run();
+    universe.run();
+    let satisfaction = universe.power_satisfaction(network_id);
     assert!(satisfaction < POWER_SCALE, "should be in brownout");
 
     // Remove the segment
-    world.remove_segment(segment_id);
+    universe.remove_segment(segment_id);
 
     // Run another tick to recalculate satisfaction
-    world.run();
-    let satisfaction = world.power_satisfaction(network_id);
+    universe.run();
+    let satisfaction = universe.power_satisfaction(network_id);
     // No consumers → satisfaction should not be brownout
     // With no consumption and some production, satisfaction = 100%
     assert_eq!(satisfaction, POWER_SCALE, "demand should be cleaned up");

@@ -23,7 +23,7 @@ impl Segment {
 
     /// Sets the network satisfaction ratios for this segment.
     ///
-    /// Called by World before each run() to cache satisfaction values.
+    /// Called by Universe before each run() to cache satisfaction values.
     /// Index corresponds to PowerNetworkId.
     pub fn set_network_satisfactions(&mut self, satisfactions: &[u64]) {
         self.network_satisfactions.clear();
@@ -82,7 +82,7 @@ impl Segment {
 
     /// Sets the network power_delivered values for this segment.
     ///
-    /// Called by World before each run() to cache power accounting values.
+    /// Called by Universe before each run() to cache power accounting values.
     /// Index corresponds to PowerNetworkId.
     pub fn set_network_power_delivered(&mut self, power_delivered: &[u64]) {
         self.network_power_delivered.clear();
@@ -119,7 +119,7 @@ impl Segment {
             .and_then(|c| c.network_id)
     }
 
-    /// Called by World during the power phase before segment execution.
+    /// Called by Universe during the power phase before segment execution.
     pub fn wake_and_collect_power_changed(
         &mut self,
         networks_to_wake: &HashSet<PowerNetworkId>,

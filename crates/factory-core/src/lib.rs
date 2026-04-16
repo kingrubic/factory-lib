@@ -17,16 +17,16 @@ pub mod power;
 pub mod production;
 /// Utility builders and test helpers.
 pub mod utils;
-/// World and Segment simulation (self-contained execution units).
+/// Universe and Segment simulation (self-contained execution units).
 pub mod world;
 
 // Re-export factory-types for convenience
 pub use factory_types;
 
-use crate::world::World;
+use crate::world::Universe;
 use factory_types::Ticks;
 
-/// Cadence at which `ServerTick` broadcasts a per-world [`World::state_hash`]
+/// Cadence at which `ServerTick` broadcasts a per-universe [`Universe::state_hash`]
 /// for client-side desync detection.
 ///
 /// Clients compare their locally-computed `state_hash` to the broadcast; a
@@ -39,29 +39,29 @@ use factory_types::Ticks;
 /// will eventually make per-tick hashing cheap enough to drop this
 /// cadence to 1.
 ///
-/// [`World::state_hash`]: crate::world::World::state_hash
+/// [`Universe::state_hash`]: crate::world::Universe::state_hash
 pub const CHECKSUM_INTERVAL_TICKS: Ticks = 32;
 
-/// Owns a `World`. The single point of `World` ownership for every deployment
+/// Owns a `Universe`. The single point of `Universe` ownership for every deployment
 /// mode — `NetworkedClient`, `DedicatedServer`, and `ListenHost` all hold exactly
-/// one `SimHost` and borrow `&mut World` from it through transient view wrappers
-/// so that only one subsystem can mutate the world at a time (enforced at compile
+/// one `SimHost` and borrow `&mut Universe` from it through transient view wrappers
+/// so that only one subsystem can mutate the universe at a time (enforced at compile
 /// time, not via locks).
 pub struct SimHost {
-    world: World,
+    universe: Universe,
 }
 
 impl SimHost {
-    pub fn new(world: World) -> Self {
-        Self { world }
+    pub fn new(universe: Universe) -> Self {
+        Self { universe }
     }
 
-    pub fn world(&self) -> &World {
-        &self.world
+    pub fn universe(&self) -> &Universe {
+        &self.universe
     }
 
-    pub fn world_mut(&mut self) -> &mut World {
-        &mut self.world
+    pub fn universe_mut(&mut self) -> &mut Universe {
+        &mut self.universe
     }
 }
 

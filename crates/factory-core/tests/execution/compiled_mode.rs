@@ -7,7 +7,7 @@
 use super::super::common::BeltOrderChecker;
 use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::{DecompileReason, World};
+use factory_core::world::{DecompileReason, Universe};
 use factory_types::{FactoryId, ItemType, SegmentId};
 
 // Item type constants
@@ -36,9 +36,9 @@ fn empty_segment_can_compile() {
 #[test]
 fn single_source_factory_can_compile() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let _network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -74,13 +74,13 @@ fn single_source_factory_can_compile() {
 #[test]
 fn multiple_networks_prevents_compilation() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_a = world.add_power_node();
-    let _network_a = world
+    let mut universe = Universe::new();
+    let power_node_a = universe.add_power_node();
+    let _network_a = universe
         .network_for_node(power_node_a)
         .expect("power node should have network");
-    let power_node_b = world.add_power_node();
-    let _network_b = world
+    let power_node_b = universe.add_power_node();
+    let _network_b = universe
         .network_for_node(power_node_b)
         .expect("power node should have network");
 
@@ -102,9 +102,11 @@ fn multiple_networks_prevents_compilation() {
         .connect_factory_to_storage(1, 0)
         .build();
 
-    // Add segment to world to trigger auto-attach (sets network_id on factory configs)
-    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
-    let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
+    // Add segment to universe to trigger auto-attach (sets network_id on factory configs)
+    universe
+        .insert_segment(SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
     let result = segment.compile();
@@ -129,9 +131,9 @@ fn multiple_networks_prevents_compilation() {
 fn decompile_on_no_power() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -150,12 +152,14 @@ fn decompile_on_no_power() {
         .connect_factories(0, 0, 1, 0)
         .build();
 
-    // Add segment to world to trigger auto-attach (sets network_id on factory configs)
-    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
-    let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
+    // Add segment to universe to trigger auto-attach (sets network_id on factory configs)
+    universe
+        .insert_segment(SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
-    let network_arc = world
+    let network_arc = universe
         .power_network(network_id)
         .expect("network should exist");
 
@@ -207,9 +211,9 @@ fn decompile_on_no_power() {
 fn decompile_restores_state() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -224,7 +228,7 @@ fn decompile_restores_state() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let network_arc = world
+    let network_arc = universe
         .power_network(network_id)
         .expect("network should exist");
 
@@ -275,9 +279,9 @@ fn decompile_restores_state() {
 fn compiled_advances_tick_counter() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -291,7 +295,7 @@ fn compiled_advances_tick_counter() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let network_arc = world
+    let network_arc = universe
         .power_network(network_id)
         .expect("network should exist");
 
@@ -333,9 +337,9 @@ fn compiled_advances_tick_counter() {
 fn factory_classification() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -356,12 +360,14 @@ fn factory_classification() {
         .connect_factories(0, 0, 1, 0)
         .build();
 
-    // Add segment to world to trigger auto-attach (sets network_id on factory configs)
-    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
-    let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
+    // Add segment to universe to trigger auto-attach (sets network_id on factory configs)
+    universe
+        .insert_segment(SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
-    let network_arc = world
+    let network_arc = universe
         .power_network(network_id)
         .expect("network should exist");
 
@@ -410,9 +416,9 @@ fn factory_classification() {
 fn compilation_captures_factory_state() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -427,7 +433,7 @@ fn compilation_captures_factory_state() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let network_arc = world
+    let network_arc = universe
         .power_network(network_id)
         .expect("network should exist");
 
@@ -465,13 +471,13 @@ fn compilation_captures_factory_state() {
 #[test]
 fn can_compile_reports_errors() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_a = world.add_power_node();
-    let _network_a = world
+    let mut universe = Universe::new();
+    let power_node_a = universe.add_power_node();
+    let _network_a = universe
         .network_for_node(power_node_a)
         .expect("power node should have network");
-    let power_node_b = world.add_power_node();
-    let _network_b = world
+    let power_node_b = universe.add_power_node();
+    let _network_b = universe
         .network_for_node(power_node_b)
         .expect("power node should have network");
 
@@ -491,9 +497,11 @@ fn can_compile_reports_errors() {
         .connect_factory_to_storage(1, 0)
         .build();
 
-    // Add segment to world to trigger auto-attach (sets network_id on factory configs)
-    world.insert_segment(SegmentId::new(0, 0), segment).unwrap();
-    let segment_arc = world.segment(SegmentId::new(0, 0)).unwrap();
+    // Add segment to universe to trigger auto-attach (sets network_id on factory configs)
+    universe
+        .insert_segment(SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let segment = segment_arc.lock().unwrap();
 
     // can_compile should report the same errors as compile
@@ -511,9 +519,9 @@ fn can_compile_reports_errors() {
 #[test]
 fn compile_idempotent() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let _network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -540,9 +548,9 @@ fn compile_idempotent() {
 #[test]
 fn decompile_reason_topology_changed() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let _network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -616,9 +624,9 @@ fn decompile_reason_display() {
 fn balanced_chain_compiles() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -636,9 +644,9 @@ fn balanced_chain_compiles() {
                 .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         .connect_factories(0, 0, 1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let network_arc = world
+    let network_arc = universe
         .power_network(network_id)
         .expect("network should exist");
 
@@ -687,9 +695,9 @@ fn balanced_chain_compiles() {
 fn compiled_vs_interpreted_output_equivalence() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -706,7 +714,7 @@ fn compiled_vs_interpreted_output_equivalence() {
             .build()
     };
 
-    let network_arc = world
+    let network_arc = universe
         .power_network(network_id)
         .expect("network should exist");
 
@@ -794,9 +802,9 @@ fn compiled_vs_interpreted_output_equivalence() {
 fn compiled_vs_interpreted_balanced_chain_equivalence() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -815,10 +823,10 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
                     .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             .connect_factories(0, 0, 1, 0)
-            .build_with_world(&world)
+            .build_with_world(&universe)
     };
 
-    let network_arc = world
+    let network_arc = universe
         .power_network(network_id)
         .expect("network should exist");
 

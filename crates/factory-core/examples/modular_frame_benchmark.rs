@@ -22,7 +22,7 @@ use tracing_subscriber::prelude::*;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind};
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
-use factory_core::world::{Segment, World};
+use factory_core::world::{Segment, Universe};
 use factory_types::{ItemType, PowerNodeId, SegmentId, SlotLimitConfigId};
 
 // === Item Types ===
@@ -211,7 +211,7 @@ fn build_segment(
     power_node_id: PowerNodeId,
     scale_divisor: usize,
     cfg: SlotLimitConfigId,
-    world: &World,
+    universe: &Universe,
 ) -> Segment {
     // Calculate scaled counts
     let num_miners = scaled(MINERS_PER_SEGMENT, scale_divisor);
@@ -420,7 +420,7 @@ fn build_segment(
         builder = builder.connect_factory_to_storage(mf_idx, storage_idx);
     }
 
-    builder.build_with_world(world)
+    builder.build_with_world(universe)
 }
 
 // === Statistics ===
@@ -430,12 +430,12 @@ struct BenchmarkStats {
     items_in_transit: u32,
 }
 
-fn collect_stats(world: &World, segment_ids: &[SegmentId]) -> BenchmarkStats {
+fn collect_stats(universe: &Universe, segment_ids: &[SegmentId]) -> BenchmarkStats {
     let mut total_mf = 0u32;
     let mut items_in_transit = 0u32;
 
     for &seg_id in segment_ids {
-        if let Some(seg) = world.segment(seg_id) {
+        if let Some(seg) = universe.segment(seg_id) {
             let guard = seg.lock().unwrap();
 
             // Count MF in storage
@@ -515,25 +515,25 @@ fn main() {
     eprintln!("  MF Assemblers: {}", mf_assemblers);
     eprintln!();
 
-    // Create world
-    let mut world = World::new_with_threads(config.thread_count);
+    // Create universe
+    let mut universe = Universe::new_with_threads(config.thread_count);
 
     // Create power node and generator
-    let power_node_id = world.add_power_node();
-    let _network_id = world
+    let power_node_id = universe.add_power_node();
+    let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Assume average 1.5x energy per factory (some are 2x for assemblers)
     let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
     let with_headroom = (required_power as f64 * 1.2) as u64;
-    let pg = world.add_passive_generator(with_headroom as u32);
-    world
+    let pg = universe.add_passive_generator(with_headroom as u32);
+    universe
         .attach_passive_generator(pg, power_node_id)
         .expect("node should exist");
 
     // Register slot limit config
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build and add segments
     let mut segment_ids = Vec::new();
@@ -544,25 +544,25 @@ fn main() {
             power_node_id,
             config.scale_divisor,
             cfg,
-            &world,
+            &universe,
         );
-        let seg_id = world.add_segment(segment).unwrap();
+        let seg_id = universe.add_segment(segment).unwrap();
         segment_ids.push(seg_id);
     }
 
-    eprintln!("World built.");
+    eprintln!("Universe built.");
 
     let start = Instant::now();
 
     eprintln!("Running {} ticks...", config.num_ticks);
     for _ in 0..config.num_ticks {
-        world.run();
+        universe.run();
     }
 
     let elapsed = start.elapsed();
 
     // Collect stats
-    let stats = collect_stats(&world, &segment_ids);
+    let stats = collect_stats(&universe, &segment_ids);
 
     // Verify production (only check for longer runs - short runs may not produce output)
     // At full scale, items need to traverse: miner -> smelter -> constructor -> screw/plate -> RIP -> MF
@@ -591,7 +591,7 @@ fn main() {
     );
 
     // Print aggregated batch execution metrics
-    print_batch_metrics(&world, &segment_ids);
+    print_batch_metrics(&universe, &segment_ids);
 
     eprintln!();
     eprintln!("Trace file: modular_frame_benchmark.json");

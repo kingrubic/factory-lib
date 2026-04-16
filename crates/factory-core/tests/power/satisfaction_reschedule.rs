@@ -8,7 +8,7 @@ use super::super::common::BeltOrderChecker;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::{ItemType, StorageId, StorageRef};
 
 const ITEM_A: ItemType = 1;
@@ -24,18 +24,18 @@ const ITEM_A: ItemType = 1;
 /// scheduled time (calculated at 50% satisfaction), delaying completion.
 #[test]
 fn satisfaction_increase_reschedules_mid_cycle_factories() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with initial 50% capacity
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Start with 50% power (generator provides 50, consumer needs 100)
-    let _gen = world.add_passive_generator(50);
-    world
+    let _gen = universe.add_passive_generator(50);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
@@ -44,19 +44,19 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node_id, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run a few ticks to let factory start its cycle at 50% satisfaction
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..10 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
     }
 
     // Verify we're at 50% satisfaction
-    let satisfaction = world.power_satisfaction(network_id);
+    let satisfaction = universe.power_satisfaction(network_id);
     assert_eq!(
         satisfaction,
         POWER_SCALE / 2,
@@ -65,16 +65,16 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     );
 
     // Add more power -> satisfaction jumps to 100%
-    let _gen = world.add_passive_generator(50);
-    world
+    let _gen = universe.add_passive_generator(50);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
     // Run one tick to trigger the satisfaction increase detection
-    world.run();
-    checker.verify_world(&world);
+    universe.run();
+    checker.verify_world(&universe);
 
-    let new_satisfaction = world.power_satisfaction(network_id);
+    let new_satisfaction = universe.power_satisfaction(network_id);
     assert_eq!(
         new_satisfaction, POWER_SCALE,
         "Should be at 100% satisfaction after adding generator"
@@ -87,11 +87,11 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 
     let mut ticks_run = 11; // Already ran 11 ticks (10 + 1)
     for _ in 0..150 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
         ticks_run += 1;
 
-        let items = world
+        let items = universe
             .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         if items > 0 {
@@ -121,17 +121,17 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 /// to ensure the rescheduling mechanism is robust.
 #[test]
 fn multiple_satisfaction_increases_reschedule_correctly() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Start with 25% power
-    let _gen = world.add_passive_generator(25);
-    world
+    let _gen = universe.add_passive_generator(25);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
@@ -140,52 +140,52 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 40).with_power_consumer(power_node_id, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run until factory starts
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
     }
 
     // Verify 25% satisfaction
-    assert_eq!(world.power_satisfaction(network_id), POWER_SCALE / 4);
+    assert_eq!(universe.power_satisfaction(network_id), POWER_SCALE / 4);
 
     // Jump to 50%
-    let _gen = world.add_passive_generator(25);
-    world
+    let _gen = universe.add_passive_generator(25);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
-    world.run();
-    checker.verify_world(&world);
-    assert_eq!(world.power_satisfaction(network_id), POWER_SCALE / 2);
+    universe.run();
+    checker.verify_world(&universe);
+    assert_eq!(universe.power_satisfaction(network_id), POWER_SCALE / 2);
 
     // Run a bit more
     for _ in 0..10 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
     }
 
     // Jump to 100%
-    let _gen = world.add_passive_generator(50);
-    world
+    let _gen = universe.add_passive_generator(50);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
-    world.run();
-    checker.verify_world(&world);
-    assert_eq!(world.power_satisfaction(network_id), POWER_SCALE);
+    universe.run();
+    checker.verify_world(&universe);
+    assert_eq!(universe.power_satisfaction(network_id), POWER_SCALE);
 
     // Count ticks until first production
     let mut total_ticks = 17; // Already ran 17 ticks
     for _ in 0..200 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
         total_ticks += 1;
 
-        let items = world
+        let items = universe
             .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         if items > 0 {

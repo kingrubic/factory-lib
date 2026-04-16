@@ -1,7 +1,7 @@
 //! Integration tests for the router mutation API.
 //!
 //! Tests creating routers via `SegmentMutation`, querying router info through
-//! the World/Segment API, connecting and disconnecting belts at runtime, and
+//! the Universe/Segment API, connecting and disconnecting belts at runtime, and
 //! verifying end-to-end item flow through mutation-created routers.
 
 use super::super::common::{count_items, empty_segment, run_segment_checked};
@@ -13,7 +13,7 @@ use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
     BeltEnd, BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
-use factory_core::world::{Segment, World};
+use factory_core::world::{Segment, Universe};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER,
 };
@@ -26,13 +26,13 @@ const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 10;
 const BELT_SPEED: BeltSpeed = ITEM_SIZE as BeltSpeed;
 
 // =========================================================================
-// World-Level Router Query Tests
+// Universe-Level Router Query Tests
 // =========================================================================
 
 #[test]
 fn world_router_info_via_builder() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
     // Build a segment with a splitter: factory → router → 2 storages
     let segment = SegmentBuilder::new()
@@ -46,10 +46,10 @@ fn world_router_info_via_builder() {
         )
         .build();
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0));
-    let info = world.router_info(router_ref).unwrap();
+    let info = universe.router_info(router_ref).unwrap();
     // Splitter uses 1 priority input and N round-robin outputs
     assert_eq!(info.num_priority_inputs, 1);
     assert_eq!(info.num_rr_outputs, 2);
@@ -59,12 +59,12 @@ fn world_router_info_via_builder() {
 
 #[test]
 fn world_router_info_returns_none_for_invalid_segment() {
-    let world = World::new_sequential();
+    let universe = Universe::new_sequential();
     let router_ref = RouterRef::new(
         factory_types::SegmentId::new(99, 0),
         factory_types::RouterId::new(0),
     );
-    assert!(world.router_info(router_ref).is_none());
+    assert!(universe.router_info(router_ref).is_none());
 }
 
 // =========================================================================
@@ -377,18 +377,18 @@ fn items_flow_through_router_to_multiple_storages() {
 }
 
 // =========================================================================
-// World::mutate_segment with Router
+// Universe::mutate_segment with Router
 // =========================================================================
 
 #[test]
 fn world_mutate_segment_creates_router() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
     let segment = SegmentBuilder::new().build();
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    // Add a router via World::mutate_segment
-    world.mutate_segment(segment_id, |mutation| {
+    // Add a router via Universe::mutate_segment
+    universe.mutate_segment(segment_id, |mutation| {
         let router = mutation.add_router(RouterSpec {
             priority_input_count: 1,
             rr_input_count: 0,
@@ -413,7 +413,7 @@ fn world_mutate_segment_creates_router() {
 
     // Verify router exists and has correct info
     let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0));
-    let info = world.router_info(router_ref).unwrap();
+    let info = universe.router_info(router_ref).unwrap();
     assert_eq!(info.num_priority_inputs, 1);
     assert_eq!(info.num_priority_outputs, 1);
 }

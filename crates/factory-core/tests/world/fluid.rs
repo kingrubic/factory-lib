@@ -1,6 +1,6 @@
 //! Integration tests for the fluid network system.
 //!
-//! These tests verify end-to-end fluid behavior through World::run(),
+//! These tests verify end-to-end fluid behavior through Universe::run(),
 //! covering both scalar and batch execution paths, mutation lifecycle,
 //! and network conservation invariants.
 //!
@@ -16,7 +16,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::production::{Recipe, RecipeChangeError};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
-use factory_core::world::{MutationError, RecipeChangeInfo, World};
+use factory_core::world::{MutationError, RecipeChangeInfo, Universe};
 use factory_types::{FactoryId, FactoryRef, FluidBatch, FluidType, ItemBatch, ItemType, SegmentId};
 
 const ITEM_A: ItemType = 1;
@@ -32,13 +32,13 @@ const STEAM: FluidType = 2;
 /// buffer at each cycle start, not just on the first online transition.
 #[test]
 fn fluid_consumer_consumes_each_cycle_start() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // vpc=100, tpc=10 -> fill 10 mB/tick. Buffer needs 100 mB -> 10 ticks fill + 10 produce.
     // In 200 ticks we expect ~10 cycles.
@@ -52,28 +52,28 @@ fn fluid_consumer_consumes_each_cycle_start() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     let items = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -82,7 +82,7 @@ fn fluid_consumer_consumes_each_cycle_start() {
         "Factory should have completed at least 3 cycles, got {items} items"
     );
 
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
         stats.consumption > 0,
         "Network should report non-zero consumption from factory"
@@ -97,9 +97,9 @@ fn fluid_consumer_consumes_each_cycle_start() {
 /// report online/offline transitions and affect FluidNetwork rates.
 #[test]
 fn fluid_only_factory_reports_transitions() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Fluid-only factory (no power_node). vpc=100, tpc=10 -> fills in 10 ticks.
     let tpc = 10;
@@ -108,29 +108,29 @@ fn fluid_only_factory_reports_transitions() {
         .factory(FactoryBuilder::source(ITEM_A, 1, tpc).with_fluid_input(WATER, vpc, 500))
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run enough ticks for buffer to fill (10) and factory to start.
     for _ in 0..20 {
-        world.run();
+        universe.run();
     }
 
     // Check that the network reports consumption (factory is online).
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
         stats.consumption > 0,
         "Fluid-only factory should be online with reported consumption, got {}",
@@ -139,10 +139,10 @@ fn fluid_only_factory_reports_transitions() {
 
     // Run long enough to produce output.
     for _ in 0..tpc + 20 {
-        world.run();
+        universe.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let items = seg.lock().unwrap().storages()[0].total_item_count();
     assert!(
         items >= 1,
@@ -158,13 +158,13 @@ fn fluid_only_factory_reports_transitions() {
 /// to the producer buffer rather than silently lost.
 #[test]
 fn producer_overflow_returns_to_buffer() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc = 10;
     let segment = SegmentBuilder::new()
@@ -175,30 +175,30 @@ fn producer_overflow_returns_to_buffer() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Pool already at capacity.
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100).unwrap();
-    world.add_fluid_to_pool(fluid_net, 100).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 100).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     for _ in 0..tpc + 20 {
-        world.run();
+        universe.run();
     }
 
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     // Capacity = 100 (explicit tank) + 200 (producer vpc implicit capacity)
     assert_eq!(capacity, 300);
     assert!(level <= capacity, "Pool level should not exceed capacity");
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     assert!(
         seg.fluid_buffers().producer_count() > 0,
@@ -215,13 +215,13 @@ fn producer_overflow_returns_to_buffer() {
 /// should not lose fluid -- the overflow-return path handles missing networks.
 #[test]
 fn detached_fluid_output_does_not_lose_production() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc = 10;
     let segment = SegmentBuilder::new()
@@ -232,32 +232,32 @@ fn detached_fluid_output_does_not_lose_production() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 10_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 10_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     for _ in 0..5 {
-        world.run();
+        universe.run();
     }
 
     // Detach the buffer before removing the network (proper cleanup order).
-    world.detach_fluid_output(factory_ref, 0).unwrap();
-    let _ = world.remove_fluid_network(fluid_net);
+    universe.detach_fluid_output(factory_ref, 0).unwrap();
+    let _ = universe.remove_fluid_network(fluid_net);
 
     // Run without fluid network — factory should still produce items.
     for _ in 0..tpc + 20 {
-        world.run();
+        universe.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -273,13 +273,13 @@ fn detached_fluid_output_does_not_lose_production() {
 /// Removing an online fluid factory should decrement network rates.
 #[test]
 fn remove_online_fluid_factory_decrements_rates() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // vpc=100, tpc=10 -> fills in 10 ticks.
     let tpc = 10;
@@ -298,32 +298,32 @@ fn remove_online_fluid_factory_decrements_rates() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
 
     let f0 = FactoryRef::new(segment_id, FactoryId::new(0));
     let f1 = FactoryRef::new(segment_id, FactoryId::new(1));
-    world
+    universe
         .attach_fluid_input_to_network(f0, 0, fluid_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_input_to_network(f1, 0, fluid_net)
         .unwrap();
 
     // Run enough for buffers to fill and factories to go online.
     for _ in 0..20 {
-        world.run();
+        universe.run();
     }
 
-    let stats_before = world.fluid_network_stats(fluid_net).unwrap();
+    let stats_before = universe.fluid_network_stats(fluid_net).unwrap();
     let consumption_before = stats_before.consumption;
     assert!(
         consumption_before > 0,
@@ -331,7 +331,7 @@ fn remove_online_fluid_factory_decrements_rates() {
     );
 
     // Remove factory 0.
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.remove_factory(FactoryId::new(0));
         })
@@ -339,9 +339,9 @@ fn remove_online_fluid_factory_decrements_rates() {
         .unwrap();
 
     // Run a tick to process the offline report.
-    world.run();
+    universe.run();
 
-    let stats_after = world.fluid_network_stats(fluid_net).unwrap();
+    let stats_after = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
         stats_after.consumption < consumption_before,
         "Consumption should decrease after removing one factory: before={}, after={}",
@@ -357,13 +357,13 @@ fn remove_online_fluid_factory_decrements_rates() {
 /// Segment validation should reject compilation when fluid factories exist.
 #[test]
 fn compiled_mode_rejects_fluid_factories() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -373,19 +373,19 @@ fn compiled_mode_rejects_fluid_factories() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
-    let seg_arc = world.segment(segment_id).unwrap();
+    let seg_arc = universe.segment(segment_id).unwrap();
     let seg = seg_arc.lock().unwrap();
 
     let result = validate_compilation_eligibility(&seg);
@@ -413,26 +413,26 @@ fn compiled_mode_rejects_fluid_factories() {
 /// fluid_delivered, preventing instant catch-up fill of consumer buffers.
 #[test]
 fn mid_sim_factory_add_no_backfill() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Initial segment with no fluid factories.
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 60).with_power_consumer(power_node, 100))
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let _segment_id = world.add_segment(segment).unwrap();
+    let _segment_id = universe.add_segment(segment).unwrap();
 
     // Run for 500 ticks so fluid_delivered accumulates significantly.
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     // Now add a new segment with a fluid consumer factory.
@@ -447,28 +447,28 @@ fn mid_sim_factory_add_no_backfill() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let fluid_segment_id = world.add_segment(fluid_segment).unwrap();
+    let fluid_segment_id = universe.add_segment(fluid_segment).unwrap();
 
     // Create fluid network on the same segment as the factory.
-    let fluid_net = world.add_fluid_network(fluid_segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(fluid_segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_fluid_to_pool(fluid_net, 10_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 10_000).unwrap();
 
     let factory_ref = FactoryRef::new(fluid_segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run just 1 tick. The consumer buffer should NOT be instantly filled
     // from historical fluid_delivered.
-    world.run();
+    universe.run();
 
-    let seg = world.segment(fluid_segment_id).unwrap();
+    let seg = universe.segment(fluid_segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let consumer_count = seg.fluid_buffers().consumer_count();
     assert!(consumer_count > 0, "Should have a consumer buffer");
@@ -501,13 +501,13 @@ const HEAVY_OIL_RESIDUE: FluidType = 3;
 /// (via network) should only start cycles when both are satisfied.
 #[test]
 fn processor_with_fluid_input_gates_on_both() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // vpc=100, tpc=10 -> fill rate 10 mB/tick. Buffer needs 100 mB -> 10 ticks to fill.
     let tpc = 10;
@@ -522,27 +522,27 @@ fn processor_with_fluid_input_gates_on_both() {
         .storage(10_000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(1));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -552,7 +552,7 @@ fn processor_with_fluid_input_gates_on_both() {
 
     drop(seg);
 
-    let stats = world.fluid_network_stats(water_net).unwrap();
+    let stats = universe.fluid_network_stats(water_net).unwrap();
     assert!(
         stats.consumption > 0,
         "Water network should report consumption from processor"
@@ -579,14 +579,14 @@ fn processor_with_fluid_input_gates_on_both() {
 ///   Output Storage
 #[test]
 fn refinery_chain_fluid_and_item_pipeline() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
     // Power
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc = 10;
     let vpc = 100;
@@ -611,40 +611,40 @@ fn refinery_chain_fluid_and_item_pipeline() {
         // Belt connections: Extractor -> Refinery -> Plasticizer -> Storage
         .connect_chain(&[0, 1, 2])
         .connect_factory_to_storage(2, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Water fluid network (passive source, abundant supply)
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     // Heavy oil residue network (NO passive source -- bootstrapped by Refinery)
-    let heavy_oil_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(heavy_oil_net, 100_000).unwrap();
+    let heavy_oil_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(heavy_oil_net, 100_000).unwrap();
 
     let refinery_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     let plasticizer_ref = FactoryRef::new(segment_id, FactoryId::new(2));
-    world
+    universe
         .attach_fluid_input_to_network(refinery_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(refinery_ref, 0, heavy_oil_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_input_to_network(plasticizer_ref, 0, heavy_oil_net)
         .unwrap();
 
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     // --- Item production: full chain produced plastic ---
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let plastic_count = seg.storages()[0].total_item_count();
     assert!(
@@ -664,7 +664,7 @@ fn refinery_chain_fluid_and_item_pipeline() {
     drop(seg);
 
     // --- Water network: passive source consumed by refinery ---
-    let water_stats = world.fluid_network_stats(water_net).unwrap();
+    let water_stats = universe.fluid_network_stats(water_net).unwrap();
     assert!(
         water_stats.consumption > 0,
         "Water network should have consumption from refinery"
@@ -673,7 +673,7 @@ fn refinery_chain_fluid_and_item_pipeline() {
     // --- Heavy oil network: factory-driven producer -> consumer flow ---
     // Note: consumption may be 0 at snapshot time if the plasticizer is between
     // cycles (idle, waiting for rubber). Production is persistent once reported.
-    let heavy_oil_stats = world.fluid_network_stats(heavy_oil_net).unwrap();
+    let heavy_oil_stats = universe.fluid_network_stats(heavy_oil_net).unwrap();
     assert!(
         heavy_oil_stats.production > 0,
         "Heavy oil network should have production from refinery (no passive source)"
@@ -688,13 +688,13 @@ fn refinery_chain_fluid_and_item_pipeline() {
 /// When the network delivers enough fluid, the factory should wake and produce.
 #[test]
 fn fluid_consumer_threshold_fires_on_fill() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // vpc=100, tpc=10 -> fill 10 mB/tick. Buffer needs 100 mB -> 10 ticks to fill.
     let tpc = 10;
@@ -707,29 +707,29 @@ fn fluid_consumer_threshold_fires_on_fill() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run enough for multiple production cycles (10 fill + 10 produce each)
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
     // Factory should have completed multiple cycles despite needing fluid fill time.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -742,13 +742,13 @@ fn fluid_consumer_threshold_fires_on_fill() {
 /// When drain creates enough space, the factory should wake and produce.
 #[test]
 fn fluid_producer_threshold_fires_after_drain() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Factory produces fluid output. vpc=200, small buffer (300 capacity).
     // After depositing 200, only 100 space remains — less than next vpc.
@@ -763,26 +763,26 @@ fn fluid_producer_threshold_fires_after_drain() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Large tank so drain has room
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run long enough for multiple cycles
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
     // Factory should have completed multiple cycles despite tight output buffer.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -795,13 +795,13 @@ fn fluid_producer_threshold_fires_after_drain() {
 /// on the network. Verify the refinery chain still works with targeted wake.
 #[test]
 fn targeted_wake_produces_in_refinery_chain() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc = 10;
     let vpc = 100;
@@ -824,38 +824,38 @@ fn targeted_wake_produces_in_refinery_chain() {
         .storage(10_000, cfg)
         .connect_chain(&[0, 1, 2])
         .connect_factory_to_storage(2, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     // Factory-produced fluid network — no passive source
-    let heavy_oil_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(heavy_oil_net, 100_000).unwrap();
+    let heavy_oil_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(heavy_oil_net, 100_000).unwrap();
 
     let refinery_ref = FactoryRef::new(segment_id, FactoryId::new(1));
     let plasticizer_ref = FactoryRef::new(segment_id, FactoryId::new(2));
-    world
+    universe
         .attach_fluid_input_to_network(refinery_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(refinery_ref, 0, heavy_oil_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_input_to_network(plasticizer_ref, 0, heavy_oil_net)
         .unwrap();
 
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let plastic_count = seg.storages()[0].total_item_count();
     assert!(
@@ -867,13 +867,13 @@ fn targeted_wake_produces_in_refinery_chain() {
 /// Fluid thresholds should be cleared when a factory starts a cycle.
 #[test]
 fn threshold_cleared_on_cycle_start() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Long cycle so we can observe mid-cycle state
     let tpc = 60;
@@ -886,19 +886,19 @@ fn threshold_cleared_on_cycle_start() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
@@ -906,11 +906,11 @@ fn threshold_cleared_on_cycle_start() {
     // vpc=100 / tpc=60 -> fill ~1.67 mB/tick at 100%. Takes ~60 ticks to fill.
     // Then 60 ticks to complete cycle.
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     // After 200 ticks, factory should be mid-cycle or have produced.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let fid = FactoryId::new(0);
 
@@ -931,16 +931,16 @@ fn threshold_cleared_on_cycle_start() {
 // Fluid Network Attach / Detach Tests
 // =========================================================================
 
-/// Helper: creates a world with power, a fluid consumer factory, and returns
-/// (world, segment_id, fluid_network_id). The factory is at FactoryId(0,0).
-fn setup_fluid_consumer_world() -> (World, SegmentId, factory_types::FluidNetworkRef) {
-    let mut world = World::new_sequential();
+/// Helper: creates a universe with power, a fluid consumer factory, and returns
+/// (universe, segment_id, fluid_network_id). The factory is at FactoryId(0,0).
+fn setup_fluid_consumer_world() -> (Universe, SegmentId, factory_types::FluidNetworkRef) {
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -950,34 +950,34 @@ fn setup_fluid_consumer_world() -> (World, SegmentId, factory_types::FluidNetwor
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
-    (world, segment_id, fluid_net)
+    (universe, segment_id, fluid_net)
 }
 
-/// Helper: creates a world with power, a fluid producer factory, and returns
-/// (world, segment_id, fluid_network_id).
-fn setup_fluid_producer_world() -> (World, SegmentId, factory_types::FluidNetworkRef) {
-    let mut world = World::new_sequential();
+/// Helper: creates a universe with power, a fluid producer factory, and returns
+/// (universe, segment_id, fluid_network_id).
+fn setup_fluid_producer_world() -> (Universe, SegmentId, factory_types::FluidNetworkRef) {
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -987,18 +987,18 @@ fn setup_fluid_producer_world() -> (World, SegmentId, factory_types::FluidNetwor
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
-    (world, segment_id, fluid_net)
+    (universe, segment_id, fluid_net)
 }
 
 #[test]
@@ -1007,13 +1007,13 @@ fn fluid_detach_consumer_retains_buffer_level() {
     // during mid-cycle. vpc=100, capacity=500, fill ~1.67 mB/tick.
     // After ~60 ticks the buffer fills to 100+, factory starts, consumes 100,
     // then refills during the 60-tick cycle.
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -1023,43 +1023,43 @@ fn fluid_detach_consumer_retains_buffer_level() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run enough for factory to start a cycle and accumulate some fluid for next cycle
     // ~60 ticks to fill, cycle starts, consumes 100. Then ~30 more ticks fill ~50 mB.
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
     // Read the current buffer level
     let level_before = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
         seg.fluid_buffers().consumer_level(cid)
     };
 
     // Detach
-    let result = world.detach_fluid_input(factory_ref, 0).unwrap();
+    let result = universe.detach_fluid_input(factory_ref, 0).unwrap();
     assert_eq!(result.previous_network, fluid_net.local);
     assert_eq!(result.retained_level, level_before);
 
     // Verify level is preserved after detach
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
     assert_eq!(seg.fluid_buffers().consumer_level(cid), level_before);
@@ -1074,10 +1074,10 @@ fn fluid_detach_consumer_retains_buffer_level() {
 
     // Run more ticks — buffer level should NOT increase (no network to fill from)
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
     let level_after_run = seg.fluid_buffers().consumer_level(cid);
@@ -1089,44 +1089,44 @@ fn fluid_detach_consumer_retains_buffer_level() {
 
 #[test]
 fn fluid_attach_consumer_to_new_network_resumes_production() {
-    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory has produced some items
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
     // Detach from old network
-    world.detach_fluid_input(factory_ref, 0).unwrap();
+    universe.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Create a new water network
-    let new_fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let new_fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(new_fluid_net, 500)
         .unwrap();
-    world.add_tank_capacity(new_fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(new_fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(new_fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(new_fluid_net, 50_000).unwrap();
 
     // Attach to new network
-    let result = world
+    let result = universe
         .attach_fluid_input_to_network(factory_ref, 0, new_fluid_net)
         .unwrap();
     assert_eq!(result.network, new_fluid_net.local);
 
     // Run and verify factory produces with new network
     let items_before = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
 
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     let items_after = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -1136,11 +1136,11 @@ fn fluid_attach_consumer_to_new_network_resumes_production() {
     );
 
     // New network should report consumption
-    let stats = world.fluid_network_stats(new_fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(new_fluid_net).unwrap();
     assert!(stats.consumption > 0, "New network should have consumption");
 
     // Old network should no longer report consumption from this factory
-    let old_stats = world.fluid_network_stats(fluid_net).unwrap();
+    let old_stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert_eq!(
         old_stats.consumption, 0,
         "Old network should have zero consumption after detach"
@@ -1149,13 +1149,13 @@ fn fluid_attach_consumer_to_new_network_resumes_production() {
 
 #[test]
 fn fluid_attach_type_mismatch_returns_error() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build a segment with both a WATER consumer and a STEAM producer factory.
     let segment = SegmentBuilder::new()
@@ -1172,22 +1172,22 @@ fn fluid_attach_type_mismatch_returns_error() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Create a STEAM network and attach the STEAM producer to set its type
-    let steam_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(steam_net, 100_000).unwrap();
+    let steam_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(steam_net, 100_000).unwrap();
 
     let steam_factory_ref = FactoryRef::new(segment_id, FactoryId::new(1));
-    world
+    universe
         .attach_fluid_output_to_network(steam_factory_ref, 0, steam_net)
         .unwrap();
 
     // Now try to attach the WATER consumer to the STEAM-typed network
     let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    let result = world.attach_fluid_input_to_network(consumer_ref, 0, steam_net);
+    let result = universe.attach_fluid_input_to_network(consumer_ref, 0, steam_net);
     assert!(
         matches!(
             result,
@@ -1202,26 +1202,26 @@ fn fluid_attach_type_mismatch_returns_error() {
 
 #[test]
 fn fluid_detach_reports_offline_to_network() {
-    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory is mid-cycle (online)
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
     // Check network has consumption
-    let stats_before = world.fluid_network_stats(fluid_net).unwrap();
+    let stats_before = universe.fluid_network_stats(fluid_net).unwrap();
     // Factory may or may not be mid-cycle right now, but consumption reporting
     // depends on the factory having been online at some point
 
     // Detach while factory may be mid-cycle
-    world.detach_fluid_input(factory_ref, 0).unwrap();
+    universe.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Run a tick to let the network update
-    world.run();
+    universe.run();
 
-    let stats_after = world.fluid_network_stats(fluid_net).unwrap();
+    let stats_after = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
         stats_after.consumption <= stats_before.consumption,
         "Network consumption should not increase after detaching: before={}, after={}",
@@ -1232,14 +1232,14 @@ fn fluid_detach_reports_offline_to_network() {
 
 #[test]
 fn fluid_double_detach_returns_error() {
-    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, _fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // First detach succeeds
-    world.detach_fluid_input(factory_ref, 0).unwrap();
+    universe.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Second detach should fail
-    let result = world.detach_fluid_input(factory_ref, 0);
+    let result = universe.detach_fluid_input(factory_ref, 0);
     assert!(
         matches!(result, Err(FluidNetworkError::AlreadyDetached)),
         "Double detach should return AlreadyDetached: {result:?}"
@@ -1248,11 +1248,11 @@ fn fluid_double_detach_returns_error() {
 
 #[test]
 fn fluid_attach_while_attached_returns_error() {
-    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Try to attach when already attached
-    let result = world.attach_fluid_input_to_network(factory_ref, 0, fluid_net);
+    let result = universe.attach_fluid_input_to_network(factory_ref, 0, fluid_net);
     assert!(
         matches!(result, Err(FluidNetworkError::AlreadyAttached(_))),
         "Attach while attached should return AlreadyAttached: {result:?}"
@@ -1261,17 +1261,17 @@ fn fluid_attach_while_attached_returns_error() {
 
 #[test]
 fn fluid_port_index_out_of_range_returns_error() {
-    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Factory has 1 fluid input (index 0). Index 1 should fail.
-    let result = world.detach_fluid_input(factory_ref, 1);
+    let result = universe.detach_fluid_input(factory_ref, 1);
     assert!(
         matches!(result, Err(FluidNetworkError::PortIndexOutOfRange)),
         "Out-of-range port index should return PortIndexOutOfRange: {result:?}"
     );
 
-    let result = world.attach_fluid_input_to_network(factory_ref, 5, fluid_net);
+    let result = universe.attach_fluid_input_to_network(factory_ref, 5, fluid_net);
     assert!(
         matches!(result, Err(FluidNetworkError::PortIndexOutOfRange)),
         "Out-of-range attach should return PortIndexOutOfRange: {result:?}"
@@ -1280,29 +1280,29 @@ fn fluid_port_index_out_of_range_returns_error() {
 
 #[test]
 fn fluid_detach_producer_retains_level() {
-    let (mut world, segment_id, fluid_net) = setup_fluid_producer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_producer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory has produced some fluid
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
     // Check buffer has fluid
     let level_before = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         let pid = seg.factory_arrays().fluid_producer_ids(FactoryId::new(0))[0];
         seg.fluid_buffers().producer_level(pid)
     };
 
     // Detach
-    let result = world.detach_fluid_output(factory_ref, 0).unwrap();
+    let result = universe.detach_fluid_output(factory_ref, 0).unwrap();
     assert_eq!(result.previous_network, fluid_net.local);
     assert_eq!(result.retained_level, level_before);
 
     // Verify producer buffer retains level and is disconnected
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let pid = seg.factory_arrays().fluid_producer_ids(FactoryId::new(0))[0];
     assert_eq!(seg.fluid_buffers().producer_level(pid), level_before);
@@ -1311,19 +1311,19 @@ fn fluid_detach_producer_retains_level() {
 
 #[test]
 fn fluid_detach_clears_consumer_threshold() {
-    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, _fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run briefly — factory may set a threshold while waiting for fluid fill
     for _ in 0..5 {
-        world.run();
+        universe.run();
     }
 
     // Detach
-    world.detach_fluid_input(factory_ref, 0).unwrap();
+    universe.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Threshold must be cleared after detach
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
     assert!(
@@ -1334,16 +1334,16 @@ fn fluid_detach_clears_consumer_threshold() {
 
 #[test]
 fn fluid_network_not_found_returns_error() {
-    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, _fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Detach first
-    world.detach_fluid_input(factory_ref, 0).unwrap();
+    universe.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Try to attach to a non-existent network
     let fake_network =
         factory_types::FluidNetworkRef::new(segment_id, factory_types::FluidNetworkId(999));
-    let result = world.attach_fluid_input_to_network(factory_ref, 0, fake_network);
+    let result = universe.attach_fluid_input_to_network(factory_ref, 0, fake_network);
     assert!(
         matches!(result, Err(FluidNetworkError::NetworkNotFound(_))),
         "Attach to missing network should return NetworkNotFound: {result:?}"
@@ -1352,43 +1352,43 @@ fn fluid_network_not_found_returns_error() {
 
 #[test]
 fn fluid_attach_prevents_backfill_on_new_network() {
-    let (mut world, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, _fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run for a long time to accumulate fluid_delivered counter
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     // Detach
-    world.detach_fluid_input(factory_ref, 0).unwrap();
+    universe.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Create new network with accumulated history
-    let new_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let new_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(new_net, 500)
         .unwrap();
-    world.add_tank_capacity(new_net, 100_000).unwrap();
-    world.add_fluid_to_pool(new_net, 50_000).unwrap();
+    universe.add_tank_capacity(new_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(new_net, 50_000).unwrap();
 
     // Run the new network for some ticks to build up fluid_delivered
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
     // Now attach — the delivery counter should be synced to current
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, new_net)
         .unwrap();
 
     // Run exactly 1 tick
-    world.run();
+    universe.run();
 
     // Buffer should NOT have 100 ticks of delivery-counter backfill (100 * 10 = 1000).
     // It may have some fill from surplus distribution (pool has fluid and
     // production > consumption), but that's legitimate pool-backed fill, not
     // phantom backfill from the cumulative delivery counter.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let cid = seg.factory_arrays().fluid_consumer_ids(FactoryId::new(0))[0];
     let level = seg.fluid_buffers().consumer_level(cid);
@@ -1413,13 +1413,13 @@ fn fluid_attach_prevents_backfill_on_new_network() {
 /// `factory_fluid_buffer_info` returns correct state after running the simulation.
 #[test]
 fn factory_fluid_buffer_info_returns_correct_state() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Factory: consumes water (input), produces steam (output) + ITEM_B
     let tpc = 10;
@@ -1434,34 +1434,34 @@ fn factory_fluid_buffer_info_returns_correct_state() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
-    let steam_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(steam_net, 100_000).unwrap();
+    let steam_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(steam_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, steam_net)
         .unwrap();
 
     // Run a few ticks to fill consumer buffers
     for _ in 0..20 {
-        world.run();
+        universe.run();
     }
 
-    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
 
     // Should have exactly 1 consumer (water) and 1 producer (steam)
     assert_eq!(info.consumers.len(), 1, "expected 1 consumer buffer");
@@ -1490,40 +1490,41 @@ fn factory_fluid_buffer_info_returns_correct_state() {
 /// `factory_fluid_buffer_info` returns `None` for nonexistent factories.
 #[test]
 fn factory_fluid_buffer_info_returns_none_for_invalid() {
-    let mut world = World::new_sequential();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new_sequential();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // No factory at index 99
-    let result = world.factory_fluid_buffer_info(FactoryRef::new(segment_id, FactoryId::new(99)));
+    let result =
+        universe.factory_fluid_buffer_info(FactoryRef::new(segment_id, FactoryId::new(99)));
     assert!(result.is_none());
 }
 
 /// `factory_fluid_buffer_info` returns empty vecs for factory without fluid ports.
 #[test]
 fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
-    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
     assert!(info.consumers.is_empty());
     assert!(info.producers.is_empty());
 }
@@ -1538,13 +1539,13 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
 /// 3. Allow the factory to produce with the new fluid type
 #[test]
 fn recipe_change_swaps_fluid_type() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -1558,37 +1559,37 @@ fn recipe_change_swaps_fluid_type() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
-    let steam_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let steam_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(steam_net, 500)
         .unwrap();
-    world.add_tank_capacity(steam_net, 100_000).unwrap();
-    world.add_fluid_to_pool(steam_net, 50_000).unwrap();
+    universe.add_tank_capacity(steam_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(steam_net, 50_000).unwrap();
 
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
 
     // Run enough to fill water buffer and produce some items.
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
     let items_before = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -1596,7 +1597,7 @@ fn recipe_change_swaps_fluid_type() {
 
     // Detach from water network before recipe change.
     let factory_ref = FactoryRef::new(segment_id, factory_id);
-    world.detach_fluid_input(factory_ref, 0).unwrap();
+    universe.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Change recipe to use steam instead of water.
     let new_recipe = Recipe {
@@ -1613,7 +1614,7 @@ fn recipe_change_swaps_fluid_type() {
         research_contributions: vec![],
     };
 
-    let result = world
+    let result = universe
         .mutate_segment(segment_id, |mutation| {
             mutation.set_factory_recipe_with_buffers(factory_id, new_recipe, tpc, 500, 0);
         })
@@ -1628,17 +1629,17 @@ fn recipe_change_swaps_fluid_type() {
     assert!(has_set_info, "Should have a Set recipe change info");
 
     // Attach to steam network.
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, steam_net)
         .unwrap();
 
     // Run and verify factory produces with steam.
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
     let items_after = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -1648,7 +1649,7 @@ fn recipe_change_swaps_fluid_type() {
     );
 
     // Verify the factory's fluid buffer info reflects steam, not water.
-    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
     assert_eq!(info.consumers.len(), 1);
     assert_eq!(
         info.consumers[0].fluid_type, STEAM,
@@ -1662,28 +1663,28 @@ fn recipe_change_swaps_fluid_type() {
 // =========================================================================
 
 /// Attempting to shrink fluid buffers below what the active recipe requires
-/// should return a `RecipeOperationFailed` error through `World::mutate_segment`.
+/// should return a `RecipeOperationFailed` error through `Universe::mutate_segment`.
 ///
 /// The guard checks `recipe.fluid_inputs.len()`, so we first set a recipe
 /// that includes fluid batches, then try to shrink below that count.
 #[test]
 fn resize_fluid_buffers_below_active_recipe_returns_error() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Start with a bare factory (no recipe, no fluid).
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Set a recipe that includes a fluid consumer via set_factory_recipe_with_buffers.
@@ -1702,7 +1703,7 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
         research_contributions: vec![],
     };
 
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.set_factory_recipe_with_buffers(factory_id, recipe_with_fluid, 10, 500, 0);
         })
@@ -1710,7 +1711,7 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
         .unwrap();
 
     // Now try to shrink fluid consumers to 0 while the active recipe requires 1.
-    let result = world
+    let result = universe
         .mutate_segment(segment_id, |mutation| {
             mutation.resize_fluid_buffers(factory_id, 0, 0, 0, 0);
         })
@@ -1740,13 +1741,13 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
 /// should both contribute to and draw from the same pool.
 #[test]
 fn producer_and_consumer_share_fluid_network() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -1769,31 +1770,31 @@ fn producer_and_consumer_share_fluid_network() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Shared fluid network — no passive source. All fluid comes from the producer factory.
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
 
     let producer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
         .unwrap();
 
     let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(1));
-    world
+    universe
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
 
     // Run long enough for producer to deposit fluid and consumer to use it.
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     // Verify the shared network has both production and consumption.
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
         stats.production > 0,
         "Network should have production from producer factory"
@@ -1804,7 +1805,7 @@ fn producer_and_consumer_share_fluid_network() {
     );
 
     // Consumer factory should have produced items (fluid was available from producer).
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let consumer_items = seg.storages()[1].total_item_count();
     assert!(
@@ -1814,14 +1815,14 @@ fn producer_and_consumer_share_fluid_network() {
 
     // Pool level should reflect the balance of production vs consumption.
     drop(seg);
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     assert!(
         level <= capacity,
         "Pool level should not exceed capacity: level={level}, capacity={capacity}"
     );
 
     // Producer factory should also have produced its item output.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let producer_items = seg.storages()[0].total_item_count();
     assert!(
@@ -1838,13 +1839,13 @@ fn producer_and_consumer_share_fluid_network() {
 /// The pool level + consumer buffer levels should remain consistent.
 #[test]
 fn long_simulation_no_fluid_drift() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Factory consuming water at a steady rate. vpc=100, tpc=10 → 10 mB/tick.
     let tpc: u16 = 10;
@@ -1857,36 +1858,36 @@ fn long_simulation_no_fluid_drift() {
         )
         .storage(100_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 100)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 1_000_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 500_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 1_000_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 500_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run for 2k ticks (long enough to exercise cumulative accounting).
     for _ in 0..2_000 {
-        world.run();
+        universe.run();
     }
 
     // Verify no panic or overflow occurred.
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     assert!(
         level <= capacity,
         "Pool level must not exceed capacity after 2k ticks: level={level}, capacity={capacity}"
     );
 
     // Factory should have produced a significant number of items.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -1896,7 +1897,7 @@ fn long_simulation_no_fluid_drift() {
 
     // Network stats should be consistent.
     drop(seg);
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
         stats.consumption > 0,
         "Network should report consumption after 2k ticks"
@@ -1911,23 +1912,23 @@ fn long_simulation_no_fluid_drift() {
 /// level to the new capacity. Excess fluid is silently discarded.
 #[test]
 fn tank_capacity_reduction_clamps_pool_level() {
-    let mut world = World::new_sequential();
-    let seg = world
-        .add_segment(SegmentBuilder::new().build_with_world(&world))
+    let mut universe = Universe::new_sequential();
+    let seg = universe
+        .add_segment(SegmentBuilder::new().build_with_world(&universe))
         .unwrap();
 
-    let fluid_net = world.add_fluid_network(seg).unwrap();
-    world.add_tank_capacity(fluid_net, 10_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 8_000).unwrap();
+    let fluid_net = universe.add_fluid_network(seg).unwrap();
+    universe.add_tank_capacity(fluid_net, 10_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 8_000).unwrap();
 
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     assert_eq!(level, 8_000);
     assert_eq!(capacity, 10_000);
 
     // Remove 5000 capacity → new capacity = 5000. Level should clamp to 5000.
-    world.remove_tank_capacity(fluid_net, 5_000).unwrap();
+    universe.remove_tank_capacity(fluid_net, 5_000).unwrap();
 
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     assert_eq!(capacity, 5_000);
     assert!(
         level <= capacity,
@@ -1939,9 +1940,9 @@ fn tank_capacity_reduction_clamps_pool_level() {
     );
 
     // Remove all remaining capacity → capacity = 0, level = 0.
-    world.remove_tank_capacity(fluid_net, 5_000).unwrap();
+    universe.remove_tank_capacity(fluid_net, 5_000).unwrap();
 
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     assert_eq!(capacity, 0);
     assert_eq!(level, 0, "Pool level should be 0 with 0 capacity");
 }
@@ -1955,12 +1956,12 @@ fn tank_capacity_reduction_clamps_pool_level() {
 #[test]
 fn parallel_execution_with_fluid() {
     // Run both sequential and parallel, compare final state.
-    let run_simulation = |world: &mut World| -> (u32, u32, u32, u32) {
-        let power_node = world.add_power_node();
-        let _gen = world.add_passive_generator(10_000);
-        world.attach_passive_generator(_gen, power_node).unwrap();
+    let run_simulation = |universe: &mut Universe| -> (u32, u32, u32, u32) {
+        let power_node = universe.add_power_node();
+        let _gen = universe.add_passive_generator(10_000);
+        universe.attach_passive_generator(_gen, power_node).unwrap();
 
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let tpc: u16 = 10;
         let vpc: u16 = 100;
@@ -1981,45 +1982,45 @@ fn parallel_execution_with_fluid() {
             .storage(10_000, cfg)
             .connect_factory_to_storage(0, 0)
             .connect_factory_to_storage(1, 1)
-            .build_with_world(world);
-        let seg_id = world.add_segment(segment).unwrap();
+            .build_with_world(universe);
+        let seg_id = universe.add_segment(segment).unwrap();
 
-        let fluid_net = world.add_fluid_network(seg_id).unwrap();
-        world
+        let fluid_net = universe.add_fluid_network(seg_id).unwrap();
+        universe
             .add_passive_production_to_network(fluid_net, 500)
             .unwrap();
-        world.add_tank_capacity(fluid_net, 100_000).unwrap();
-        world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+        universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+        universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
         let f1 = FactoryRef::new(seg_id, FactoryId::new(0));
-        world
+        universe
             .attach_fluid_input_to_network(f1, 0, fluid_net)
             .unwrap();
 
         let f2 = FactoryRef::new(seg_id, FactoryId::new(1));
-        world
+        universe
             .attach_fluid_input_to_network(f2, 0, fluid_net)
             .unwrap();
 
         for _ in 0..200 {
-            world.run();
+            universe.run();
         }
 
-        let seg = world.segment(seg_id).unwrap();
+        let seg = universe.segment(seg_id).unwrap();
         let seg = seg.lock().unwrap();
         let items1 = seg.storages()[0].total_item_count();
         let items2 = seg.storages()[1].total_item_count();
         drop(seg);
-        let (level, _) = world.fluid_pool_level(fluid_net).unwrap();
-        let stats = world.fluid_network_stats(fluid_net).unwrap();
+        let (level, _) = universe.fluid_pool_level(fluid_net).unwrap();
+        let stats = universe.fluid_network_stats(fluid_net).unwrap();
 
         (items1, items2, level, stats.consumption)
     };
 
-    let mut sequential = World::new_sequential();
+    let mut sequential = Universe::new_sequential();
     let (seq_items1, seq_items2, seq_level, seq_consumption) = run_simulation(&mut sequential);
 
-    let mut parallel = World::new_with_threads(4);
+    let mut parallel = Universe::new_with_threads(4);
     let (par_items1, par_items2, par_level, par_consumption) = run_simulation(&mut parallel);
 
     // Both should produce items (the exact count may differ slightly due to
@@ -2066,13 +2067,13 @@ fn parallel_execution_with_fluid() {
 /// clean up cleanly — no stale wakes or panics on subsequent ticks.
 #[test]
 fn factory_removal_with_active_fluid_threshold() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Large vpc relative to supply → factory will be waiting for fluid.
     let tpc: u16 = 10;
@@ -2085,30 +2086,30 @@ fn factory_removal_with_active_fluid_threshold() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Small passive source so the factory is likely waiting for fluid (threshold set).
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 5)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 100).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 100).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run a few ticks — factory should set a consumer threshold while waiting.
     for _ in 0..20 {
-        world.run();
+        universe.run();
     }
 
     // Remove the factory while it likely has an active threshold.
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.remove_factory(FactoryId::new(0));
         })
@@ -2118,7 +2119,7 @@ fn factory_removal_with_active_fluid_threshold() {
     // Run many more ticks — should not panic from stale threshold wakes.
     // The main assertion is that no panic occurs during these ticks.
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 }
 
@@ -2130,13 +2131,13 @@ fn factory_removal_with_active_fluid_threshold() {
 /// for fluid. It can still produce items but never deposits fluid.
 #[test]
 fn zero_capacity_producer_buffer_blocks_output() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Factory with fluid output but 0 buffer capacity.
     let tpc: u16 = 10;
@@ -2148,32 +2149,32 @@ fn zero_capacity_producer_buffer_blocks_output() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run for a while.
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     // The pool should have no fluid deposited (producer can't buffer anything).
-    let (level, _) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, _) = universe.fluid_pool_level(fluid_net).unwrap();
     assert_eq!(
         level, 0,
         "Pool should have no fluid with zero-capacity producer buffer"
     );
 
     // The producer buffer should have 0 level (capacity is 0).
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let factory_id = FactoryId::new(0);
     let producer_ids = seg.factory_arrays().fluid_producer_ids(factory_id);
@@ -2207,13 +2208,13 @@ fn fluid_brownout_reduces_factory_throughput() {
 
     // --- Control run: production >= consumption → full satisfaction ---
     let control_items = {
-        let mut world = World::new_sequential();
+        let mut universe = Universe::new_sequential();
 
-        let power_node = world.add_power_node();
-        let _gen = world.add_passive_generator(10_000);
-        world.attach_passive_generator(_gen, power_node).unwrap();
+        let power_node = universe.add_power_node();
+        let _gen = universe.add_passive_generator(10_000);
+        universe.attach_passive_generator(_gen, power_node).unwrap();
 
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
             .factory(
@@ -2223,39 +2224,39 @@ fn fluid_brownout_reduces_factory_throughput() {
             )
             .storage(100_000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_with_world(&world);
+            .build_with_world(&universe);
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment_id = universe.add_segment(segment).unwrap();
 
-        let fluid_net = world.add_fluid_network(segment_id).unwrap();
+        let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // Passive source at 10 mB/tick matches consumption → 100% satisfaction.
         // Zero pool capacity: all fluid delivered via satisfaction counter only.
-        world
+        universe
             .add_passive_production_to_network(fluid_net, 10)
             .unwrap();
 
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-        world
+        universe
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
         for _ in 0..1000 {
-            world.run();
+            universe.run();
         }
 
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
 
     // --- Brownout run: production = half of consumption → ~50% satisfaction ---
     let brownout_items = {
-        let mut world = World::new_sequential();
+        let mut universe = Universe::new_sequential();
 
-        let power_node = world.add_power_node();
-        let _gen = world.add_passive_generator(10_000);
-        world.attach_passive_generator(_gen, power_node).unwrap();
+        let power_node = universe.add_power_node();
+        let _gen = universe.add_passive_generator(10_000);
+        universe.attach_passive_generator(_gen, power_node).unwrap();
 
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
             .factory(
@@ -2265,26 +2266,26 @@ fn fluid_brownout_reduces_factory_throughput() {
             )
             .storage(100_000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_with_world(&world);
+            .build_with_world(&universe);
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment_id = universe.add_segment(segment).unwrap();
 
-        let fluid_net = world.add_fluid_network(segment_id).unwrap();
+        let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // 5 mB/tick production vs 10 mB/tick consumption → 50% satisfaction.
         // Zero pool capacity forces PoolEmpty regime immediately.
-        world
+        universe
             .add_passive_production_to_network(fluid_net, 5)
             .unwrap();
 
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-        world
+        universe
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
         for _ in 0..1000 {
-            world.run();
+            universe.run();
         }
 
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -2315,13 +2316,13 @@ fn fluid_brownout_reduces_factory_throughput() {
 /// factory wakes and resumes.
 #[test]
 fn pool_full_then_consumer_drains_and_producer_resumes() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -2347,29 +2348,29 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
         .storage(100_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Small pool capacity — will fill quickly from the producer.
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 500).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 500).unwrap();
 
     let producer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(1));
-    world
+    universe
         .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
 
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     // Both factories should have produced items (producer was not permanently stuck).
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let producer_items = seg.storages()[0].total_item_count();
     let consumer_items = seg.storages()[1].total_item_count();
@@ -2386,7 +2387,7 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
     drop(seg);
 
     // Pool should not exceed capacity.
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     assert!(
         level <= capacity,
         "Pool level {level} should not exceed capacity {capacity}"
@@ -2401,14 +2402,14 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
 /// when BOTH have space. Block each independently and verify recovery.
 #[test]
 fn dual_item_and_fluid_output_blocking_recovery() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Small item storage limit so items back up quickly.
-    let small_cfg = world.add_slot_limit_config(SlotLimitConfig::new(5));
+    let small_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(5));
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -2424,25 +2425,25 @@ fn dual_item_and_fluid_output_blocking_recovery() {
         )
         .storage(10_000, small_cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run enough ticks for blocking and recovery to happen multiple times.
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     // Factory should have produced items (recovered from blocking).
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -2453,7 +2454,7 @@ fn dual_item_and_fluid_output_blocking_recovery() {
     drop(seg);
 
     // Pool should have accumulated fluid from the producer.
-    let (level, _) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, _) = universe.fluid_pool_level(fluid_net).unwrap();
     assert!(
         level > 0,
         "Pool should have fluid deposited from producer: level={level}"
@@ -2471,13 +2472,13 @@ const LIGHT_OIL: FluidType = 6;
 /// to both networks. Both must have buffer space for the factory to emit.
 #[test]
 fn factory_with_two_fluid_outputs() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
 
@@ -2491,30 +2492,30 @@ fn factory_with_two_fluid_outputs() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let heavy_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(heavy_net, 100_000).unwrap();
+    let heavy_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(heavy_net, 100_000).unwrap();
 
-    let light_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(light_net, 100_000).unwrap();
+    let light_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(light_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 1, light_net)
         .unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
     // Factory should have produced items.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -2530,8 +2531,8 @@ fn factory_with_two_fluid_outputs() {
     drop(seg);
 
     // Both networks should have fluid deposited.
-    let (heavy_level, _) = world.fluid_pool_level(heavy_net).unwrap();
-    let (light_level, _) = world.fluid_pool_level(light_net).unwrap();
+    let (heavy_level, _) = universe.fluid_pool_level(heavy_net).unwrap();
+    let (light_level, _) = universe.fluid_pool_level(light_net).unwrap();
     assert!(
         heavy_level > 0,
         "Heavy oil network should have fluid: level={heavy_level}"
@@ -2546,13 +2547,13 @@ fn factory_with_two_fluid_outputs() {
 /// output-blocked even if the other has space.
 #[test]
 fn dual_fluid_output_blocks_when_one_buffer_full() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let tpc: u16 = 10;
 
     // Factory produces both. Heavy oil buffer is tiny (150 mB).
@@ -2565,32 +2566,32 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Heavy oil network: no consumer, tiny pool → will fill up and block.
-    let heavy_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(heavy_net, 100).unwrap(); // tiny
+    let heavy_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(heavy_net, 100).unwrap(); // tiny
 
     // Light oil network: large pool → never blocks.
-    let light_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(light_net, 100_000).unwrap();
+    let light_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(light_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 1, light_net)
         .unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
     // Pool should have filled to capacity for heavy oil.
-    let (heavy_level, heavy_cap) = world.fluid_pool_level(heavy_net).unwrap();
+    let (heavy_level, heavy_cap) = universe.fluid_pool_level(heavy_net).unwrap();
     assert_eq!(
         heavy_level, heavy_cap,
         "Heavy oil pool should be at capacity"
@@ -2598,7 +2599,7 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
 
     // Factory should have been limited by the heavy oil blocking.
     // With unlimited light oil, it would produce many more items.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     // The factory can only produce when heavy oil has space — limited throughput.
@@ -2616,13 +2617,13 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
 /// satisfaction and wake blocked consumer factories.
 #[test]
 fn adding_passive_source_recovers_from_brownout() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let tpc: u16 = 10;
     let vpc: u16 = 100;
 
@@ -2634,44 +2635,44 @@ fn adding_passive_source_recovers_from_brownout() {
         )
         .storage(100_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Start with zero production → brownout when factory starts consuming.
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 1_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 1_000).unwrap();
     // Seed a tiny bit of fluid so the factory can start one cycle.
-    world.add_fluid_to_pool(fluid_net, 500).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 500).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run until pool drains and factory stalls.
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     let items_before_recovery = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
 
     // Now add abundant passive production → should restore satisfaction.
-    world
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
 
     // Run more ticks — factory should resume producing.
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     let items_after_recovery = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -2681,7 +2682,7 @@ fn adding_passive_source_recovers_from_brownout() {
         "Factory should produce more items after brownout recovery: before={items_before_recovery}, after={items_after_recovery}"
     );
 
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
         stats.satisfaction >= 1024,
         "Satisfaction should be >= 100% after adding passive source, got {}",
@@ -2707,13 +2708,13 @@ fn fluid_stress_many_factories_shared_network() {
     #[cfg(not(feature = "stress-tests"))]
     const TICKS: u32 = 200;
 
-    let mut world = World::new();
+    let mut universe = Universe::new();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(1_000_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(1_000_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -2745,38 +2746,38 @@ fn fluid_stress_many_factories_shared_network() {
         builder = builder.connect_factory_to_storage(i, i);
     }
 
-    let segment = builder.build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment = builder.build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 1_000_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 500_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 1_000_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 500_000).unwrap();
     // Add passive source to keep network healthy.
-    world
+    universe
         .add_passive_production_to_network(fluid_net, 500 * NUM_FACTORIES as u32)
         .unwrap();
 
     // Attach producers (factory indices 0..NUM_FACTORIES) to fluid output
     for i in 0..NUM_FACTORIES {
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16));
-        world
+        universe
             .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
             .unwrap();
     }
     // Attach consumers (factory indices NUM_FACTORIES..NUM_FACTORIES*2) to fluid input
     for i in NUM_FACTORIES..(NUM_FACTORIES * 2) {
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16));
-        world
+        universe
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
     }
 
     for _ in 0..TICKS {
-        world.run();
+        universe.run();
     }
 
     // All factories should have produced items.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
 
     for i in 0..(NUM_FACTORIES * 2) {
@@ -2790,14 +2791,14 @@ fn fluid_stress_many_factories_shared_network() {
     drop(seg);
 
     // Pool should be within bounds.
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     assert!(
         level <= capacity,
         "Pool level {level} should not exceed capacity {capacity}"
     );
 
     // Network should have both production and consumption.
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(stats.production > 0, "Network should report production");
     assert!(stats.consumption > 0, "Network should report consumption");
 }
@@ -2809,14 +2810,14 @@ fn fluid_stress_many_factories_shared_network() {
 /// A freshly created network has no fluid type until the first attach.
 #[test]
 fn untyped_network_gets_type_on_first_attach() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Attach a WATER consumer — this sets the type
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .factory(
             FactoryBuilder::source(ITEM_A, 1, 10)
@@ -2825,35 +2826,35 @@ fn untyped_network_gets_type_on_first_attach() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let seg_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let seg_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(seg_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
+    let fluid_net = universe.add_fluid_network(seg_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
 
     // Network starts untyped
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert_eq!(stats.fluid_type, None);
 
     let factory_ref = FactoryRef::new(seg_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert_eq!(stats.fluid_type, Some(WATER));
 }
 
 /// After one buffer sets the type, a second buffer with a different type is rejected.
 #[test]
 fn type_mismatch_after_first_attach() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Single segment with both a WATER consumer and a STEAM consumer.
     let segment = SegmentBuilder::new()
@@ -2870,25 +2871,25 @@ fn type_mismatch_after_first_attach() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&world);
-    let seg_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let seg_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(seg_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(seg_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
 
     // First attach: WATER consumer sets the type
     let water_factory_ref = FactoryRef::new(seg_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(water_factory_ref, 0, fluid_net)
         .unwrap();
 
     // Second attach: STEAM consumer on the same network (should fail)
     let steam_factory = FactoryRef::new(seg_id, FactoryId::new(1));
 
-    let result = world.attach_fluid_input_to_network(steam_factory, 0, fluid_net);
+    let result = universe.attach_fluid_input_to_network(steam_factory, 0, fluid_net);
     assert!(
         matches!(
             result,
@@ -2904,27 +2905,27 @@ fn type_mismatch_after_first_attach() {
 /// Flushing a network returns its pool contents and resets the type.
 #[test]
 fn flush_returns_pool_contents() {
-    let (mut world, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run a few ticks to establish the network
     for _ in 0..10 {
-        world.run();
+        universe.run();
     }
 
     // Detach the consumer first
-    world.detach_fluid_input(factory_ref, 0).unwrap();
-    world.run(); // let the detach take effect
+    universe.detach_fluid_input(factory_ref, 0).unwrap();
+    universe.run(); // let the detach take effect
 
     // Flush the network
-    let result = world.flush_fluid_network(fluid_net).unwrap();
+    let result = universe.flush_fluid_network(fluid_net).unwrap();
     assert_eq!(result.fluid_type, Some(WATER));
     // Pool had fluid (started with 50_000, passive source adds more, consumer drains some)
     // Just verify we got some fluid back
     assert!(result.volume > 0, "Should have returned pool contents");
 
     // Network is now untyped
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert_eq!(stats.fluid_type, None);
     assert_eq!(stats.pool_level, 0);
 }
@@ -2932,13 +2933,13 @@ fn flush_returns_pool_contents() {
 /// After flushing, a different fluid type can be attached.
 #[test]
 fn flush_resets_type_allows_retyping() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build a segment with a WATER consumer and a STEAM producer.
     let segment = SegmentBuilder::new()
@@ -2955,38 +2956,38 @@ fn flush_resets_type_allows_retyping() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     // Attach WATER consumer
     let water_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(water_ref, 0, fluid_net)
         .unwrap();
 
     // Detach the WATER consumer
-    world.detach_fluid_input(water_ref, 0).unwrap();
+    universe.detach_fluid_input(water_ref, 0).unwrap();
 
     // Flush the network
-    let result = world.flush_fluid_network(fluid_net).unwrap();
+    let result = universe.flush_fluid_network(fluid_net).unwrap();
     assert_eq!(result.fluid_type, Some(WATER));
 
     // Now attach a STEAM producer to the same (now untyped) network
     let steam_factory_ref = FactoryRef::new(segment_id, FactoryId::new(1));
-    world
+    universe
         .attach_fluid_output_to_network(steam_factory_ref, 0, fluid_net)
         .unwrap();
 
     // Network should now be typed as STEAM
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert_eq!(stats.fluid_type, Some(STEAM));
 }
 
@@ -3005,13 +3006,13 @@ fn flush_resets_type_allows_retyping() {
 /// delivered while the factory was actually online.
 #[test]
 fn item_starved_factory_does_not_create_phantom_fluid() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Sink factory: consumes 1× ITEM_A per cycle, needs 100 mB WATER per cycle.
     // tpc=10, vpc=100 → 10 mB/tick fill rate at full satisfaction.
@@ -3026,34 +3027,34 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
         )
         .storage_with_items(cfg, ITEM_A, 5) // Only 5 items → 5 cycles then offline
         .connect_storage_to_factory(0, 0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Large passive source so satisfaction stays at 100%.
-    world
+    universe
         .add_passive_production_to_network(fluid_net, 10_000)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 10_000_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 5_000_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 10_000_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 5_000_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Record initial pool level.
-    let (initial_pool, _) = world.fluid_pool_level(fluid_net).unwrap();
+    let (initial_pool, _) = universe.fluid_pool_level(fluid_net).unwrap();
 
     // Phase 1: Run until factory has consumed all items and gone offline.
     // 5 items × 10 ticks/cycle = ~50 ticks minimum, plus fill time. Give 200 ticks.
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     // Factory should have consumed all 5 items.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items_left = seg.storages()[0].total_item_count();
     assert_eq!(
@@ -3063,19 +3064,19 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
     drop(seg);
 
     // Record pool level and buffer level after items exhausted.
-    let (_pool_after_phase1, _) = world.fluid_pool_level(fluid_net).unwrap();
-    let buf_info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let (_pool_after_phase1, _) = universe.fluid_pool_level(fluid_net).unwrap();
+    let buf_info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
     let buffer_after_phase1 = buf_info.consumers[0].level;
 
     // Phase 2: Run 2000 more ticks. Factory stays offline (no items).
     // The fluid delivery counter will keep incrementing for the passive source,
     // but the factory should NOT receive any phantom fluid credit.
     for _ in 0..2000 {
-        world.run();
+        universe.run();
     }
 
     // Check consumer buffer level — it should NOT have inflated.
-    let buf_info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let buf_info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
     let buffer_after_phase2 = buf_info.consumers[0].level;
     assert_eq!(
         buffer_after_phase2, buffer_after_phase1,
@@ -3086,7 +3087,7 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
     // Conservation check: pool should not have drained more than what the factory
     // actually consumed. With a passive source, the pool may have grown, so we
     // only check that pool hasn't drained *too much* relative to factory consumption.
-    let (pool_after_phase2, _) = world.fluid_pool_level(fluid_net).unwrap();
+    let (pool_after_phase2, _) = universe.fluid_pool_level(fluid_net).unwrap();
     let pool_decrease = initial_pool.saturating_sub(pool_after_phase2);
     // If the passive source outpaces consumption, pool_decrease will be 0 (pool grew).
     // The factory completed at most 5 cycles × 100 mB = 500 mB consumed.
@@ -3108,13 +3109,13 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
 /// Their output buffers fill up, causing factories to stall.
 #[test]
 fn passive_priority_factory_stalls_when_passive_covers_demand() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(1_000_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(1_000_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Single segment with consumer and producer factories.
     let segment = SegmentBuilder::new()
@@ -3134,36 +3135,36 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
         .storage(10_000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Passive produces 500 mB/tick, consumer needs 100 mB/tick.
     // Surplus = 400 mB/tick — factory deposits should be limited.
-    world
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
 
     let producer_ref = FactoryRef::new(segment_id, FactoryId::new(1));
-    world
+    universe
         .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
         .unwrap();
 
     // Run simulation — passive surplus should block factory deposits
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     // Pool should be near capacity (passive surplus fills it, minus any
     // surplus distributed to consumer buffers on the last tick).
-    let stats = world.fluid_network_stats(fluid_net).unwrap();
+    let stats = universe.fluid_network_stats(fluid_net).unwrap();
     let pool_fill_pct = stats.pool_level as f64 / stats.pool_capacity as f64;
     assert!(
         pool_fill_pct > 0.99,
@@ -3181,7 +3182,7 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
 
     // The producer factory's output buffer should be full (or nearly full)
     // because factory deposits were limited by passive priority.
-    let buf_info = world.factory_fluid_buffer_info(producer_ref).unwrap();
+    let buf_info = universe.factory_fluid_buffer_info(producer_ref).unwrap();
     let producer_level = buf_info.producers[0].level;
     assert!(
         producer_level >= 400,
@@ -3193,13 +3194,13 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
 /// producers should deposit normally with no restrictions.
 #[test]
 fn passive_priority_factory_produces_when_deficit_exists() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(1_000_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(1_000_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Single segment with consumer and producer factories.
     let segment = SegmentBuilder::new()
@@ -3219,35 +3220,35 @@ fn passive_priority_factory_produces_when_deficit_exists() {
         .storage(10_000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Passive produces 50 mB/tick, consumer needs 100 mB/tick.
     // No surplus — factory deposits should proceed normally.
-    world
+    universe
         .add_passive_production_to_network(fluid_net, 50)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
 
     let producer_ref = FactoryRef::new(segment_id, FactoryId::new(1));
-    world
+    universe
         .attach_fluid_output_to_network(producer_ref, 0, fluid_net)
         .unwrap();
 
     // Run simulation — deficit means factory should deposit freely
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     // Producer buffer should NOT be full (deposits accepted)
-    let buf_info = world.factory_fluid_buffer_info(producer_ref).unwrap();
+    let buf_info = universe.factory_fluid_buffer_info(producer_ref).unwrap();
     let producer_level = buf_info.producers[0].level;
     assert!(
         producer_level < 400,
@@ -3255,7 +3256,7 @@ fn passive_priority_factory_produces_when_deficit_exists() {
     );
 
     // Passive should NOT be stalled (deficit exists)
-    let stalled = world.fluid_network_passive_stalled(fluid_net).unwrap();
+    let stalled = universe.fluid_network_passive_stalled(fluid_net).unwrap();
     assert!(
         !stalled,
         "Passive sources should not be stalled when there's a deficit"
@@ -3265,13 +3266,13 @@ fn passive_priority_factory_produces_when_deficit_exists() {
 /// Verify the passive_source_stalled query API returns correct results.
 #[test]
 fn passive_stalled_query_api() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(1_000_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(1_000_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build a segment with a consumer factory so the fluid_seg has factories on it.
     let consumer_seg = SegmentBuilder::new()
@@ -3282,28 +3283,28 @@ fn passive_stalled_query_api() {
         )
         .storage_with_items(cfg, ITEM_A, 60_000)
         .connect_storage_to_factory(0, 0, 0)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(consumer_seg).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(consumer_seg).unwrap();
 
-    let (fluid_node, fluid_net) = world.add_fluid_node(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 1000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 1000).unwrap();
+    let (fluid_node, fluid_net) = universe.add_fluid_node(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 1000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 1000).unwrap();
 
-    let source_id = world.add_passive_fluid_source(segment_id, 100).unwrap();
-    world
+    let source_id = universe.add_passive_fluid_source(segment_id, 100).unwrap();
+    universe
         .attach_passive_fluid_source(segment_id, source_id, fluid_node.local)
         .unwrap();
 
     // No consumption attached yet, pool at capacity → stalled
-    world.run();
+    universe.run();
 
     assert_eq!(
-        world.fluid_network_passive_stalled(fluid_net),
+        universe.fluid_network_passive_stalled(fluid_net),
         Some(true),
         "Network-level stall query should return true"
     );
     assert_eq!(
-        world.passive_source_stalled(segment_id, source_id),
+        universe.passive_source_stalled(segment_id, source_id),
         Some(true),
         "Source-level stall query should return true"
     );
@@ -3312,16 +3313,16 @@ fn passive_stalled_query_api() {
     // Passive = 100 mB/tick, so we need consumption > 100 mB/tick.
     // With vpc=500, tpc=1 → rate = 500 mB/tick (> 100 passive).
     let consumer_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(consumer_ref, 0, fluid_net)
         .unwrap();
 
     // Run until pool drains below capacity
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
-    let stalled = world.fluid_network_passive_stalled(fluid_net).unwrap();
+    let stalled = universe.fluid_network_passive_stalled(fluid_net).unwrap();
     assert!(
         !stalled,
         "Passive should not be stalled when consumption exceeds passive production"
@@ -3337,13 +3338,13 @@ fn passive_stalled_query_api() {
 /// Items are plentiful but the fluid network has zero satisfaction.
 #[test]
 fn mixed_input_factory_blocked_without_fluid() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc = 5;
     let vpc: u16 = 50;
@@ -3357,25 +3358,25 @@ fn mixed_input_factory_blocked_without_fluid() {
         .storage(10_000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(0, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Fluid network with tank but NO source and NO pool fluid
-    let (fluid_node, _fluid_net) = world.add_fluid_node(segment_id).unwrap();
-    world.add_tank(fluid_node, 10_000).unwrap();
+    let (fluid_node, _fluid_net) = universe.add_fluid_node(segment_id).unwrap();
+    universe.add_tank(fluid_node, 10_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .connect_fluid_input(factory_ref, 0, fluid_node)
         .unwrap();
 
     // Run 200 ticks — factory has items but no fluid
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let output_items = seg.storages()[1].total_item_count();
     assert_eq!(
@@ -3401,11 +3402,11 @@ fn mixed_input_factory_blocked_without_fluid() {
 ///   PowerNetwork ← CoalGenerator (producer) → CoalMiner (consumer)
 #[test]
 fn coal_generator_with_passive_water_steady_state() {
-    let mut world = World::new_sequential();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new_sequential();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power network — no passive generator; power comes from the coal generator.
-    let power_node = world.add_power_node();
+    let power_node = universe.add_power_node();
 
     let coal: ItemType = 20;
     let generator_power: u64 = 5_000;
@@ -3428,26 +3429,26 @@ fn coal_generator_with_passive_water_steady_state() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Miner → Storage0 (coal loops back)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Water network — passive source only, NO explicit tank.
     // Implicit capacity = rate = 500 mB. This is the feature under test.
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
     // Intentionally no add_tank_capacity or add_fluid_to_pool.
 
     // Attach generator's fluid input to water network
     let generator_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(generator_ref, 0, water_net)
         .unwrap();
 
     // Verify implicit capacity was applied
-    let (_, capacity) = world.fluid_pool_level(water_net).unwrap();
+    let (_, capacity) = universe.fluid_pool_level(water_net).unwrap();
     assert_eq!(
         capacity, 500,
         "Passive source with rate 500 should contribute 500 mB implicit capacity"
@@ -3455,18 +3456,18 @@ fn coal_generator_with_passive_water_steady_state() {
 
     // Run for 2000 ticks to reach and validate steady state.
     for _ in 0..2_000 {
-        world.run();
+        universe.run();
     }
 
     // Pool level must stay within bounds (no overflow from implicit capacity).
-    let (level, capacity) = world.fluid_pool_level(water_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(water_net).unwrap();
     assert!(
         level <= capacity,
         "Pool level must not exceed capacity: level={level}, capacity={capacity}"
     );
 
     // The generator should have consumed coal (it ran).
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let remaining_coal = seg.storages()[0].total_item_count();
     drop(seg);
@@ -3481,7 +3482,7 @@ fn coal_generator_with_passive_water_steady_state() {
     );
 
     // Water network should show consumption from the generator.
-    let stats = world.fluid_network_stats(water_net).unwrap();
+    let stats = universe.fluid_network_stats(water_net).unwrap();
     assert!(
         stats.satisfaction > 0,
         "Water network should have non-zero satisfaction"
@@ -3504,13 +3505,13 @@ fn coal_generator_with_passive_water_steady_state() {
 ///   PowerNetwork ← CoalGenerator + PassiveGen(bootstrap) → all consumers
 #[test]
 fn active_water_extractor_with_power_bootstrap_removal() {
-    let mut world = World::new_sequential();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new_sequential();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power network — passive generator bootstraps, removed later.
-    let power_node = world.add_power_node();
-    let bootstrap_gen = world.add_passive_generator(10_000);
-    world
+    let power_node = universe.add_power_node();
+    let bootstrap_gen = universe.add_passive_generator(10_000);
+    universe
         .attach_passive_generator(bootstrap_gen, power_node)
         .unwrap();
 
@@ -3547,34 +3548,34 @@ fn active_water_extractor_with_power_bootstrap_removal() {
         .connect_factory_to_storage(1, 0)
         // Connect: Extractor → Storage1 (item output)
         .connect_factory_to_storage(2, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Water network — NO passive source, NO tank beyond what's needed for
     // the factory producer buffer to drain into the pool.
-    let water_net = world.add_fluid_network(segment_id).unwrap();
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
     // Small tank: just enough for the producer-to-pool transit buffer.
-    world.add_tank_capacity(water_net, 5_000).unwrap();
+    universe.add_tank_capacity(water_net, 5_000).unwrap();
 
     // Attach fluid ports
     let generator_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     let extractor_ref = FactoryRef::new(segment_id, FactoryId::new(2));
-    world
+    universe
         .attach_fluid_input_to_network(generator_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(extractor_ref, 0, water_net)
         .unwrap();
 
     // === Phase 1: Bootstrap with passive power (200 ticks) ===
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     // Verify the system is running: coal generator consumed some seed coal.
     let coal_after_bootstrap = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -3584,7 +3585,7 @@ fn active_water_extractor_with_power_bootstrap_removal() {
     );
 
     // Water network should have active production from the extractor.
-    let stats = world.fluid_network_stats(water_net).unwrap();
+    let stats = universe.fluid_network_stats(water_net).unwrap();
     assert!(
         stats.production > 0,
         "Water network should have active production from extractor: {stats:?}"
@@ -3595,11 +3596,11 @@ fn active_water_extractor_with_power_bootstrap_removal() {
     );
 
     // === Phase 2: Remove bootstrap power — system must self-sustain ===
-    world.remove_passive_generator(bootstrap_gen).unwrap();
+    universe.remove_passive_generator(bootstrap_gen).unwrap();
 
     // Snapshot coal count before self-sustaining phase.
     let coal_before_phase2 = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -3607,11 +3608,11 @@ fn active_water_extractor_with_power_bootstrap_removal() {
     // Run 2000 more ticks — the coal generator must keep the network alive
     // using coal from the miner and water from the extractor.
     for _ in 0..2_000 {
-        world.run();
+        universe.run();
     }
 
     // Pool level must stay within bounds.
-    let (level, capacity) = world.fluid_pool_level(water_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(water_net).unwrap();
     assert!(
         level <= capacity,
         "Pool level must not exceed capacity: level={level}, capacity={capacity}"
@@ -3620,7 +3621,7 @@ fn active_water_extractor_with_power_bootstrap_removal() {
     // The coal miner should still be producing (power network is live).
     // Coal count should have changed during the self-sustaining phase.
     let coal_after_phase2 = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -3631,7 +3632,7 @@ fn active_water_extractor_with_power_bootstrap_removal() {
     );
 
     // Water network should still show active production and consumption.
-    let stats = world.fluid_network_stats(water_net).unwrap();
+    let stats = universe.fluid_network_stats(water_net).unwrap();
     assert!(
         stats.production > 0,
         "Water extractor should still be producing after bootstrap removal: {stats:?}"
@@ -3645,15 +3646,15 @@ fn active_water_extractor_with_power_bootstrap_removal() {
 /// Flushing a network with online production/consumption returns an error.
 #[test]
 fn flush_errors_when_in_use() {
-    let (mut world, _segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, _segment_id, fluid_net) = setup_fluid_consumer_world();
 
     // Run until factory is online
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
     // Try to flush while in use
-    let result = world.flush_fluid_network(fluid_net);
+    let result = universe.flush_fluid_network(fluid_net);
     assert!(
         matches!(result, Err(FluidNetworkError::NetworkInUse)),
         "Should fail when network is in use: {result:?}"
@@ -3668,13 +3669,13 @@ fn flush_errors_when_in_use() {
 /// passive production exceeds consumption (surplus distribution).
 #[test]
 fn surplus_fills_buffer_above_consumption_rate() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Consumer: buffer_capacity=400, vpc=200, tpc=10 → consumes 20 mB/tick.
     // Without surplus distribution, buffer would plateau at 200 (vpc).
@@ -3690,30 +3691,30 @@ fn surplus_fills_buffer_above_consumption_rate() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Passive source producing 500 mB/tick (far exceeds consumer's 20 mB/tick demand)
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(fluid_net, 500)
         .unwrap();
-    world.add_tank_capacity(fluid_net, 100_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+    universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Run enough ticks for surplus distribution to fill the buffer
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
     // Check consumer buffer level via fluid_buffer_info
-    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
     assert!(
         !info.consumers.is_empty(),
         "Factory should have consumer buffers"
@@ -3733,13 +3734,13 @@ fn surplus_fills_buffer_above_consumption_rate() {
 /// with equal production and consumption rates.
 #[test]
 fn conservation_with_factory_production() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Producer factory: produces 100mB steam per 10 ticks
     let tpc = 10;
@@ -3752,31 +3753,31 @@ fn conservation_with_factory_production() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let fluid_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(fluid_net, 10_000).unwrap();
-    world.add_fluid_to_pool(fluid_net, 5_000).unwrap();
+    let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(fluid_net, 10_000).unwrap();
+    universe.add_fluid_to_pool(fluid_net, 5_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
 
     // Record initial pool level
-    let (initial_level, _) = world.fluid_pool_level(fluid_net).unwrap();
+    let (initial_level, _) = universe.fluid_pool_level(fluid_net).unwrap();
 
     // Run for many ticks
     for _ in 0..500 {
-        world.run();
+        universe.run();
     }
 
     // Pool should not have grown unboundedly — with only production and no
     // consumption, pool grows by producer deposits. This is correct behavior.
     // But pool should stay within capacity.
-    let (level, capacity) = world.fluid_pool_level(fluid_net).unwrap();
+    let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
     assert!(
         level <= capacity,
         "Pool level ({level}) should not exceed capacity ({capacity})"
@@ -3797,13 +3798,13 @@ fn conservation_with_factory_production() {
 /// when BOTH buffers are satisfied.
 #[test]
 fn factory_with_two_fluid_inputs_gates_on_both() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -3818,38 +3819,38 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Both networks have abundant supply.
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
-    let steam_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let steam_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(steam_net, 500)
         .unwrap();
-    world.add_tank_capacity(steam_net, 100_000).unwrap();
-    world.add_fluid_to_pool(steam_net, 50_000).unwrap();
+    universe.add_tank_capacity(steam_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(steam_net, 50_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 1, steam_net)
         .unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -3859,8 +3860,8 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
     drop(seg);
 
     // Both networks should report consumption.
-    let water_stats = world.fluid_network_stats(water_net).unwrap();
-    let steam_stats = world.fluid_network_stats(steam_net).unwrap();
+    let water_stats = universe.fluid_network_stats(water_net).unwrap();
+    let steam_stats = universe.fluid_network_stats(steam_net).unwrap();
     assert!(
         water_stats.consumption > 0,
         "Water network should have consumption"
@@ -3871,7 +3872,7 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
     );
 
     // Buffer info should show two consumers.
-    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
     assert_eq!(info.consumers.len(), 2, "Should have 2 consumer buffers");
     assert_eq!(info.consumers[0].fluid_type, WATER);
     assert_eq!(info.consumers[1].fluid_type, STEAM);
@@ -3881,13 +3882,13 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
 /// even if the other is abundant.
 #[test]
 fn dual_fluid_input_blocks_when_one_starved() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -3901,36 +3902,36 @@ fn dual_fluid_input_blocks_when_one_starved() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Water: abundant supply.
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     // Steam: NO source, NO pool fluid → zero satisfaction.
-    let steam_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(steam_net, 100_000).unwrap();
+    let steam_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(steam_net, 100_000).unwrap();
     // Intentionally no production and no pool fluid.
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 1, steam_net)
         .unwrap();
 
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert_eq!(
@@ -3943,13 +3944,13 @@ fn dual_fluid_input_blocks_when_one_starved() {
 /// input receives supply.
 #[test]
 fn dual_fluid_input_resumes_when_starved_input_supplied() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -3963,54 +3964,54 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Water: abundant.
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     // Steam: starts empty.
-    let steam_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(steam_net, 100_000).unwrap();
+    let steam_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(steam_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 1, steam_net)
         .unwrap();
 
     // Phase 1: stalled (no steam).
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
     let items_stalled = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
     assert_eq!(items_stalled, 0, "Should be stalled without steam");
 
     // Phase 2: add steam supply → factory should resume.
-    world
+    universe
         .add_passive_production_to_network(steam_net, 500)
         .unwrap();
-    world.add_fluid_to_pool(steam_net, 50_000).unwrap();
+    universe.add_fluid_to_pool(steam_net, 50_000).unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
     let items_after = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -4028,13 +4029,13 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
 /// should gate on all four buffers.
 #[test]
 fn factory_with_dual_inputs_and_dual_outputs() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
 
@@ -4050,52 +4051,52 @@ fn factory_with_dual_inputs_and_dual_outputs() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Input networks: abundant supply.
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
-    let steam_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let steam_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(steam_net, 500)
         .unwrap();
-    world.add_tank_capacity(steam_net, 100_000).unwrap();
-    world.add_fluid_to_pool(steam_net, 50_000).unwrap();
+    universe.add_tank_capacity(steam_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(steam_net, 50_000).unwrap();
 
     // Output networks: large tanks.
-    let heavy_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(heavy_net, 100_000).unwrap();
+    let heavy_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(heavy_net, 100_000).unwrap();
 
-    let light_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(light_net, 100_000).unwrap();
+    let light_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(light_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 1, steam_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 1, light_net)
         .unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
     // Factory should produce items.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -4105,13 +4106,13 @@ fn factory_with_dual_inputs_and_dual_outputs() {
     drop(seg);
 
     // All four networks should show activity.
-    assert!(world.fluid_network_stats(water_net).unwrap().consumption > 0);
-    assert!(world.fluid_network_stats(steam_net).unwrap().consumption > 0);
-    assert!(world.fluid_pool_level(heavy_net).unwrap().0 > 0);
-    assert!(world.fluid_pool_level(light_net).unwrap().0 > 0);
+    assert!(universe.fluid_network_stats(water_net).unwrap().consumption > 0);
+    assert!(universe.fluid_network_stats(steam_net).unwrap().consumption > 0);
+    assert!(universe.fluid_pool_level(heavy_net).unwrap().0 > 0);
+    assert!(universe.fluid_pool_level(light_net).unwrap().0 > 0);
 
     // Buffer info should show 2 consumers + 2 producers.
-    let info = world.factory_fluid_buffer_info(factory_ref).unwrap();
+    let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
     assert_eq!(info.consumers.len(), 2);
     assert_eq!(info.producers.len(), 2);
 }
@@ -4120,13 +4121,13 @@ fn factory_with_dual_inputs_and_dual_outputs() {
 /// is full, even if all inputs are satisfied and the other output has space.
 #[test]
 fn dual_io_blocks_when_one_output_full() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
 
@@ -4140,50 +4141,50 @@ fn dual_io_blocks_when_one_output_full() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Input: abundant.
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     // Heavy oil: tiny pool → will fill and block.
-    let heavy_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(heavy_net, 100).unwrap();
+    let heavy_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(heavy_net, 100).unwrap();
 
     // Light oil: large pool → never blocks.
-    let light_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(light_net, 100_000).unwrap();
+    let light_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(light_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 1, light_net)
         .unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
     // Heavy oil pool should be at capacity (the bottleneck).
-    let (heavy_level, heavy_cap) = world.fluid_pool_level(heavy_net).unwrap();
+    let (heavy_level, heavy_cap) = universe.fluid_pool_level(heavy_net).unwrap();
     assert_eq!(
         heavy_level, heavy_cap,
         "Heavy oil pool should be at capacity"
     );
 
     // Factory throughput limited by heavy oil blocking.
-    let seg = world.segment(segment_id).unwrap();
+    let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let items = seg.storages()[0].total_item_count();
     assert!(
@@ -4197,13 +4198,13 @@ fn dual_io_blocks_when_one_output_full() {
 /// Phase 2: add passive source → factory resumes producing items AND fluid.
 #[test]
 fn dual_io_resumes_when_input_supplied() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(10_000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(10_000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let tpc: u16 = 10;
     let vpc: u16 = 100;
@@ -4218,56 +4219,56 @@ fn dual_io_resumes_when_input_supplied() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Water input: NO source, NO pool → factory can't fill consumer buffer.
-    let water_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(water_net, 100_000).unwrap();
+    let water_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(water_net, 100_000).unwrap();
 
     // Heavy oil output: large pool.
-    let heavy_net = world.add_fluid_network(segment_id).unwrap();
-    world.add_tank_capacity(heavy_net, 100_000).unwrap();
+    let heavy_net = universe.add_fluid_network(segment_id).unwrap();
+    universe.add_tank_capacity(heavy_net, 100_000).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    world
+    universe
         .attach_fluid_input_to_network(factory_ref, 0, water_net)
         .unwrap();
-    world
+    universe
         .attach_fluid_output_to_network(factory_ref, 0, heavy_net)
         .unwrap();
 
     // Phase 1: stalled — no water.
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
     let items_stalled = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
     assert_eq!(items_stalled, 0, "Should be stalled without water");
 
-    let (heavy_level_stalled, _) = world.fluid_pool_level(heavy_net).unwrap();
+    let (heavy_level_stalled, _) = universe.fluid_pool_level(heavy_net).unwrap();
     assert_eq!(
         heavy_level_stalled, 0,
         "No heavy oil should be produced while stalled"
     );
 
     // Phase 2: add water supply → factory should resume.
-    world
+    universe
         .add_passive_production_to_network(water_net, 500)
         .unwrap();
-    world.add_fluid_to_pool(water_net, 50_000).unwrap();
+    universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
     let items_after = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
@@ -4277,7 +4278,7 @@ fn dual_io_resumes_when_input_supplied() {
     );
 
     // Heavy oil should now be produced.
-    let (heavy_level_after, _) = world.fluid_pool_level(heavy_net).unwrap();
+    let (heavy_level_after, _) = universe.fluid_pool_level(heavy_net).unwrap();
     assert!(
         heavy_level_after > 0,
         "Heavy oil should be produced after resume: level={heavy_level_after}"
@@ -4293,13 +4294,13 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
 
     // --- Control: both inputs at 100% satisfaction ---
     let control_items = {
-        let mut world = World::new_sequential();
+        let mut universe = Universe::new_sequential();
 
-        let power_node = world.add_power_node();
-        let _gen = world.add_passive_generator(10_000);
-        world.attach_passive_generator(_gen, power_node).unwrap();
+        let power_node = universe.add_power_node();
+        let _gen = universe.add_passive_generator(10_000);
+        universe.attach_passive_generator(_gen, power_node).unwrap();
 
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
             .factory(
@@ -4310,46 +4311,46 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             )
             .storage(100_000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_with_world(&world);
+            .build_with_world(&universe);
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment_id = universe.add_segment(segment).unwrap();
 
         // Both networks: production matches consumption → 100%.
-        let water_net = world.add_fluid_network(segment_id).unwrap();
-        world
+        let water_net = universe.add_fluid_network(segment_id).unwrap();
+        universe
             .add_passive_production_to_network(water_net, 10)
             .unwrap();
-        let steam_net = world.add_fluid_network(segment_id).unwrap();
-        world
+        let steam_net = universe.add_fluid_network(segment_id).unwrap();
+        universe
             .add_passive_production_to_network(steam_net, 10)
             .unwrap();
 
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-        world
+        universe
             .attach_fluid_input_to_network(factory_ref, 0, water_net)
             .unwrap();
-        world
+        universe
             .attach_fluid_input_to_network(factory_ref, 1, steam_net)
             .unwrap();
 
         for _ in 0..1000 {
-            world.run();
+            universe.run();
         }
 
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };
 
     // --- Brownout: water at 50%, steam at 100% ---
     let brownout_items = {
-        let mut world = World::new_sequential();
+        let mut universe = Universe::new_sequential();
 
-        let power_node = world.add_power_node();
-        let _gen = world.add_passive_generator(10_000);
-        world.attach_passive_generator(_gen, power_node).unwrap();
+        let power_node = universe.add_power_node();
+        let _gen = universe.add_passive_generator(10_000);
+        universe.attach_passive_generator(_gen, power_node).unwrap();
 
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
             .factory(
@@ -4360,34 +4361,34 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             )
             .storage(100_000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_with_world(&world);
+            .build_with_world(&universe);
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment_id = universe.add_segment(segment).unwrap();
 
         // Water: half production → 50% satisfaction.
-        let water_net = world.add_fluid_network(segment_id).unwrap();
-        world
+        let water_net = universe.add_fluid_network(segment_id).unwrap();
+        universe
             .add_passive_production_to_network(water_net, 5)
             .unwrap();
         // Steam: full production → 100% satisfaction.
-        let steam_net = world.add_fluid_network(segment_id).unwrap();
-        world
+        let steam_net = universe.add_fluid_network(segment_id).unwrap();
+        universe
             .add_passive_production_to_network(steam_net, 10)
             .unwrap();
 
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-        world
+        universe
             .attach_fluid_input_to_network(factory_ref, 0, water_net)
             .unwrap();
-        world
+        universe
             .attach_fluid_input_to_network(factory_ref, 1, steam_net)
             .unwrap();
 
         for _ in 0..1000 {
-            world.run();
+            universe.run();
         }
 
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.storages()[0].total_item_count()
     };

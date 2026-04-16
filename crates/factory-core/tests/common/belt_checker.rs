@@ -6,29 +6,29 @@
 //!
 //! ## Usage
 //!
-//! Replace `for _ in 0..N { world.run(); }` with:
+//! Replace `for _ in 0..N { universe.run(); }` with:
 //! ```ignore
-//! run_checked(&mut world, segment_id, N);
+//! run_checked(&mut universe, segment_id, N);
 //! ```
 //!
 //! For multi-phase tests that need interleaved assertions:
 //! ```ignore
-//! let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+//! let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
 //! for _ in 0..30 {
-//!     world.run();
-//!     checker.verify_world(&world);
+//!     universe.run();
+//!     checker.verify_world(&universe);
 //! }
 //! // ... assertions ...
 //! for _ in 0..100 {
-//!     world.run();
-//!     checker.verify_world(&world);
+//!     universe.run();
+//!     checker.verify_world(&universe);
 //! }
 //! ```
 
 use factory_core::logistics::Belt;
 use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::power::PowerNetwork;
-use factory_core::world::{Segment, World};
+use factory_core::world::{Segment, Universe};
 use factory_types::{ItemType, SegmentId};
 
 // =========================================================================
@@ -65,12 +65,12 @@ impl BeltOrderChecker {
         }
     }
 
-    /// Snapshot all belts across the given segments in a world.
-    pub fn from_world(world: &World, segment_ids: &[SegmentId]) -> Self {
+    /// Snapshot all belts across the given segments in a universe.
+    pub fn from_world(universe: &Universe, segment_ids: &[SegmentId]) -> Self {
         let segments = segment_ids
             .iter()
             .map(|&id| {
-                let seg = world.segment(id).expect("segment should exist");
+                let seg = universe.segment(id).expect("segment should exist");
                 let guard = seg.lock().expect("segment lock");
                 snapshot_segment(&guard)
             })
@@ -90,10 +90,10 @@ impl BeltOrderChecker {
         verify_belts(&mut self.segments[0], segment);
     }
 
-    /// Verify FIFO invariant for all tracked segments in a world, then update.
-    pub fn verify_world(&mut self, world: &World) {
+    /// Verify FIFO invariant for all tracked segments in a universe, then update.
+    pub fn verify_world(&mut self, universe: &Universe) {
         for (i, &seg_id) in self.segment_ids.iter().enumerate() {
-            let seg = world.segment(seg_id).expect("segment should exist");
+            let seg = universe.segment(seg_id).expect("segment should exist");
             let guard = seg.lock().expect("segment lock");
             verify_belts(&mut self.segments[i], &guard);
         }
@@ -109,9 +109,9 @@ impl BeltOrderChecker {
     }
 
     /// Re-snapshot all tracked segments after mutations.
-    pub fn reset_from_world(&mut self, world: &World) {
+    pub fn reset_from_world(&mut self, universe: &Universe) {
         for (i, &seg_id) in self.segment_ids.iter().enumerate() {
-            let seg = world.segment(seg_id).expect("segment should exist");
+            let seg = universe.segment(seg_id).expect("segment should exist");
             let guard = seg.lock().expect("segment lock");
             self.segments[i] = snapshot_segment(&guard);
         }
@@ -212,23 +212,23 @@ fn verify_belts(snapshots: &mut Vec<BeltSnapshot>, segment: &Segment) {
 // Convenience Free Functions
 // =========================================================================
 
-/// Run `ticks` simulation steps on a world, verifying belt FIFO invariant
+/// Run `ticks` simulation steps on a universe, verifying belt FIFO invariant
 /// each tick for the given segment.
-pub fn run_checked(world: &mut World, segment_id: SegmentId, ticks: u32) {
-    let mut checker = BeltOrderChecker::from_world(world, &[segment_id]);
+pub fn run_checked(universe: &mut Universe, segment_id: SegmentId, ticks: u32) {
+    let mut checker = BeltOrderChecker::from_world(universe, &[segment_id]);
     for _ in 0..ticks {
-        world.run();
-        checker.verify_world(world);
+        universe.run();
+        checker.verify_world(universe);
     }
 }
 
-/// Run `ticks` simulation steps on a world, verifying belt FIFO invariant
+/// Run `ticks` simulation steps on a universe, verifying belt FIFO invariant
 /// each tick for multiple segments.
-pub fn run_checked_multi(world: &mut World, segment_ids: &[SegmentId], ticks: u32) {
-    let mut checker = BeltOrderChecker::from_world(world, segment_ids);
+pub fn run_checked_multi(universe: &mut Universe, segment_ids: &[SegmentId], ticks: u32) {
+    let mut checker = BeltOrderChecker::from_world(universe, segment_ids);
     for _ in 0..ticks {
-        world.run();
-        checker.verify_world(world);
+        universe.run();
+        checker.verify_world(universe);
     }
 }
 

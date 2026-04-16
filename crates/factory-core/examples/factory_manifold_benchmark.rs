@@ -59,7 +59,7 @@ use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
 use factory_core::utils::print_batch_metrics;
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_core::world::mutation::{BeltEndpointRef, PendingEdgeSpec, StationSpec};
 use factory_types::{
     BeltDistance, BeltSpeed, Coordinates, DroneNetworkId, ItemType, PowerNetworkId, PowerNodeId,
@@ -261,7 +261,7 @@ fn build_source_segment(
     n: usize,
     power_node: PowerNodeId,
     cfg: SlotLimitConfigId,
-    world: &World,
+    universe: &Universe,
 ) -> SimpleSegmentLayout {
     let mut builder = SegmentBuilder::new()
         .factories(
@@ -276,7 +276,7 @@ fn build_source_segment(
     let edges = fan_in_edges(0, 0, n, 0, INTER_BELT_LEN, BELT_SPEED);
     builder = apply_edges(builder, edges);
 
-    let segment = builder.build_with_world(world);
+    let segment = builder.build_with_world(universe);
     SimpleSegmentLayout { segment }
 }
 
@@ -294,7 +294,7 @@ fn build_single_row_segment(
     output_qty: u16,
     power_node: PowerNodeId,
     cfg: SlotLimitConfigId,
-    world: &World,
+    universe: &Universe,
 ) -> SimpleSegmentLayout {
     let mut builder = SegmentBuilder::new()
         // N processors
@@ -320,7 +320,7 @@ fn build_single_row_segment(
     let edges = fan_in_edges(0, 0, n, 1, INTER_BELT_LEN, BELT_SPEED);
     builder = apply_edges(builder, edges);
 
-    let segment = builder.build_with_world(world);
+    let segment = builder.build_with_world(universe);
     SimpleSegmentLayout { segment }
 }
 
@@ -337,7 +337,7 @@ struct SimpleSegmentLayout {
 /// Belt: collection_storage → supply_slot (items flow out via drone).
 /// Returns the local station index (0-based, sequential per segment).
 fn add_supply_station(
-    world: &mut World,
+    universe: &mut Universe,
     seg_id: SegmentId,
     item: ItemType,
     collection_storage_id: StorageId,
@@ -345,7 +345,7 @@ fn add_supply_station(
     power_net: Option<PowerNetworkId>,
     coords: Coordinates,
 ) -> StationId {
-    let result = world
+    let result = universe
         .mutate_segment(seg_id, |m| {
             let station = m.add_station(StationSpec {
                 config: StationConfig::new(
@@ -379,7 +379,7 @@ fn add_supply_station(
 /// Belt: demand_slot → demand_storage (delivered items flow in from drone).
 /// Returns the local station index.
 fn add_demand_station(
-    world: &mut World,
+    universe: &mut Universe,
     seg_id: SegmentId,
     item: ItemType,
     demand_storage_id: StorageId,
@@ -387,7 +387,7 @@ fn add_demand_station(
     power_net: Option<PowerNetworkId>,
     coords: Coordinates,
 ) -> StationId {
-    let result = world
+    let result = universe
         .mutate_segment(seg_id, |m| {
             let station = m.add_station(StationSpec {
                 config: StationConfig::new(
@@ -417,23 +417,28 @@ fn add_demand_station(
 }
 
 /// Pre-seeds a supply station with initial items to bootstrap the pipeline.
-fn seed_supply_station(world: &mut World, seg_id: SegmentId, station_local: StationId, count: u16) {
+fn seed_supply_station(
+    universe: &mut Universe,
+    seg_id: SegmentId,
+    station_local: StationId,
+    count: u16,
+) {
     let station_ref = StationRef {
         segment: seg_id,
         local: station_local,
     };
-    world.station_slot_add_items(station_ref, StationSlotId(0), count);
+    universe.station_slot_add_items(station_ref, StationSlotId(0), count);
 }
 
 /// Pre-seeds a demand storage with items to bootstrap production without waiting for drones.
 fn seed_demand_storage(
-    world: &mut World,
+    universe: &mut Universe,
     seg_id: SegmentId,
     storage_id: StorageId,
     item: ItemType,
     count: u16,
 ) {
-    world
+    universe
         .storage_push_stacks(
             StorageRef::new(seg_id, storage_id),
             &[Stack::new(item, count)],
@@ -491,19 +496,19 @@ fn main() {
     eprintln!("Drone travel:  1 tick one-way (fast benchmark mode)");
     eprintln!();
 
-    // Build world
-    let mut world = World::new_with_threads(config.thread_count);
+    // Build universe
+    let mut universe = Universe::new_with_threads(config.thread_count);
 
     // Stack size scales with N so each belt carries enough items per tick to match
     // factory demand. Each segment produces N/10 items/tick; the supply chain must sustain
     // that rate. At N=10: stack_size=1, N=100: 10, N=1000: 100.
     let stack_size = ((n / 10) as u16).max(1);
-    world.set_stack_size_config(StackSizeConfig::new(stack_size));
+    universe.set_stack_size_config(StackSizeConfig::new(stack_size));
 
     // Fast drone transport: 1-tick one-way, no distance scaling.
     // This decouples benchmark throughput from station spacing so efficiency
     // reflects belt/router performance rather than drone travel latency.
-    let drone_cost_id = world.add_transport_cost_config(TransportCostConfig {
+    let drone_cost_id = universe.add_transport_cost_config(TransportCostConfig {
         local_static_energy: 0,
         local_energy_per_distance: 0,
         local_static_ticks: 1,
@@ -514,18 +519,18 @@ fn main() {
         global_distance_per_tick: 0,
         max_drone_capacity: 0,
     });
-    let drone_net = world.add_drone_network_with_config(drone_cost_id);
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let drone_net = universe.add_drone_network_with_config(drone_cost_id);
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power networks (one per segment)
     let mut power_nodes: Vec<PowerNodeId> = Vec::new();
     let mut power_nets: Vec<PowerNetworkId> = Vec::new();
     for _ in 0..8 {
-        let node = world.add_power_node();
-        let net = world.network_for_node(node).unwrap();
+        let node = universe.add_power_node();
+        let net = universe.network_for_node(node).unwrap();
         // Generous power budget (factories run at full speed)
-        let pg = world.add_passive_generator(((n as u64) * ENERGY_PER_TICK * 20) as u32);
-        world.attach_passive_generator(pg, node).unwrap();
+        let pg = universe.add_passive_generator(((n as u64) * ENERGY_PER_TICK * 20) as u32);
+        universe.attach_passive_generator(pg, node).unwrap();
         power_nodes.push(node);
         power_nets.push(net);
     }
@@ -535,39 +540,39 @@ fn main() {
     // =========================================================================
 
     // Segment 0: N source factories → ITEM_1 (×1 per cycle)
-    let seg0_layout = build_source_segment(n, power_nodes[0], cfg, &world);
-    let seg0_id = world.add_segment(seg0_layout.segment).unwrap();
+    let seg0_layout = build_source_segment(n, power_nodes[0], cfg, &universe);
+    let seg0_id = universe.add_segment(seg0_layout.segment).unwrap();
 
     // Segments 1-7: linear pass-through chain (each 1:1 processor)
     let seg1_layout =
-        build_single_row_segment(n, ITEM_1, 1, ITEM_2, 1, power_nodes[1], cfg, &world);
-    let seg1_id = world.add_segment(seg1_layout.segment).unwrap();
+        build_single_row_segment(n, ITEM_1, 1, ITEM_2, 1, power_nodes[1], cfg, &universe);
+    let seg1_id = universe.add_segment(seg1_layout.segment).unwrap();
 
     let seg2_layout =
-        build_single_row_segment(n, ITEM_2, 1, ITEM_3, 1, power_nodes[2], cfg, &world);
-    let seg2_id = world.add_segment(seg2_layout.segment).unwrap();
+        build_single_row_segment(n, ITEM_2, 1, ITEM_3, 1, power_nodes[2], cfg, &universe);
+    let seg2_id = universe.add_segment(seg2_layout.segment).unwrap();
 
     let seg3_layout =
-        build_single_row_segment(n, ITEM_3, 1, ITEM_4, 1, power_nodes[3], cfg, &world);
-    let seg3_id = world.add_segment(seg3_layout.segment).unwrap();
+        build_single_row_segment(n, ITEM_3, 1, ITEM_4, 1, power_nodes[3], cfg, &universe);
+    let seg3_id = universe.add_segment(seg3_layout.segment).unwrap();
 
     let seg4_layout =
-        build_single_row_segment(n, ITEM_4, 1, ITEM_5, 1, power_nodes[4], cfg, &world);
-    let seg4_id = world.add_segment(seg4_layout.segment).unwrap();
+        build_single_row_segment(n, ITEM_4, 1, ITEM_5, 1, power_nodes[4], cfg, &universe);
+    let seg4_id = universe.add_segment(seg4_layout.segment).unwrap();
 
     let seg5_layout =
-        build_single_row_segment(n, ITEM_5, 1, ITEM_6, 1, power_nodes[5], cfg, &world);
-    let seg5_id = world.add_segment(seg5_layout.segment).unwrap();
+        build_single_row_segment(n, ITEM_5, 1, ITEM_6, 1, power_nodes[5], cfg, &universe);
+    let seg5_id = universe.add_segment(seg5_layout.segment).unwrap();
 
     let seg6_layout =
-        build_single_row_segment(n, ITEM_6, 1, ITEM_7, 1, power_nodes[6], cfg, &world);
-    let seg6_id = world.add_segment(seg6_layout.segment).unwrap();
+        build_single_row_segment(n, ITEM_6, 1, ITEM_7, 1, power_nodes[6], cfg, &universe);
+    let seg6_id = universe.add_segment(seg6_layout.segment).unwrap();
 
     let seg7_layout =
-        build_single_row_segment(n, ITEM_7, 1, FINAL_ITEM, 1, power_nodes[7], cfg, &world);
-    let seg7_id = world.add_segment(seg7_layout.segment).unwrap();
+        build_single_row_segment(n, ITEM_7, 1, FINAL_ITEM, 1, power_nodes[7], cfg, &universe);
+    let seg7_id = universe.add_segment(seg7_layout.segment).unwrap();
 
-    eprintln!("All 8 segments built and added to world.");
+    eprintln!("All 8 segments built and added to universe.");
 
     // =========================================================================
     // Add drone stations (connected to supply/demand storages via belts)
@@ -576,7 +581,7 @@ fn main() {
 
     // --- Segment 0: exports ITEM_1 (storage 0) to Seg 1 ---
     let seg0_supply = add_supply_station(
-        &mut world,
+        &mut universe,
         seg0_id,
         ITEM_1,
         StorageId::new(0),
@@ -587,7 +592,7 @@ fn main() {
 
     // --- Segment 1: imports ITEM_1, exports ITEM_2 ---
     let _seg1_demand = add_demand_station(
-        &mut world,
+        &mut universe,
         seg1_id,
         ITEM_1,
         StorageId::new(0),
@@ -596,7 +601,7 @@ fn main() {
         Coordinates::new(300, 0),
     );
     let _seg1_supply = add_supply_station(
-        &mut world,
+        &mut universe,
         seg1_id,
         ITEM_2,
         StorageId::new(1),
@@ -607,7 +612,7 @@ fn main() {
 
     // --- Segment 2: imports ITEM_2, exports ITEM_3 ---
     let _seg2_demand = add_demand_station(
-        &mut world,
+        &mut universe,
         seg2_id,
         ITEM_2,
         StorageId::new(0),
@@ -616,7 +621,7 @@ fn main() {
         Coordinates::new(600, 0),
     );
     let _seg2_supply = add_supply_station(
-        &mut world,
+        &mut universe,
         seg2_id,
         ITEM_3,
         StorageId::new(1),
@@ -627,7 +632,7 @@ fn main() {
 
     // --- Segment 3: imports ITEM_3, exports ITEM_4 ---
     let _seg3_demand = add_demand_station(
-        &mut world,
+        &mut universe,
         seg3_id,
         ITEM_3,
         StorageId::new(0),
@@ -636,7 +641,7 @@ fn main() {
         Coordinates::new(900, 0),
     );
     let _seg3_supply = add_supply_station(
-        &mut world,
+        &mut universe,
         seg3_id,
         ITEM_4,
         StorageId::new(1),
@@ -647,7 +652,7 @@ fn main() {
 
     // --- Segment 4: imports ITEM_4, exports ITEM_5 ---
     let _seg4_demand = add_demand_station(
-        &mut world,
+        &mut universe,
         seg4_id,
         ITEM_4,
         StorageId::new(0),
@@ -656,7 +661,7 @@ fn main() {
         Coordinates::new(1200, 0),
     );
     let _seg4_supply = add_supply_station(
-        &mut world,
+        &mut universe,
         seg4_id,
         ITEM_5,
         StorageId::new(1),
@@ -667,7 +672,7 @@ fn main() {
 
     // --- Segment 5: imports ITEM_5, exports ITEM_6 ---
     let _seg5_demand = add_demand_station(
-        &mut world,
+        &mut universe,
         seg5_id,
         ITEM_5,
         StorageId::new(0),
@@ -676,7 +681,7 @@ fn main() {
         Coordinates::new(1500, 0),
     );
     let _seg5_supply = add_supply_station(
-        &mut world,
+        &mut universe,
         seg5_id,
         ITEM_6,
         StorageId::new(1),
@@ -687,7 +692,7 @@ fn main() {
 
     // --- Segment 6: imports ITEM_6, exports ITEM_7 ---
     let _seg6_demand = add_demand_station(
-        &mut world,
+        &mut universe,
         seg6_id,
         ITEM_6,
         StorageId::new(0),
@@ -696,7 +701,7 @@ fn main() {
         Coordinates::new(1800, 0),
     );
     let _seg6_supply = add_supply_station(
-        &mut world,
+        &mut universe,
         seg6_id,
         ITEM_7,
         StorageId::new(1),
@@ -707,7 +712,7 @@ fn main() {
 
     // --- Segment 7: imports ITEM_7 (storage 0), no export ---
     let _seg7_demand = add_demand_station(
-        &mut world,
+        &mut universe,
         seg7_id,
         ITEM_7,
         StorageId::new(0),
@@ -725,7 +730,7 @@ fn main() {
     // 50 items per factory gives ~50 ticks of coverage before Seg 0 self-sustains.
     let bootstrap_count = (n as u16).saturating_mul(50).min(STATION_CAPACITY);
 
-    seed_supply_station(&mut world, seg0_id, seg0_supply, bootstrap_count);
+    seed_supply_station(&mut universe, seg0_id, seg0_supply, bootstrap_count);
 
     // Pre-seed all demand storages with 20 items per factory to cover
     // drone pipeline latency so segments start producing immediately.
@@ -742,7 +747,7 @@ fn main() {
     ];
     for (seg_id, item) in demand_seeds {
         seed_demand_storage(
-            &mut world,
+            &mut universe,
             seg_id,
             StorageId::new(0),
             item,
@@ -765,7 +770,7 @@ fn main() {
     let start = Instant::now();
 
     for _ in 0..config.num_ticks {
-        world.run();
+        universe.run();
     }
 
     let elapsed = start.elapsed();
@@ -775,14 +780,14 @@ fn main() {
     // =========================================================================
 
     // Count final items in all terminal storages
-    let final_items = world
+    let final_items = universe
         .storage_item_count(StorageRef::new(seg7_id, StorageId::new(1)))
         .unwrap_or(0);
 
     // Count items in transit across all segments
     let mut items_in_transit: u32 = 0;
     for &seg_id in &all_seg_ids {
-        if let Some(seg) = world.segment(seg_id) {
+        if let Some(seg) = universe.segment(seg_id) {
             let guard = seg.lock().unwrap();
             for belt in guard.belts() {
                 items_in_transit += belt.item_count() as u32;
@@ -809,7 +814,7 @@ fn main() {
         elapsed.as_secs_f64() * 1000.0 / config.num_ticks as f64
     );
 
-    print_batch_metrics(&world, &all_seg_ids);
+    print_batch_metrics(&universe, &all_seg_ids);
 
     eprintln!();
     eprintln!("Trace: factory_manifold_benchmark.json");

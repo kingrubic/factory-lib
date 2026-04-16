@@ -1,14 +1,14 @@
-//! Fluid tank SoA storage for World-level tank management.
+//! Fluid tank SoA storage for Universe-level tank management.
 //!
 //! Tanks provide pool capacity to fluid networks and are attached to fluid nodes.
-//! This module provides the SoA storage for tank data, used by World to track
+//! This module provides the SoA storage for tank data, used by Universe to track
 //! tanks across all fluid networks.
 //!
 //! ## Slot lifecycle invariants
 //!
 //! `FluidTankId` is a narrow `u16` slot index (post-#82); the per-slot
 //! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
-//! only at wire ingress via `World::validate_fluid_tank_ref` +
+//! only at wire ingress via `Universe::validate_fluid_tank_ref` +
 //! `ValidatedFluidTankRef`. Internal `is_valid` checks are pure liveness.
 //!
 //! The hand-rolled `add` and the macro-emitted `remove`/`tombstone` are the
@@ -206,7 +206,7 @@ mod tests {
         // compare equal, and internal `is_valid` is pure liveness. So
         // the stale id transparently reads the reused slot's data.
         // Wire-level ABA detection lives in
-        // `World::validate_fluid_tank_ref` via the sidecar.
+        // `Universe::validate_fluid_tank_ref` via the sidecar.
         let tank2 = tanks.add(9999, node);
         assert_eq!(tank2.idx(), tank.idx());
         assert_eq!(tanks.generation(tank2.idx()), Some(1));

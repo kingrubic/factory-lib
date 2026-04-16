@@ -15,7 +15,7 @@ tests/
 ├── logistics/           # Belt + buffer interactions (backpressure, travel times, routers)
 ├── power/               # Power systems (fuel bootstrap, partial satisfaction)
 ├── production/          # Factory + buffer chains (factory_arrays, simple_chain, recipe_change)
-├── world/               # World orchestration (orchestrator, fluid integration)
+├── universe/               # Universe orchestration (orchestrator, fluid integration)
 └── *.rs                 # Entry point files declaring submodules
 ```
 

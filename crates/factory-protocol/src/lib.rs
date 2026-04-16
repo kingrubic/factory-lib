@@ -1,7 +1,7 @@
 //! Network protocol messages for factory-lib client/server communication.
 //!
 //! This crate defines the wire format for minimal-sync lockstep simulation:
-//! - Server runs full World simulation authoritatively
+//! - Server runs full Universe simulation authoritatively
 //! - Clients run local simulation of their assigned segment graph
 //! - Server only sends what clients can't compute locally
 //!
@@ -27,7 +27,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// Contains data the client cannot compute locally:
 /// - Cross-segment drone flights entering the client's segment graph
 /// - Mutations scheduled and applied this tick
-/// - Periodic world-state checksum for desync detection
+/// - Periodic universe-state checksum for desync detection
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
     /// Current simulation tick.
@@ -41,15 +41,15 @@ pub struct ServerTick {
     /// Mutations newly accepted by the server this tick, scheduled for a future `apply_at_tick`.
     /// Broadcast to all clients so they can queue them for deterministic application.
     pub mutations_scheduled: Vec<MutationScheduled>,
-    /// Authoritative `World::state_hash` at the end of this tick, emitted
+    /// Authoritative `Universe::state_hash` at the end of this tick, emitted
     /// every `CHECKSUM_INTERVAL_TICKS` ticks (`None` on off-cadence ticks).
-    /// The client compares this against its own post-tick `World::state_hash`
+    /// The client compares this against its own post-tick `Universe::state_hash`
     /// and emits a `ClientRequestResync` on mismatch.
     ///
-    /// Under Refactor B (segment groups → per-`World` replication) this
+    /// Under Refactor B (segment groups → per-`Universe` replication) this
     /// becomes a `Vec<(WorldId, u64)>` keyed by the client's subscribed
     /// worlds. For Refactor A the simulation has a single monolithic
-    /// `World` and a single `Option<u64>` is sufficient.
+    /// `Universe` and a single `Option<u64>` is sufficient.
     pub world_checksum: Option<u64>,
 }
 
@@ -78,7 +78,7 @@ pub struct DroneFlightSchedule {
 /// Welcome message sent after successful connection.
 ///
 /// Contains the client's assigned segment graph and initial tick.
-/// Full world state follows as a separate `WorldSnapshot` message.
+/// Full universe state follows as a separate `UniverseSnapshot` message.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerWelcome {
     /// Segments assigned to this client (connected graph via belt edges).
@@ -118,7 +118,7 @@ pub struct ClientTickAck {
 /// Wire-format fluid network reference carrying the client's claimed
 /// per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_fluid_network_ref`, which
+/// Server resolves this via `Universe::validate_fluid_network_ref`, which
 /// checks `generation` against the segment's `fluid_network_generations`
 /// sidecar and returns an unforgeable `ValidatedFluidNetworkRef` on
 /// success or a `StaleRefError` on mismatch.
@@ -139,7 +139,7 @@ pub struct WireFluidNetworkRef {
 /// Wire-format fluid consumer buffer reference carrying the client's
 /// claimed per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_fluid_consumer_ref`, which
+/// Server resolves this via `Universe::validate_fluid_consumer_ref`, which
 /// checks `generation` against the per-slot sidecar inside
 /// `FluidConsumerBufferArrays` and returns an unforgeable
 /// `ValidatedFluidConsumerRef` on success or a `StaleRefError` on
@@ -156,7 +156,7 @@ pub struct WireFluidConsumerRef {
 /// Wire-format fluid producer buffer reference carrying the client's
 /// claimed per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_fluid_producer_ref`. See
+/// Server resolves this via `Universe::validate_fluid_producer_ref`. See
 /// [`WireFluidConsumerRef`] for the full rationale; this is the
 /// symmetric producer-side type. See umbrella #72 and issue #90.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,7 +168,7 @@ pub struct WireFluidProducerRef {
 /// Wire-format storage reference carrying the client's claimed per-slot
 /// generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_storage_ref`, which checks
+/// Server resolves this via `Universe::validate_storage_ref`, which checks
 /// `generation` against the per-slot sidecar inside `StorageArrays` and
 /// returns an unforgeable `ValidatedStorageRef` on success or a
 /// `StaleRefError` on mismatch. See umbrella #72 and issue #77.
@@ -189,7 +189,7 @@ pub struct WireStorageRef {
 /// Wire-format connection-buffer reference carrying the client's claimed
 /// per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_connection_buffer_ref`, which
+/// Server resolves this via `Universe::validate_connection_buffer_ref`, which
 /// checks `generation` against the per-slot sidecar inside
 /// `ConnectionBufferArrays` and returns an unforgeable
 /// `ValidatedConnectionBufferRef` on success or a `StaleRefError` on
@@ -211,7 +211,7 @@ pub struct WireConnectionBufferRef {
 /// Wire-format router reference carrying the client's claimed per-slot
 /// generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_router_ref`, which checks
+/// Server resolves this via `Universe::validate_router_ref`, which checks
 /// `generation` against the per-slot sidecar inside `RouterArrays` and
 /// returns an unforgeable `ValidatedRouterRef` on success or a
 /// `StaleRefError` on mismatch. See umbrella #72 and issue #79.
@@ -232,7 +232,7 @@ pub struct WireRouterRef {
 /// Wire-format belt reference carrying the client's claimed per-slot
 /// generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_belt_ref`, which checks
+/// Server resolves this via `Universe::validate_belt_ref`, which checks
 /// `generation` against the per-slot sidecar inside `BeltSleepArrays`
 /// and returns an unforgeable `ValidatedBeltRef` on success or a
 /// `StaleRefError` on mismatch. See umbrella #72 and issue #80.
@@ -253,7 +253,7 @@ pub struct WireBeltRef {
 /// Wire-format factory reference carrying the client's claimed per-slot
 /// generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_factory_ref`, which checks
+/// Server resolves this via `Universe::validate_factory_ref`, which checks
 /// `generation` against the per-slot sidecar inside `FactoryArrays` and
 /// returns an unforgeable `ValidatedFactoryRef` on success or a
 /// `StaleRefError` on mismatch. See umbrella #72 and issue #81.
@@ -274,7 +274,7 @@ pub struct WireFactoryRef {
 /// Wire-format fluid tank reference carrying the client's claimed
 /// per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_fluid_tank_ref`, which
+/// Server resolves this via `Universe::validate_fluid_tank_ref`, which
 /// checks `generation` against the per-slot sidecar inside
 /// `FluidTankArrays` and returns an unforgeable `ValidatedFluidTankRef`
 /// on success or a `StaleRefError` on mismatch. See umbrella #72 and
@@ -296,7 +296,7 @@ pub struct WireFluidTankRef {
 /// Wire-format passive fluid source reference carrying the client's
 /// claimed per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_passive_fluid_source_ref`,
+/// Server resolves this via `Universe::validate_passive_fluid_source_ref`,
 /// which checks `generation` against the per-slot sidecar inside
 /// `PassiveFluidSourceArrays` and returns an unforgeable
 /// `ValidatedPassiveFluidSourceRef` on success or a `StaleRefError` on
@@ -318,7 +318,7 @@ pub struct WirePassiveFluidSourceRef {
 /// Wire-format power consumer reference carrying the client's claimed
 /// per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_power_consumer_ref`, which
+/// Server resolves this via `Universe::validate_power_consumer_ref`, which
 /// checks `generation` against the per-slot sidecar inside
 /// `StationPowerBuffers` and returns an unforgeable
 /// `ValidatedPowerConsumerRef` on success or a `StaleRefError` on
@@ -341,7 +341,7 @@ pub struct WirePowerConsumerRef {
 /// Wire-format station reference carrying the client's claimed per-slot
 /// generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_station_ref`, which checks
+/// Server resolves this via `Universe::validate_station_ref`, which checks
 /// `generation` against the per-slot sidecar inside
 /// `SegmentStationArrays` and returns an unforgeable
 /// `ValidatedStationRef` on success or a `StaleRefError` on mismatch.
@@ -361,14 +361,14 @@ pub struct WireStationRef {
 }
 
 // =============================================================================
-// World-level power wire refs (#83)
+// Universe-level power wire refs (#83)
 // =============================================================================
 //
-// World-level power ids are bare ids (no `{ segment, local }` wrapper
-// needed — they live directly on `World`). The wire refs carry the id
+// Universe-level power ids are bare ids (no `{ segment, local }` wrapper
+// needed — they live directly on `Universe`). The wire refs carry the id
 // plus the client's claimed per-slot generation. Server resolves via
-// `World::validate_*_ref`, which checks against the u16 sidecar inside
-// the corresponding SoA container in `world/power_api.rs`.
+// `Universe::validate_*_ref`, which checks against the u16 sidecar inside
+// the corresponding SoA container in `universe/power_api.rs`.
 //
 // No wire handler consumes these yet. TODO(#86).
 
@@ -410,8 +410,8 @@ pub struct WireCyclicGeneratorRef {
 /// Wire-format power network reference carrying the client's claimed
 /// per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_power_network_ref`, which
-/// checks `generation` against `World.power_network_generations` and
+/// Server resolves this via `Universe::validate_power_network_ref`, which
+/// checks `generation` against `Universe.power_network_generations` and
 /// returns an unforgeable `ValidatedPowerNetworkRef` on success or a
 /// `StaleRefError` on mismatch. Generation bumps happen when a freed
 /// `PowerNetworkId` slot is reused by `PowerNetAlloc` — either through
@@ -429,7 +429,7 @@ pub struct WirePowerNetworkRef {
 /// Wire-format drone network reference carrying the client's claimed
 /// per-slot generation for wire-ABA validation.
 ///
-/// Server resolves this via `World::validate_drone_network_ref`. No
+/// Server resolves this via `Universe::validate_drone_network_ref`. No
 /// remove path exists for drone networks today, so the sidecar
 /// populates only on fresh allocation (generation stays `0` until a
 /// future `remove_drone_network` API lands). See umbrella #72 and

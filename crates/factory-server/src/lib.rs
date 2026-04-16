@@ -5,9 +5,9 @@
 //! by the embedding application.
 //!
 //! `DedicatedServer { host: SimHost, server: ServerSubsystem }` is the top-level
-//! container and the sole owner of `World` on the server side. The non-owning
+//! container and the sole owner of `Universe` on the server side. The non-owning
 //! `ServerSubsystem` sidecar holds client registry, pending mutations, and the
-//! apply-delay function. Methods that need to mutate both `World` and sidecar
+//! apply-delay function. Methods that need to mutate both `Universe` and sidecar
 //! fields live on the transient `ServerView<'a>` wrapper, constructed via
 //! `DedicatedServer::view_mut`.
 //!
@@ -20,7 +20,7 @@
 //! # Usage
 //!
 //! ```ignore
-//! let mut server = DedicatedServer::new(world);
+//! let mut server = DedicatedServer::new(universe);
 //!
 //! // Client connects (your networking layer handles this)
 //! let outputs = server.process(ServerInput::AssignClient {
@@ -47,7 +47,9 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use factory_core::world::{CommitResult, ItemLossReport, MutationError, World, WorldSnapshot};
+use factory_core::world::{
+    CommitResult, ItemLossReport, MutationError, Universe, UniverseSnapshot,
+};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
@@ -81,9 +83,9 @@ pub enum ServerInput {
         request: MutationRequest,
     },
     /// Client requests a resync because its locally-computed state hash
-    /// diverged from a server-broadcast [`World::state_hash`] checksum (or
-    /// for any other reason the client considers its local world
-    /// untrustworthy). The server responds with a [`ServerOutput::SendWorldSnapshot`]
+    /// diverged from a server-broadcast [`Universe::state_hash`] checksum (or
+    /// for any other reason the client considers its local universe
+    /// untrustworthy). The server responds with a [`ServerOutput::SendUniverseSnapshot`]
     /// and marks the client [`ClientSyncState::AwaitingResync`] until the
     /// next ack arrives or [`RESYNC_TIMEOUT`] elapses.
     ///
@@ -92,7 +94,7 @@ pub enum ServerInput {
     /// Both are passed through for logging / future delta-resync optimisations
     /// and are not load-bearing for the snapshot response itself.
     ///
-    /// [`World::state_hash`]: factory_core::world::World::state_hash
+    /// [`Universe::state_hash`]: factory_core::world::Universe::state_hash
     ClientRequestResync {
         client: ClientHandle,
         at_tick: Ticks,
@@ -109,7 +111,7 @@ pub enum ServerOutput {
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
         mutations_applied: Vec<AppliedMutation>,
-        /// Authoritative `World::state_hash` at the end of this tick.
+        /// Authoritative `Universe::state_hash` at the end of this tick.
         /// `Some` on every `CHECKSUM_INTERVAL_TICKS`-th tick, `None` otherwise.
         /// Shared across all clients for the same tick (the server computes
         /// it once). Clients compare against their local hash and issue a
@@ -124,10 +126,10 @@ pub enum ServerOutput {
     },
     /// Broadcast a scheduled mutation to all clients.
     BroadcastMutationScheduled(MutationScheduled),
-    /// Send a full world snapshot to a client (initial sync or resync).
-    SendWorldSnapshot {
+    /// Send a full universe snapshot to a client (initial sync or resync).
+    SendUniverseSnapshot {
         client: ClientHandle,
-        snapshot: Box<WorldSnapshot>,
+        snapshot: Box<UniverseSnapshot>,
         /// Mutations scheduled but not yet applied. Client queues these
         /// for future application at their `apply_at_tick`.
         pending_mutations: Vec<MutationScheduled>,
@@ -251,7 +253,7 @@ const RESYNC_TIMEOUT: Ticks = 600;
 
 /// Synchronous factory simulation state machine.
 ///
-/// This is the authoritative simulation subsystem. It manages the `World` and
+/// This is the authoritative simulation subsystem. It manages the `Universe` and
 /// coordinates tick advancement with connected clients via lockstep synchronization.
 ///
 /// Mutations flow: client request → validate → schedule → broadcast scheduled →
@@ -267,15 +269,15 @@ pub struct ServerSubsystem {
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
-/// `World` borrowed from an external `SimHost`. Methods that need to mutate
-/// `World` and `ServerSubsystem` fields (client registry, pending mutations,
+/// `Universe` borrowed from an external `SimHost`. Methods that need to mutate
+/// `Universe` and `ServerSubsystem` fields (client registry, pending mutations,
 /// etc.) at the same time live here instead of on `ServerSubsystem`, so the
 /// borrow checker can see the two borrows as disjoint fields of the view.
 ///
 /// Constructed by `DedicatedServer::view_mut` (and in the future by
-/// `ListenHost`), which owns the `SimHost` and hands out the `&mut World`.
+/// `ListenHost`), which owns the `SimHost` and hands out the `&mut Universe`.
 /// Internal helpers called from multiple `ServerView` methods take disjoint
-/// field parameters directly (`&mut World`, `&mut HashMap<_, _>`, ...) as free
+/// field parameters directly (`&mut Universe`, `&mut HashMap<_, _>`, ...) as free
 /// functions to avoid coarse `&mut self` reborrows.
 ///
 /// `try_tick` / `force_tick` take a `cache_sink: &mut dyn FnMut(SegmentId,
@@ -284,12 +286,12 @@ pub struct ServerSubsystem {
 /// inside `apply_single_mutation_atomic` / `_best_effort`, which is exactly
 /// the point `ListenHost` routes commits into client-side cache sync.
 pub struct ServerView<'a> {
-    world: &'a mut World,
+    universe: &'a mut Universe,
     server: &'a mut ServerSubsystem,
 }
 
 /// Owns a `SimHost` plus a `ServerSubsystem` sidecar. Top-level container for
-/// the authoritative dedicated-server deployment; sole owner of `World` on the
+/// the authoritative dedicated-server deployment; sole owner of `Universe` on the
 /// server side.
 pub struct DedicatedServer {
     host: factory_core::SimHost,
@@ -297,10 +299,10 @@ pub struct DedicatedServer {
 }
 
 impl DedicatedServer {
-    /// Creates a new dedicated server with the given world.
-    pub fn new(world: World) -> Self {
+    /// Creates a new dedicated server with the given universe.
+    pub fn new(universe: Universe) -> Self {
         Self {
-            host: factory_core::SimHost::new(world),
+            host: factory_core::SimHost::new(universe),
             server: ServerSubsystem {
                 clients: HashMap::new(),
                 pending_mutations: BTreeMap::new(),
@@ -309,15 +311,15 @@ impl DedicatedServer {
         }
     }
 
-    /// Creates an empty dedicated server with a new world.
+    /// Creates an empty dedicated server with a new universe.
     pub fn empty() -> Self {
-        Self::new(World::new())
+        Self::new(Universe::new())
     }
 
-    /// Returns a transient `ServerView` bundling `&mut World` with the sidecar.
+    /// Returns a transient `ServerView` bundling `&mut Universe` with the sidecar.
     pub fn view_mut(&mut self) -> ServerView<'_> {
         ServerView {
-            world: self.host.world_mut(),
+            universe: self.host.universe_mut(),
             server: &mut self.server,
         }
     }
@@ -332,14 +334,14 @@ impl DedicatedServer {
         &mut self.server
     }
 
-    /// Returns a reference to the world.
-    pub fn world(&self) -> &World {
-        self.host.world()
+    /// Returns a reference to the universe.
+    pub fn universe(&self) -> &Universe {
+        self.host.universe()
     }
 
     /// Returns the current simulation tick.
     pub fn current_tick(&self) -> Ticks {
-        self.host.world().current_tick()
+        self.host.universe().current_tick()
     }
 
     /// Sets the apply delay function for mutations.
@@ -373,7 +375,7 @@ impl DedicatedServer {
 
     /// Returns whether all clients have acknowledged the current tick.
     pub fn all_clients_ready(&self) -> bool {
-        self.server.all_clients_ready(self.host.world())
+        self.server.all_clients_ready(self.host.universe())
     }
 
     /// Returns the number of connected clients.
@@ -408,7 +410,7 @@ impl DedicatedServer {
 }
 
 impl ServerSubsystem {
-    /// Constructs a bare `ServerSubsystem` sidecar (no `World` ownership)
+    /// Constructs a bare `ServerSubsystem` sidecar (no `Universe` ownership)
     /// with a caller-supplied apply-delay function. Used by
     /// `factory-host::ListenHost` which owns the shared `SimHost` externally.
     ///
@@ -440,8 +442,8 @@ impl ServerSubsystem {
     ///
     /// Clients in `AwaitingResync` state are excluded from the check: a resync snapshot
     /// has already been sent, so the server should not stall waiting for their acks.
-    pub fn all_clients_ready(&self, world: &World) -> bool {
-        let current = world.current_tick();
+    pub fn all_clients_ready(&self, universe: &Universe) -> bool {
+        let current = universe.current_tick();
         self.clients
             .values()
             .all(|c| c.sync_state == ClientSyncState::AwaitingResync || c.acked_tick >= current)
@@ -483,7 +485,7 @@ impl ServerSubsystem {
     /// Must be called exactly once, typically during `ListenHost::new()`.
     /// Subsequent segment additions must be mirrored via
     /// [`append_client_segment`](Self::append_client_segment) so the
-    /// local client's ownership set matches the shared world.
+    /// local client's ownership set matches the shared universe.
     ///
     /// Does NOT emit welcome / snapshot outputs (those are pointless for
     /// loopback; the client already shares memory with the server).
@@ -506,7 +508,7 @@ impl ServerSubsystem {
     /// Appends `segment` to a client's assigned-segment list if not
     /// already present. Used by `factory_host::ListenHost::add_segment`
     /// to keep the local client's ownership in sync with the shared
-    /// world. No-op for unknown clients.
+    /// universe. No-op for unknown clients.
     pub fn append_client_segment(&mut self, client: ClientHandle, segment: SegmentId) {
         if let Some(state) = self.clients.get_mut(&client)
             && !state.assigned_segments.contains(&segment)
@@ -578,17 +580,17 @@ impl ServerSubsystem {
 impl<'a> ServerView<'a> {
     /// Constructs a `ServerView` from disjoint borrows. Used by
     /// `DedicatedServer::view_mut` and by `factory-host::ListenHost` to drive
-    /// the authoritative tick path against a world borrowed from an external
+    /// the authoritative tick path against a universe borrowed from an external
     /// `SimHost`.
-    pub fn new(world: &'a mut World, server: &'a mut ServerSubsystem) -> Self {
-        Self { world, server }
+    pub fn new(universe: &'a mut Universe, server: &'a mut ServerSubsystem) -> Self {
+        Self { universe, server }
     }
 
     /// Processes an input event and returns output events.
     pub fn process(&mut self, input: ServerInput) -> Vec<ServerOutput> {
         match input {
             ServerInput::ClientTickAck { client, tick } => {
-                let current = self.world.current_tick();
+                let current = self.universe.current_tick();
                 self.server.handle_tick_ack(current, client, tick);
                 vec![]
             }
@@ -598,17 +600,17 @@ impl<'a> ServerView<'a> {
                 vec![]
             }
             ServerInput::AssignClient { client, segments } => {
-                handle_assign_client_impl(self.world, self.server, client, segments)
+                handle_assign_client_impl(self.universe, self.server, client, segments)
             }
             ServerInput::ClientMutation { client, request } => {
-                handle_client_mutation_impl(self.world, self.server, client, request)
+                handle_client_mutation_impl(self.universe, self.server, client, request)
             }
             ServerInput::ClientRequestResync {
                 client,
                 at_tick,
                 local_checksum,
             } => handle_client_request_resync_impl(
-                self.world,
+                self.universe,
                 self.server,
                 client,
                 at_tick,
@@ -631,9 +633,9 @@ impl<'a> ServerView<'a> {
     /// into client-side cache sync; `DedicatedServer` passes a no-op.
     ///
     /// The sink only covers *structural* mutations. Per-tick simulation
-    /// state transitions produced by `World::run()` do NOT go through the
+    /// state transitions produced by `Universe::run()` do NOT go through the
     /// sink — they're observed by the client's `post_tick_sync` path,
-    /// which reads post-tick world state directly. This split is
+    /// which reads post-tick universe state directly. This split is
     /// intentional: `CommitResult` describes structural changes only,
     /// so feeding simulation deltas through the same pipe would conflate
     /// two very different kinds of update.
@@ -641,14 +643,14 @@ impl<'a> ServerView<'a> {
         &mut self,
         cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
     ) -> Vec<ServerOutput> {
-        if !self.server.all_clients_ready(self.world) {
+        if !self.server.all_clients_ready(self.universe) {
             debug!(
                 "Waiting for client acks before tick {}",
-                self.world.current_tick() + 1
+                self.universe.current_tick() + 1
             );
             return vec![];
         }
-        execute_tick_impl(self.world, self.server, cache_sink)
+        execute_tick_impl(self.universe, self.server, cache_sink)
     }
 
     /// Forces a tick to advance regardless of client acknowledgments.
@@ -658,19 +660,22 @@ impl<'a> ServerView<'a> {
         &mut self,
         cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
     ) -> Vec<ServerOutput> {
-        execute_tick_impl(self.world, self.server, cache_sink)
+        execute_tick_impl(self.universe, self.server, cache_sink)
     }
 }
 
-/// Builds a `WorldSnapshot` + the subset of pending mutations that belong
+/// Builds a `UniverseSnapshot` + the subset of pending mutations that belong
 /// to `segments`. Shared between initial-assign (`handle_assign_client_impl`)
 /// and client-initiated resync (`handle_client_request_resync_impl`).
 fn build_snapshot_and_pending_mutations(
-    world: &World,
+    universe: &Universe,
     server: &ServerSubsystem,
     segments: &[SegmentId],
-) -> (factory_core::world::WorldSnapshot, Vec<MutationScheduled>) {
-    let snapshot = world.snapshot();
+) -> (
+    factory_core::world::UniverseSnapshot,
+    Vec<MutationScheduled>,
+) {
+    let snapshot = universe.snapshot();
     let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
     let pending_mutations: Vec<MutationScheduled> = server
         .pending_mutations
@@ -692,7 +697,7 @@ fn build_snapshot_and_pending_mutations(
 
 /// Free-function helper: assign a client and produce the welcome + snapshot outputs.
 fn handle_assign_client_impl(
-    world: &World,
+    universe: &Universe,
     server: &mut ServerSubsystem,
     client: ClientHandle,
     segments: Vec<SegmentId>,
@@ -709,7 +714,7 @@ fn handle_assign_client_impl(
         }];
     }
 
-    let current = world.current_tick();
+    let current = universe.current_tick();
 
     info!("Client {:?} assigned {} segments", client, segments.len());
 
@@ -726,7 +731,7 @@ fn handle_assign_client_impl(
     );
 
     let (snapshot, pending_mutations) =
-        build_snapshot_and_pending_mutations(world, server, &segments);
+        build_snapshot_and_pending_mutations(universe, server, &segments);
 
     vec![
         ServerOutput::SendWelcome {
@@ -734,7 +739,7 @@ fn handle_assign_client_impl(
             assigned_segments: segments,
             initial_tick: current,
         },
-        ServerOutput::SendWorldSnapshot {
+        ServerOutput::SendUniverseSnapshot {
             client,
             snapshot: Box::new(snapshot),
             pending_mutations,
@@ -744,7 +749,7 @@ fn handle_assign_client_impl(
 
 /// Free-function helper: handle a [`ServerInput::ClientRequestResync`].
 ///
-/// Ships a fresh `WorldSnapshot` for the client's assigned segments plus
+/// Ships a fresh `UniverseSnapshot` for the client's assigned segments plus
 /// the subset of `pending_mutations` that target those segments, and
 /// marks the client [`ClientSyncState::AwaitingResync`]. The next ack
 /// from the client clears the flag (handled in
@@ -755,13 +760,13 @@ fn handle_assign_client_impl(
 /// we do not ship another snapshot until the current one is acked or
 /// times out. Requests from unknown clients are dropped with a warning.
 fn handle_client_request_resync_impl(
-    world: &World,
+    universe: &Universe,
     server: &mut ServerSubsystem,
     client: ClientHandle,
     at_tick: Ticks,
     local_checksum: u64,
 ) -> Vec<ServerOutput> {
-    let current = world.current_tick();
+    let current = universe.current_tick();
     let Some(state) = server.clients.get(&client) else {
         warn!(
             "Resync request from unknown client {:?} (at_tick={}, checksum={:016x})",
@@ -781,7 +786,7 @@ fn handle_client_request_resync_impl(
 
     // Listen-host's in-process local client shares memory with the
     // server, so its checksum always matches and a "resync" is
-    // meaningless — building a WorldSnapshot just to throw it away in
+    // meaningless — building a UniverseSnapshot just to throw it away in
     // the loopback translator is pure waste. Short-circuit: log and
     // return empty. Tests that exercise the resync protocol should use
     // a real remote ClientHandle via the `server_view()` escape hatch.
@@ -792,7 +797,7 @@ fn handle_client_request_resync_impl(
 
     let assigned_segments = state.assigned_segments.clone();
     let (snapshot, pending_mutations) =
-        build_snapshot_and_pending_mutations(world, server, &assigned_segments);
+        build_snapshot_and_pending_mutations(universe, server, &assigned_segments);
 
     // Log after building the snapshot so we can hash the already-serialised
     // bytes cheaply, rather than calling state_hash() (which does a second
@@ -811,7 +816,7 @@ fn handle_client_request_resync_impl(
     state.sync_state = ClientSyncState::AwaitingResync;
     state.resync_sent_at = Some(current);
 
-    vec![ServerOutput::SendWorldSnapshot {
+    vec![ServerOutput::SendUniverseSnapshot {
         client,
         snapshot: Box::new(snapshot),
         pending_mutations,
@@ -820,7 +825,7 @@ fn handle_client_request_resync_impl(
 
 /// Free-function helper: validate and schedule a client mutation.
 fn handle_client_mutation_impl(
-    world: &World,
+    universe: &Universe,
     server: &mut ServerSubsystem,
     client: ClientHandle,
     request: MutationRequest,
@@ -851,7 +856,7 @@ fn handle_client_mutation_impl(
     // This catches errors at scheduling time so clients never apply mutations
     // that the server would reject.
     if let Err(error) =
-        validate_against_projected_state(world, server, request.segment_id, &request.operations)
+        validate_against_projected_state(universe, server, request.segment_id, &request.operations)
     {
         return vec![ServerOutput::RejectMutation {
             client,
@@ -863,7 +868,7 @@ fn handle_client_mutation_impl(
     }
 
     // Schedule the mutation
-    let current = world.current_tick();
+    let current = universe.current_tick();
     let delay = (server.apply_delay_fn)(&request);
     let apply_at_tick = current + delay;
 
@@ -904,24 +909,24 @@ fn handle_client_mutation_impl(
 /// Threads `cache_sink` down through mutation application so listen-mode can
 /// observe every successful commit before its metadata is dropped.
 fn execute_tick_impl(
-    world: &mut World,
+    universe: &mut Universe,
     server: &mut ServerSubsystem,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Vec<ServerOutput> {
     // Apply pending mutations before running the simulation
-    let applied = apply_pending_mutations_impl(world, server, cache_sink);
+    let applied = apply_pending_mutations_impl(universe, server, cache_sink);
 
     // Run the simulation
-    world.run();
-    let current = world.current_tick();
+    universe.run();
+    let current = universe.current_tick();
 
     // Build outputs
     let mut outputs = Vec::with_capacity(server.clients.len() + 1);
 
-    // Compute the world checksum once per cadence tick and share it across
+    // Compute the universe checksum once per cadence tick and share it across
     // all clients. Off-cadence ticks skip the (O(full-snapshot)) hash.
     let world_checksum = if current.is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS) {
-        Some(world.state_hash())
+        Some(universe.state_hash())
     } else {
         None
     };
@@ -940,7 +945,7 @@ fn execute_tick_impl(
     }
 
     // Drift detection — check after building tick outputs
-    let drift_outputs = check_client_drift_impl(world, server, current);
+    let drift_outputs = check_client_drift_impl(universe, server, current);
     outputs.extend(drift_outputs);
 
     // TickCompleted event
@@ -950,17 +955,17 @@ fn execute_tick_impl(
     outputs
 }
 
-/// Apply all mutations scheduled for the current tick (before world.run()).
+/// Apply all mutations scheduled for the current tick (before universe.run()).
 fn apply_pending_mutations_impl(
-    world: &mut World,
+    universe: &mut Universe,
     server: &mut ServerSubsystem,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Vec<AppliedMutation> {
     // Mutations are keyed by apply_at_tick = accepted_at_tick + delay.
-    // current_tick() is the tick *about* to run (world.run() increments it afterward).
-    // A mutation with apply_at_tick = N is applied here before world.run() completes
+    // current_tick() is the tick *about* to run (universe.run() increments it afterward).
+    // A mutation with apply_at_tick = N is applied here before universe.run() completes
     // tick N-1, taking effect before tick N runs and reported in SendTick { tick: N }.
-    let apply_tick = world.current_tick() + 1;
+    let apply_tick = universe.current_tick() + 1;
 
     let mutations = match server.pending_mutations.remove(&apply_tick) {
         Some(m) => m,
@@ -970,7 +975,7 @@ fn apply_pending_mutations_impl(
     let mut applied = Vec::with_capacity(mutations.len());
 
     for mutation in mutations {
-        let result = apply_single_mutation(world, &mutation, cache_sink);
+        let result = apply_single_mutation(universe, &mutation, cache_sink);
 
         match result {
             Ok(applied_mutation) => {
@@ -1007,22 +1012,22 @@ fn apply_pending_mutations_impl(
 }
 
 fn apply_single_mutation(
-    world: &mut World,
+    universe: &mut Universe,
     mutation: &ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
     match mutation.commit_mode {
-        CommitMode::Atomic => apply_single_mutation_atomic(world, mutation, cache_sink),
-        CommitMode::BestEffort => apply_single_mutation_best_effort(world, mutation, cache_sink),
+        CommitMode::Atomic => apply_single_mutation_atomic(universe, mutation, cache_sink),
+        CommitMode::BestEffort => apply_single_mutation_best_effort(universe, mutation, cache_sink),
     }
 }
 
 fn apply_single_mutation_atomic(
-    world: &mut World,
+    universe: &mut Universe,
     mutation: &ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
-    let result = world.mutate_segment(mutation.segment_id, |m| {
+    let result = universe.mutate_segment(mutation.segment_id, |m| {
         apply_ops_to_mutation(m, &mutation.operations);
     });
 
@@ -1050,11 +1055,11 @@ fn apply_single_mutation_atomic(
 }
 
 fn apply_single_mutation_best_effort(
-    world: &mut World,
+    universe: &mut Universe,
     mutation: &ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
-    let result = world.mutate_segment_best_effort(mutation.segment_id, |m| {
+    let result = universe.mutate_segment_best_effort(mutation.segment_id, |m| {
         apply_ops_to_mutation(m, &mutation.operations);
     });
 
@@ -1103,7 +1108,7 @@ fn collect_incoming_flights(_segments: &[SegmentId]) -> Vec<DroneFlightSchedule>
 /// gone silent. No speculative resync — resync is strictly client-initiated
 /// via [`ServerInput::ClientRequestResync`].
 fn check_client_drift_impl(
-    _world: &World,
+    _universe: &Universe,
     server: &mut ServerSubsystem,
     current: Ticks,
 ) -> Vec<ServerOutput> {
@@ -1164,13 +1169,13 @@ fn check_client_drift_impl(
 /// This is called at scheduling time so that clients never apply mutations the server
 /// would reject at apply time.
 fn validate_against_projected_state(
-    world: &World,
+    universe: &Universe,
     server: &ServerSubsystem,
     segment_id: SegmentId,
     new_ops: &[MutationOp],
 ) -> Result<(), MutationErrorKind> {
     // Clone the current segment — Segment derives Clone, so this is safe and correct.
-    let segment_arc = match world.segment(segment_id) {
+    let segment_arc = match universe.segment(segment_id) {
         Some(arc) => arc,
         None => {
             return Err(MutationErrorKind::NodeNotFound {
@@ -1179,7 +1184,7 @@ fn validate_against_projected_state(
         }
     };
     let mut segment = segment_arc.lock().expect("segment lock poisoned").clone();
-    let registry = world.slot_limit_registry();
+    let registry = universe.slot_limit_registry();
 
     // Apply all pending mutations for this segment in tick order to build the
     // projected state that will exist when the new mutation is applied.
@@ -1336,19 +1341,19 @@ mod tests {
     use factory_types::SlotLimitConfigId;
 
     fn setup_with_segment() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
-        let mut world = World::new();
-        let power_node = world.add_power_node();
-        let _network = world.network_for_node(power_node).unwrap();
-        let pg = world.add_passive_generator(10000);
-        world.attach_passive_generator(pg, power_node).unwrap();
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let mut universe = Universe::new();
+        let power_node = universe.add_power_node();
+        let _network = universe.network_for_node(power_node).unwrap();
+        let pg = universe.add_passive_generator(10000);
+        universe.attach_passive_generator(pg, power_node).unwrap();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
             .storage(100, cfg)
-            .build_with_world(&world);
-        let segment_id = world.add_segment(segment).unwrap();
+            .build_with_world(&universe);
+        let segment_id = universe.add_segment(segment).unwrap();
 
-        let mut subsystem = DedicatedServer::new(world);
+        let mut subsystem = DedicatedServer::new(universe);
 
         // Assign client 1 to this segment
         subsystem.process(ServerInput::AssignClient {
@@ -1398,7 +1403,7 @@ mod tests {
             _ => panic!("Expected SendWelcome"),
         }
         match &outputs[1] {
-            ServerOutput::SendWorldSnapshot {
+            ServerOutput::SendUniverseSnapshot {
                 client,
                 snapshot,
                 pending_mutations,
@@ -1407,7 +1412,7 @@ mod tests {
                 assert_eq!(snapshot.current_tick, 0);
                 assert!(pending_mutations.is_empty());
             }
-            _ => panic!("Expected SendWorldSnapshot"),
+            _ => panic!("Expected SendUniverseSnapshot"),
         }
     }
 
@@ -1587,7 +1592,7 @@ mod tests {
     #[test]
     fn mutation_on_nonexistent_segment_rejected() {
         let mut subsystem = DedicatedServer::empty();
-        // Assign a segment that doesn't exist in the world
+        // Assign a segment that doesn't exist in the universe
         let seg = SegmentId::new(42, 0);
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
@@ -1673,7 +1678,7 @@ mod tests {
         // Before tick: 1 storage exists
         assert_eq!(
             subsystem
-                .world()
+                .universe()
                 .segment(segment_id)
                 .unwrap()
                 .lock()
@@ -1688,7 +1693,7 @@ mod tests {
         // After tick: 2 storages exist
         assert_eq!(
             subsystem
-                .world()
+                .universe()
                 .segment(segment_id)
                 .unwrap()
                 .lock()
@@ -1862,7 +1867,7 @@ mod tests {
         // Both storages should have been added (started with 1)
         assert_eq!(
             subsystem
-                .world()
+                .universe()
                 .segment(segment_id)
                 .unwrap()
                 .lock()

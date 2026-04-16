@@ -150,7 +150,7 @@ impl Segment {
 
     /// Sets the power network ID for a factory.
     ///
-    /// Used by `SegmentBuilder::build_with_world` and `World::add_segment`
+    /// Used by `SegmentBuilder::build_with_world` and `Universe::add_segment`
     /// to resolve network IDs after segment construction.
     pub(crate) fn set_factory_network(
         &mut self,

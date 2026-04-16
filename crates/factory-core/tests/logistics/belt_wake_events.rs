@@ -14,7 +14,7 @@ use factory_core::logistics::config::SlotLimitConfigRegistry;
 use factory_core::production::Recipe;
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{EdgeSpec, FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
@@ -36,7 +36,7 @@ use factory_types::{BeltDistance, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, TI
 ///          Belt 0 should wake and resume pushing.
 #[test]
 fn belt_sleeps_on_full_storage_wakes_on_drain() {
-    let mut world = World::new();
+    let mut universe = Universe::new();
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -46,10 +46,10 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
         Default::default(),
         vec![],
     );
-    let segment_id = world.add_segment(segment).unwrap();
-    let cfg1 = slot_cfg(&mut world, 1);
+    let segment_id = universe.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut universe, 1);
 
-    let commit = world
+    let commit = universe
         .mutate_segment(segment_id, |mutation| {
             // Source storage with many items
             let source = mutation.add_storage(StorageSpec::with_contents(
@@ -88,10 +88,10 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
         .unwrap();
 
     // Run enough ticks for the middle storage to fill up and belt 0 to block
-    run_checked(&mut world, segment_id, 30);
+    run_checked(&mut universe, segment_id, 30);
 
     // Middle storage should have items; belt 0 may be sleeping
-    let (middle_count, dest_count) = with_segment(&world, segment_id, |seg| {
+    let (middle_count, dest_count) = with_segment(&universe, segment_id, |seg| {
         (
             seg.storages()[1].total_item_count(),
             seg.storages()[2].total_item_count(),
@@ -105,9 +105,9 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
     );
 
     // Run many more ticks — all items should eventually reach dest storage
-    run_checked(&mut world, segment_id, 200);
+    run_checked(&mut universe, segment_id, 200);
 
-    let (source_count, middle_count, dest_count) = with_segment(&world, segment_id, |seg| {
+    let (source_count, middle_count, dest_count) = with_segment(&universe, segment_id, |seg| {
         (
             seg.storages()[0].total_item_count(),
             seg.storages()[1].total_item_count(),
@@ -181,7 +181,7 @@ fn belt_sleeps_on_filter_rejection() {
 /// re-woken spuriously (unless it already completed and scheduled itself).
 #[test]
 fn storage_empty_to_non_empty_wakes_downstream() {
-    let mut world = World::new();
+    let mut universe = Universe::new();
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -191,10 +191,10 @@ fn storage_empty_to_non_empty_wakes_downstream() {
         Default::default(),
         vec![],
     );
-    let segment_id = world.add_segment(segment).unwrap();
-    let cfg1 = slot_cfg(&mut world, 1);
+    let segment_id = universe.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut universe, 1);
 
-    let commit = world
+    let commit = universe
         .mutate_segment(segment_id, |mutation| {
             // Source storage with items to push through
             let source = mutation.add_storage(StorageSpec::with_contents(
@@ -246,9 +246,9 @@ fn storage_empty_to_non_empty_wakes_downstream() {
 
     // Run enough ticks for items to flow: source → belt 0 → middle → belt 1 → dest
     // Belt 0 traversal: ~4 ticks. Belt 1 traversal: ~4 ticks. Total: ~8+ ticks.
-    run_checked(&mut world, segment_id, 30);
+    run_checked(&mut universe, segment_id, 30);
 
-    let (source_count, dest_count) = with_segment(&world, segment_id, |seg| {
+    let (source_count, dest_count) = with_segment(&universe, segment_id, |seg| {
         (
             seg.storages()[0].total_item_count(),
             seg.storages()[2].total_item_count(),
@@ -264,9 +264,9 @@ fn storage_empty_to_non_empty_wakes_downstream() {
     );
 
     // Run more ticks — all items should eventually flow through
-    run_checked(&mut world, segment_id, 100);
+    run_checked(&mut universe, segment_id, 100);
 
-    let (source_final, dest_final) = with_segment(&world, segment_id, |seg| {
+    let (source_final, dest_final) = with_segment(&universe, segment_id, |seg| {
         (
             seg.storages()[0].total_item_count(),
             seg.storages()[2].total_item_count(),
@@ -293,7 +293,7 @@ fn storage_empty_to_non_empty_wakes_downstream() {
 /// making storage non-full. Belt 0 should wake and push more items.
 #[test]
 fn storage_full_to_non_full_wakes_upstream() {
-    let mut world = World::new();
+    let mut universe = Universe::new();
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -303,10 +303,10 @@ fn storage_full_to_non_full_wakes_upstream() {
         Default::default(),
         vec![],
     );
-    let segment_id = world.add_segment(segment).unwrap();
-    let cfg1 = slot_cfg(&mut world, 1);
+    let segment_id = universe.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut universe, 1);
 
-    let commit = world
+    let commit = universe
         .mutate_segment(segment_id, |mutation| {
             // Source with plenty of items
             let source = mutation.add_storage(StorageSpec::with_contents(
@@ -345,9 +345,9 @@ fn storage_full_to_non_full_wakes_upstream() {
         .unwrap();
 
     // Run the system for a while — items should flow through the bottleneck
-    run_checked(&mut world, segment_id, 200);
+    run_checked(&mut universe, segment_id, 200);
 
-    let (source_count, bottleneck_count, dest_count) = with_segment(&world, segment_id, |seg| {
+    let (source_count, bottleneck_count, dest_count) = with_segment(&universe, segment_id, |seg| {
         (
             seg.storages()[0].total_item_count(),
             seg.storages()[1].total_item_count(),
@@ -673,7 +673,7 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
 #[test]
 fn factory_consumes_wakes_upstream_belt() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let (mut world, power_node, _network) = super::super::common::setup_powered_world(10_000);
+    let (mut universe, power_node, _network) = super::super::common::setup_powered_world(10_000);
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -687,11 +687,11 @@ fn factory_consumes_wakes_upstream_belt() {
         .storage(1000, cfg)
         .build();
 
-    let segment_id = world.add_segment(segment).unwrap();
-    let cfg1 = slot_cfg(&mut world, 1);
+    let segment_id = universe.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut universe, 1);
 
     // Add source storage with items and connect via belt to factory input
-    let commit = world
+    let commit = universe
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
@@ -716,12 +716,12 @@ fn factory_consumes_wakes_upstream_belt() {
 
     // Run for a while — factory should cycle multiple times, consuming items
     // and upstream belt should keep feeding it
-    run_checked(&mut world, segment_id, 200);
+    run_checked(&mut universe, segment_id, 200);
 
     // The factory input buffer should have been refilled multiple times.
     // The source storage should have lost significantly more items than
     // just the initial belt fill (proving the belt kept waking to push).
-    let (source_count, belt_items) = with_segment(&world, segment_id, |seg| {
+    let (source_count, belt_items) = with_segment(&universe, segment_id, |seg| {
         let src = seg.storages().last().unwrap().total_item_count();
         let belt = seg.belts()[belt_id.idx()].item_count();
         (src, belt)
@@ -753,7 +753,7 @@ fn factory_consumes_wakes_upstream_belt() {
 /// consumes from input buffer, belt 0 should wake to push more.
 #[test]
 fn router_consumes_wakes_upstream_belt() {
-    let mut world = World::new();
+    let mut universe = Universe::new();
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -763,10 +763,10 @@ fn router_consumes_wakes_upstream_belt() {
         Default::default(),
         vec![],
     );
-    let segment_id = world.add_segment(segment).unwrap();
-    let cfg1 = slot_cfg(&mut world, 1);
+    let segment_id = universe.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut universe, 1);
 
-    let commit = world
+    let commit = universe
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
@@ -808,9 +808,9 @@ fn router_consumes_wakes_upstream_belt() {
         .unwrap();
 
     // Run for a while — items should flow through the system
-    run_checked(&mut world, segment_id, 100);
+    run_checked(&mut universe, segment_id, 100);
 
-    let (source_count, dest_count) = with_segment(&world, segment_id, |seg| {
+    let (source_count, dest_count) = with_segment(&universe, segment_id, |seg| {
         (
             seg.storages()[0].total_item_count(),
             seg.storages()[1].total_item_count(),
@@ -841,7 +841,7 @@ fn router_consumes_wakes_upstream_belt() {
 #[test]
 fn belt_sleeps_on_full_factory_buffer() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let (mut world, power_node, _network) = super::super::common::setup_powered_world(10_000);
+    let (mut universe, power_node, _network) = super::super::common::setup_powered_world(10_000);
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -855,11 +855,11 @@ fn belt_sleeps_on_full_factory_buffer() {
         .storage(1000, cfg)
         .build();
 
-    let segment_id = world.add_segment(segment).unwrap();
-    let cfg1 = slot_cfg(&mut world, 1);
+    let segment_id = universe.add_segment(segment).unwrap();
+    let cfg1 = slot_cfg(&mut universe, 1);
 
     // Add source storage and connect to factory input
-    let commit = world
+    let commit = universe
         .mutate_segment(segment_id, |mutation| {
             let source = mutation.add_storage(StorageSpec::with_contents(
                 100,
@@ -883,18 +883,18 @@ fn belt_sleeps_on_full_factory_buffer() {
 
     // Run enough to fill the factory's input buffer
     // Belt speed = ITEM_SIZE means ~1 item/tick, buffer fills quickly
-    run_checked(&mut world, segment_id, 20);
+    run_checked(&mut universe, segment_id, 20);
 
     // After the buffer fills, the belt should be sleeping or still running
     // Let's run a few more ticks to let it stabilize
-    run_checked(&mut world, segment_id, 10);
+    run_checked(&mut universe, segment_id, 10);
 
     // Now run for many cycles — factory should keep consuming and belt
     // should keep feeding despite the slow cycle
-    run_checked(&mut world, segment_id, 300);
+    run_checked(&mut universe, segment_id, 300);
 
     // Verify items flowed through: source should have lost many items
-    let source_count = with_segment(&world, segment_id, |seg| {
+    let source_count = with_segment(&universe, segment_id, |seg| {
         seg.storages().last().unwrap().total_item_count()
     });
 

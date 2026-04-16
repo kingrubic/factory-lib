@@ -1,6 +1,6 @@
-//! World and Segment simulation types for factory-core.
+//! Universe and Segment simulation types for factory-core.
 //!
-//! Contains the World orchestrator and Segment struct, which both
+//! Contains the Universe orchestrator and Segment struct, which both
 //! client and server execute identically for deterministic simulation.
 
 pub mod compiled_state;
@@ -27,10 +27,10 @@ pub use mutation::{
     PendingRouterId, PendingStorageId, RecipeChangeInfo, RouterRef, RouterSpec, SegmentMutation,
     StationSpec, StorageSpec,
 };
-pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, World};
+pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe};
 pub use ref_validation::StaleRefError;
 pub use segment::Segment;
-pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, WorldSnapshot};
+pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseSnapshot};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,

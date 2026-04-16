@@ -44,7 +44,7 @@ impl Default for ActivePowerBufferCacheEntry {
 }
 
 impl ActivePowerBufferCacheEntry {
-    /// Syncs this entry from the authoritative world state.
+    /// Syncs this entry from the authoritative universe state.
     ///
     /// Reads charge, capacity, and network satisfaction to pre-compute
     /// the interpolation fill rate.

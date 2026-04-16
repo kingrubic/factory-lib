@@ -104,7 +104,7 @@ impl Default for SlotLimitConfig {
 /// Configuration for output stack sizes on belts.
 ///
 /// Controls how many items are batched into a single stack when buffers
-/// and storages emit items onto belts. Stored directly in `World` and
+/// and storages emit items onto belts. Stored directly in `Universe` and
 /// passed by reference through the execution path.
 ///
 /// Per-item overrides are stored in a `Vec` for cache-efficient linear scan.
@@ -245,7 +245,7 @@ impl SlotLimitConfigRegistry {
     ///
     /// Returns the registry and the ID of the unlimited config. Useful for
     /// tests and builders that need a valid config ID without setting up a
-    /// full `World`.
+    /// full `Universe`.
     pub fn with_unlimited() -> (Self, SlotLimitConfigId) {
         let mut registry = Self::new();
         let id = registry.add(SlotLimitConfig::unlimited());

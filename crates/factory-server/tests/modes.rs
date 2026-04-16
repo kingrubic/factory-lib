@@ -2,7 +2,7 @@
 
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::SegmentId;
@@ -19,26 +19,26 @@ fn empty_segment() -> Segment {
     )
 }
 
-/// Creates a world with test segments.
-fn test_world() -> World {
-    let mut world = World::new();
-    world
+/// Creates a universe with test segments.
+fn test_world() -> Universe {
+    let mut universe = Universe::new();
+    universe
         .insert_segment(SegmentId::new(0, 0), empty_segment())
         .unwrap();
-    world
+    universe
         .insert_segment(SegmentId::new(1, 0), empty_segment())
         .unwrap();
-    world
+    universe
 }
 
 #[test]
 fn subsystem_creates_with_world() {
-    let world = test_world();
-    let subsystem = DedicatedServer::new(world);
+    let universe = test_world();
+    let subsystem = DedicatedServer::new(universe);
 
     assert_eq!(subsystem.current_tick(), 0);
     assert_eq!(subsystem.client_count(), 0);
-    assert_eq!(subsystem.world().segment_count(), 2);
+    assert_eq!(subsystem.universe().segment_count(), 2);
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn subsystem_empty_creates_new_world() {
 
     assert_eq!(subsystem.current_tick(), 0);
     assert_eq!(subsystem.client_count(), 0);
-    assert_eq!(subsystem.world().segment_count(), 0);
+    assert_eq!(subsystem.universe().segment_count(), 0);
 }
 
 #[test]

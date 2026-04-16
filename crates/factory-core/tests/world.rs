@@ -1,4 +1,4 @@
-//! Integration tests for World orchestration.
+//! Integration tests for Universe orchestration.
 
 #[path = "common/mod.rs"]
 mod common;

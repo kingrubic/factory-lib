@@ -50,7 +50,7 @@ fn offline_client_runs_ticks() {
         assert_tick_completed(&outputs);
 
         // Verify tick progression via segment
-        let segment = client.world().segment(SegmentId::new(0, 0)).unwrap();
+        let segment = client.universe().segment(SegmentId::new(0, 0)).unwrap();
         let segment_lock = segment.lock().unwrap();
         assert_eq!(segment_lock.current_tick(), i + 1);
     }
@@ -71,7 +71,7 @@ fn offline_client_multiple_segments() {
         .insert_segment(SegmentId::new(2, 0), empty_segment())
         .unwrap();
 
-    assert_eq!(client.world().segment_count(), 3);
+    assert_eq!(client.universe().segment_count(), 3);
 
     // Run a tick
     let outputs = client.tick(vec![]);
@@ -113,15 +113,15 @@ fn offline_client_world_access() {
         .insert_segment(SegmentId::new(0, 0), empty_segment())
         .unwrap();
 
-    // Access world directly
-    assert_eq!(client.world().segment_count(), 1);
+    // Access universe directly
+    assert_eq!(client.universe().segment_count(), 1);
 
-    // Mutate world directly
+    // Mutate universe directly
     client
         .insert_segment(SegmentId::new(1, 0), empty_segment())
         .unwrap();
 
-    assert_eq!(client.world().segment_count(), 2);
+    assert_eq!(client.universe().segment_count(), 2);
 }
 
 /// Tests that items produced by a factory appear on the belt and can be observed
@@ -169,7 +169,7 @@ fn belt_observation_sees_items_moving() {
             ITEM_SIZE as BeltDistance * belt_slots,
             ITEM_SIZE as BeltSpeed,
         ))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     // Verify the segment is properly constructed
     assert_eq!(segment.factory_count(), 1, "should have 1 factory");
@@ -261,7 +261,7 @@ fn belt_observation_sees_items_moving() {
 
     // Verify storage received first item (second still on belt at slot 1)
     let storage_count = {
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].item_count(1)
     };
@@ -279,7 +279,7 @@ fn belt_observation_sees_items_moving() {
 
     // Verify more items delivered
     let final_storage_count = {
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].item_count(1)
     };
@@ -323,7 +323,7 @@ fn belt_observation_shows_backup_when_full() {
             ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
             ITEM_SIZE as BeltSpeed,
         ))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -340,7 +340,7 @@ fn belt_observation_shows_backup_when_full() {
 
     // Verify storage filled up
     let storage_count = {
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
@@ -348,7 +348,7 @@ fn belt_observation_shows_backup_when_full() {
 
     // Check belt directly for backup
     let (belt_item_count, empty_space_front) = {
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         let belt = &segment.belts()[0];
         (belt.item_count(), belt.empty_space_front())
@@ -471,7 +471,7 @@ fn factory_stalls_when_belt_backed_up() {
             ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
             ITEM_SIZE as BeltSpeed,
         ))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -487,7 +487,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Verify storage is full
     let storage_count = {
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
@@ -495,7 +495,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Verify belt is backed up (has item at front)
     let (belt_item_count, belt_backed_up) = {
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         let belt = &segment.belts()[0];
         (belt.item_count(), belt.empty_space_front() == 0)
@@ -562,7 +562,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Re-check counts
     let final_storage_count = {
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].total_item_count()
     };
@@ -868,7 +868,7 @@ fn slow_belt_backup_maintains_invariants() {
         client.tick(vec![]);
 
         // Access the segment and check belt invariants after each tick
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
 
         for belt in segment.belts() {
@@ -902,7 +902,7 @@ fn factory_status_source_in_cycle() {
         .edge(factory_core::utils::builders::EdgeSpec::factory_to_storage(
             0, 0,
         ))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -959,7 +959,7 @@ fn factory_status_waiting_for_inputs() {
         .edge(factory_core::utils::builders::EdgeSpec::factory_to_storage(
             0, 0,
         ))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -1003,7 +1003,7 @@ fn factory_status_outputs_full() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 2).with_slot_limit_config(limited_cfg))
         // No edge - output has nowhere to go, will fill up
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -1055,7 +1055,7 @@ fn factory_status_transitions_to_outputs_full() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 3).with_slot_limit_config(limited_cfg))
         // No edge - output has nowhere to go
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -1176,7 +1176,7 @@ fn factory_status_processor_transitions() {
                 .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
         )
         .edge(EdgeSpec::factory_to_storage(1, 0))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -1224,7 +1224,7 @@ fn factory_status_processor_transitions() {
 
     // Verify that items were actually processed by checking storage
     let storage_count = {
-        let segment_arc = client.world().segment(segment_id).unwrap();
+        let segment_arc = client.universe().segment(segment_id).unwrap();
         let segment = segment_arc.lock().unwrap();
         segment.storages()[0].item_count(2) // Item type 2 produced by processor
     };
@@ -1260,7 +1260,7 @@ fn factory_status_no_power_when_network_empty() {
         .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node_id, 100))
         .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = client.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0);
@@ -1307,7 +1307,7 @@ fn factory_status_producer_has_full_satisfaction() {
         .factory(FactoryBuilder::sink(vec![(FUEL, 1)], 5).with_power_producer(power_node_id, 200))
         .storage(100, cfg) // Not used but keeps structure consistent
         .connect_storage_to_factory(0, 0, 0)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = client.add_segment(segment).unwrap();
     let producer_id = FactoryId::new(0);
@@ -1382,7 +1382,7 @@ fn factory_status_transitions_no_power_to_in_cycle() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = client.add_segment(segment).unwrap();
     let consumer_id = FactoryId::new(1);
@@ -1443,7 +1443,7 @@ fn factory_status_unpowered_has_full_satisfaction() {
         .factory(FactoryBuilder::source(1, 1, 3))
         .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -3151,7 +3151,7 @@ fn factory_slot_reuse_buffer_correctness() {
     // the new factory's filter still rejects the old item type, which
     // is the actual correctness property this test was written to
     // guard. Wire-level ABA protection (rejecting stale refs outright)
-    // lives in `World::validate_factory_ref` and is exercised by
+    // lives in `Universe::validate_factory_ref` and is exercised by
     // `factory_sidecar_tests` in factory-core.
     if factory_a.idx() == factory_b.idx() {
         let leftover = client

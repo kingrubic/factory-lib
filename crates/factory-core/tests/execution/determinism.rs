@@ -7,7 +7,7 @@
 
 use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::{ItemType, PowerNodeId, SegmentId, SlotLimitConfigId};
 
 // Item type constants
@@ -30,7 +30,7 @@ fn build_complex_segment(
     segment_id: SegmentId,
     power_node_id: PowerNodeId,
     cfg: SlotLimitConfigId,
-    world: &World,
+    universe: &Universe,
 ) -> factory_core::world::Segment {
     SegmentBuilder::new()
         .with_id(segment_id)
@@ -103,7 +103,7 @@ fn build_complex_segment(
         .connect_factory_to_storage(3, 3)
         // Product Maker B -> Storage 4
         .connect_factory_to_storage(4, 4)
-        .build_with_world(world)
+        .build_with_world(universe)
 }
 
 // =========================================================================
@@ -115,24 +115,24 @@ fn build_complex_segment(
 fn segment_determinism_with_power_and_routers() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    // Create a world with a power node
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    // Create a universe with a power node
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Configure the power network with sufficient generation capacity.
     // The segment has multiple consumers each needing FACTORY_ENERGY_PER_TICK (50) power.
     // We add a passive generator providing GENERATOR_POWER_OUTPUT (1000) power.
-    let _gen = world.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
-    world
+    let _gen = universe.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
 
     // Build two identical segments
-    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id, cfg, &world);
-    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id, cfg, &world);
+    let mut segment_a = build_complex_segment(SegmentId::new(0, 0), power_node_id, cfg, &universe);
+    let mut segment_b = build_complex_segment(SegmentId::new(1, 0), power_node_id, cfg, &universe);
 
     // Verify initial state is identical
     assert!(segment_a == segment_b, "Initial segment states differ");
@@ -140,13 +140,13 @@ fn segment_determinism_with_power_and_routers() {
     // Run both segments for many ticks
     let tick_count = 200;
     for tick in 0..tick_count {
-        // Update power satisfaction (simulate what World does)
+        // Update power satisfaction (simulate what Universe does)
         segment_a.set_network_satisfactions(&[1024]); // 100% satisfaction (1024 = POWER_SCALE)
         segment_b.set_network_satisfactions(&[1024]);
 
         // Update the power network to track power delivery over time
         {
-            let network_arc = world
+            let network_arc = universe
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
@@ -154,7 +154,7 @@ fn segment_determinism_with_power_and_routers() {
         }
 
         // Get power network reference
-        let network_arc = world
+        let network_arc = universe
             .power_network(network_id)
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
@@ -194,17 +194,17 @@ fn segment_determinism_with_power_and_routers() {
 fn segment_determinism_simple_fuel_bootstrap() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Configure the power network with sufficient generation capacity.
     // The consumer needs FACTORY_ENERGY_PER_TICK (50) power per tick.
     // We add a passive generator providing 1000 power (more than enough).
-    let _gen = world.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
-    world
+    let _gen = universe.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
     let build_segment = |segment_id: SegmentId| {
@@ -222,7 +222,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
             .storage(1000, cfg)
             .connect_storage_to_factory(0, 0, 0)
             .connect_factory_to_storage(1, 1)
-            .build_with_world(&world)
+            .build_with_world(&universe)
     };
 
     let mut segment_a = build_segment(SegmentId::new(0, 0));
@@ -238,14 +238,14 @@ fn segment_determinism_simple_fuel_bootstrap() {
 
         // Update the power network to track power delivery over time
         {
-            let network_arc = world
+            let network_arc = universe
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
             network_guard.update(tick, &[]);
         }
 
-        let network_arc = world
+        let network_arc = universe
             .power_network(network_id)
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
@@ -272,15 +272,15 @@ fn segment_determinism_simple_fuel_bootstrap() {
 fn segment_determinism_router_distribution() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Configure the power network with sufficient generation capacity.
-    let _gen = world.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
-    world
+    let _gen = universe.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
     let build_segment = |segment_id: SegmentId| {
@@ -307,7 +307,7 @@ fn segment_determinism_router_distribution() {
             // Connect producer outputs to consumers via router
             .connect_factories(0, 0, 1, 0)
             .connect_factories(0, 1, 2, 0)
-            .build_with_world(&world)
+            .build_with_world(&universe)
     };
 
     let mut segment_a = build_segment(SegmentId::new(0, 0));
@@ -322,14 +322,14 @@ fn segment_determinism_router_distribution() {
 
         // Update the power network to track power delivery over time
         {
-            let network_arc = world
+            let network_arc = universe
                 .power_network(network_id)
                 .expect("network should exist");
             let mut network_guard = network_arc.write().unwrap();
             network_guard.update(tick, &[]);
         }
 
-        let network_arc = world
+        let network_arc = universe
             .power_network(network_id)
             .expect("network should exist");
         let network_guard = network_arc.read().unwrap();
@@ -352,25 +352,25 @@ fn segment_determinism_router_distribution() {
 }
 
 // =========================================================================
-// World-level state_hash Determinism Tests (gh #67)
+// Universe-level state_hash Determinism Tests (gh #67)
 // =========================================================================
 
-/// Builds a `World` populated with a complex segment driven by the shared
+/// Builds a `Universe` populated with a complex segment driven by the shared
 /// power network, suitable for `state_hash` determinism comparisons.
-fn build_world_for_hash_test(thread_count: usize) -> World {
-    let mut world = World::new_with_threads(thread_count);
+fn build_world_for_hash_test(thread_count: usize) -> Universe {
+    let mut universe = Universe::new_with_threads(thread_count);
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
 
-    let power_node_id = world.add_power_node();
-    let generator = world.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
-    world
+    let power_node_id = universe.add_power_node();
+    let generator = universe.add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
+    universe
         .attach_passive_generator(generator, power_node_id)
         .expect("should add passive generator");
 
-    let seg = build_complex_segment(SegmentId::new(0, 0), power_node_id, cfg, &world);
-    world.add_segment(seg).expect("should add segment");
+    let seg = build_complex_segment(SegmentId::new(0, 0), power_node_id, cfg, &universe);
+    universe.add_segment(seg).expect("should add segment");
 
-    world
+    universe
 }
 
 fn run_state_hash_determinism(thread_count: usize) {
@@ -399,7 +399,7 @@ fn run_state_hash_determinism(thread_count: usize) {
     }
 }
 
-/// Phase 1 of gh #67: two `World`s constructed identically and ticked in
+/// Phase 1 of gh #67: two `Universe`s constructed identically and ticked in
 /// lockstep must produce the same `state_hash()` every tick.
 #[test]
 fn world_state_hash_determinism_sequential() {
@@ -408,23 +408,23 @@ fn world_state_hash_determinism_sequential() {
 
 /// Parallel variant: verifies that the parallel segment/network phases do
 /// not introduce nondeterministic state ordering that would be visible in
-/// the canonical `WorldSnapshot` (and therefore in `state_hash`).
+/// the canonical `UniverseSnapshot` (and therefore in `state_hash`).
 #[test]
 fn world_state_hash_determinism_parallel() {
     run_state_hash_determinism(4);
 }
 
 /// Sanity check: `state_hash` must be stable across repeated calls on the
-/// same unchanged `World`.
+/// same unchanged `Universe`.
 #[test]
 fn world_state_hash_stable_on_same_world() {
-    let world = build_world_for_hash_test(1);
-    let h1 = world.state_hash();
-    let h2 = world.state_hash();
+    let universe = build_world_for_hash_test(1);
+    let h1 = universe.state_hash();
+    let h2 = universe.state_hash();
     assert_eq!(h1, h2, "state_hash not stable across calls");
 }
 
-/// Sanity check: mutating one `World` after they match must cause their
+/// Sanity check: mutating one `Universe` after they match must cause their
 /// hashes to diverge, proving `state_hash` actually observes state.
 #[test]
 fn world_state_hash_detects_mutation() {
@@ -452,9 +452,9 @@ fn factory_satisfaction_uses_network_id_from_builder() {
     use factory_core::power::POWER_SCALE;
 
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut world = World::new();
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let mut universe = Universe::new();
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -462,7 +462,7 @@ fn factory_satisfaction_uses_network_id_from_builder() {
         .factory(FactoryBuilder::source(PRODUCT, 1, 5u16).with_power_consumer(power_node_id, 50))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
     let factory_id = factory_types::FactoryId::new(0);
 

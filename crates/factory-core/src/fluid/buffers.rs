@@ -1,7 +1,7 @@
 //! Segment-local fluid buffer storage for factory fluid I/O.
 //!
 //! Each factory with fluid requirements has consumer (input) and producer (output)
-//! buffers stored in this SoA container. Buffers are filled/drained by the World
+//! buffers stored in this SoA container. Buffers are filled/drained by the Universe
 //! in `prepare_and_run_segment`, then checked by factories during cycle start/complete.
 //!
 //! # Container split
@@ -19,7 +19,7 @@
 //! `FluidConsumerId` and `FluidProducerId` are narrow `u16` slot indices
 //! (post-#90); the per-slot `generations: Vec<u16>` sidecars live inside each
 //! container and are consulted only at wire ingress via
-//! `World::validate_fluid_consumer_ref` / `validate_fluid_producer_ref`.
+//! `Universe::validate_fluid_consumer_ref` / `validate_fluid_producer_ref`.
 //! Internal `is_valid` checks are pure liveness.
 //!
 //! The `add`, `remove`, `tombstone`, and `mark_removed` methods on

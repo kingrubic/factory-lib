@@ -1,6 +1,6 @@
-//! World state snapshot for serialization.
+//! Universe state snapshot for serialization.
 //!
-//! [`WorldSnapshot`] captures the full state of a [`World`] in a form that
+//! [`UniverseSnapshot`] captures the full state of a [`Universe`] in a form that
 //! can be serialized with rkyv. The snapshot extracts data from `Arc<Mutex<T>>`
 //! and `Arc<RwLock<T>>` wrappers into owned values.
 //!
@@ -8,12 +8,12 @@
 //!
 //! There are two public layers:
 //!
-//! 1. **In-memory snapshot** via [`World::snapshot`] /
-//!    [`World::from_snapshot`] — produces a plain [`WorldSnapshot`] value.
+//! 1. **In-memory snapshot** via [`Universe::snapshot`] /
+//!    [`Universe::from_snapshot`] — produces a plain [`UniverseSnapshot`] value.
 //!    Useful when the caller only needs round-tripping within the process
 //!    (e.g. `state_hash`, client sync, test fixtures).
-//! 2. **Versioned save blob** via [`World::to_save_bytes`] /
-//!    [`World::from_save_bytes`] — wraps the snapshot in a header + gzip
+//! 2. **Versioned save blob** via [`Universe::to_save_bytes`] /
+//!    [`Universe::from_save_bytes`] — wraps the snapshot in a header + gzip
 //!    encoding so callers can persist it, stream it, or checksum it. This
 //!    layer does not touch the filesystem; it emits and consumes
 //!    `Vec<u8>` / `&[u8]` blobs and leaves durability concerns (atomic
@@ -23,16 +23,16 @@
 //!
 //! ```ignore
 //! // In-memory round-trip
-//! let snapshot = world.snapshot();
+//! let snapshot = universe.snapshot();
 //! let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot).unwrap();
-//! let snapshot: WorldSnapshot = rkyv::from_bytes::<WorldSnapshot, rkyv::rancor::Error>(&bytes).unwrap();
-//! let world = World::from_snapshot(snapshot);
+//! let snapshot: UniverseSnapshot = rkyv::from_bytes::<UniverseSnapshot, rkyv::rancor::Error>(&bytes).unwrap();
+//! let universe = Universe::from_snapshot(snapshot);
 //!
 //! // Save blob (the caller handles I/O)
-//! let blob: Vec<u8> = world.to_save_bytes().unwrap();
+//! let blob: Vec<u8> = universe.to_save_bytes().unwrap();
 //! std::fs::write("save.flib", &blob).unwrap();
 //! let blob = std::fs::read("save.flib").unwrap();
-//! let world = World::from_save_bytes(&blob).unwrap();
+//! let universe = Universe::from_save_bytes(&blob).unwrap();
 //! ```
 //!
 //! # Save blob format
@@ -40,7 +40,7 @@
 //! ```text
 //! [0..8]   magic bytes: b"FLIBSAVE"
 //! [8..12]  version: u32 little-endian (see SAVE_VERSION)
-//! [12..]   gzip(rkyv_bytes(WorldSnapshot))
+//! [12..]   gzip(rkyv_bytes(UniverseSnapshot))
 //! ```
 //!
 //! # Versioning policy
@@ -49,14 +49,14 @@
 //! of a serialized type (including transitively reachable types like
 //! `Segment`) breaks the archived format. Per the project's "breaking
 //! changes are acceptable" policy, we do not implement a migration layer:
-//! bump [`SAVE_VERSION`] on any breaking change, and [`World::from_save_bytes`]
+//! bump [`SAVE_VERSION`] on any breaking change, and [`Universe::from_save_bytes`]
 //! returns [`SaveError::VersionMismatch`] on mismatched blobs.
 //!
 //! # Thread pool
 //!
-//! The worker thread pool is not persisted. [`World::from_snapshot`] and
-//! [`World::from_save_bytes`] produce a sequential (single-worker) `World`;
-//! call [`World::set_thread_count`] afterwards to restore parallelism.
+//! The worker thread pool is not persisted. [`Universe::from_snapshot`] and
+//! [`Universe::from_save_bytes`] produce a sequential (single-worker) `Universe`;
+//! call [`Universe::set_thread_count`] afterwards to restore parallelism.
 
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
@@ -77,13 +77,13 @@ use super::power_api::{
 };
 use super::segment::Segment;
 
-/// A serializable snapshot of the entire World state.
+/// A serializable snapshot of the entire Universe state.
 ///
 /// All `Arc<Mutex<T>>` / `Arc<RwLock<T>>` wrappers are flattened to owned values.
-/// After deserialization, call [`World::from_snapshot`] to reconstruct the
-/// `World` with fresh `Arc` wrappers and rebuilt derived state.
+/// After deserialization, call [`Universe::from_snapshot`] to reconstruct the
+/// `Universe` with fresh `Arc` wrappers and rebuilt derived state.
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct WorldSnapshot {
+pub struct UniverseSnapshot {
     /// All segments with their IDs.
     pub segments: Vec<(SegmentId, Segment)>,
 
@@ -146,12 +146,12 @@ pub struct WorldSnapshot {
 
     /// Per-slot generation sidecar for `PowerNetworkId`. Grows in
     /// lockstep with `power_networks` and is consulted only at wire
-    /// ingress via `World::validate_power_network_ref` (#83 Part B).
+    /// ingress via `Universe::validate_power_network_ref` (#83 Part B).
     pub power_network_generations: Vec<u16>,
 
     /// Per-slot generation sidecar for `DroneNetworkId`. Grows in
     /// lockstep with `drone_networks` and is consulted only at wire
-    /// ingress via `World::validate_drone_network_ref` (#83 Part B).
+    /// ingress via `Universe::validate_drone_network_ref` (#83 Part B).
     pub drone_network_generations: Vec<u16>,
 }
 
@@ -169,7 +169,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 /// breaking serialization change and reintroduce a `Version history`
 /// section documenting each bump.
 ///
-/// `World::from_save_bytes` still compares the embedded version to this
+/// `Universe::from_save_bytes` still compares the embedded version to this
 /// constant and returns `SaveError::VersionMismatch` on mismatch, so the
 /// version field remains load-bearing for the in-process magic/version
 /// check — it just doesn't need to encode historical migrations yet.
@@ -179,10 +179,10 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   consumers depended on the running counter.
 pub const SAVE_VERSION: u32 = 0;
 
-/// Error returned by [`World::to_save_bytes`] / [`World::from_save_bytes`].
+/// Error returned by [`Universe::to_save_bytes`] / [`Universe::from_save_bytes`].
 ///
-/// [`World::to_save_bytes`]: super::orchestrator::World::to_save_bytes
-/// [`World::from_save_bytes`]: super::orchestrator::World::from_save_bytes
+/// [`Universe::to_save_bytes`]: super::orchestrator::Universe::to_save_bytes
+/// [`Universe::from_save_bytes`]: super::orchestrator::Universe::from_save_bytes
 #[derive(Debug)]
 pub enum SaveError {
     /// Gzip encoding or decoding error. Gzip is buffered in-memory, so an
@@ -228,9 +228,9 @@ impl From<std::io::Error> for SaveError {
     }
 }
 
-impl fmt::Debug for WorldSnapshot {
+impl fmt::Debug for UniverseSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WorldSnapshot")
+        f.debug_struct("UniverseSnapshot")
             .field("segments", &self.segments.len())
             .field("power_networks", &self.power_networks.len())
             .field("drone_networks", &self.drone_networks.len())

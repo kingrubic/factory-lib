@@ -32,7 +32,7 @@
 //!   - With `network_id = None`: NoPower status, factory is idle (no progress)
 //!
 //! Consumer factories:
-//! - Must have a `network_id` to receive power (attach via `World::attach_to_power_node`)
+//! - Must have a `network_id` to receive power (attach via `Universe::attach_to_power_node`)
 //! - Production speed scales with network satisfaction ratio (0.0 to 1.0)
 //! - At 50% satisfaction, a 100-tick cycle takes 200 ticks
 //! - At 0% satisfaction (no generators), factory makes no progress
@@ -178,7 +178,7 @@
 //! 4. **Output Production**: Push items to output connections
 //! 5. **Wake Events**: Dispatch events to connected components (belts, routers)
 //!
-//! The `World` orchestrates power distribution before segment execution:
+//! The `Universe` orchestrates power distribution before segment execution:
 //! 1. Power networks generate energy
 //! 2. Energy distributed to segments (into station buffers)
 //! 3. Segments run independently using network satisfaction ratios
@@ -369,11 +369,11 @@ pub struct FactoryConfig {
     /// The power role is preserved even when the factory has no recipe.
     pub power_role: PowerRole,
     /// Power node this factory attaches to.
-    /// When the segment is added to the World, the factory is automatically
+    /// When the segment is added to the Universe, the factory is automatically
     /// attached to this power node.
     pub power_node_id: Option<PowerNodeId>,
     /// Power network this factory belongs to.
-    /// This is an internal field set by the World when the factory is attached
+    /// This is an internal field set by the Universe when the factory is attached
     /// to a power node. Used for runtime satisfaction lookup.
     pub network_id: Option<PowerNetworkId>,
     /// Fluid inputs consumed per production cycle.
@@ -823,7 +823,7 @@ pub enum FactoryStatus {
 ///
 /// `FactoryId` is a narrow `u16` slot index (post-#81); the per-slot
 /// `generations: Vec<u16>` sidecar lives inside this struct and is consulted
-/// only at wire ingress via `World::validate_factory_ref` +
+/// only at wire ingress via `Universe::validate_factory_ref` +
 /// `ValidatedFactoryRef`. Internal `is_valid` checks are pure liveness
 /// (`is_alive.get(idx)`).
 ///

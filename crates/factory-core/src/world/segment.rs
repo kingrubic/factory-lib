@@ -31,7 +31,7 @@ use tracing::trace_span;
 /// A deferred fluid network report collected during segment execution.
 ///
 /// Accumulated in `Segment::fluid_reports` during `execute_factory_batch`,
-/// then processed by World in `prepare_and_run_segment` after `run()` returns.
+/// then processed by Universe in `prepare_and_run_segment` after `run()` returns.
 #[derive(Debug, Clone, Copy)]
 pub struct FluidReport {
     pub network_id: FluidNetworkId,
@@ -141,8 +141,8 @@ pub struct Segment {
     ///   `batch_exec.rs` iterates this map to advance networks, collect
     ///   dirty IDs, and wake blocked factories; HashMap iteration would be
     ///   seeded per-process and desync lockstep peers (see commit c1075d4).
-    /// - Matches how `World` stores power/drone networks. Fluid networks
-    ///   used to live on `World` in a `DenseMap<_, Arc<RwLock<FluidNetwork>>>`
+    /// - Matches how `Universe` stores power/drone networks. Fluid networks
+    ///   used to live on `Universe` in a `DenseMap<_, Arc<RwLock<FluidNetwork>>>`
     ///   before commit c9cdaac moved them to `Segment`; that move
     ///   inadvertently switched the container to `HashMap` while dropping
     ///   the `Arc<RwLock<>>` wrapper. DenseMap is the right storage for this
@@ -153,7 +153,7 @@ pub struct Segment {
     /// `FluidNetworkId::to_index()`. Grows in lockstep with
     /// `fluid_networks.entries`; a fresh slot starts at `0`, and every reuse
     /// of a freed slot via `FluidNetAlloc::allocate` increments its entry
-    /// (`wrapping_add(1)`). Used by `World::validate_fluid_network_ref` to
+    /// (`wrapping_add(1)`). Used by `Universe::validate_fluid_network_ref` to
     /// reject wire requests whose claimed generation is stale. Bumps only on
     /// free+reuse — merges do not bump the survivor. See #76.
     pub(super) fluid_network_generations: Vec<u16>,
@@ -247,12 +247,12 @@ pub struct Segment {
 
     // === Power Satisfaction ===
     /// Cached network satisfaction ratios (0-1024), indexed by PowerNetworkId.
-    /// Updated by World before each run() call.
+    /// Updated by Universe before each run() call.
     pub(super) network_satisfactions: Vec<u64>,
     /// Cumulative power delivered per network at current tick.
-    /// Indexed by PowerNetworkId. Updated by World before each run() call.
+    /// Indexed by PowerNetworkId. Updated by Universe before each run() call.
     pub(super) network_power_delivered: Vec<u64>,
-    /// True when `set_network_power_delivered` was called (World path).
+    /// True when `set_network_power_delivered` was called (Universe path).
     /// When false, `run_batched` rebuilds from the networks slice each tick.
     network_power_delivered_set_by_world: bool,
 
@@ -297,11 +297,11 @@ pub struct Segment {
     pub(super) fluid_networks_scratch2: Vec<FluidNetworkId>,
     /// Segment-local research point accumulator for the current tick.
     /// Incremented during factory cycle completions, cleared at tick start.
-    /// Read by World after segment execution to merge into global accumulator.
+    /// Read by Universe after segment execution to merge into global accumulator.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) research_counters: DenseMap<ResearchTypeId, u64>,
     /// Bitmap of research type IDs that are currently at their cap.
-    /// Set by World before each `run()` call. Factories producing a blocked
+    /// Set by Universe before each `run()` call. Factories producing a blocked
     /// research type are treated as output-blocked.
     research_blocked: PackedBitmap,
 
@@ -539,7 +539,7 @@ impl Segment {
             factory_no_power_scratch: Vec::new(),
             factory_mid_cycle_sat_scratch: Vec::new(),
             emission_pending: PackedBitmap::default(),
-            // Power satisfaction (populated by World before run)
+            // Power satisfaction (populated by Universe before run)
             network_satisfactions: Vec::new(),
             network_power_delivered: Vec::new(),
             network_power_delivered_set_by_world: false,
@@ -650,7 +650,7 @@ impl Segment {
     }
 
     /// Sets the bitmap of research types that are currently at their cap.
-    /// Called by World before each `run()`.
+    /// Called by Universe before each `run()`.
     pub(crate) fn set_research_blocked(&mut self, blocked: &PackedBitmap) {
         self.research_blocked.clone_from(blocked);
     }
@@ -806,7 +806,7 @@ impl Segment {
 
     /// Sets this segment's ID.
     ///
-    /// Used internally by World when inserting a segment with an auto-generated ID.
+    /// Used internally by Universe when inserting a segment with an auto-generated ID.
     pub(crate) fn set_id(&mut self, id: SegmentId) {
         self.id = id;
     }
@@ -881,7 +881,7 @@ impl Segment {
 
     /// Returns the current generation of the given fluid network slot, or
     /// `None` if the slot index is out of range for the sidecar. Used by
-    /// `World::validate_fluid_network_ref` and tests.
+    /// `Universe::validate_fluid_network_ref` and tests.
     pub fn fluid_network_generation(&self, id: FluidNetworkId) -> Option<u16> {
         self.fluid_network_generations.get(id.to_index()).copied()
     }
@@ -1217,7 +1217,7 @@ impl Segment {
     /// **Sync bitmaps are additive** — `run()` only sets bits on the
     /// `sync_executed_*` and `sync_satisfaction_changed` bitmaps.
     /// Callers must call [`prepare_sync_bitmaps()`] before `run()` to clear
-    /// and resize all bitmaps. `World::run()` does this automatically.
+    /// and resize all bitmaps. `Universe::run()` does this automatically.
     ///
     /// After `run()` returns, per-tick sync bitmaps are available for consumers:
     /// - [`executed_factories_bitmap()`] — factories that ran this tick
@@ -1372,7 +1372,7 @@ impl Segment {
         }
 
         // In compiled mode, only factories are executed (no belts/routers).
-        // satisfaction_changed is populated by World::run() after segment execution.
+        // satisfaction_changed is populated by Universe::run() after segment execution.
         Ok(())
     }
 
@@ -1727,7 +1727,7 @@ impl Segment {
     /// Returns the bitmap of factories whose power or fluid satisfaction changed
     /// this tick.
     ///
-    /// Set by the World power phase (Phase 1) and fluid phase (Phase 1b)
+    /// Set by the Universe power phase (Phase 1) and fluid phase (Phase 1b)
     /// before `run()`. May overlap with `executed_factories_bitmap()`.
     pub fn satisfaction_changed_bitmap(&self) -> &PackedBitmap {
         &self.sync_satisfaction_changed

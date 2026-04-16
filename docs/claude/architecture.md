@@ -10,7 +10,7 @@ This models factory game logistics inspired by Satisfactory's splitter-based ite
 - **`fluid`**: Fluid networks, node topology, buffers, tanks, and passive sources
 - **`execution`**: Lazy evaluation (sleep/wake), parallel execution, batch scheduling
 - **`drone`**: Point-to-point drone logistics between stations (inspired by Dyson Sphere Program). Config types in `drone/config.rs`, stations in `drone/station.rs`, flights in `drone/flight.rs`, queues in `drone/queues.rs`
-- **`world`**: Segment orchestration and high-level simulation scheduling
+- **`universe`**: Segment orchestration and high-level simulation scheduling
 - **`utils`**: Utility builders and test helpers
 
 ## Logistics System
@@ -22,7 +22,7 @@ The logistics module models conveyor belt systems:
 - **`ConnectionBufferArrays`**: Unified SoA storage for all connection buffers between belts and other components. Contains `InputItemBuffer`/`OutputItemBuffer` (for factories/stations) and `InputStackBuffer`/`OutputStackBuffer` (single-stack for routers).
 - **`Router`**: Operates on belt references, routing items from priority inputs to priority outputs first, then round-robin distribution. Borrows belts temporarily during execution.
 - **`RouterArrays`**: SoA storage for router configuration and state (belt indices, round-robin indices, wake state). Provides `router_info()` for querying connection topology (`RouterInfo`), and `append_port()`/`remove_port()` for runtime modification. `RouterPortKind` enum distinguishes priority vs round-robin; `PortDirection` distinguishes input vs output.
-- **`Storage`**: Item storage containers with configurable capacity and per-item slot limits via `SlotLimitConfigId` (referencing a shared config in the World's `SlotLimitConfigRegistry`)
+- **`Storage`**: Item storage containers with configurable capacity and per-item slot limits via `SlotLimitConfigId` (referencing a shared config in the Universe's `SlotLimitConfigRegistry`)
 
 ## Production System
 
@@ -31,7 +31,7 @@ The logistics module models conveyor belt systems:
   - Warm path: `ticks_per_cycle`, input/output connections
   - Cold path: `FactoryConfig` (input requirements, output products, power config, research contribution)
 - **Factory execution**: Consumes input items per cycle, produces outputs after `ticks_per_cycle`, emits to output connections. Stalls when inputs are insufficient, outputs are full, or power is unavailable.
-- **Research accumulation**: Factories with `ResearchContribution` config accumulate research points on each completed cycle. Counters are segment-local and merged by World each tick. Game clients drain via `client.drain_research()`. Research caps (`set_research_cap()`) output-block factories when accumulated points reach the cap; factories resume when the cap is raised or points are drained.
+- **Research accumulation**: Factories with `ResearchContribution` config accumulate research points on each completed cycle. Counters are segment-local and merged by Universe each tick. Game clients drain via `client.drain_research()`. Research caps (`set_research_cap()`) output-block factories when accumulated points reach the cap; factories resume when the cap is raised or points are drained.
 - **Powered factories**: Declared via `FactoryPowerParams` with energy requirements (no buffers - uses network satisfaction ratios directly).
 
 ## Scheduling System (Lazy Evaluation)
@@ -57,10 +57,10 @@ Sleep conditions:
 - **Passive consumers**: Always-on power drains. Created via `add_passive_consumer(power)`, attached to nodes. Stored in `PassiveConsumerArrays`.
 - **Energy buffers**: Battery-like charge storage attached to power nodes. Created via `add_energy_buffer(capacity)`. Stored in `EnergyBufferArrays`.
 - **Active power buffers**: Charge-from-satisfaction buffers (e.g., turret capacitors). Stored in `ActivePowerBufferArrays`.
-- **Execution model** in `World::run`:
+- **Execution model** in `Universe::run`:
   1. Generate energy on each network (passive generators, cyclic generators modulated by power cycles) and compute satisfaction ratios.
   1a. Fill active power buffers.
-  2. Run segments independently (each segment handles factories, belts, routers, fluid execution, and drone networks). Fluid execution (`run_fluid_post_execution`) is integrated into segment batched execution — there is no separate World-level fluid phase.
+  2. Run segments independently (each segment handles factories, belts, routers, fluid execution, and drone networks). Fluid execution (`run_fluid_post_execution`) is integrated into segment batched execution — there is no separate Universe-level fluid phase.
   3. Sync barrier for drone queues.
 - **Parallelism preservation**: Keeping power buffers and fluid networks local to segments preserves future opportunities to run segments in parallel without shared mutable state.
 
@@ -81,15 +81,15 @@ The fluid system uses segment-local networks and node topology with pool-based d
 - **`FluidTankArrays`** (in `fluid/tanks.rs`): Segment-local SoA storage for tanks that provide pool capacity. Tanks attach to fluid nodes (not directly to networks).
 - **`PassiveFluidSourceArrays`** (in `fluid/sources.rs`): Segment-local SoA storage for constant-rate fluid production. Sources attach to fluid nodes.
 - **Factory integration**: Factories declare fluid inputs/outputs via `FactoryFluidParams`. Ports attach to fluid nodes; network membership is derived from node topology. Buffer network IDs and online rates are synced automatically on merge/split. Direct factory-to-factory connections are supported via `connect_factory_fluid_ports`, which creates implicit nodes and connects them atomically.
-- **Segment-local execution**: Fluid networks execute within their owning segment's `run_batched()` call via `run_fluid_post_execution()`. This replaces the old World-level fluid phases. The execution has two phases: (1) producer drain — sum producer buffer levels, deposit to pools; (2) surplus distribution — distribute excess production to consumer buffers proportionally. Satisfaction ratios are rebuilt from owned networks at the start of each tick.
-- **World routing**: World-level fluid APIs take `segment_id` as a parameter and route to the correct segment directly. No reverse index is needed since the graph is segment-local. Fluid networks cannot span segments — cross-segment connections are rejected with `SegmentMismatch` at the `connect_factory_fluid_ports` level.
+- **Segment-local execution**: Fluid networks execute within their owning segment's `run_batched()` call via `run_fluid_post_execution()`. This replaces the old Universe-level fluid phases. The execution has two phases: (1) producer drain — sum producer buffer levels, deposit to pools; (2) surplus distribution — distribute excess production to consumer buffers proportionally. Satisfaction ratios are rebuilt from owned networks at the start of each tick.
+- **Universe routing**: Universe-level fluid APIs take `segment_id` as a parameter and route to the correct segment directly. No reverse index is needed since the graph is segment-local. Fluid networks cannot span segments — cross-segment connections are rejected with `SegmentMismatch` at the `connect_factory_fluid_ports` level.
 
-## World and Segment Structure
+## Universe and Segment Structure
 
-- **`World`**: Contains segments, power networks, and drone networks. Orchestrates execution phases.
+- **`Universe`**: Contains segments, power networks, and drone networks. Orchestrates execution phases.
   - **Key methods**: `run()`, `add_segment()`, `add_power_node()`, `add_passive_generator()`, `add_power_cycle()`, `add_cyclic_generator()`, `add_energy_buffer()`, `add_passive_consumer()`, `power_satisfaction()`, `add_fluid_node()`, `connect_fluid_nodes()`, `add_tank()`, `fluid_satisfaction()`, `storage_item_count()`, `mutate_segment()`, `mutate_segment_best_effort()`
-  - **Segment access**: `world.segment(id)` returns `Option<Arc<Mutex<Segment>>>` - lock immediately and release quickly
-  - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the segment. No World-level fluid state exists.
+  - **Segment access**: `universe.segment(id)` returns `Option<Arc<Mutex<Segment>>>` - lock immediately and release quickly
+  - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the segment. No Universe-level fluid state exists.
 
 - **`Segment`**: Self-contained execution unit with internal SoA storage.
   - **Key methods**: `factory_count()`, `belt_count()`, `storage_count()`, `alive_belts()`, `begin_mutation()`
@@ -137,7 +137,7 @@ The fluid system uses segment-local networks and node topology with pool-based d
 
 ## SoA Type Placement Guidelines
 
-SoA (Structure-of-Arrays) types belong in their domain module, not in `world/segment.rs`:
+SoA (Structure-of-Arrays) types belong in their domain module, not in `universe/segment.rs`:
 
 | Entity | SoA Type | Location |
 |--------|----------|----------|
@@ -146,14 +146,14 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Belt | `BeltSleepArrays` | `logistics/belt.rs` |
 | Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
 | Station Power | `StationPowerBuffers` | `power/buffers.rs` |
-| Energy Buffers | `EnergyBufferArrays` | `world/power_api.rs` |
-| Passive Consumers | `PassiveConsumerArrays` | `world/power_api.rs` |
-| Passive Generators | `PassiveGeneratorArrays` | `world/power_api.rs` |
-| Cyclic Generators | `CyclicGeneratorArrays` | `world/power_api.rs` |
-| Active Power Buffers | `ActivePowerBufferArrays` | `world/power_api.rs` |
+| Energy Buffers | `EnergyBufferArrays` | `universe/power_api.rs` |
+| Passive Consumers | `PassiveConsumerArrays` | `universe/power_api.rs` |
+| Passive Generators | `PassiveGeneratorArrays` | `universe/power_api.rs` |
+| Cyclic Generators | `CyclicGeneratorArrays` | `universe/power_api.rs` |
+| Active Power Buffers | `ActivePowerBufferArrays` | `universe/power_api.rs` |
 | Fluid Buffers | `FluidBufferArrays` | `fluid/buffers.rs` |
 | Fluid Node Graph | `FluidNodeGraph` | `fluid/node_graph.rs` (segment-owned) |
-| Fluid Networks | `HashMap<FluidNetworkId, FluidNetwork>` | `world/segment.rs` (segment-owned) |
+| Fluid Networks | `HashMap<FluidNetworkId, FluidNetwork>` | `universe/segment.rs` (segment-owned) |
 | Fluid Tanks | `FluidTankArrays` | `fluid/tanks.rs` (segment-owned) |
 | Passive Fluid Sources | `PassiveFluidSourceArrays` | `fluid/sources.rs` (segment-owned) |
 | Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
@@ -162,7 +162,7 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Drone Queues | `DroneQueues` | `drone/queues.rs` |
 | Storage | `StorageId` | `logistics/storage.rs` |
 
-**`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `world/graph.rs`.)
+**`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `universe/graph.rs`.)
 
 When adding new SoA types, place them alongside their primary entity type (e.g., `FooArrays` goes in the same file as `Foo`).
 
@@ -179,13 +179,13 @@ Three storage shapes show up repeatedly. The choice between them is driven by wo
 
 ### Shapes we use
 
-**Bespoke tombstoned SoA** (`FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SegmentStationArrays`, the five world-level power arrays): per-tick iteration, u16 keys, `PackedBitmap` liveness, `Vec<u16> generations` sidecar for wire-ABA, per-type `remove`/`add` that touch all lifecycle fields atomically. This is the right pick when you iterate the whole container on the hot path and you want narrow ids for cache pressure.
+**Bespoke tombstoned SoA** (`FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, `FluidTankArrays`, `PassiveFluidSourceArrays`, `SegmentStationArrays`, the five universe-level power arrays): per-tick iteration, u16 keys, `PackedBitmap` liveness, `Vec<u16> generations` sidecar for wire-ABA, per-type `remove`/`add` that touch all lifecycle fields atomically. This is the right pick when you iterate the whole container on the hot path and you want narrow ids for cache pressure.
 
-**DenseMap with freelist reuse** (`power_networks`, `drone_networks`, `fluid_networks`): per-tick iteration keyed by id, AoS values (often `Arc<RwLock<_>>`), u32 keys, allocation goes through a `FluidNetAlloc` / `PowerNetAlloc` / `DroneNetAlloc` wrapper that pops from the free list and bumps a World-owned `Vec<u16>` generation sidecar on reuse. Right when you want the Vec-backed iteration speed but the entity can't fit a flat SoA layout (networks own Arcs/locks/sub-graphs).
+**DenseMap with freelist reuse** (`power_networks`, `drone_networks`, `fluid_networks`): per-tick iteration keyed by id, AoS values (often `Arc<RwLock<_>>`), u32 keys, allocation goes through a `FluidNetAlloc` / `PowerNetAlloc` / `DroneNetAlloc` wrapper that pops from the free list and bumps a Universe-owned `Vec<u16>` generation sidecar on reuse. Right when you want the Vec-backed iteration speed but the entity can't fit a flat SoA layout (networks own Arcs/locks/sub-graphs).
 
-**DenseMap without freelist reuse** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`, `network_config_ids`): reverse indexes keyed by ids minted elsewhere. These would work equally well as BTreeMap — they are mutation-path-only, never iterated on the hot path, and their keys (`PowerNodeId`, `DroneNetworkId`) are either monotonic or reused via an allocator that owns its own sidecar. DenseMap was chosen for O(1) lookup consistency with the rest of `World`, not for a hot-loop win. If BTreeMap ever reads cleaner in a specific site, swapping is a wash — not a regression.
+**DenseMap without freelist reuse** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`, `network_config_ids`): reverse indexes keyed by ids minted elsewhere. These would work equally well as BTreeMap — they are mutation-path-only, never iterated on the hot path, and their keys (`PowerNodeId`, `DroneNetworkId`) are either monotonic or reused via an allocator that owns its own sidecar. DenseMap was chosen for O(1) lookup consistency with the rest of `Universe`, not for a hot-loop win. If BTreeMap ever reads cleaner in a specific site, swapping is a wash — not a regression.
 
-**BTreeMap** (`World.segments`, `PowerNodeGraph::nodes`, `FluidNodeGraph::nodes`, `network_to_nodes`, `entity_to_node`): deterministic iteration order (important for lockstep), mutation-path-only access, ids come from a monotonic counter (no reuse ⇒ no ABA), and the O(log n) lookup is fine at this container's scale. Also the right pick inside a macro like `define_node_graph!` that is shared between fluid and power and can't assume DenseMap's freelist reuse is desired.
+**BTreeMap** (`Universe.segments`, `PowerNodeGraph::nodes`, `FluidNodeGraph::nodes`, `network_to_nodes`, `entity_to_node`): deterministic iteration order (important for lockstep), mutation-path-only access, ids come from a monotonic counter (no reuse ⇒ no ABA), and the O(log n) lookup is fine at this container's scale. Also the right pick inside a macro like `define_node_graph!` that is shared between fluid and power and can't assume DenseMap's freelist reuse is desired.
 
 ### ABA hazard: only where slot reuse happens
 

@@ -277,7 +277,7 @@ pub enum ReassignResult {
 
 /// Information about a router's connection topology.
 ///
-/// Returned by query APIs at the `RouterArrays`, `Segment`, `World`, and
+/// Returned by query APIs at the `RouterArrays`, `Segment`, `Universe`, and
 /// `ClientSubsystem` levels. Provides enough information for UI display
 /// of router state.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -344,7 +344,7 @@ pub struct RouterClassificationResult {
 /// `RouterId` is a narrow `u16` slot index (post-#79); the per-slot
 /// `generations: Vec<u16>` sidecar lives inside this struct and is
 /// consulted only at wire ingress via
-/// `World::validate_router_ref` + `ValidatedRouterRef`. Internal
+/// `Universe::validate_router_ref` + `ValidatedRouterRef`. Internal
 /// `is_valid` checks are pure liveness.
 ///
 /// The `remove`, `tombstone`, and `allocate` methods are the only

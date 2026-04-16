@@ -1,4 +1,4 @@
-//! Drone logistics coordination for the World orchestrator.
+//! Drone logistics coordination for the Universe orchestrator.
 //!
 //! This module handles the coordination of drone networks across segments,
 //! including message collection, network processing, and queue synchronization.
@@ -13,7 +13,7 @@ use factory_types::{DroneNetworkId, SegmentId, Ticks};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
 
-use super::World;
+use super::Universe;
 
 /// Pending messages collected from segments before parallel execution.
 ///
@@ -47,7 +47,7 @@ pub(super) struct NetworkOutputs {
     pub dispatches: Vec<(SegmentId, DispatchNotification)>,
 }
 
-impl World {
+impl Universe {
     /// Collects pending messages from all segments' drone queues.
     ///
     /// This pre-drains the pending buffers before the parallel phase,

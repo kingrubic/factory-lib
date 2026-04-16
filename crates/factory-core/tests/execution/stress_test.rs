@@ -12,7 +12,7 @@ use factory_core::logistics::{
 };
 use factory_core::production::FactoryArrays;
 use factory_core::production::factory::{FactoryConfig, Recipe};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
@@ -40,18 +40,18 @@ const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 /// Runs for 2500 ticks with large storage and no power requirements.
 #[test]
 fn dense_connection_50_inputs() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment (no power network needed - factories run freely)
     let segment = build_dense_segment(cfg);
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run for many ticks to exercise belt scheduling under high fan-in
-    run_checked(&mut world, segment_id, SIMULATION_TICKS);
+    run_checked(&mut universe, segment_id, SIMULATION_TICKS);
 
     // Check that we didn't crash and produced something
-    let storage_items = world
+    let storage_items = universe
         .segment(segment_id)
         .unwrap()
         .lock()
@@ -72,18 +72,18 @@ fn dense_connection_50_inputs() {
 /// Same high fan-in scenario with mixed belt speeds to exercise timing edge cases
 #[test]
 fn dense_connection_various_belt_speeds() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment with various belt speeds (no power network)
     let segment = build_dense_segment_with_speeds(cfg);
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run for many ticks
-    run_checked(&mut world, segment_id, SIMULATION_TICKS);
+    run_checked(&mut universe, segment_id, SIMULATION_TICKS);
 
     // Check that we didn't crash and produced something
-    let storage_items = world
+    let storage_items = universe
         .segment(segment_id)
         .unwrap()
         .lock()

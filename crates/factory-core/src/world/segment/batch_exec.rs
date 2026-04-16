@@ -63,7 +63,7 @@ impl Segment {
         let current_tick = self.current_tick;
 
         // Cache network power delivered once per tick (reused across all factory batches).
-        // World path: set_network_power_delivered() pre-fills indexed by PowerNetworkId.
+        // Universe path: set_network_power_delivered() pre-fills indexed by PowerNetworkId.
         // Direct segment.run() callers skip that, so rebuild from the networks slice.
         if !self.network_power_delivered_set_by_world {
             self.network_power_delivered.clear();
@@ -762,7 +762,7 @@ impl Segment {
 
         // === Phase 0: Fast-forward mid-cycle factories ===
         // Catch up factories that have been sleeping by advancing their remaining ticks.
-        // Reuse self.network_power_delivered (cached by World before run()) instead of
+        // Reuse self.network_power_delivered (cached by Universe before run()) instead of
         // recomputing from networks per batch.
         let fast_forward_span = tracing::trace_span!("fast_forward_mid_cycle").entered();
         let ff_result = self.factory_arrays.fast_forward_mid_cycle_batch(

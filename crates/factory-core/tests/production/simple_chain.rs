@@ -13,7 +13,7 @@ use super::super::common::{
 };
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::{StorageId, StorageRef};
 
 // Factory timing
@@ -22,11 +22,11 @@ const ENERGY_PER_TICK: u64 = 100;
 
 #[test]
 fn production_chain_produces_items() {
-    let mut world = World::new();
+    let mut universe = Universe::new();
 
     // Create a power node (4 factories at 100 energy each = 400 J/tick)
-    let (power_node_id, network_id) = add_power_network(&mut world, ENERGY_PER_TICK * 4);
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let (power_node_id, network_id) = add_power_network(&mut universe, ENERGY_PER_TICK * 4);
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build and add segment
     let segment = build_dual_source_dual_processor_segment(
@@ -37,22 +37,22 @@ fn production_chain_produces_items() {
         ENERGY_PER_TICK,
         power_node_id,
         cfg,
-        &world,
+        &universe,
     );
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run for 100 ticks
-    run_checked(&mut world, segment_id, 100);
+    run_checked(&mut universe, segment_id, 100);
 
     // Verify power satisfaction
     assert_eq!(
-        world.power_satisfaction(network_id),
+        universe.power_satisfaction(network_id),
         POWER_SCALE,
         "Power network should have 100% satisfaction"
     );
 
     // Verify storage has accumulated C items
-    let storage_items = world
+    let storage_items = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     // With 5-tick cycles and 2 processors, after pipeline fill (~tick 15),

@@ -1203,7 +1203,7 @@ impl ConnectionBuffer {
     ///
     /// Used by `ConnectionBufferArrays::remove` to drop any heap the
     /// outgoing variant held (output stacks, input accumulators) so dead
-    /// slots don't retain payloads or bloat `WorldSnapshot`. Reuse via
+    /// slots don't retain payloads or bloat `UniverseSnapshot`. Reuse via
     /// `allocate()` overwrites the slot entirely, so the placeholder is
     /// never observed as a live buffer.
     pub(crate) fn empty_tombstone() -> Self {
@@ -1448,7 +1448,7 @@ impl BeltSource for ConnectionBuffer {
 /// sanctioned slot-lifecycle mutators and must honor the atomicity contract
 /// documented in `crates/factory-core/src/utils/soa_lifecycle.rs` — this
 /// keeps the per-slot generation sidecar atomic with liveness so wire
-/// ingress (`World::validate_connection_buffer_ref`) cannot observe a torn
+/// ingress (`Universe::validate_connection_buffer_ref`) cannot observe a torn
 /// mid-mutation state.
 ///
 /// `ConnectionBufferId` is a narrow `u16` slot index; the generation lives

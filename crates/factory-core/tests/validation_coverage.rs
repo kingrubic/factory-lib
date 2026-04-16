@@ -1,6 +1,6 @@
 //! Tests for improving coverage of the validation API.
 //!
-//! This test file targets uncovered paths in world/validation.rs including:
+//! This test file targets uncovered paths in universe/validation.rs including:
 //! - ThroughputRate operations (add, min, simplify, can_satisfy)
 //! - FlowGraph construction and queries
 //! - Throughput validation (belt capacity, router bottlenecks, production deficits)

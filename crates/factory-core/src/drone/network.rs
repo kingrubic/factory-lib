@@ -33,7 +33,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// Mirrors `PowerNetAlloc` / `FluidNetAlloc`. No `remove_drone_network`
 /// API exists today, so the free list stays empty in practice — the
 /// scaffolding is here for symmetry and for when a future remove path
-/// lands. Also owns the bump on `World::drone_network_generations`
+/// lands. Also owns the bump on `Universe::drone_network_generations`
 /// (umbrella #72).
 ///
 /// Callers pass the constructed `DroneNetwork` (with a placeholder id);
@@ -103,7 +103,7 @@ pub type DispatchNotificationBatch = Vec<(SegmentId, DispatchNotification)>;
 /// for tracking in-flight drones (enabling parallel network processing).
 ///
 /// Transport costs are determined by a [`TransportCostConfig`] referenced by
-/// `transport_cost_config_id` from the World's `TransportCostConfigRegistry`.
+/// `transport_cost_config_id` from the Universe's `TransportCostConfigRegistry`.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneNetwork {
     /// Network identifier.
@@ -127,7 +127,7 @@ pub struct DroneNetwork {
     /// Tracks demands that were dispatched but not yet confirmed delivered.
     /// On dispatch failure, moved back to pending_demands for re-scheduling.
     pending_dispatches: BTreeMap<RequestId, DemandRequest>,
-    /// Transport cost config ID for this network (references registry in World).
+    /// Transport cost config ID for this network (references registry in Universe).
     transport_cost_config_id: TransportCostConfigId,
 }
 
@@ -178,7 +178,7 @@ impl DroneNetwork {
         self.current_tick = self.current_tick.wrapping_add(1);
     }
 
-    /// Sets the current tick (for synchronization with World).
+    /// Sets the current tick (for synchronization with Universe).
     pub fn set_tick(&mut self, tick: Ticks) {
         self.current_tick = tick;
     }
@@ -236,7 +236,7 @@ impl DroneNetwork {
 
     /// Schedules trips for pending demands using PULL-first, PUSH-fallback strategy.
     ///
-    /// The `cost_config` is looked up from the World's `TransportCostConfigRegistry`
+    /// The `cost_config` is looked up from the Universe's `TransportCostConfigRegistry`
     /// using this network's `transport_cost_config_id`.
     ///
     /// Returns dispatch notifications and pickups:

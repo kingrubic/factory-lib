@@ -7,7 +7,7 @@
 //!
 //! `PowerConsumerId` is a narrow `u16` slot index (post-#82); the per-slot
 //! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
-//! only at wire ingress via `World::validate_power_consumer_ref` +
+//! only at wire ingress via `Universe::validate_power_consumer_ref` +
 //! `ValidatedPowerConsumerRef`. Internal `is_valid` checks are pure liveness.
 //!
 //! The hand-rolled `add_station_consumer` and the macro-emitted
@@ -590,7 +590,7 @@ mod tests {
         // Should reuse slot 0; sidecar bumps on reuse. Narrow ids id1/id2
         // compare equal (same u16 slot), but the per-slot generation
         // counter has advanced — wire-level ABA protection consults
-        // `generation(idx)` via `World::validate_power_consumer_ref`.
+        // `generation(idx)` via `Universe::validate_power_consumer_ref`.
         assert_eq!(id2.idx(), 0);
         assert_eq!(buffers.generation(id2.idx()), Some(1));
         assert_eq!(buffers.buffer_level(id2), 0);
@@ -616,7 +616,7 @@ mod tests {
         // Post-#82: narrow ids mean an old id numerically equals the reused
         // id and internal `is_valid` is pure liveness, so the old id will
         // transparently see the new slot. That is the intended shape —
-        // wire-level ABA detection lives in `World::validate_power_consumer_ref`
+        // wire-level ABA detection lives in `Universe::validate_power_consumer_ref`
         // via the sidecar. This test just asserts that `add_station_consumer`
         // fully reinitialises the reused slot's data columns so charging
         // state from the prior occupant does not leak into the new one.

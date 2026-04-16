@@ -42,7 +42,7 @@
 //!   `free_list`, reset `wake_at_tick[idx]` to the sentinel if wakeable, and
 //!   drop the heap owned by any parallel data column at `idx` (recipes,
 //!   storage slot arrays, connection buffers, etc.). Heap clearing matters
-//!   for two reasons: (a) `WorldSnapshot` serializes entire parallel
+//!   for two reasons: (a) `UniverseSnapshot` serializes entire parallel
 //!   arrays, so stale payloads in dead slots bloat every save until the
 //!   slot is reused; (b) long-lived dead slots would otherwise retain
 //!   heap allocations indefinitely. Scalar-only columns (plain integers,
@@ -115,7 +115,7 @@ impl WidthToUsize for u32 {
 ///
 /// Every container tracks a parallel `Vec<u16>` of generation counters alongside
 /// the alive bitmap. The generation sidecar is consulted **only** at wire
-/// ingress via the `World::validate_*_ref` functions — internal `is_valid`
+/// ingress via the `Universe::validate_*_ref` functions — internal `is_valid`
 /// calls are pure liveness bitmap checks.
 ///
 /// # Required Methods
@@ -141,7 +141,7 @@ pub trait TombstonedArrays {
 
     /// The integer width used for the free-list and slot index storage.
     ///
-    /// Segment-local containers use `u16`; world-level containers use `u32`.
+    /// Segment-local containers use `u16`; universe-level containers use `u32`.
     /// `Ord` is required because the free list is a min-first `BTreeSet`.
     type Width: Copy + Ord + std::fmt::Display + WidthToUsize;
 
@@ -172,7 +172,7 @@ pub trait TombstonedArrays {
     /// Converts an id into the width used by `free_list`.
     ///
     /// Emitted per-impl by `impl_tombstoned_arrays!` because the legal cast
-    /// differs between segment-local (`u16` width) and world-level (`u32`
+    /// differs between segment-local (`u16` width) and universe-level (`u32`
     /// width) shapes.
     fn id_to_width(id: Self::Id) -> Self::Width;
 
@@ -191,7 +191,7 @@ pub trait TombstonedArrays {
     /// Returns whether an ID is valid (in bounds and alive).
     ///
     /// Pure liveness check — the generation sidecar is consulted only at wire
-    /// ingress via `World::validate_*_ref`, never here.
+    /// ingress via `Universe::validate_*_ref`, never here.
     #[inline]
     fn is_valid(&self, id: Self::Id) -> bool {
         let idx = id.to_index();
@@ -201,7 +201,7 @@ pub trait TombstonedArrays {
     /// Returns the stored generation counter for a slot, or `None` if `idx`
     /// is out of range. Wire-ingress validates use
     /// `world::ref_validation::check_tombstoned_generation`, which calls
-    /// this; tests and the few public `*_generation()` accessors on `World`
+    /// this; tests and the few public `*_generation()` accessors on `Universe`
     /// also call it directly.
     #[inline]
     fn generation(&self, idx: usize) -> Option<u16> {

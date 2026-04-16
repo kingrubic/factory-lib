@@ -1,7 +1,7 @@
 //! Utility builders and helpers for factory/segment construction.
 //!
 //! This module provides:
-//! - `builders`: Builders for tests and examples (production code should use World APIs)
+//! - `builders`: Builders for tests and examples (production code should use Universe APIs)
 //! - `metrics`: Batch execution metrics printing for benchmarks
 //! - `packed_bitmap`: Cache-efficient packed bitmap using `Vec<u64>`
 //! - `batch_ops`: Batch operations on scatter-gathered SoA arrays

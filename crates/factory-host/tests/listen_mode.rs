@@ -29,7 +29,7 @@ fn empty_segment() -> Segment {
 
 /// Submits a `LocalClientRequest::Mutation` that adds a factory, advances
 /// one `tick`, and asserts the new factory is visible in the shared
-/// world AND the client's factory cache observes it without any
+/// universe AND the client's factory cache observes it without any
 /// explicit client-side `mutate_segment` call. This is the central
 /// correctness claim of Refactor A Phases 2–5: server-originated
 /// commits must flow into the client cache layer via the cache-sink
@@ -43,7 +43,7 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
 
     // Pre-observe factory id 0 so the factory cache is primed. This is how
     // the client opts in to cache tracking for a particular factory; we
-    // want to verify the CACHE (not just world state) reflects server-side
+    // want to verify the CACHE (not just universe state) reflects server-side
     // mutations.
     listen
         .services_mut()
@@ -88,8 +88,8 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
             .any(|e| matches!(e, LocalClientEvent::TickCompleted { .. }))
     );
 
-    // World state reflects the mutation.
-    let segment_arc = listen.world().segment(segment_id).unwrap();
+    // Universe state reflects the mutation.
+    let segment_arc = listen.universe().segment(segment_id).unwrap();
     let segment = segment_arc.lock().unwrap();
     assert_eq!(
         segment.factory_count(),
@@ -110,7 +110,7 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
 
 /// Runs the listen-host for many ticks with interleaved mutations
 /// submitted via `LocalClientRequest::Mutation`, and asserts the final
-/// world state matches expectations. Under `--features sanity-check`
+/// universe state matches expectations. Under `--features sanity-check`
 /// the internal segment invariant checks also fire each tick.
 #[test]
 fn listen_mode_many_ticks_with_interleaved_mutations() {
@@ -153,7 +153,7 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
 
     // 1 initial (accepted tick 0, applied tick 1) + 3 interleaved
     // (tick 25/50/75, applied 26/51/76) = 4 total factories after 100 ticks.
-    let segment_arc = listen.world().segment(segment_id).unwrap();
+    let segment_arc = listen.universe().segment(segment_id).unwrap();
     let segment = segment_arc.lock().unwrap();
     assert_eq!(
         segment.factory_count(),

@@ -1,4 +1,4 @@
-//! Fluid network APIs for the World orchestrator.
+//! Fluid network APIs for the Universe orchestrator.
 //!
 //! Fluid network CRUD, attach/detach fluid buffers to networks,
 //! passive sources, tank capacity, satisfaction queries, and
@@ -25,7 +25,7 @@ use factory_types::{
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
-use super::World;
+use super::Universe;
 use super::orchestrator::InsertError;
 use super::ref_validation::{
     StaleRefError, ValidatedFluidConsumerRef, ValidatedFluidNetworkRef, ValidatedFluidProducerRef,
@@ -503,7 +503,7 @@ fn split_fluid_network_n_way(
     }
 }
 
-impl World {
+impl Universe {
     // =========================================================================
     // Fluid Network CRUD
     // =========================================================================
@@ -2470,67 +2470,67 @@ impl World {
 #[cfg(test)]
 mod sidecar_tests {
     //! Tests for the fluid network generation sidecar and
-    //! `World::validate_fluid_network_ref` (#76).
+    //! `Universe::validate_fluid_network_ref` (#76).
 
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
     use factory_types::SegmentId;
 
-    fn make_world_with_segment() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world_with_segment() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (mut world, seg_id) = make_world_with_segment();
-        let r = world.add_fluid_network(seg_id).unwrap();
-        assert_eq!(world.fluid_network_generation(r), Some(0));
+        let (mut universe, seg_id) = make_world_with_segment();
+        let r = universe.add_fluid_network(seg_id).unwrap();
+        assert_eq!(universe.fluid_network_generation(r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (mut world, seg_id) = make_world_with_segment();
-        let r0 = world.add_fluid_network(seg_id).unwrap();
-        assert_eq!(world.fluid_network_generation(r0), Some(0));
-        world.remove_fluid_network(r0).unwrap();
-        let r1 = world.add_fluid_network(seg_id).unwrap();
+        let (mut universe, seg_id) = make_world_with_segment();
+        let r0 = universe.add_fluid_network(seg_id).unwrap();
+        assert_eq!(universe.fluid_network_generation(r0), Some(0));
+        universe.remove_fluid_network(r0).unwrap();
+        let r1 = universe.add_fluid_network(seg_id).unwrap();
         assert_eq!(r1.local, r0.local, "DenseMap should reuse the freed slot");
-        assert_eq!(world.fluid_network_generation(r1), Some(1));
+        assert_eq!(universe.fluid_network_generation(r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (mut world, seg_id) = make_world_with_segment();
-        let mut last = world.add_fluid_network(seg_id).unwrap();
+        let (mut universe, seg_id) = make_world_with_segment();
+        let mut last = universe.add_fluid_network(seg_id).unwrap();
         for expected in 1u16..=4 {
-            world.remove_fluid_network(last).unwrap();
-            last = world.add_fluid_network(seg_id).unwrap();
-            assert_eq!(world.fluid_network_generation(last), Some(expected));
+            universe.remove_fluid_network(last).unwrap();
+            last = universe.add_fluid_network(seg_id).unwrap();
+            assert_eq!(universe.fluid_network_generation(last), Some(expected));
         }
     }
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (mut world, seg_id) = make_world_with_segment();
-        let r = world.add_fluid_network(seg_id).unwrap();
-        let validated = world.validate_fluid_network_ref(r, 0).unwrap();
+        let (mut universe, seg_id) = make_world_with_segment();
+        let r = universe.add_fluid_network(seg_id).unwrap();
+        let validated = universe.validate_fluid_network_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (mut world, seg_id) = make_world_with_segment();
-        let r = world.add_fluid_network(seg_id).unwrap();
-        world.remove_fluid_network(r).unwrap();
-        let r_new = world.add_fluid_network(seg_id).unwrap();
+        let (mut universe, seg_id) = make_world_with_segment();
+        let r = universe.add_fluid_network(seg_id).unwrap();
+        universe.remove_fluid_network(r).unwrap();
+        let r_new = universe.add_fluid_network(seg_id).unwrap();
         assert_eq!(r_new.local, r.local);
         // Old ref (same slot, but generation 0) is stale: server is now at 1.
-        let err = world.validate_fluid_network_ref(r, 0).unwrap_err();
+        let err = universe.validate_fluid_network_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -2547,19 +2547,19 @@ mod sidecar_tests {
 
     #[test]
     fn validate_rejects_missing_slot_with_not_found() {
-        let (mut world, seg_id) = make_world_with_segment();
-        let r = world.add_fluid_network(seg_id).unwrap();
-        world.remove_fluid_network(r).unwrap();
+        let (mut universe, seg_id) = make_world_with_segment();
+        let r = universe.add_fluid_network(seg_id).unwrap();
+        universe.remove_fluid_network(r).unwrap();
         // Slot is freed and not yet reused — NotFound.
-        let err = world.validate_fluid_network_ref(r, 0).unwrap_err();
+        let err = universe.validate_fluid_network_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _) = make_world_with_segment();
+        let (universe, _) = make_world_with_segment();
         let bogus = FluidNetworkRef::new(SegmentId::new(999, 0), FluidNetworkId(0));
-        let err = world.validate_fluid_network_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_fluid_network_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -2570,20 +2570,20 @@ mod sidecar_tests {
         // larger (ties broken by lower id). Sidecar on the survivor must
         // remain untouched; the absorbed slot's bump is deferred to the next
         // `allocate` that reuses it.
-        let (mut world, seg_id) = make_world_with_segment();
-        let (node_a, net_a) = world.add_fluid_node(seg_id).unwrap();
-        let (node_b, net_b) = world.add_fluid_node(seg_id).unwrap();
-        let gen_a_before = world.fluid_network_generation(net_a).unwrap();
-        let gen_b_before = world.fluid_network_generation(net_b).unwrap();
+        let (mut universe, seg_id) = make_world_with_segment();
+        let (node_a, net_a) = universe.add_fluid_node(seg_id).unwrap();
+        let (node_b, net_b) = universe.add_fluid_node(seg_id).unwrap();
+        let gen_a_before = universe.fluid_network_generation(net_a).unwrap();
+        let gen_b_before = universe.fluid_network_generation(net_b).unwrap();
         assert_eq!(gen_a_before, 0);
         assert_eq!(gen_b_before, 0);
 
-        world.connect_fluid_nodes(node_a, node_b).unwrap();
+        universe.connect_fluid_nodes(node_a, node_b).unwrap();
 
         // Exactly one of (net_a, net_b) survives; the other's slot is on
         // the free list. Check liveness on the segment directly.
         let (a_live, b_live) = {
-            let segment = world.segments.get(&seg_id).unwrap().lock().unwrap();
+            let segment = universe.segments.get(&seg_id).unwrap().lock().unwrap();
             (
                 segment.fluid_network(net_a.local).is_some(),
                 segment.fluid_network(net_b.local).is_some(),
@@ -2601,18 +2601,18 @@ mod sidecar_tests {
         };
 
         // Survivor's generation is unchanged.
-        assert_eq!(world.fluid_network_generation(survivor), Some(0));
+        assert_eq!(universe.fluid_network_generation(survivor), Some(0));
 
         // Absorbed slot's bump is deferred to the next allocate: a fresh
         // `add_fluid_node` should reuse the lowest free index (the absorbed
         // slot) and the sidecar should land at 1.
-        let (_new_node, new_net) = world.add_fluid_node(seg_id).unwrap();
+        let (_new_node, new_net) = universe.add_fluid_node(seg_id).unwrap();
         assert_eq!(
             new_net.local, absorbed.local,
             "DenseMap should reuse the absorbed slot (lowest free index)"
         );
         assert_eq!(
-            world.fluid_network_generation(new_net),
+            universe.fluid_network_generation(new_net),
             Some(1),
             "absorbed slot's deferred bump must land on next allocate"
         );
@@ -2622,7 +2622,7 @@ mod sidecar_tests {
 #[cfg(test)]
 mod fluid_tank_sidecar_tests {
     //! Tests for the `FluidTankArrays` per-slot generation sidecar and
-    //! `World::validate_fluid_tank_ref` (#82). Mirrors the shape of
+    //! `Universe::validate_fluid_tank_ref` (#82). Mirrors the shape of
     //! `factory_sidecar_tests` from #81. `FluidTankArrays` has no live
     //! mutator API (capacity/node are set only at `add`) so the
     //! `live_mutation_does_not_bump_sidecar` case from prior migrations
@@ -2634,69 +2634,69 @@ mod fluid_tank_sidecar_tests {
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{FluidTankId, FluidTankRef, SegmentId};
 
-    fn make_world_with_node() -> (World, SegmentId, FluidNodeRef) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world_with_node() -> (Universe, SegmentId, FluidNodeRef) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        let (node, _net) = world.add_fluid_node(seg_id).unwrap();
-        (world, seg_id, node)
+        let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
+        (universe, seg_id, node)
     }
 
-    fn alloc_tank(world: &mut World, node: FluidNodeRef) -> FluidTankRef {
-        let id = world.add_tank(node, 1_000).unwrap();
+    fn alloc_tank(universe: &mut Universe, node: FluidNodeRef) -> FluidTankRef {
+        let id = universe.add_tank(node, 1_000).unwrap();
         FluidTankRef::new(node.segment, id)
     }
 
-    fn current_generation(world: &World, r: FluidTankRef) -> Option<u16> {
-        let seg = world.segments.get(&r.segment)?.lock().unwrap();
+    fn current_generation(universe: &Universe, r: FluidTankRef) -> Option<u16> {
+        let seg = universe.segments.get(&r.segment)?.lock().unwrap();
         seg.fluid_tanks().generation(r.local.idx())
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (mut world, _seg_id, node) = make_world_with_node();
-        let r = alloc_tank(&mut world, node);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (mut universe, _seg_id, node) = make_world_with_node();
+        let r = alloc_tank(&mut universe, node);
+        assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (mut world, seg_id, node) = make_world_with_node();
-        let r0 = alloc_tank(&mut world, node);
-        world.remove_tank(seg_id, r0.local).unwrap();
-        let r1 = alloc_tank(&mut world, node);
+        let (mut universe, seg_id, node) = make_world_with_node();
+        let r0 = alloc_tank(&mut universe, node);
+        universe.remove_tank(seg_id, r0.local).unwrap();
+        let r1 = alloc_tank(&mut universe, node);
         assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
-        assert_eq!(current_generation(&world, r1), Some(1));
+        assert_eq!(current_generation(&universe, r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (mut world, seg_id, node) = make_world_with_node();
-        let mut last = alloc_tank(&mut world, node);
+        let (mut universe, seg_id, node) = make_world_with_node();
+        let mut last = alloc_tank(&mut universe, node);
         for expected in 1u16..=4 {
-            world.remove_tank(seg_id, last.local).unwrap();
-            last = alloc_tank(&mut world, node);
-            assert_eq!(current_generation(&world, last), Some(expected));
+            universe.remove_tank(seg_id, last.local).unwrap();
+            last = alloc_tank(&mut universe, node);
+            assert_eq!(current_generation(&universe, last), Some(expected));
         }
     }
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (mut world, _seg_id, node) = make_world_with_node();
-        let r = alloc_tank(&mut world, node);
-        let validated = world.validate_fluid_tank_ref(r, 0).unwrap();
+        let (mut universe, _seg_id, node) = make_world_with_node();
+        let r = alloc_tank(&mut universe, node);
+        let validated = universe.validate_fluid_tank_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (mut world, seg_id, node) = make_world_with_node();
-        let r = alloc_tank(&mut world, node);
-        world.remove_tank(seg_id, r.local).unwrap();
-        let r_new = alloc_tank(&mut world, node);
+        let (mut universe, seg_id, node) = make_world_with_node();
+        let r = alloc_tank(&mut universe, node);
+        universe.remove_tank(seg_id, r.local).unwrap();
+        let r_new = alloc_tank(&mut universe, node);
         assert_eq!(r_new.local, r.local);
-        let err = world.validate_fluid_tank_ref(r, 0).unwrap_err();
+        let err = universe.validate_fluid_tank_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -2713,26 +2713,26 @@ mod fluid_tank_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (mut world, seg_id, node) = make_world_with_node();
-        let r = alloc_tank(&mut world, node);
-        world.remove_tank(seg_id, r.local).unwrap();
-        let err = world.validate_fluid_tank_ref(r, 0).unwrap_err();
+        let (mut universe, seg_id, node) = make_world_with_node();
+        let r = alloc_tank(&mut universe, node);
+        universe.remove_tank(seg_id, r.local).unwrap();
+        let err = universe.validate_fluid_tank_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _seg_id, _node) = make_world_with_node();
+        let (universe, _seg_id, _node) = make_world_with_node();
         let bogus = FluidTankRef::new(SegmentId::new(999, 0), FluidTankId::new(0));
-        let err = world.validate_fluid_tank_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_fluid_tank_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id, _node) = make_world_with_node();
+        let (universe, seg_id, _node) = make_world_with_node();
         let bogus = FluidTankRef::new(seg_id, FluidTankId::new(42));
-        let err = world.validate_fluid_tank_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_fluid_tank_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -2745,7 +2745,7 @@ mod fluid_tank_sidecar_tests {
 #[cfg(test)]
 mod passive_fluid_source_sidecar_tests {
     //! Tests for the `PassiveFluidSourceArrays` per-slot generation
-    //! sidecar and `World::validate_passive_fluid_source_ref` (#82).
+    //! sidecar and `Universe::validate_passive_fluid_source_ref` (#82).
     //! Mirrors `fluid_tank_sidecar_tests`. No live mutator API and no
     //! `WakeableArrays` impl, so the corresponding cases from prior
     //! migrations are omitted.
@@ -2754,70 +2754,76 @@ mod passive_fluid_source_sidecar_tests {
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{PassiveFluidSourceId, PassiveFluidSourceRef, SegmentId};
 
-    fn make_world() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
-    fn alloc_source(world: &mut World, seg_id: SegmentId) -> PassiveFluidSourceRef {
-        let id = world.add_passive_fluid_source(seg_id, 100).unwrap();
+    fn alloc_source(universe: &mut Universe, seg_id: SegmentId) -> PassiveFluidSourceRef {
+        let id = universe.add_passive_fluid_source(seg_id, 100).unwrap();
         PassiveFluidSourceRef::new(seg_id, id)
     }
 
-    fn current_generation(world: &World, r: PassiveFluidSourceRef) -> Option<u16> {
-        let seg = world.segments.get(&r.segment)?.lock().unwrap();
+    fn current_generation(universe: &Universe, r: PassiveFluidSourceRef) -> Option<u16> {
+        let seg = universe.segments.get(&r.segment)?.lock().unwrap();
         seg.fluid_sources().generation(r.local.idx())
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_source(&mut world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_source(&mut universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (mut world, seg_id) = make_world();
-        let r0 = alloc_source(&mut world, seg_id);
-        world.remove_passive_fluid_source(seg_id, r0.local).unwrap();
-        let r1 = alloc_source(&mut world, seg_id);
+        let (mut universe, seg_id) = make_world();
+        let r0 = alloc_source(&mut universe, seg_id);
+        universe
+            .remove_passive_fluid_source(seg_id, r0.local)
+            .unwrap();
+        let r1 = alloc_source(&mut universe, seg_id);
         assert_eq!(r1.local, r0.local);
-        assert_eq!(current_generation(&world, r1), Some(1));
+        assert_eq!(current_generation(&universe, r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (mut world, seg_id) = make_world();
-        let mut last = alloc_source(&mut world, seg_id);
+        let (mut universe, seg_id) = make_world();
+        let mut last = alloc_source(&mut universe, seg_id);
         for expected in 1u16..=4 {
-            world
+            universe
                 .remove_passive_fluid_source(seg_id, last.local)
                 .unwrap();
-            last = alloc_source(&mut world, seg_id);
-            assert_eq!(current_generation(&world, last), Some(expected));
+            last = alloc_source(&mut universe, seg_id);
+            assert_eq!(current_generation(&universe, last), Some(expected));
         }
     }
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_source(&mut world, seg_id);
-        let validated = world.validate_passive_fluid_source_ref(r, 0).unwrap();
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_source(&mut universe, seg_id);
+        let validated = universe.validate_passive_fluid_source_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_source(&mut world, seg_id);
-        world.remove_passive_fluid_source(seg_id, r.local).unwrap();
-        let r_new = alloc_source(&mut world, seg_id);
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_source(&mut universe, seg_id);
+        universe
+            .remove_passive_fluid_source(seg_id, r.local)
+            .unwrap();
+        let r_new = alloc_source(&mut universe, seg_id);
         assert_eq!(r_new.local, r.local);
-        let err = world.validate_passive_fluid_source_ref(r, 0).unwrap_err();
+        let err = universe
+            .validate_passive_fluid_source_ref(r, 0)
+            .unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -2834,19 +2840,23 @@ mod passive_fluid_source_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_source(&mut world, seg_id);
-        world.remove_passive_fluid_source(seg_id, r.local).unwrap();
-        let err = world.validate_passive_fluid_source_ref(r, 0).unwrap_err();
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_source(&mut universe, seg_id);
+        universe
+            .remove_passive_fluid_source(seg_id, r.local)
+            .unwrap();
+        let err = universe
+            .validate_passive_fluid_source_ref(r, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _seg_id) = make_world();
+        let (universe, _seg_id) = make_world();
         let bogus =
             PassiveFluidSourceRef::new(SegmentId::new(999, 0), PassiveFluidSourceId::new(0));
-        let err = world
+        let err = universe
             .validate_passive_fluid_source_ref(bogus, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
@@ -2854,9 +2864,9 @@ mod passive_fluid_source_sidecar_tests {
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world();
+        let (universe, seg_id) = make_world();
         let bogus = PassiveFluidSourceRef::new(seg_id, PassiveFluidSourceId::new(42));
-        let err = world
+        let err = universe
             .validate_passive_fluid_source_ref(bogus, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
@@ -2871,7 +2881,7 @@ mod passive_fluid_source_sidecar_tests {
 #[cfg(test)]
 mod fluid_consumer_sidecar_tests {
     //! Tests for the `FluidConsumerBufferArrays` per-slot generation
-    //! sidecar and `World::validate_fluid_consumer_ref` (#90).
+    //! sidecar and `Universe::validate_fluid_consumer_ref` (#90).
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
@@ -2879,60 +2889,60 @@ mod fluid_consumer_sidecar_tests {
 
     const WATER: FluidType = 1;
 
-    fn make_world() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
-    fn alloc_consumer(world: &mut World, seg_id: SegmentId) -> FluidConsumerRef {
-        let seg_arc = world.segments.get(&seg_id).unwrap().clone();
+    fn alloc_consumer(universe: &mut Universe, seg_id: SegmentId) -> FluidConsumerRef {
+        let seg_arc = universe.segments.get(&seg_id).unwrap().clone();
         let mut seg = seg_arc.lock().unwrap();
         let id = seg.fluid_buffers_mut().add_consumer(1000, 100, 10, WATER);
         FluidConsumerRef::new(seg_id, id)
     }
 
-    fn tombstone_consumer(world: &mut World, r: FluidConsumerRef) {
-        let seg_arc = world.segments.get(&r.segment).unwrap().clone();
+    fn tombstone_consumer(universe: &mut Universe, r: FluidConsumerRef) {
+        let seg_arc = universe.segments.get(&r.segment).unwrap().clone();
         let mut seg = seg_arc.lock().unwrap();
         seg.fluid_buffers_mut().tombstone_consumer(r.local);
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_consumer(&mut world, seg_id);
-        assert_eq!(world.fluid_consumer_generation(r), Some(0));
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_consumer(&mut universe, seg_id);
+        assert_eq!(universe.fluid_consumer_generation(r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (mut world, seg_id) = make_world();
-        let r0 = alloc_consumer(&mut world, seg_id);
-        tombstone_consumer(&mut world, r0);
-        let r1 = alloc_consumer(&mut world, seg_id);
+        let (mut universe, seg_id) = make_world();
+        let r0 = alloc_consumer(&mut universe, seg_id);
+        tombstone_consumer(&mut universe, r0);
+        let r1 = alloc_consumer(&mut universe, seg_id);
         assert_eq!(r1.local, r0.local);
-        assert_eq!(world.fluid_consumer_generation(r1), Some(1));
+        assert_eq!(universe.fluid_consumer_generation(r1), Some(1));
     }
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_consumer(&mut world, seg_id);
-        let validated = world.validate_fluid_consumer_ref(r, 0).unwrap();
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_consumer(&mut universe, seg_id);
+        let validated = universe.validate_fluid_consumer_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_consumer(&mut world, seg_id);
-        tombstone_consumer(&mut world, r);
-        let r_new = alloc_consumer(&mut world, seg_id);
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_consumer(&mut universe, seg_id);
+        tombstone_consumer(&mut universe, r);
+        let r_new = alloc_consumer(&mut universe, seg_id);
         assert_eq!(r_new.local, r.local);
-        let err = world.validate_fluid_consumer_ref(r, 0).unwrap_err();
+        let err = universe.validate_fluid_consumer_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -2949,26 +2959,26 @@ mod fluid_consumer_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_consumer(&mut world, seg_id);
-        tombstone_consumer(&mut world, r);
-        let err = world.validate_fluid_consumer_ref(r, 0).unwrap_err();
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_consumer(&mut universe, seg_id);
+        tombstone_consumer(&mut universe, r);
+        let err = universe.validate_fluid_consumer_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _seg_id) = make_world();
+        let (universe, _seg_id) = make_world();
         let bogus = FluidConsumerRef::new(SegmentId::new(999, 0), FluidConsumerId::new(0));
-        let err = world.validate_fluid_consumer_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_fluid_consumer_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world();
+        let (universe, seg_id) = make_world();
         let bogus = FluidConsumerRef::new(seg_id, FluidConsumerId::new(42));
-        let err = world.validate_fluid_consumer_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_fluid_consumer_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -2981,7 +2991,7 @@ mod fluid_consumer_sidecar_tests {
 #[cfg(test)]
 mod fluid_producer_sidecar_tests {
     //! Tests for the `FluidProducerBufferArrays` per-slot generation
-    //! sidecar and `World::validate_fluid_producer_ref` (#90). Mirrors
+    //! sidecar and `Universe::validate_fluid_producer_ref` (#90). Mirrors
     //! `fluid_consumer_sidecar_tests`.
     use super::*;
     use crate::utils::builders::SegmentBuilder;
@@ -2990,60 +3000,60 @@ mod fluid_producer_sidecar_tests {
 
     const WATER: FluidType = 1;
 
-    fn make_world() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
-    fn alloc_producer(world: &mut World, seg_id: SegmentId) -> FluidProducerRef {
-        let seg_arc = world.segments.get(&seg_id).unwrap().clone();
+    fn alloc_producer(universe: &mut Universe, seg_id: SegmentId) -> FluidProducerRef {
+        let seg_arc = universe.segments.get(&seg_id).unwrap().clone();
         let mut seg = seg_arc.lock().unwrap();
         let id = seg.fluid_buffers_mut().add_producer(500, 0, WATER);
         FluidProducerRef::new(seg_id, id)
     }
 
-    fn tombstone_producer(world: &mut World, r: FluidProducerRef) {
-        let seg_arc = world.segments.get(&r.segment).unwrap().clone();
+    fn tombstone_producer(universe: &mut Universe, r: FluidProducerRef) {
+        let seg_arc = universe.segments.get(&r.segment).unwrap().clone();
         let mut seg = seg_arc.lock().unwrap();
         seg.fluid_buffers_mut().tombstone_producer(r.local);
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_producer(&mut world, seg_id);
-        assert_eq!(world.fluid_producer_generation(r), Some(0));
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_producer(&mut universe, seg_id);
+        assert_eq!(universe.fluid_producer_generation(r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (mut world, seg_id) = make_world();
-        let r0 = alloc_producer(&mut world, seg_id);
-        tombstone_producer(&mut world, r0);
-        let r1 = alloc_producer(&mut world, seg_id);
+        let (mut universe, seg_id) = make_world();
+        let r0 = alloc_producer(&mut universe, seg_id);
+        tombstone_producer(&mut universe, r0);
+        let r1 = alloc_producer(&mut universe, seg_id);
         assert_eq!(r1.local, r0.local);
-        assert_eq!(world.fluid_producer_generation(r1), Some(1));
+        assert_eq!(universe.fluid_producer_generation(r1), Some(1));
     }
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_producer(&mut world, seg_id);
-        let validated = world.validate_fluid_producer_ref(r, 0).unwrap();
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_producer(&mut universe, seg_id);
+        let validated = universe.validate_fluid_producer_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_producer(&mut world, seg_id);
-        tombstone_producer(&mut world, r);
-        let r_new = alloc_producer(&mut world, seg_id);
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_producer(&mut universe, seg_id);
+        tombstone_producer(&mut universe, r);
+        let r_new = alloc_producer(&mut universe, seg_id);
         assert_eq!(r_new.local, r.local);
-        let err = world.validate_fluid_producer_ref(r, 0).unwrap_err();
+        let err = universe.validate_fluid_producer_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -3060,26 +3070,26 @@ mod fluid_producer_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (mut world, seg_id) = make_world();
-        let r = alloc_producer(&mut world, seg_id);
-        tombstone_producer(&mut world, r);
-        let err = world.validate_fluid_producer_ref(r, 0).unwrap_err();
+        let (mut universe, seg_id) = make_world();
+        let r = alloc_producer(&mut universe, seg_id);
+        tombstone_producer(&mut universe, r);
+        let err = universe.validate_fluid_producer_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _seg_id) = make_world();
+        let (universe, _seg_id) = make_world();
         let bogus = FluidProducerRef::new(SegmentId::new(999, 0), FluidProducerId::new(0));
-        let err = world.validate_fluid_producer_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_fluid_producer_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world();
+        let (universe, seg_id) = make_world();
         let bogus = FluidProducerRef::new(seg_id, FluidProducerId::new(42));
-        let err = world.validate_fluid_producer_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_fluid_producer_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 

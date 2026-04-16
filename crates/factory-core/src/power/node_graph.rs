@@ -25,7 +25,7 @@ use crate::utils::node_graph::NetworkIdAllocator;
 /// loops and network merges do not climb the `u32` counter.
 ///
 /// Also owns the bump on the per-slot generation sidecar
-/// (`World::power_network_generations`, see umbrella #72): a fresh slot
+/// (`Universe::power_network_generations`, see umbrella #72): a fresh slot
 /// starts at generation `0`, and every reuse of a freed slot increments
 /// its sidecar entry (`wrapping_add(1)`). This is the single mint point
 /// for the power network ABA defense.
@@ -243,7 +243,7 @@ mod tests {
     use factory_types::{FactoryId, FactoryRef, SegmentId};
 
     /// Owning counter allocator for graph-only unit tests. Production code
-    /// uses [`PowerNetAlloc`], which borrows `World::next_power_network_id`.
+    /// uses [`PowerNetAlloc`], which borrows `Universe::next_power_network_id`.
     struct CounterAlloc(u32);
     impl NetworkIdAllocator<PowerNetworkId> for CounterAlloc {
         fn allocate(&mut self) -> PowerNetworkId {

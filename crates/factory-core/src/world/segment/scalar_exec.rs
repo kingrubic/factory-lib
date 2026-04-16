@@ -37,7 +37,7 @@ impl Segment {
                 GraphNode::Factory(fid) => due_factory_set.get(fid.idx()),
                 GraphNode::Router(rid) => due_router_set.get(rid.idx()),
                 GraphNode::Storage(_) => true, // Storages are passive, always run if in order
-                GraphNode::StationSlot(_, _) => false, // Handled at World level
+                GraphNode::StationSlot(_, _) => false, // Handled at Universe level
             },
             ExecutionStep::Belt(bid) => due_belt_set.get(bid.idx()),
         };
@@ -225,7 +225,7 @@ impl Segment {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
                         self.wake_graph_node(node, next_tick);
                     }
-                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                    GraphNode::StationSlot(_, _) => {} // Handled at Universe level
                 }
             }
 
@@ -235,7 +235,7 @@ impl Segment {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
                         self.wake_graph_node(node, next_tick);
                     }
-                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                    GraphNode::StationSlot(_, _) => {} // Handled at Universe level
                 }
             }
 
@@ -245,7 +245,7 @@ impl Segment {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
                         self.wake_graph_node(node, next_tick);
                     }
-                    GraphNode::StationSlot(_, _) => {} // Handled at World level
+                    GraphNode::StationSlot(_, _) => {} // Handled at Universe level
                 }
             }
 

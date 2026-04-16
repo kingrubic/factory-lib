@@ -1,12 +1,12 @@
 //! Tests for the research accumulation system.
 //!
 //! Research points are accumulated when factories complete production cycles.
-//! Points accumulate in segment-local counters, merged by World after each tick.
+//! Points accumulate in segment-local counters, merged by Universe after each tick.
 
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::production::Recipe;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::{ItemBatch, ItemType, ResearchContribution, ResearchTypeId};
 
 const ITEM_A: ItemType = 1;
@@ -23,12 +23,12 @@ const RESEARCH_BLUE: ResearchTypeId = ResearchTypeId(1);
 
 #[test]
 fn source_factory_accumulates_research() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -38,17 +38,17 @@ fn source_factory_accumulates_research() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     // Run enough ticks for multiple cycle completions
     // Cycle takes 5 ticks + pipeline startup
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     assert!(
         points > 0,
         "Should have accumulated research points, got {points}"
@@ -62,12 +62,12 @@ fn source_factory_accumulates_research() {
 
 #[test]
 fn multiple_research_types_accumulate_independently() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator((WATTS * 2) as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator((WATTS * 2) as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -84,16 +84,16 @@ fn multiple_research_types_accumulate_independently() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let red = world.research_points(RESEARCH_RED);
-    let blue = world.research_points(RESEARCH_BLUE);
+    let red = universe.research_points(RESEARCH_RED);
+    let blue = universe.research_points(RESEARCH_BLUE);
     assert!(red > 0, "Red research should accumulate");
     assert!(blue > 0, "Blue research should accumulate");
     // Blue contributes 2.5x more per cycle, both have same cycle time
@@ -105,12 +105,12 @@ fn multiple_research_types_accumulate_independently() {
 
 #[test]
 fn drain_returns_points_and_resets() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -120,15 +120,15 @@ fn drain_returns_points_and_resets() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let drained = world.drain_research();
+    let drained = universe.drain_research();
     assert!(
         !drained.is_empty(),
         "Drain should return accumulated points"
@@ -137,14 +137,14 @@ fn drain_returns_points_and_resets() {
     assert!(red_drained > 0);
 
     // After drain, accumulator should be empty
-    assert_eq!(world.research_points(RESEARCH_RED), 0);
-    assert!(world.research_accumulated().is_empty());
+    assert_eq!(universe.research_points(RESEARCH_RED), 0);
+    assert!(universe.research_accumulated().is_empty());
 
     // Run more ticks — accumulates fresh
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
-    assert!(world.research_points(RESEARCH_RED) > 0);
+    assert!(universe.research_points(RESEARCH_RED) > 0);
 }
 
 // =========================================================================
@@ -153,12 +153,12 @@ fn drain_returns_points_and_resets() {
 
 #[test]
 fn factory_without_research_does_not_contribute() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -166,26 +166,26 @@ fn factory_without_research_does_not_contribute() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
     assert!(
-        world.research_accumulated().is_empty(),
+        universe.research_accumulated().is_empty(),
         "No research should accumulate without research_contribution"
     );
 }
 
 #[test]
 fn no_power_means_no_research() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
     // No generator — 0% satisfaction
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -195,16 +195,16 @@ fn no_power_means_no_research() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
     assert_eq!(
-        world.research_points(RESEARCH_RED),
+        universe.research_points(RESEARCH_RED),
         0,
         "No power = no cycle completions = no research"
     );
@@ -212,11 +212,11 @@ fn no_power_means_no_research() {
 
 #[test]
 fn sink_factory_with_research_accumulates() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator((WATTS * 2) as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator((WATTS * 2) as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Source → Sink(research)
     let segment = SegmentBuilder::new()
@@ -229,15 +229,15 @@ fn sink_factory_with_research_accumulates() {
                 .with_research(RESEARCH_RED, 5),
         )
         .connect_factories(0, 0, 1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     for _ in 0..60 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     assert!(
         points > 0,
         "Sink factory with research should accumulate points, got {points}"
@@ -250,12 +250,12 @@ fn sink_factory_with_research_accumulates() {
 
 #[test]
 fn multi_segment_research_merges() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator((WATTS * 2) as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator((WATTS * 2) as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 1: contributes RESEARCH_RED
     let seg1 = SegmentBuilder::new()
@@ -266,7 +266,7 @@ fn multi_segment_research_merges() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
     // Segment 2: also contributes RESEARCH_RED
     let seg2 = SegmentBuilder::new()
@@ -277,16 +277,16 @@ fn multi_segment_research_merges() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(seg1).unwrap();
-    world.add_segment(seg2).unwrap();
+    universe.add_segment(seg1).unwrap();
+    universe.add_segment(seg2).unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     // Both segments contribute 10 points per cycle, so total should be roughly
     // double what a single segment produces
     assert!(
@@ -301,12 +301,12 @@ fn multi_segment_research_merges() {
 
 #[test]
 fn research_cap_blocks_production() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -316,19 +316,19 @@ fn research_cap_blocks_production() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Set cap at 20 points (2 completions)
-    world.set_research_cap(RESEARCH_RED, 20);
+    universe.set_research_cap(RESEARCH_RED, 20);
 
     // Run enough ticks for many cycles
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     // Should be capped: accumulated slightly at or above 20 (within one tick overshoot)
     assert!(
         points <= 30,
@@ -341,7 +341,7 @@ fn research_cap_blocks_production() {
 
     // Storage should have limited items (factory blocked after cap)
     let storage_ref = factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(0));
-    let items = world.storage_item_count(storage_ref).unwrap();
+    let items = universe.storage_item_count(storage_ref).unwrap();
     // With cap at 20 (2 cycles of 10), factory should have produced ~2 cycles worth
     assert!(
         items <= 5,
@@ -351,12 +351,12 @@ fn research_cap_blocks_production() {
 
 #[test]
 fn research_cap_raise_resumes_production() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -366,33 +366,33 @@ fn research_cap_raise_resumes_production() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     // Set tight cap
-    world.set_research_cap(RESEARCH_RED, 10);
+    universe.set_research_cap(RESEARCH_RED, 10);
 
     // Run until capped
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
-    let points_before = world.research_points(RESEARCH_RED);
+    let points_before = universe.research_points(RESEARCH_RED);
     assert!(
         points_before >= 10,
         "Should have hit the cap, got {points_before}"
     );
 
     // Raise cap
-    world.set_research_cap(RESEARCH_RED, 100);
+    universe.set_research_cap(RESEARCH_RED, 100);
 
     // Run more ticks — should resume
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
-    let points_after = world.research_points(RESEARCH_RED);
+    let points_after = universe.research_points(RESEARCH_RED);
     assert!(
         points_after > points_before,
         "Factory should resume after cap raise: before={points_before}, after={points_after}"
@@ -401,12 +401,12 @@ fn research_cap_raise_resumes_production() {
 
 #[test]
 fn drain_unblocks_capped_research() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -416,31 +416,31 @@ fn drain_unblocks_capped_research() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     // Cap at 10
-    world.set_research_cap(RESEARCH_RED, 10);
+    universe.set_research_cap(RESEARCH_RED, 10);
 
     // Run until capped
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
-    assert!(world.research_points(RESEARCH_RED) >= 10);
+    assert!(universe.research_points(RESEARCH_RED) >= 10);
 
     // Drain — should unblock
-    let drained = world.drain_research();
+    let drained = universe.drain_research();
     assert!(drained.get(RESEARCH_RED).copied().unwrap_or(0) >= 10);
-    assert_eq!(world.research_points(RESEARCH_RED), 0);
+    assert_eq!(universe.research_points(RESEARCH_RED), 0);
 
     // Run more — should resume production
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     assert!(
         points > 0,
         "Factory should resume after drain, got {points}"
@@ -449,12 +449,12 @@ fn drain_unblocks_capped_research() {
 
 #[test]
 fn research_cap_zero_blocks_immediately() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -464,36 +464,36 @@ fn research_cap_zero_blocks_immediately() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Cap at 0 — should block from the start
-    world.set_research_cap(RESEARCH_RED, 0);
+    universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     assert_eq!(
         points, 0,
         "Cap of 0 should prevent any research accumulation"
     );
 
     let storage_ref = factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(0));
-    let items = world.storage_item_count(storage_ref).unwrap();
+    let items = universe.storage_item_count(storage_ref).unwrap();
     assert_eq!(items, 0, "Factory should never produce with cap=0");
 }
 
 #[test]
 fn uncapped_types_unaffected() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator((WATTS * 3) as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator((WATTS * 3) as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         // Factory 0: research RED (will be capped)
@@ -518,22 +518,22 @@ fn uncapped_types_unaffected() {
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
         .connect_factory_to_storage(2, 2)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Cap only RED at 0
-    world.set_research_cap(RESEARCH_RED, 0);
+    universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
     // RED should be blocked
-    assert_eq!(world.research_points(RESEARCH_RED), 0);
+    assert_eq!(universe.research_points(RESEARCH_RED), 0);
 
     // BLUE should accumulate normally
-    let blue = world.research_points(RESEARCH_BLUE);
+    let blue = universe.research_points(RESEARCH_BLUE);
     assert!(
         blue > 0,
         "Uncapped BLUE research should accumulate, got {blue}"
@@ -541,7 +541,7 @@ fn uncapped_types_unaffected() {
 
     // No-research factory should produce items normally
     let storage_ref = factory_types::StorageRef::new(segment_id, factory_types::StorageId::new(2));
-    let items = world.storage_item_count(storage_ref).unwrap();
+    let items = universe.storage_item_count(storage_ref).unwrap();
     assert!(
         items > 0,
         "Non-research factory should produce normally, got {items} items"
@@ -550,12 +550,12 @@ fn uncapped_types_unaffected() {
 
 #[test]
 fn remove_cap_unblocks() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -565,27 +565,27 @@ fn remove_cap_unblocks() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     // Set cap at 0
-    world.set_research_cap(RESEARCH_RED, 0);
+    universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    assert_eq!(world.research_points(RESEARCH_RED), 0);
+    assert_eq!(universe.research_points(RESEARCH_RED), 0);
 
     // Remove cap entirely
-    world.remove_research_cap(RESEARCH_RED);
+    universe.remove_research_cap(RESEARCH_RED);
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     assert!(
         points > 0,
         "Factory should resume after cap removal, got {points}"
@@ -594,12 +594,12 @@ fn remove_cap_unblocks() {
 
 #[test]
 fn multi_segment_research_cap() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator((WATTS * 2) as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator((WATTS * 2) as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two segments both produce RESEARCH_RED
     let seg1 = SegmentBuilder::new()
@@ -610,7 +610,7 @@ fn multi_segment_research_cap() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
     let seg2 = SegmentBuilder::new()
         .factory(
@@ -620,19 +620,19 @@ fn multi_segment_research_cap() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(seg1).unwrap();
-    world.add_segment(seg2).unwrap();
+    universe.add_segment(seg1).unwrap();
+    universe.add_segment(seg2).unwrap();
 
     // Cap across segments
-    world.set_research_cap(RESEARCH_RED, 20);
+    universe.set_research_cap(RESEARCH_RED, 20);
 
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     // Both segments contribute, cap should apply globally
     assert!(points >= 20, "Should reach cap of 20, got {points}");
     assert!(
@@ -645,12 +645,12 @@ fn multi_segment_research_cap() {
 fn research_slightly_overshoots_cap() {
     // Within a single tick, research can slightly exceed the cap.
     // The blocked set is computed BEFORE segment execution.
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -660,18 +660,18 @@ fn research_slightly_overshoots_cap() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     // Set cap at 15 (not a multiple of contribution=10)
-    world.set_research_cap(RESEARCH_RED, 15);
+    universe.set_research_cap(RESEARCH_RED, 15);
 
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     // The factory contributes 10 per cycle. After 1 cycle: 10 < 15 (ok).
     // After 2 cycles: 20 >= 15 (blocked). So overshoot is expected.
     assert!(points >= 15, "Should reach at least the cap, got {points}");
@@ -685,15 +685,15 @@ fn research_slightly_overshoots_cap() {
 // Mutation API Tests — verifying research works when set via set_factory_recipe
 // =========================================================================
 
-/// Helper: create a World with power, add a no-recipe factory via mutation API,
-/// return (world, segment_id, factory_id).
-fn setup_no_recipe_factory() -> (World, factory_types::SegmentId, factory_types::FactoryId) {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+/// Helper: create a Universe with power, add a no-recipe factory via mutation API,
+/// return (universe, segment_id, factory_id).
+fn setup_no_recipe_factory() -> (Universe, factory_types::SegmentId, factory_types::FactoryId) {
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create segment with a storage (output sink) and a no-recipe factory
     let segment = SegmentBuilder::new()
@@ -702,13 +702,13 @@ fn setup_no_recipe_factory() -> (World, factory_types::SegmentId, factory_types:
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Get the factory ID (first factory in the segment)
     let factory_id = {
-        let seg = world.segment(segment_id).unwrap();
+        let seg = universe.segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
         seg.factory_arrays()
             .alive_factories()
@@ -716,12 +716,12 @@ fn setup_no_recipe_factory() -> (World, factory_types::SegmentId, factory_types:
             .expect("should have a factory")
     };
 
-    (world, segment_id, factory_id)
+    (universe, segment_id, factory_id)
 }
 
 #[test]
 fn set_recipe_with_research_generates_points() {
-    let (mut world, segment_id, factory_id) = setup_no_recipe_factory();
+    let (mut universe, segment_id, factory_id) = setup_no_recipe_factory();
 
     // Set a recipe WITH research via mutation API
     let recipe = Recipe::new(
@@ -736,7 +736,7 @@ fn set_recipe_with_research_generates_points() {
         amount: 10,
     }]);
 
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.set_factory_recipe(factory_id, recipe, CYCLE_TICKS);
         })
@@ -745,10 +745,10 @@ fn set_recipe_with_research_generates_points() {
 
     // Run enough ticks for cycles to complete
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let points = world.research_points(RESEARCH_RED);
+    let points = universe.research_points(RESEARCH_RED);
     assert!(
         points > 0,
         "Research should accumulate when set via mutation API, got {points}"
@@ -757,7 +757,7 @@ fn set_recipe_with_research_generates_points() {
 
 #[test]
 fn change_recipe_changes_research_type() {
-    let (mut world, segment_id, factory_id) = setup_no_recipe_factory();
+    let (mut universe, segment_id, factory_id) = setup_no_recipe_factory();
 
     // Set recipe with RESEARCH_RED
     let recipe_red = Recipe::new(
@@ -772,7 +772,7 @@ fn change_recipe_changes_research_type() {
         amount: 10,
     }]);
 
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.set_factory_recipe(factory_id, recipe_red, CYCLE_TICKS);
         })
@@ -780,14 +780,14 @@ fn change_recipe_changes_research_type() {
         .unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let red_before = world.research_points(RESEARCH_RED);
+    let red_before = universe.research_points(RESEARCH_RED);
     assert!(red_before > 0, "Red should accumulate first");
 
     // Drain to reset
-    world.drain_research();
+    universe.drain_research();
 
     // Change recipe to RESEARCH_BLUE
     let recipe_blue = Recipe::new(
@@ -802,7 +802,7 @@ fn change_recipe_changes_research_type() {
         amount: 25,
     }]);
 
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.set_factory_recipe(factory_id, recipe_blue, CYCLE_TICKS);
         })
@@ -810,11 +810,11 @@ fn change_recipe_changes_research_type() {
         .unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let red_after = world.research_points(RESEARCH_RED);
-    let blue_after = world.research_points(RESEARCH_BLUE);
+    let red_after = universe.research_points(RESEARCH_RED);
+    let blue_after = universe.research_points(RESEARCH_BLUE);
     assert_eq!(
         red_after, 0,
         "Red should stop accumulating after recipe change"
@@ -827,7 +827,7 @@ fn change_recipe_changes_research_type() {
 
 #[test]
 fn clear_recipe_stops_research() {
-    let (mut world, segment_id, factory_id) = setup_no_recipe_factory();
+    let (mut universe, segment_id, factory_id) = setup_no_recipe_factory();
 
     // Set recipe with research
     let recipe = Recipe::new(
@@ -842,7 +842,7 @@ fn clear_recipe_stops_research() {
         amount: 10,
     }]);
 
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.set_factory_recipe(factory_id, recipe, CYCLE_TICKS);
         })
@@ -850,15 +850,15 @@ fn clear_recipe_stops_research() {
         .unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let points_before = world.research_points(RESEARCH_RED);
+    let points_before = universe.research_points(RESEARCH_RED);
     assert!(points_before > 0, "Should accumulate before clear");
 
     // Drain and clear recipe
-    world.drain_research();
-    world
+    universe.drain_research();
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.clear_factory_recipe(factory_id);
         })
@@ -866,10 +866,10 @@ fn clear_recipe_stops_research() {
         .unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let points_after = world.research_points(RESEARCH_RED);
+    let points_after = universe.research_points(RESEARCH_RED);
     assert_eq!(
         points_after, 0,
         "No research should accumulate after clearing recipe"
@@ -878,12 +878,12 @@ fn clear_recipe_stops_research() {
 
 #[test]
 fn multiple_research_contributions_per_recipe() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Use builder with chained with_research calls for multiple types
     let segment = SegmentBuilder::new()
@@ -895,16 +895,16 @@ fn multiple_research_contributions_per_recipe() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let red = world.research_points(RESEARCH_RED);
-    let blue = world.research_points(RESEARCH_BLUE);
+    let red = universe.research_points(RESEARCH_RED);
+    let blue = universe.research_points(RESEARCH_BLUE);
     assert!(red > 0, "Red should accumulate, got {red}");
     assert!(blue > 0, "Blue should accumulate, got {blue}");
     assert!(
@@ -915,12 +915,12 @@ fn multiple_research_contributions_per_recipe() {
 
 #[test]
 fn research_blocked_any_type_blocks_factory() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(WATTS as u32);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(WATTS as u32);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Factory produces both red and blue research
     let segment = SegmentBuilder::new()
@@ -932,20 +932,20 @@ fn research_blocked_any_type_blocks_factory() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    world.add_segment(segment).unwrap();
+    universe.add_segment(segment).unwrap();
 
     // Cap only RED at a very low value
-    world.set_research_cap(RESEARCH_RED, 10);
+    universe.set_research_cap(RESEARCH_RED, 10);
     // Blue is uncapped
 
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let red = world.research_points(RESEARCH_RED);
-    let blue = world.research_points(RESEARCH_BLUE);
+    let red = universe.research_points(RESEARCH_RED);
+    let blue = universe.research_points(RESEARCH_BLUE);
 
     // Red should be capped (at most one overshoot cycle)
     assert!(

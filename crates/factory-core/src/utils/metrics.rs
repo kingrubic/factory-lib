@@ -3,7 +3,7 @@
 //! Provides formatted output of batch execution metrics for benchmarking
 //! and batch viability analysis.
 
-use crate::world::World;
+use crate::world::Universe;
 use factory_types::SegmentId;
 
 /// Prints aggregated batch execution metrics from all segments.
@@ -13,7 +13,7 @@ use factory_types::SegmentId;
 /// - Factory processing and classification
 /// - Belt batch viability analysis
 /// - Wake source distribution
-pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
+pub fn print_batch_metrics(universe: &Universe, segment_ids: &[SegmentId]) {
     // Aggregate metrics across all segments
     let mut total_batch_uniform = 0u64;
     let mut total_batch_variable = 0u64;
@@ -45,7 +45,7 @@ pub fn print_batch_metrics(world: &World, segment_ids: &[SegmentId]) {
     let mut total_belts_group_colliding = 0u64;
 
     for &seg_id in segment_ids {
-        if let Some(seg) = world.segment(seg_id) {
+        if let Some(seg) = universe.segment(seg_id) {
             let guard = seg.lock().unwrap();
             let m = guard.batch_metrics();
 

@@ -1,14 +1,14 @@
-//! Fluid passive source SoA storage for World-level source management.
+//! Fluid passive source SoA storage for Universe-level source management.
 //!
 //! Passive sources provide constant fluid production to networks and are
 //! attached to fluid nodes. This module provides the SoA storage for source
-//! data, used by World to track sources across all fluid networks.
+//! data, used by Universe to track sources across all fluid networks.
 //!
 //! ## Slot lifecycle invariants
 //!
 //! `PassiveFluidSourceId` is a narrow `u16` slot index (post-#82); the per-slot
 //! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
-//! only at wire ingress via `World::validate_passive_fluid_source_ref` +
+//! only at wire ingress via `Universe::validate_passive_fluid_source_ref` +
 //! `ValidatedPassiveFluidSourceRef`. Internal `is_valid` checks are pure
 //! liveness.
 //!
@@ -66,7 +66,7 @@ impl PassiveFluidSourceArrays {
 
     /// Adds a new passive fluid source (unattached) and returns its ID.
     ///
-    /// The source starts unattached. Use the World-level `attach_passive_fluid_source`
+    /// The source starts unattached. Use the Universe-level `attach_passive_fluid_source`
     /// to bind it to a fluid node.
     pub fn add(&mut self, rate: FluidRate) -> PassiveFluidSourceId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
@@ -245,7 +245,7 @@ mod tests {
         // compare equal, and internal `is_valid` is pure liveness. So
         // the stale id transparently reads the reused slot's data.
         // Wire-level ABA detection lives in
-        // `World::validate_passive_fluid_source_ref` via the sidecar.
+        // `Universe::validate_passive_fluid_source_ref` via the sidecar.
         let src2 = sources.add(999);
         sources.node[src2.idx()] = node;
         assert_eq!(src2.idx(), src.idx());

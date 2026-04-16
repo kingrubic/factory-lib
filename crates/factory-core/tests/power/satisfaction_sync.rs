@@ -1,6 +1,6 @@
 //! Tests for `satisfaction_changed_bitmap` on `Segment`.
 //!
-//! Verifies that `World::run()` correctly populates the segment's
+//! Verifies that `Universe::run()` correctly populates the segment's
 //! `satisfaction_changed_bitmap` when power satisfaction changes,
 //! ensuring client caches can detect and sync stale satisfaction data.
 
@@ -8,7 +8,7 @@ use super::super::common::BeltOrderChecker;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::{FactoryId, ItemType};
 
 const ITEM_A: ItemType = 1;
@@ -18,43 +18,43 @@ const ITEM_B: ItemType = 2;
 /// The affected consumer factories must appear in `satisfaction_changed_bitmap`.
 #[test]
 fn satisfaction_increase_populates_changed_factories() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 50% power
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Run a few ticks so factory is mid-cycle at 50%
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
     }
-    assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
+    assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
 
     // Add more power → satisfaction jumps to 100%
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    world.run();
-    checker.verify_world(&world);
+    universe.run();
+    checker.verify_world(&universe);
 
-    assert_eq!(world.power_satisfaction(network), POWER_SCALE);
+    assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
 
-    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
     assert!(
         seg.satisfaction_changed_bitmap().get(factory_id.idx()),
@@ -66,17 +66,17 @@ fn satisfaction_increase_populates_changed_factories() {
 /// The affected consumer factories must appear in `satisfaction_changed_bitmap`.
 #[test]
 fn satisfaction_decrease_populates_changed_factories() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 100% power (two 50W generators so we can remove one)
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, power_node).unwrap();
-    let gen_to_remove = world.add_passive_generator(50);
-    world
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let gen_to_remove = universe.add_passive_generator(50);
+    universe
         .attach_passive_generator(gen_to_remove, power_node)
         .unwrap();
 
@@ -84,28 +84,28 @@ fn satisfaction_decrease_populates_changed_factories() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Run a few ticks so factory is mid-cycle at 100%
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
     }
-    assert_eq!(world.power_satisfaction(network), POWER_SCALE);
+    assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
 
     // Remove half the power → satisfaction drops to 50%
-    world.remove_passive_generator(gen_to_remove).unwrap();
+    universe.remove_passive_generator(gen_to_remove).unwrap();
 
-    world.run();
-    checker.verify_world(&world);
+    universe.run();
+    checker.verify_world(&universe);
 
-    assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
+    assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
 
-    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
     assert!(
         seg.satisfaction_changed_bitmap().get(factory_id.idx()),
@@ -117,30 +117,30 @@ fn satisfaction_decrease_populates_changed_factories() {
 /// should be empty (no spurious entries).
 #[test]
 fn stable_satisfaction_has_empty_changed_factories() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let _gen = world.add_passive_generator(100);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _gen = universe.add_passive_generator(100);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Let factory stabilise
     for _ in 0..5 {
-        world.run();
+        universe.run();
     }
 
     // Run another tick with no power changes
-    world.run();
+    universe.run();
 
-    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
     assert_eq!(
         seg.satisfaction_changed_bitmap().count_ones(),
@@ -154,23 +154,23 @@ fn stable_satisfaction_has_empty_changed_factories() {
 /// must appear in `satisfaction_changed_bitmap`.
 #[test]
 fn multi_network_mixed_changes_populates_both() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: starts at 50%, will increase to 100%
-    let node_a = world.add_power_node();
-    let network_a = world.network_for_node(node_a).unwrap();
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, node_a).unwrap();
+    let node_a = universe.add_power_node();
+    let network_a = universe.network_for_node(node_a).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, node_a).unwrap();
 
     // Network B: starts at 100%, will decrease to 50%
     // (two 50W generators so we can remove one)
-    let node_b = world.add_power_node();
-    let network_b = world.network_for_node(node_b).unwrap();
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, node_b).unwrap();
-    let gen_b_to_remove = world.add_passive_generator(50);
-    world
+    let node_b = universe.add_power_node();
+    let network_b = universe.network_for_node(node_b).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, node_b).unwrap();
+    let gen_b_to_remove = universe.add_passive_generator(50);
+    universe
         .attach_passive_generator(gen_b_to_remove, node_b)
         .unwrap();
 
@@ -181,32 +181,32 @@ fn multi_network_mixed_changes_populates_both() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
     let factory_a = FactoryId::new(0);
     let factory_b = FactoryId::new(1);
 
     // Run a few ticks to stabilise
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
     }
 
     // Network A: add power (50% → 100%)
     // Network B: remove power (100% → 50%)
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, node_a).unwrap();
-    world.remove_passive_generator(gen_b_to_remove).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, node_a).unwrap();
+    universe.remove_passive_generator(gen_b_to_remove).unwrap();
 
-    world.run();
-    checker.verify_world(&world);
+    universe.run();
+    checker.verify_world(&universe);
 
-    assert_eq!(world.power_satisfaction(network_a), POWER_SCALE);
-    assert_eq!(world.power_satisfaction(network_b), POWER_SCALE / 2);
+    assert_eq!(universe.power_satisfaction(network_a), POWER_SCALE);
+    assert_eq!(universe.power_satisfaction(network_b), POWER_SCALE / 2);
 
-    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
     assert!(
         seg.satisfaction_changed_bitmap().get(factory_a.idx()),
@@ -222,15 +222,15 @@ fn multi_network_mixed_changes_populates_both() {
 /// `satisfaction_changed_bitmap` — only consumers are included.
 #[test]
 fn non_consumer_factories_excluded_from_changed() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 50% satisfaction for the consumer
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Factory 0: consumer on the power network
     // Factory 1: no power role (unpowered, runs freely)
@@ -241,30 +241,30 @@ fn non_consumer_factories_excluded_from_changed() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
     let consumer_id = FactoryId::new(0);
     let unpowered_id = FactoryId::new(1);
 
     // Stabilise
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
     }
-    assert_eq!(world.power_satisfaction(network), POWER_SCALE / 2);
+    assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
 
     // Increase satisfaction to 100%
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    world.run();
-    checker.verify_world(&world);
+    universe.run();
+    checker.verify_world(&universe);
 
-    assert_eq!(world.power_satisfaction(network), POWER_SCALE);
+    assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
 
-    let seg = world.segment(segment_id).expect("segment should exist");
+    let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
     assert!(
         seg.satisfaction_changed_bitmap().get(consumer_id.idx()),

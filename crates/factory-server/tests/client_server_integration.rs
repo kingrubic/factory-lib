@@ -7,7 +7,7 @@
 use factory_client::{ClientInput, ClientOutput, NetworkedClient};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::{StorageSpec, World};
+use factory_core::world::{StorageSpec, Universe};
 use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
 use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
@@ -24,19 +24,19 @@ struct TestHarness {
 impl TestHarness {
     /// Creates a harness with one server segment and N clients assigned to it.
     fn new(num_clients: usize) -> Self {
-        let mut world = World::new();
-        let power_node = world.add_power_node();
-        let _network = world.network_for_node(power_node).unwrap();
-        let pg = world.add_passive_generator(10000);
-        world.attach_passive_generator(pg, power_node).unwrap();
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let mut universe = Universe::new();
+        let power_node = universe.add_power_node();
+        let _network = universe.network_for_node(power_node).unwrap();
+        let pg = universe.add_passive_generator(10000);
+        universe.attach_passive_generator(pg, power_node).unwrap();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
             .storage(100, cfg)
-            .build_with_world(&world);
-        let segment_id = world.add_segment(segment).unwrap();
+            .build_with_world(&universe);
+        let segment_id = universe.add_segment(segment).unwrap();
 
-        let mut server = DedicatedServer::new(world);
+        let mut server = DedicatedServer::new(universe);
 
         let mut clients = Vec::new();
         for i in 0..num_clients {
@@ -55,7 +55,7 @@ impl TestHarness {
             client.add_slot_limit_config(SlotLimitConfig::unlimited());
             let client_segment = SegmentBuilder::new()
                 .storage(100, cfg)
-                .build_with_world(client.world());
+                .build_with_world(client.universe());
             client.insert_segment(segment_id, client_segment).unwrap();
 
             clients.push((handle, client));
@@ -140,13 +140,13 @@ impl TestHarness {
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                ServerOutput::SendWorldSnapshot {
+                ServerOutput::SendUniverseSnapshot {
                     client,
                     snapshot,
                     pending_mutations,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
-                        let co = c.process(ClientInput::ReceiveWorldSnapshot {
+                        let co = c.process(ClientInput::ReceiveUniverseSnapshot {
                             snapshot: snapshot.clone(),
                             pending_mutations: pending_mutations.clone(),
                         });
@@ -182,9 +182,12 @@ impl TestHarness {
             .unwrap()
     }
 
-    /// Get storage count from the server's world.
+    /// Get storage count from the server's universe.
     fn server_storage_count(&self) -> usize {
-        self.server.world().storage_count(self.segment_id).unwrap()
+        self.server
+            .universe()
+            .storage_count(self.segment_id)
+            .unwrap()
     }
 }
 
@@ -215,7 +218,7 @@ fn mutation_propagates_to_all_clients() {
 
     // The default delay is 1, so if submitted at tick 0 (current_tick),
     // apply_at_tick = 0 + 1 = 1. The server applies mutations at current_tick + 1
-    // before world.run(). First tick: current_tick = 0, applies mutations at tick 1.
+    // before universe.run(). First tick: current_tick = 0, applies mutations at tick 1.
     // So after first tick, the mutation should be applied.
     assert_eq!(h.server_storage_count(), 2);
 
@@ -362,31 +365,31 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 }
 
 // =============================================================================
-// Phase 6: World Snapshot Initial Sync Tests
+// Phase 6: Universe Snapshot Initial Sync Tests
 // =============================================================================
 
 /// Helper to create a server with a production chain that produces items.
 fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let pg = world.add_passive_generator(100_000);
-    world.attach_passive_generator(pg, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let pg = universe.add_passive_generator(100_000);
+    universe.attach_passive_generator(pg, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let item_a = 1u16;
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(item_a, 2, 30).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let server = DedicatedServer::new(world);
+    let server = DedicatedServer::new(universe);
     (server, segment_id, cfg)
 }
 
-/// Helper to join a client via world snapshot (the Phase 6 flow).
+/// Helper to join a client via universe snapshot (the Phase 6 flow).
 fn join_client_via_snapshot(
     server: &mut DedicatedServer,
     client_handle: ClientHandle,
@@ -412,12 +415,12 @@ fn join_client_via_snapshot(
                     initial_tick: *initial_tick,
                 });
             }
-            ServerOutput::SendWorldSnapshot {
+            ServerOutput::SendUniverseSnapshot {
                 snapshot,
                 pending_mutations,
                 ..
             } => {
-                let client_outputs = client.process(ClientInput::ReceiveWorldSnapshot {
+                let client_outputs = client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
                 });
@@ -426,7 +429,7 @@ fn join_client_via_snapshot(
                     client_outputs
                         .iter()
                         .any(|o| matches!(o, ClientOutput::Ready)),
-                    "expected Ready output after world snapshot"
+                    "expected Ready output after universe snapshot"
                 );
             }
             _ => {}
@@ -447,12 +450,12 @@ fn late_join_client_receives_snapshot_and_matches_server() {
 
     // Verify server has produced items
     let server_items = server
-        .world()
+        .universe()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(server_items > 0, "server should have produced items");
 
-    // Late-join client B via world snapshot
+    // Late-join client B via universe snapshot
     let client_b = join_client_via_snapshot(&mut server, ClientHandle(2), segment_id);
 
     // Client should have same item count as server
@@ -494,7 +497,7 @@ fn late_join_client_runs_in_sync_after_snapshot() {
 
     // All three should agree on storage contents
     let server_items = server
-        .world()
+        .universe()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_a_items = client_a
@@ -565,7 +568,7 @@ fn snapshot_includes_pending_mutations() {
     }
 
     // All three should have the new storage
-    assert_eq!(server.world().storage_count(segment_id).unwrap(), 2);
+    assert_eq!(server.universe().storage_count(segment_id).unwrap(), 2);
     assert_eq!(client_a.storage_count(segment_id).unwrap(), 2);
     assert_eq!(client_b.storage_count(segment_id).unwrap(), 2);
 }
@@ -604,15 +607,15 @@ fn snapshot_replaces_load_segment_flow() {
         factory_client::ClientState::LoadingSegments { .. }
     ));
 
-    // Process the world snapshot — should transition directly to Running
+    // Process the universe snapshot — should transition directly to Running
     for output in &outputs {
-        if let ServerOutput::SendWorldSnapshot {
+        if let ServerOutput::SendUniverseSnapshot {
             snapshot,
             pending_mutations,
             ..
         } = output
         {
-            client.process(ClientInput::ReceiveWorldSnapshot {
+            client.process(ClientInput::ReceiveUniverseSnapshot {
                 snapshot: snapshot.clone(),
                 pending_mutations: pending_mutations.clone(),
             });
@@ -627,12 +630,12 @@ fn snapshot_replaces_load_segment_flow() {
 
 #[test]
 fn multiple_segments_snapshot_sync() {
-    let mut world = World::new();
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let pg = world.add_passive_generator(100_000);
-    world.attach_passive_generator(pg, power_node).unwrap();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let pg = universe.add_passive_generator(100_000);
+    universe.attach_passive_generator(pg, power_node).unwrap();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let item_a = 1u16;
     let item_b = 2u16;
@@ -642,17 +645,17 @@ fn multiple_segments_snapshot_sync() {
         .factory(FactoryBuilder::source(item_a, 2, 30).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let seg_id_1 = world.add_segment(segment1).unwrap();
+        .build_with_world(&universe);
+    let seg_id_1 = universe.add_segment(segment1).unwrap();
 
     let segment2 = SegmentBuilder::new()
         .factory(FactoryBuilder::source(item_b, 3, 20).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let seg_id_2 = world.add_segment(segment2).unwrap();
+        .build_with_world(&universe);
+    let seg_id_2 = universe.add_segment(segment2).unwrap();
 
-    let mut server = DedicatedServer::new(world);
+    let mut server = DedicatedServer::new(universe);
 
     // Run 200 ticks
     for _ in 0..200 {
@@ -679,12 +682,12 @@ fn multiple_segments_snapshot_sync() {
                     initial_tick: *initial_tick,
                 });
             }
-            ServerOutput::SendWorldSnapshot {
+            ServerOutput::SendUniverseSnapshot {
                 snapshot,
                 pending_mutations,
                 ..
             } => {
-                client.process(ClientInput::ReceiveWorldSnapshot {
+                client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
                 });
@@ -695,11 +698,11 @@ fn multiple_segments_snapshot_sync() {
 
     // Both segments should have items
     let s1_server = server
-        .world()
+        .universe()
         .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
         .unwrap();
     let s2_server = server
-        .world()
+        .universe()
         .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
         .unwrap();
 
@@ -724,11 +727,11 @@ fn multiple_segments_snapshot_sync() {
 
     // Still in sync
     let s1_after = server
-        .world()
+        .universe()
         .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
         .unwrap();
     let s2_after = server
-        .world()
+        .universe()
         .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
         .unwrap();
 
@@ -783,7 +786,7 @@ fn snapshot_sync_after_mutations_applied() {
     }
 
     // Server should have 1 + 3 = 4 storages
-    assert_eq!(server.world().storage_count(segment_id).unwrap(), 4);
+    assert_eq!(server.universe().storage_count(segment_id).unwrap(), 4);
 
     // Client B joins after mutations
     let handle_b = ClientHandle(2);
@@ -819,12 +822,12 @@ fn dispatch_to_client_no_ack(
             ServerOutput::BroadcastMutationScheduled(scheduled) => {
                 client.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
             }
-            ServerOutput::SendWorldSnapshot {
+            ServerOutput::SendUniverseSnapshot {
                 client: c,
                 snapshot,
                 pending_mutations,
             } if *c == handle => {
-                client.process(ClientInput::ReceiveWorldSnapshot {
+                client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
                 });
@@ -874,12 +877,12 @@ fn dispatch_to_client(
             } if *c == handle => {
                 client.process(ClientInput::ReceiveMutationRejected(rejection.clone()));
             }
-            ServerOutput::SendWorldSnapshot {
+            ServerOutput::SendUniverseSnapshot {
                 client: c,
                 snapshot,
                 pending_mutations,
             } if *c == handle => {
-                client.process(ClientInput::ReceiveWorldSnapshot {
+                client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
                 });
@@ -922,7 +925,7 @@ fn healthy_client_stays_healthy() {
 // after shipping a resync snapshot.
 // -----------------------------------------------------------------------------
 
-/// Submitting a `ClientRequestResync` triggers a `SendWorldSnapshot` for that
+/// Submitting a `ClientRequestResync` triggers a `SendUniverseSnapshot` for that
 /// client and transitions it to `AwaitingResync`.
 #[test]
 fn client_request_resync_emits_snapshot() {
@@ -945,12 +948,12 @@ fn client_request_resync_emits_snapshot() {
     let saw_snapshot = outputs.iter().any(|o| {
         matches!(
             o,
-            ServerOutput::SendWorldSnapshot { client: c, .. } if *c == handle
+            ServerOutput::SendUniverseSnapshot { client: c, .. } if *c == handle
         )
     });
     assert!(
         saw_snapshot,
-        "ClientRequestResync should produce a SendWorldSnapshot for the requesting client"
+        "ClientRequestResync should produce a SendUniverseSnapshot for the requesting client"
     );
     assert_eq!(
         server.client_sync_state(handle),
@@ -977,7 +980,7 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
     });
     assert!(first.iter().any(|o| matches!(
         o,
-        ServerOutput::SendWorldSnapshot { client: c, .. } if *c == handle
+        ServerOutput::SendUniverseSnapshot { client: c, .. } if *c == handle
     )));
     assert_eq!(
         server.client_sync_state(handle),
@@ -993,7 +996,7 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
     assert!(
         !second.iter().any(|o| matches!(
             o,
-            ServerOutput::SendWorldSnapshot { client: c, .. } if *c == handle
+            ServerOutput::SendUniverseSnapshot { client: c, .. } if *c == handle
         )),
         "duplicate resync request should not produce a second snapshot"
     );
@@ -1077,7 +1080,7 @@ fn resync_timeout_disconnects_client() {
     );
 }
 
-/// After a client-initiated resync and subsequent recovery, world state stays
+/// After a client-initiated resync and subsequent recovery, universe state stays
 /// in sync between server and client across continued ticks.
 #[test]
 fn resync_state_correctness_after_recovery() {
@@ -1093,7 +1096,7 @@ fn resync_state_correctness_after_recovery() {
     }
 
     let server_items_before = server
-        .world()
+        .universe()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert!(server_items_before > 0);
@@ -1125,7 +1128,7 @@ fn resync_state_correctness_after_recovery() {
     }
 
     let server_items = server
-        .world()
+        .universe()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_items = client

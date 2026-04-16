@@ -13,7 +13,7 @@ pub use belt_checker::*;
 pub use segments::*;
 
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Storage};
-use factory_core::world::{Segment, World};
+use factory_core::world::{Segment, Universe};
 use factory_types::{
     CompactPower, ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId,
 };
@@ -22,10 +22,10 @@ use factory_types::{
 // Slot Limit Helpers
 // =============================================================================
 
-/// Registers a `SlotLimitConfig` with the given limit in the World's registry
+/// Registers a `SlotLimitConfig` with the given limit in the Universe's registry
 /// and returns the ID.
-pub fn slot_cfg(world: &mut World, limit: u16) -> SlotLimitConfigId {
-    world.add_slot_limit_config(SlotLimitConfig::new(limit))
+pub fn slot_cfg(universe: &mut Universe, limit: u16) -> SlotLimitConfigId {
+    universe.add_slot_limit_config(SlotLimitConfig::new(limit))
 }
 
 /// Config ID for the test registry's u16::MAX slot limit.
@@ -64,51 +64,51 @@ pub const DEFAULT_GENERATOR_WATTS: Power = 10_000;
 // Power Network Setup Helpers
 // =============================================================================
 
-/// Creates a World with a single power node and passive generator.
+/// Creates a Universe with a single power node and passive generator.
 ///
-/// Returns the world, power node ID, and network ID for use in tests.
+/// Returns the universe, power node ID, and network ID for use in tests.
 ///
 /// # Example
 ///
 /// ```ignore
-/// let (mut world, power_node, network) = setup_powered_world(1000);
+/// let (mut universe, power_node, network) = setup_powered_world(1000);
 /// // Build segment using power_node...
-/// let segment_id = world.add_segment(segment).unwrap();
+/// let segment_id = universe.add_segment(segment).unwrap();
 /// ```
-pub fn setup_powered_world(power: Power) -> (World, PowerNodeId, PowerNetworkId) {
+pub fn setup_powered_world(power: Power) -> (Universe, PowerNodeId, PowerNetworkId) {
     setup_powered_world_with(power, false)
 }
 
-/// Creates a World with a single power node and passive generator (sequential mode).
+/// Creates a Universe with a single power node and passive generator (sequential mode).
 ///
-/// Same as [`setup_powered_world`] but uses `World::new_sequential()`.
-pub fn setup_powered_world_sequential(power: Power) -> (World, PowerNodeId, PowerNetworkId) {
+/// Same as [`setup_powered_world`] but uses `Universe::new_sequential()`.
+pub fn setup_powered_world_sequential(power: Power) -> (Universe, PowerNodeId, PowerNetworkId) {
     setup_powered_world_with(power, true)
 }
 
 fn setup_powered_world_with(
     power: Power,
     sequential: bool,
-) -> (World, PowerNodeId, PowerNetworkId) {
-    let mut world = if sequential {
-        World::new_sequential()
+) -> (Universe, PowerNodeId, PowerNetworkId) {
+    let mut universe = if sequential {
+        Universe::new_sequential()
     } else {
-        World::new()
+        Universe::new()
     };
-    let (power_node, network) = add_power_network(&mut world, power);
-    (world, power_node, network)
+    let (power_node, network) = add_power_network(&mut universe, power);
+    (universe, power_node, network)
 }
 
-/// Adds a power network to an existing world.
+/// Adds a power network to an existing universe.
 ///
 /// Returns the power node ID and network ID.
-pub fn add_power_network(world: &mut World, power: Power) -> (PowerNodeId, PowerNetworkId) {
-    let power_node = world.add_power_node();
-    let network = world
+pub fn add_power_network(universe: &mut Universe, power: Power) -> (PowerNodeId, PowerNetworkId) {
+    let power_node = universe.add_power_node();
+    let network = universe
         .network_for_node(power_node)
         .expect("power node should have network");
-    let _gen = world.add_passive_generator(power as CompactPower);
-    world
+    let _gen = universe.add_passive_generator(power as CompactPower);
+    universe
         .attach_passive_generator(_gen, power_node)
         .expect("node should exist");
     (power_node, network)
@@ -125,12 +125,12 @@ pub fn add_power_network(world: &mut World, power: Power) -> (PowerNodeId, Power
 /// # Example
 ///
 /// ```ignore
-/// let count = with_segment(&world, segment_id, |seg| {
+/// let count = with_segment(&universe, segment_id, |seg| {
 ///     seg.storages()[0].total_item_count()
 /// });
 /// ```
-pub fn with_segment<R>(world: &World, id: SegmentId, f: impl FnOnce(&Segment) -> R) -> R {
-    let seg = world.segment(id).expect("segment should exist");
+pub fn with_segment<R>(universe: &Universe, id: SegmentId, f: impl FnOnce(&Segment) -> R) -> R {
+    let seg = universe.segment(id).expect("segment should exist");
     let guard = seg.lock().expect("segment should not be poisoned");
     f(&guard)
 }
@@ -138,8 +138,12 @@ pub fn with_segment<R>(world: &World, id: SegmentId, f: impl FnOnce(&Segment) ->
 /// Executes a closure with mutable access to a segment.
 ///
 /// Handles the `.segment().unwrap().lock().unwrap()` chain for you.
-pub fn with_segment_mut<R>(world: &World, id: SegmentId, f: impl FnOnce(&mut Segment) -> R) -> R {
-    let seg = world.segment(id).expect("segment should exist");
+pub fn with_segment_mut<R>(
+    universe: &Universe,
+    id: SegmentId,
+    f: impl FnOnce(&mut Segment) -> R,
+) -> R {
+    let seg = universe.segment(id).expect("segment should exist");
     let mut guard = seg.lock().expect("segment should not be poisoned");
     f(&mut guard)
 }

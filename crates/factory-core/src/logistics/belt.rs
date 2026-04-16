@@ -308,7 +308,7 @@ impl PartialEq for BeltItem {
 /// Position information for a belt item, suitable for rendering.
 ///
 /// Contains the item type, count, and absolute distance from the belt front,
-/// allowing game engines to interpolate world positions based on belt geometry.
+/// allowing game engines to interpolate universe positions based on belt geometry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BeltItemPosition {
     /// Item type identifier.

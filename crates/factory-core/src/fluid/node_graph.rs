@@ -166,7 +166,7 @@ pub struct FluidNodeRemovalResult {
     /// One element if removal didn't split anything.
     /// Multiple elements if the node was a bridge and removal split the graph.
     pub resulting_networks: Vec<FluidNetworkId>,
-    /// Factories affected by network reassignment (populated by World, not graph).
+    /// Factories affected by network reassignment (populated by Universe, not graph).
     pub affected_factories: Vec<FactoryRef>,
 }
 

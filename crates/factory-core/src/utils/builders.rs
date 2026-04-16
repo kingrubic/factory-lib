@@ -1,7 +1,7 @@
 //! Builders for constructing test factories, segments, and common patterns.
 //!
 //! These builders are designed for tests and examples. For production code,
-//! use the `World` API to add segments and `World::mutate_segment` to modify
+//! use the `Universe` API to add segments and `Universe::mutate_segment` to modify
 //! segment internals.
 
 use crate::logistics::buffer::{BufferFilter, ConnectionBufferArrays};
@@ -9,7 +9,7 @@ use crate::logistics::config::SlotLimitConfigRegistry;
 use crate::logistics::{Belt, RouterArrays, Storage, StorageMode};
 use crate::production::FactoryArrays;
 use crate::production::factory::{FactoryConfig, Recipe};
-use crate::world::World;
+use crate::world::Universe;
 use crate::world::segment::Segment;
 use factory_types::{
     BeltDistance, BeltSpeed, CompactFluidVolume, FactoryId, FluidRequirement, FluidType, ITEM_SIZE,
@@ -208,7 +208,7 @@ impl FactoryBuilder {
             recipe: Some(recipe),
             power_role: self.power_role,
             power_node_id: self.power_node_id,
-            network_id: None, // Set by World during add_segment based on power_node_id
+            network_id: None, // Set by Universe during add_segment based on power_node_id
             fluid_inputs: self.fluid_inputs.clone(),
             fluid_outputs: self.fluid_outputs.clone(),
         }
@@ -904,7 +904,7 @@ impl SegmentBuilder {
     /// Builds the Segment using the mutation API for all entities.
     ///
     /// Uses an internal unlimited registry for commit validation. If you need
-    /// a specific registry (e.g., from a `World`), use [`build_with_registry`].
+    /// a specific registry (e.g., from a `Universe`), use [`build_with_registry`].
     pub fn build(self) -> Segment {
         let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
         self.build_with_registry(&registry)
@@ -1088,14 +1088,14 @@ impl SegmentBuilder {
     /// Builds the Segment and auto-resolves `network_id` for factories based on their `power_node_id`.
     ///
     /// This is a convenience method for tests that run segments directly without using
-    /// `World::add_segment()`. It performs the same network_id resolution that World does
+    /// `Universe::add_segment()`. It performs the same network_id resolution that Universe does
     /// when inserting segments.
     ///
     /// # Example
     ///
     /// ```ignore
-    /// let mut world = World::new();
-    /// let power_node = world.add_power_node();
+    /// let mut universe = Universe::new();
+    /// let power_node = universe.add_power_node();
     ///
     /// // build_with_world resolves network_id from power_node_id automatically
     /// let segment = SegmentBuilder::new()
@@ -1103,10 +1103,10 @@ impl SegmentBuilder {
     ///         .with_power_consumer(power_node, 100))
     ///     .storage(1000)
     ///     .connect_factory_to_storage(0, 0)
-    ///     .build_with_world(&world);
+    ///     .build_with_world(&universe);
     /// ```
-    pub fn build_with_world(self, world: &World) -> Segment {
-        let mut segment = self.build_with_registry(world.slot_limit_registry());
+    pub fn build_with_world(self, universe: &Universe) -> Segment {
+        let mut segment = self.build_with_registry(universe.slot_limit_registry());
 
         // Resolve network_id for factories with power_node_id set
         for idx in 0..segment.factory_count() {
@@ -1114,7 +1114,7 @@ impl SegmentBuilder {
             if let Some(config) = segment.factory_arrays().config(factory_id)
                 && let Some(power_node_id) = config.power_node_id
                 && config.network_id.is_none()
-                && let Some(network_id) = world.network_for_node(power_node_id)
+                && let Some(network_id) = universe.network_for_node(power_node_id)
             {
                 segment.set_factory_network(factory_id, Some(network_id));
             }

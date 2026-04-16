@@ -13,7 +13,7 @@ use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, World};
+use factory_core::world::{StationSpec, Universe};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
     Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId, StationSlotId, StorageId,
@@ -36,7 +36,7 @@ pub fn build_dual_source_dual_processor_segment(
     power: Power,
     power_node_id: PowerNodeId,
     cfg: SlotLimitConfigId,
-    world: &World,
+    universe: &Universe,
 ) -> Segment {
     SegmentBuilder::new()
         // Factory 0: Source A (outputs to C1 and C2)
@@ -80,7 +80,7 @@ pub fn build_dual_source_dual_processor_segment(
         // Connections: Processors -> Storage
         .connect_factory_to_storage(2, 0)
         .connect_factory_to_storage(3, 0)
-        .build_with_world(world)
+        .build_with_world(universe)
 }
 
 /// Test-local registry helper that populates entries up to `max_id`.

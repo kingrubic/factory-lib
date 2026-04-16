@@ -57,7 +57,7 @@ fn listen_host_starts_at_tick_zero() {
     let client = ListenHost::new();
     // `ListenHost` has no user-visible `state()` — the in-process
     // local client is always running by construction. The observable
-    // is the shared world's tick counter.
+    // is the shared universe's tick counter.
     assert_eq!(client.current_tick(), 0);
 }
 
@@ -116,7 +116,7 @@ fn load_segment_updates_state() {
 
     assert_eq!(client.state(), ClientState::Running);
     assert!(outputs.iter().any(|o| matches!(o, ClientOutput::Ready)));
-    assert_eq!(client.world().segment_count(), 1);
+    assert_eq!(client.universe().segment_count(), 1);
 }
 
 #[test]
@@ -208,7 +208,7 @@ fn insert_segment_adds_to_world() {
         .insert_segment(SegmentId::new(0, 0), empty_segment())
         .unwrap();
 
-    assert_eq!(client.world().segment_count(), 1);
+    assert_eq!(client.universe().segment_count(), 1);
 }
 
 // =========================================================================
@@ -230,7 +230,7 @@ fn detach_from_power_syncs_cache_immediately() {
     // Create segment with a consumer factory on the power node
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 10, 1).with_power_consumer(power_node, 100))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -368,7 +368,7 @@ fn network_stats_consumption_via_add_segment() {
     // Add segment with a consumer factory attached to the power node
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 200))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -396,7 +396,7 @@ fn network_stats_consumption_transfers_on_merge() {
     let node_b = client.add_power_node();
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(node_b, 300))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
     client
         .insert_segment(SegmentId::new(0, 0), segment)
         .unwrap();
@@ -436,7 +436,7 @@ fn connect_power_nodes_syncs_cache_immediately() {
     // Create segment with a consumer factory on network B (no power)
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 1).with_power_consumer(node_b, 100))
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -537,7 +537,7 @@ fn split_cache_reports_correct_satisfaction_after_execution() {
         .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_b, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -610,7 +610,7 @@ fn merge_cache_reports_improved_satisfaction_after_execution() {
         .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -663,7 +663,7 @@ fn merge_cache_reports_improved_satisfaction_after_execution() {
 // =========================================================================
 // These tests verify that the factory cache updates within one tick when
 // power satisfaction changes via generator add/remove (NOT topology mutation).
-// This exercises the World::run() → satisfaction_changed_factories →
+// This exercises the Universe::run() → satisfaction_changed_factories →
 // sync_entities() path, which is distinct from the immediate sync path
 // used by connect/disconnect_power_nodes.
 
@@ -687,7 +687,7 @@ fn cache_updates_within_one_tick_on_satisfaction_increase() {
         .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -748,7 +748,7 @@ fn cache_updates_within_one_tick_on_satisfaction_decrease() {
         .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -815,7 +815,7 @@ fn split_cache_reports_correct_satisfaction_both_sides() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -897,7 +897,7 @@ fn fuel_generator_merge_cache_syncs_when_consumer_network_survives() {
         .storage(1000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     let segment_id = SegmentId::new(0, 0);
     client.insert_segment(segment_id, segment).unwrap();
@@ -967,7 +967,7 @@ fn fluid_merge_cache_syncs_when_consumer_network_survives() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1048,7 +1048,7 @@ fn mixed_input_factory_no_progress_without_fluid_client() {
         .storage(1000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(0, 1)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
 
     client.insert_segment(segment_id, segment).unwrap();
 
@@ -1080,7 +1080,7 @@ fn mixed_input_factory_no_progress_without_fluid_client() {
     );
 
     // Output storage should be empty — factory shouldn't have produced
-    let seg = client.world().segment(segment_id).unwrap();
+    let seg = client.universe().segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
     let output_items = seg.storages()[1].total_item_count();
     assert_eq!(
@@ -1400,7 +1400,7 @@ fn scheduled_mutation_applied_at_correct_tick() {
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_with_world(client.world());
+        .build_with_world(client.universe());
     let segment_id = client.add_segment(segment).unwrap();
 
     assert_eq!(client.storage_count(segment_id), Some(1));

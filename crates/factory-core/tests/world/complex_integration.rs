@@ -25,7 +25,7 @@ use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
 use factory_core::world::segment::Segment;
-use factory_core::world::{StationSpec, World};
+use factory_core::world::{StationSpec, Universe};
 use factory_types::{
     Coordinates, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
 };
@@ -51,24 +51,26 @@ const STORAGE_CAPACITY: u32 = 1000;
 /// reaching the demander via drones.
 #[test]
 fn drone_pipeline_survives_power_outage_on_producer() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power networks
-    let power_node_0 = world.add_power_node();
-    let power_net_0 = world.network_for_node(power_node_0).unwrap();
-    let gen_0 = world.add_passive_generator(500);
-    world.attach_passive_generator(gen_0, power_node_0).unwrap();
+    let power_node_0 = universe.add_power_node();
+    let power_net_0 = universe.network_for_node(power_node_0).unwrap();
+    let gen_0 = universe.add_passive_generator(500);
+    universe
+        .attach_passive_generator(gen_0, power_node_0)
+        .unwrap();
 
-    let power_node_1 = world.add_power_node();
-    let power_net_1 = world.network_for_node(power_node_1).unwrap();
-    let _gen_1 = world.add_passive_generator(500);
-    world
+    let power_node_1 = universe.add_power_node();
+    let power_net_1 = universe.network_for_node(power_node_1).unwrap();
+    let _gen_1 = universe.add_passive_generator(500);
+    universe
         .attach_passive_generator(_gen_1, power_node_1)
         .unwrap();
 
     // Drone network
-    let _drone_net = world.add_drone_network();
+    let _drone_net = universe.add_drone_network();
 
     // Segment 0: Source factory producing ITEM_A → storage, with supplier station
     let segment_0 = SegmentBuilder::new()
@@ -77,12 +79,12 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         )
         .storage(STORAGE_CAPACITY, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let seg_0_id = world.add_segment(segment_0).unwrap();
+        .build_with_world(&universe);
+    let seg_0_id = universe.add_segment(segment_0).unwrap();
 
     // Add supplier station to segment 0
     {
-        let seg_arc = world.segment(seg_0_id).unwrap();
+        let seg_arc = universe.segment(seg_0_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let supplier_config = StationConfig::new(
             vec![StationSlotConfig::supply(ITEM_A, 100, true)],
@@ -98,7 +100,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net_0),
         });
-        mutation.commit(world.slot_limit_registry()).unwrap();
+        mutation.commit(universe.slot_limit_registry()).unwrap();
     }
 
     // Segment 1: Demander station for ITEM_A
@@ -126,16 +128,18 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net_1),
         });
-        mutation.commit(world.slot_limit_registry()).unwrap();
+        mutation.commit(universe.slot_limit_registry()).unwrap();
     }
-    let seg_1_id = world.add_segment(segment_1).unwrap();
+    let seg_1_id = universe.add_segment(segment_1).unwrap();
 
     // Phase 1: Run with full power — factory produces, items flow to storage
     for _ in 0..60 {
-        world.run();
+        universe.run();
     }
 
-    let storage_items = with_segment(&world, seg_0_id, |seg| seg.storages()[0].total_item_count());
+    let storage_items = with_segment(&universe, seg_0_id, |seg| {
+        seg.storages()[0].total_item_count()
+    });
     assert!(
         storage_items > 0,
         "Factory should have produced items with full power"
@@ -143,7 +147,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
 
     // Move items to supplier station
     let items_to_seed = storage_items.min(30) as u16;
-    world
+    universe
         .segment(seg_0_id)
         .unwrap()
         .lock()
@@ -153,10 +157,10 @@ fn drone_pipeline_survives_power_outage_on_producer() {
 
     // Run to allow drone transfers
     for _ in 0..60 {
-        world.run();
+        universe.run();
     }
 
-    let demander_before_outage = world
+    let demander_before_outage = universe
         .segment(seg_1_id)
         .unwrap()
         .lock()
@@ -172,19 +176,21 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     );
 
     // Phase 2: Remove power from segment 0's network
-    world
+    universe
         .remove_passive_generator(gen_0)
         .expect("generator should exist");
 
-    let produced_before_outage =
-        with_segment(&world, seg_0_id, |seg| seg.storages()[0].total_item_count());
+    let produced_before_outage = with_segment(&universe, seg_0_id, |seg| {
+        seg.storages()[0].total_item_count()
+    });
 
     for _ in 0..40 {
-        world.run();
+        universe.run();
     }
 
-    let produced_after_outage =
-        with_segment(&world, seg_0_id, |seg| seg.storages()[0].total_item_count());
+    let produced_after_outage = with_segment(&universe, seg_0_id, |seg| {
+        seg.storages()[0].total_item_count()
+    });
 
     assert!(
         produced_after_outage <= produced_before_outage + 5,
@@ -192,21 +198,23 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     );
 
     // Phase 3: Restore power
-    let _gen = world.add_passive_generator(500);
-    world.attach_passive_generator(_gen, power_node_0).unwrap();
+    let _gen = universe.add_passive_generator(500);
+    universe
+        .attach_passive_generator(_gen, power_node_0)
+        .unwrap();
 
     for _ in 0..60 {
-        world.run();
+        universe.run();
     }
 
-    let satisfaction = world.power_satisfaction(power_net_0);
+    let satisfaction = universe.power_satisfaction(power_net_0);
     assert!(
         satisfaction > 0,
         "Power satisfaction should be restored after generator re-added"
     );
 
     for _ in 0..20 {
-        world.run();
+        universe.run();
     }
 }
 
@@ -219,17 +227,19 @@ fn drone_pipeline_survives_power_outage_on_producer() {
 /// the buffer drains.
 #[test]
 fn battery_smooths_generator_removal_and_restoration() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(200);
-    world.attach_passive_generator(gen_id, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network = universe.network_for_node(power_node).unwrap();
+    let gen_id = universe.add_passive_generator(200);
+    universe
+        .attach_passive_generator(gen_id, power_node)
+        .unwrap();
 
     // Attach a 5000J battery
-    let buf = world.add_energy_buffer(5000);
-    world.attach_energy_buffer(buf, power_node).unwrap();
+    let buf = universe.add_energy_buffer(5000);
+    universe.attach_energy_buffer(buf, power_node).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -237,22 +247,22 @@ fn battery_smooths_generator_removal_and_restoration() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Phase 1: Run to charge battery fully
     for _ in 0..60 {
-        world.run();
+        universe.run();
     }
 
-    let stats = world.network_stats(network).unwrap();
+    let stats = universe.network_stats(network).unwrap();
     assert_eq!(
         stats.pool_level, 5000,
         "Battery should be fully charged: got {}",
         stats.pool_level
     );
 
-    let items_before_outage = with_segment(&world, segment_id, |seg| {
+    let items_before_outage = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()
     });
     assert!(
@@ -261,19 +271,19 @@ fn battery_smooths_generator_removal_and_restoration() {
     );
 
     // Phase 2: Remove generator — battery should sustain
-    world.remove_passive_generator(gen_id).unwrap();
+    universe.remove_passive_generator(gen_id).unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let satisfaction_during_battery = world.power_satisfaction(network);
+    let satisfaction_during_battery = universe.power_satisfaction(network);
     assert_eq!(
         satisfaction_during_battery, POWER_SCALE,
         "Battery should sustain 100% satisfaction, got {satisfaction_during_battery}",
     );
 
-    let items_during_battery = with_segment(&world, segment_id, |seg| {
+    let items_during_battery = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()
     });
     assert!(
@@ -283,39 +293,39 @@ fn battery_smooths_generator_removal_and_restoration() {
 
     // Phase 3: Run 40 more ticks — battery should drain (30 + 40 > 50 tick battery life)
     for _ in 0..40 {
-        world.run();
+        universe.run();
     }
 
-    let satisfaction_after_drain = world.power_satisfaction(network);
+    let satisfaction_after_drain = universe.power_satisfaction(network);
     assert_eq!(
         satisfaction_after_drain, 0,
         "Satisfaction should be 0 after battery depleted with no generator, got {satisfaction_after_drain}",
     );
 
-    let pool_after_drain = world.network_stats(network).unwrap().pool_level;
+    let pool_after_drain = universe.network_stats(network).unwrap().pool_level;
     assert_eq!(pool_after_drain, 0, "Battery pool should be empty");
 
     // Phase 4: Re-add generator — satisfaction should restore
-    let _gen = world.add_passive_generator(200);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe.add_passive_generator(200);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     for _ in 0..10 {
-        world.run();
+        universe.run();
     }
 
-    let satisfaction_restored = world.power_satisfaction(network);
+    let satisfaction_restored = universe.power_satisfaction(network);
     assert_eq!(
         satisfaction_restored, POWER_SCALE,
         "Satisfaction should restore after generator re-added, got {satisfaction_restored}",
     );
 
-    let pool_recharging = world.network_stats(network).unwrap().pool_level;
+    let pool_recharging = universe.network_stats(network).unwrap().pool_level;
     assert!(
         pool_recharging > 0,
         "Battery should have started recharging"
     );
 
-    let items_after_restore = with_segment(&world, segment_id, |seg| {
+    let items_after_restore = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()
     });
     assert!(
@@ -328,18 +338,20 @@ fn battery_smooths_generator_removal_and_restoration() {
 /// a power deficit and drain proportionally.
 #[test]
 fn multiple_batteries_smooth_deficit_proportionally() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(500);
-    world.attach_passive_generator(gen_id, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network = universe.network_for_node(power_node).unwrap();
+    let gen_id = universe.add_passive_generator(500);
+    universe
+        .attach_passive_generator(gen_id, power_node)
+        .unwrap();
 
-    let buf_a = world.add_energy_buffer(1000);
-    let buf_b = world.add_energy_buffer(3000);
-    world.attach_energy_buffer(buf_a, power_node).unwrap();
-    world.attach_energy_buffer(buf_b, power_node).unwrap();
+    let buf_a = universe.add_energy_buffer(1000);
+    let buf_b = universe.add_energy_buffer(3000);
+    universe.attach_energy_buffer(buf_a, power_node).unwrap();
+    universe.attach_energy_buffer(buf_b, power_node).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -347,28 +359,28 @@ fn multiple_batteries_smooth_deficit_proportionally() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let _segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let _segment_id = universe.add_segment(segment).unwrap();
 
     // Charge batteries fully
     for _ in 0..15 {
-        world.run();
+        universe.run();
     }
 
-    let stats = world.network_stats(network).unwrap();
+    let stats = universe.network_stats(network).unwrap();
     assert_eq!(stats.pool_level, 4000, "Batteries should be fully charged");
     assert_eq!(stats.pool_capacity, 4000);
 
     // Reduce generator to 50W (50W deficit when consumer online)
-    world.remove_passive_generator(gen_id).unwrap();
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    universe.remove_passive_generator(gen_id).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     for _ in 0..30 {
-        world.run();
+        universe.run();
     }
 
-    let stats = world.network_stats(network).unwrap();
+    let stats = universe.network_stats(network).unwrap();
     assert_eq!(
         stats.satisfaction, POWER_SCALE,
         "Batteries should still sustain 100% satisfaction at tick 30"
@@ -377,10 +389,10 @@ fn multiple_batteries_smooth_deficit_proportionally() {
 
     // Run until batteries exhaust
     for _ in 0..80 {
-        world.run();
+        universe.run();
     }
 
-    let stats = world.network_stats(network).unwrap();
+    let stats = universe.network_stats(network).unwrap();
     if stats.pool_level == 0 {
         assert!(
             stats.satisfaction < POWER_SCALE,
@@ -397,18 +409,20 @@ fn multiple_batteries_smooth_deficit_proportionally() {
 /// the same network's energy, and that brownout affects both systems.
 #[test]
 fn battery_and_drone_station_share_power_network() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(200);
-    world.attach_passive_generator(gen_id, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network = universe.network_for_node(power_node).unwrap();
+    let gen_id = universe.add_passive_generator(200);
+    universe
+        .attach_passive_generator(gen_id, power_node)
+        .unwrap();
 
-    let buf = world.add_energy_buffer(2000);
-    world.attach_energy_buffer(buf, power_node).unwrap();
+    let buf = universe.add_energy_buffer(2000);
+    universe.attach_energy_buffer(buf, power_node).unwrap();
 
-    let _drone_net = world.add_drone_network();
+    let _drone_net = universe.add_drone_network();
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -416,12 +430,12 @@ fn battery_and_drone_station_share_power_network() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Add a supplier station to the segment (50W charge rate)
     {
-        let seg_arc = world.segment(segment_id).unwrap();
+        let seg_arc = universe.segment(segment_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let station_config = StationConfig::new(
             vec![StationSlotConfig::supply(ITEM_A, 100, true)],
@@ -437,14 +451,14 @@ fn battery_and_drone_station_share_power_network() {
             network_id: DroneNetworkId(0),
             power_network_id: Some(network),
         });
-        mutation.commit(world.slot_limit_registry()).unwrap();
+        mutation.commit(universe.slot_limit_registry()).unwrap();
     }
 
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let items = with_segment(&world, segment_id, |seg| {
+    let items = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()
     });
     assert!(
@@ -452,26 +466,26 @@ fn battery_and_drone_station_share_power_network() {
         "Factory should produce items even when sharing power with station"
     );
 
-    let pool = world.network_stats(network).unwrap().pool_level;
+    let pool = universe.network_stats(network).unwrap().pool_level;
     assert!(
         pool > 0,
         "Battery should have charged from surplus power: pool={pool}",
     );
 
     // Now reduce generator to create brownout
-    world.remove_passive_generator(gen_id).unwrap();
-    let _gen = world.add_passive_generator(80);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    universe.remove_passive_generator(gen_id).unwrap();
+    let _gen = universe.add_passive_generator(80);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let items_before_brownout = with_segment(&world, segment_id, |seg| {
+    let items_before_brownout = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()
     });
 
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let stats = world.network_stats(network).unwrap();
+    let stats = universe.network_stats(network).unwrap();
     if stats.pool_level == 0 {
         assert!(
             stats.satisfaction < POWER_SCALE,
@@ -479,7 +493,7 @@ fn battery_and_drone_station_share_power_network() {
         );
     }
 
-    let items_after = with_segment(&world, segment_id, |seg| {
+    let items_after = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()
     });
     assert!(
@@ -855,13 +869,15 @@ fn deep_router_cascade_flows_correctly() {
 /// items correctly, and that power reduction affects upstream factory throughput.
 #[test]
 fn powered_factory_with_router_splitter_and_power_change() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(200);
-    world.attach_passive_generator(gen_id, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let gen_id = universe.add_passive_generator(200);
+    universe
+        .attach_passive_generator(gen_id, power_node)
+        .unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -890,21 +906,21 @@ fn powered_factory_with_router_splitter_and_power_change() {
             RouterPortKind::RoundRobin,
             Endpoint::storage(2),
         ))
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Phase 1: Full power (200W gen, 100W cons)
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let s0 = with_segment(&world, segment_id, |seg| {
+    let s0 = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[0], ITEM_A)
     });
-    let s1 = with_segment(&world, segment_id, |seg| {
+    let s1 = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[1], ITEM_A)
     });
-    let s2 = with_segment(&world, segment_id, |seg| {
+    let s2 = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[2], ITEM_A)
     });
     let total_full_power = s0 + s1 + s2;
@@ -924,21 +940,21 @@ fn powered_factory_with_router_splitter_and_power_change() {
     }
 
     // Phase 2: Reduce power to 50W (50% satisfaction)
-    world.remove_passive_generator(gen_id).unwrap();
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    universe.remove_passive_generator(gen_id).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let s0_after = with_segment(&world, segment_id, |seg| {
+    let s0_after = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[0], ITEM_A)
     });
-    let s1_after = with_segment(&world, segment_id, |seg| {
+    let s1_after = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[1], ITEM_A)
     });
-    let s2_after = with_segment(&world, segment_id, |seg| {
+    let s2_after = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[2], ITEM_A)
     });
     let total_reduced = s0_after + s1_after + s2_after;
@@ -964,21 +980,21 @@ fn powered_factory_with_router_splitter_and_power_change() {
 /// while keeping items flowing to powered ones.
 #[test]
 fn router_distributes_to_mixed_power_factories() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Three power nodes with different generation levels
-    let node_full = world.add_power_node();
-    let _net_full = world.network_for_node(node_full).unwrap();
-    let _gen = world.add_passive_generator(500);
-    world.attach_passive_generator(_gen, node_full).unwrap();
+    let node_full = universe.add_power_node();
+    let _net_full = universe.network_for_node(node_full).unwrap();
+    let _gen = universe.add_passive_generator(500);
+    universe.attach_passive_generator(_gen, node_full).unwrap();
 
-    let node_half = world.add_power_node();
-    let _net_half = world.network_for_node(node_half).unwrap();
-    let _gen = world.add_passive_generator(50);
-    world.attach_passive_generator(_gen, node_half).unwrap();
+    let node_half = universe.add_power_node();
+    let _net_half = universe.network_for_node(node_half).unwrap();
+    let _gen = universe.add_passive_generator(50);
+    universe.attach_passive_generator(_gen, node_half).unwrap();
 
-    let node_none = world.add_power_node();
+    let node_none = universe.add_power_node();
     // No generator — 0 power
 
     // Source factory (fully powered) → Router → 3 processor factories (different power)
@@ -1031,20 +1047,20 @@ fn router_distributes_to_mixed_power_factories() {
         .connect_factory_to_storage(1, 0)
         .connect_factory_to_storage(2, 1)
         .connect_factory_to_storage(3, 2)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
     for _ in 0..300 {
-        world.run();
+        universe.run();
     }
 
-    let s0_items = with_segment(&world, segment_id, |seg| {
+    let s0_items = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[0], ITEM_B)
     });
-    let s1_items = with_segment(&world, segment_id, |seg| {
+    let s1_items = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[1], ITEM_B)
     });
-    let s2_items = with_segment(&world, segment_id, |seg| {
+    let s2_items = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[2], ITEM_B)
     });
 
@@ -1077,13 +1093,13 @@ fn router_distributes_to_mixed_power_factories() {
 /// preserves items (accounting for reported losses) and flow resumes.
 #[test]
 fn router_reconnect_mid_flow_preserves_items() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let _network = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(500);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let _network = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(500);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Source factory → Router → 2 storages (RR)
     let segment = SegmentBuilder::new()
@@ -1108,18 +1124,18 @@ fn router_reconnect_mid_flow_preserves_items() {
             RouterPortKind::RoundRobin,
             Endpoint::storage(1),
         ))
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Phase 1: Let items flow normally
     for _ in 0..60 {
-        world.run();
+        universe.run();
     }
 
-    let s0_before = with_segment(&world, segment_id, |seg| {
+    let s0_before = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[0], ITEM_A)
     });
-    let s1_before = with_segment(&world, segment_id, |seg| {
+    let s1_before = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[1], ITEM_A)
     });
     let total_before = s0_before + s1_before;
@@ -1141,7 +1157,7 @@ fn router_reconnect_mid_flow_preserves_items() {
     let storage_2_id = StorageId::new(2);
 
     // Disconnect the front end (Storage 1 side)
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.disconnect_belt_end(belt_to_disconnect, BeltEnd::Front);
         })
@@ -1149,7 +1165,7 @@ fn router_reconnect_mid_flow_preserves_items() {
         .unwrap();
 
     // Reconnect to Storage 2
-    world
+    universe
         .mutate_segment(segment_id, |mutation| {
             mutation.connect_dangling_end(
                 belt_to_disconnect,
@@ -1162,13 +1178,13 @@ fn router_reconnect_mid_flow_preserves_items() {
 
     // Phase 3: Continue running — items should now flow to S0 and S2
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
-    let s0_after = with_segment(&world, segment_id, |seg| {
+    let s0_after = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[0], ITEM_A)
     });
-    let s2_after = with_segment(&world, segment_id, |seg| {
+    let s2_after = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[2], ITEM_A)
     });
 
@@ -1202,16 +1218,18 @@ fn router_reconnect_mid_flow_preserves_items() {
 fn battery_smooths_oscillating_power() {
     // Run with battery
     let items_with_battery = {
-        let mut world = World::new();
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let mut universe = Universe::new();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-        let power_node = world.add_power_node();
-        let _network = world.network_for_node(power_node).unwrap();
-        let mut gen_id = world.add_passive_generator(200);
-        world.attach_passive_generator(gen_id, power_node).unwrap();
+        let power_node = universe.add_power_node();
+        let _network = universe.network_for_node(power_node).unwrap();
+        let mut gen_id = universe.add_passive_generator(200);
+        universe
+            .attach_passive_generator(gen_id, power_node)
+            .unwrap();
 
-        let buf = world.add_energy_buffer(2000);
-        world.attach_energy_buffer(buf, power_node).unwrap();
+        let buf = universe.add_energy_buffer(2000);
+        universe.attach_energy_buffer(buf, power_node).unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(
@@ -1219,45 +1237,49 @@ fn battery_smooths_oscillating_power() {
             )
             .storage(STORAGE_CAPACITY, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_with_world(&world);
-        let segment_id = world.add_segment(segment).unwrap();
+            .build_with_world(&universe);
+        let segment_id = universe.add_segment(segment).unwrap();
 
         // Charge battery first
         for _ in 0..30 {
-            world.run();
+            universe.run();
         }
 
         // Oscillate: 20 ticks on, 20 ticks off, repeat 5 times
         for _ in 0..5 {
             // Power on phase
             for _ in 0..20 {
-                world.run();
+                universe.run();
             }
             // Remove generator
-            world.remove_passive_generator(gen_id).unwrap();
+            universe.remove_passive_generator(gen_id).unwrap();
             // Power off phase
             for _ in 0..20 {
-                world.run();
+                universe.run();
             }
             // Re-add generator
-            gen_id = world.add_passive_generator(200);
-            world.attach_passive_generator(gen_id, power_node).unwrap();
+            gen_id = universe.add_passive_generator(200);
+            universe
+                .attach_passive_generator(gen_id, power_node)
+                .unwrap();
         }
 
-        with_segment(&world, segment_id, |seg| {
+        with_segment(&universe, segment_id, |seg| {
             seg.storages()[0].total_item_count()
         })
     };
 
     // Run without battery (control)
     let items_without_battery = {
-        let mut world = World::new();
-        let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let mut universe = Universe::new();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-        let power_node = world.add_power_node();
-        let _network = world.network_for_node(power_node).unwrap();
-        let mut gen_id = world.add_passive_generator(200);
-        world.attach_passive_generator(gen_id, power_node).unwrap();
+        let power_node = universe.add_power_node();
+        let _network = universe.network_for_node(power_node).unwrap();
+        let mut gen_id = universe.add_passive_generator(200);
+        universe
+            .attach_passive_generator(gen_id, power_node)
+            .unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(
@@ -1265,28 +1287,30 @@ fn battery_smooths_oscillating_power() {
             )
             .storage(STORAGE_CAPACITY, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_with_world(&world);
-        let segment_id = world.add_segment(segment).unwrap();
+            .build_with_world(&universe);
+        let segment_id = universe.add_segment(segment).unwrap();
 
         // Match the charging phase
         for _ in 0..30 {
-            world.run();
+            universe.run();
         }
 
         // Same oscillation pattern
         for _ in 0..5 {
             for _ in 0..20 {
-                world.run();
+                universe.run();
             }
-            world.remove_passive_generator(gen_id).unwrap();
+            universe.remove_passive_generator(gen_id).unwrap();
             for _ in 0..20 {
-                world.run();
+                universe.run();
             }
-            gen_id = world.add_passive_generator(200);
-            world.attach_passive_generator(gen_id, power_node).unwrap();
+            gen_id = universe.add_passive_generator(200);
+            universe
+                .attach_passive_generator(gen_id, power_node)
+                .unwrap();
         }
 
-        with_segment(&world, segment_id, |seg| {
+        with_segment(&universe, segment_id, |seg| {
             seg.storages()[0].total_item_count()
         })
     };
@@ -1305,18 +1329,18 @@ fn battery_smooths_oscillating_power() {
 /// Seg1 demander/supplier → drone → Seg2 demander.
 #[test]
 fn three_segment_drone_relay_chain() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power for all segments
-    let power_node = world.add_power_node();
-    let power_net = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(2000);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let power_net = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(2000);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Two drone networks: one for seg0→seg1, one for seg1→seg2
-    let _drone_net_0 = world.add_drone_network();
-    let _drone_net_1 = world.add_drone_network();
+    let _drone_net_0 = universe.add_drone_network();
+    let _drone_net_1 = universe.add_drone_network();
 
     // Segment 0: Source factory → storage + supplier station
     let seg0 = SegmentBuilder::new()
@@ -1325,12 +1349,12 @@ fn three_segment_drone_relay_chain() {
         )
         .storage(STORAGE_CAPACITY, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
-    let seg0_id = world.add_segment(seg0).unwrap();
+        .build_with_world(&universe);
+    let seg0_id = universe.add_segment(seg0).unwrap();
 
     // Add supplier station to seg0 (drone network 0)
     {
-        let seg_arc = world.segment(seg0_id).unwrap();
+        let seg_arc = universe.segment(seg0_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         mutation.add_station(StationSpec {
@@ -1345,7 +1369,7 @@ fn three_segment_drone_relay_chain() {
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net),
         });
-        mutation.commit(world.slot_limit_registry()).unwrap();
+        mutation.commit(universe.slot_limit_registry()).unwrap();
     }
 
     // Segment 1: Demander (from net 0) + supplier (on net 1) — relay point
@@ -1358,10 +1382,10 @@ fn three_segment_drone_relay_chain() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let seg1_id = world.add_segment(seg1).unwrap();
+    let seg1_id = universe.add_segment(seg1).unwrap();
 
     {
-        let seg_arc = world.segment(seg1_id).unwrap();
+        let seg_arc = universe.segment(seg1_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
 
         let mut mutation = seg.begin_mutation();
@@ -1391,7 +1415,7 @@ fn three_segment_drone_relay_chain() {
             network_id: DroneNetworkId(1),
             power_network_id: Some(power_net),
         });
-        mutation.commit(world.slot_limit_registry()).unwrap();
+        mutation.commit(universe.slot_limit_registry()).unwrap();
     }
 
     // Segment 2: Demander (from net 1) — final destination
@@ -1404,10 +1428,10 @@ fn three_segment_drone_relay_chain() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let seg2_id = world.add_segment(seg2).unwrap();
+    let seg2_id = universe.add_segment(seg2).unwrap();
 
     {
-        let seg_arc = world.segment(seg2_id).unwrap();
+        let seg_arc = universe.segment(seg2_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         mutation.add_station(StationSpec {
@@ -1422,20 +1446,22 @@ fn three_segment_drone_relay_chain() {
             network_id: DroneNetworkId(1),
             power_network_id: Some(power_net),
         });
-        mutation.commit(world.slot_limit_registry()).unwrap();
+        mutation.commit(universe.slot_limit_registry()).unwrap();
     }
 
     // Phase 1: Produce items
     for _ in 0..60 {
-        world.run();
+        universe.run();
     }
 
     // Seed the supplier station on seg0 with items from its storage
-    let produced = with_segment(&world, seg0_id, |seg| seg.storages()[0].total_item_count());
+    let produced = with_segment(&universe, seg0_id, |seg| {
+        seg.storages()[0].total_item_count()
+    });
     assert!(produced > 0, "Seg0 factory should have produced items");
 
     let seed_count = produced.min(50) as u16;
-    world
+    universe
         .segment(seg0_id)
         .unwrap()
         .lock()
@@ -1445,10 +1471,10 @@ fn three_segment_drone_relay_chain() {
 
     // Phase 2: Run drones for first hop (seg0 → seg1)
     for _ in 0..80 {
-        world.run();
+        universe.run();
     }
 
-    let seg1_demander_items = world
+    let seg1_demander_items = universe
         .segment(seg1_id)
         .unwrap()
         .lock()
@@ -1466,7 +1492,7 @@ fn three_segment_drone_relay_chain() {
     // Transfer items from seg1 demander to seg1 supplier for second hop
     let relay_count = seg1_demander_items.min(30);
     {
-        let seg_arc = world.segment(seg1_id).unwrap();
+        let seg_arc = universe.segment(seg1_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         // Remove from demander (station 0, slot 0)
@@ -1477,10 +1503,10 @@ fn three_segment_drone_relay_chain() {
 
     // Phase 3: Run drones for second hop (seg1 → seg2)
     for _ in 0..80 {
-        world.run();
+        universe.run();
     }
 
-    let seg2_items = world
+    let seg2_items = universe
         .segment(seg2_id)
         .unwrap()
         .lock()
@@ -1504,15 +1530,15 @@ fn three_segment_drone_relay_chain() {
 /// slot via belt. Exercises the router-to-station integration point.
 #[test]
 fn router_splits_items_to_drone_supplier_station() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = world.add_power_node();
-    let power_net = world.network_for_node(power_node).unwrap();
-    let _gen = world.add_passive_generator(500);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let power_net = universe.network_for_node(power_node).unwrap();
+    let _gen = universe.add_passive_generator(500);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
-    let _drone_net = world.add_drone_network();
+    let _drone_net = universe.add_drone_network();
 
     // Source factory → Router → S0, and Router → (belt to station handled post-build)
     // For now, split to two storages to verify the router works,
@@ -1538,12 +1564,12 @@ fn router_splits_items_to_drone_supplier_station() {
             RouterPortKind::RoundRobin,
             Endpoint::storage(1),
         ))
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Add a station to receive items that accumulate in S1
     {
-        let seg_arc = world.segment(segment_id).unwrap();
+        let seg_arc = universe.segment(segment_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         mutation.add_station(StationSpec {
@@ -1558,17 +1584,17 @@ fn router_splits_items_to_drone_supplier_station() {
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net),
         });
-        mutation.commit(world.slot_limit_registry()).unwrap();
+        mutation.commit(universe.slot_limit_registry()).unwrap();
     }
 
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
-    let s0_items = with_segment(&world, segment_id, |seg| {
+    let s0_items = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[0], ITEM_A)
     });
-    let s1_items = with_segment(&world, segment_id, |seg| {
+    let s1_items = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[1], ITEM_A)
     });
 
@@ -1595,7 +1621,7 @@ fn router_splits_items_to_drone_supplier_station() {
     }
 
     // The station should exist alongside the router outputs
-    let station_exists = with_segment(&world, segment_id, |seg| {
+    let station_exists = with_segment(&universe, segment_id, |seg| {
         !seg.drone_state().station_arrays().is_empty()
     });
     assert!(station_exists, "Station should exist in segment");
@@ -1618,18 +1644,20 @@ fn router_splits_items_to_drone_supplier_station() {
 /// - Factories produce more total items with battery than without
 #[test]
 fn battery_absorbs_demand_spike_from_waking_factories() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // 300W generator — enough for two factories plus surplus to charge battery
-    let power_node = world.add_power_node();
-    let network = world.network_for_node(power_node).unwrap();
-    let gen_id = world.add_passive_generator(300);
-    world.attach_passive_generator(gen_id, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let network = universe.network_for_node(power_node).unwrap();
+    let gen_id = universe.add_passive_generator(300);
+    universe
+        .attach_passive_generator(gen_id, power_node)
+        .unwrap();
 
     // 5000J battery
-    let buf = world.add_energy_buffer(5000);
-    world.attach_energy_buffer(buf, power_node).unwrap();
+    let buf = universe.add_energy_buffer(5000);
+    universe.attach_energy_buffer(buf, power_node).unwrap();
 
     // Two factories, each consuming 100W (total 200W)
     let segment = SegmentBuilder::new()
@@ -1643,26 +1671,26 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
         .storage(STORAGE_CAPACITY, cfg) // S1: factory 1 output
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
-    let segment_id = world.add_segment(segment).unwrap();
+        .build_with_world(&universe);
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Phase 1: Charge battery fully
     // 300W gen - 200W demand = 100W surplus → 50 ticks to fill 5000J
     for _ in 0..60 {
-        world.run();
+        universe.run();
     }
 
-    let stats = world.network_stats(network).unwrap();
+    let stats = universe.network_stats(network).unwrap();
     assert_eq!(
         stats.pool_level, 5000,
         "Battery should be fully charged: got {}",
         stats.pool_level
     );
 
-    let items_a_phase1 = with_segment(&world, segment_id, |seg| {
+    let items_a_phase1 = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[0], ITEM_A)
     });
-    let items_b_phase1 = with_segment(&world, segment_id, |seg| {
+    let items_b_phase1 = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[1], ITEM_B)
     });
 
@@ -1676,17 +1704,17 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
     );
 
     // Phase 2: Create demand spike — reduce generator to 150W (50W deficit)
-    world.remove_passive_generator(gen_id).unwrap();
-    let _gen = world.add_passive_generator(150);
-    world.attach_passive_generator(_gen, power_node).unwrap();
+    universe.remove_passive_generator(gen_id).unwrap();
+    let _gen = universe.add_passive_generator(150);
+    universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Battery has 5000J, 50W deficit → 100 ticks of battery life
     // Run 50 ticks — battery should still sustain 100%
     for _ in 0..50 {
-        world.run();
+        universe.run();
     }
 
-    let stats = world.network_stats(network).unwrap();
+    let stats = universe.network_stats(network).unwrap();
     assert_eq!(
         stats.satisfaction, POWER_SCALE,
         "Battery should sustain 100% during demand spike, got {}",
@@ -1694,10 +1722,10 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
     );
 
     // Both factories should continue producing at full rate
-    let items_a_phase2 = with_segment(&world, segment_id, |seg| {
+    let items_a_phase2 = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[0], ITEM_A)
     });
-    let items_b_phase2 = with_segment(&world, segment_id, |seg| {
+    let items_b_phase2 = with_segment(&universe, segment_id, |seg| {
         count_items(&seg.storages()[1], ITEM_B)
     });
 
@@ -1712,10 +1740,10 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
 
     // Phase 3: Run until battery drains (100 tick battery life, already used 50)
     for _ in 0..80 {
-        world.run();
+        universe.run();
     }
 
-    let stats = world.network_stats(network).unwrap();
+    let stats = universe.network_stats(network).unwrap();
     // After 130 ticks at 50W deficit, 5000J battery should be drained
     if stats.pool_level == 0 {
         assert!(
@@ -1726,7 +1754,7 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
     }
 
     // Even after brownout, factories should have produced more items
-    let total_items = with_segment(&world, segment_id, |seg| {
+    let total_items = with_segment(&universe, segment_id, |seg| {
         let a = count_items(&seg.storages()[0], ITEM_A);
         let b = count_items(&seg.storages()[1], ITEM_B);
         a + b

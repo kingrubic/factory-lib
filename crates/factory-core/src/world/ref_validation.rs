@@ -3,7 +3,7 @@
 //! Infrastructure for the per-entity generation sidecar ABA defense
 //! (umbrella #72, prototype #76). Wire-reachable mutation handlers must
 //! consume a `Validated*Ref` rather than a raw ref; the `Validated*Ref`
-//! can only be constructed by calling a `World::validate_*_ref` method
+//! can only be constructed by calling a `Universe::validate_*_ref` method
 //! that checks the caller's claimed generation against the current
 //! sidecar value.
 //!
@@ -26,13 +26,13 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 
 /// Generic five-step ABA validation primitive.
 ///
-/// Every `World::validate_*_ref` method runs the same dance: bounds-check the
+/// Every `Universe::validate_*_ref` method runs the same dance: bounds-check the
 /// slot, check liveness, compare generations. This collapses the three
 /// branches into one place so the `NotFound` / `Mismatch` policy lives once.
 ///
 /// Callers that already have a tombstoned-SoA container should prefer
 /// [`check_tombstoned_generation`]; this primitive exists for the lookup
-/// shapes that don't fit (segment-local fluid networks, world-level
+/// shapes that don't fit (segment-local fluid networks, universe-level
 /// `DenseMap` + bare-`Vec<u16>` sidecars).
 #[inline]
 pub(super) fn check_generation_parts<R: Copy>(
@@ -66,9 +66,9 @@ pub(super) fn check_generation_parts<R: Copy>(
 /// Validates the ABA generation of a slot in a tombstoned SoA container.
 ///
 /// Wraps [`check_generation_parts`] for any container that impls
-/// [`TombstonedArrays`] — i.e. every segment-local and world-level
+/// [`TombstonedArrays`] — i.e. every segment-local and universe-level
 /// bespoke-SoA storage. Used by both `validate_*_ref` cohorts (segment-local
-/// and world-level) so the only thing each call site has to provide is the
+/// and universe-level) so the only thing each call site has to provide is the
 /// container reference and the typed id.
 #[inline]
 pub(super) fn check_tombstoned_generation<C, R>(
@@ -90,7 +90,7 @@ where
 }
 
 /// Validates the ABA generation of a `DenseMap` slot against a parallel
-/// `Vec<u16>` sidecar. Used by the world-level `PowerNetworkId` and
+/// `Vec<u16>` sidecar. Used by the universe-level `PowerNetworkId` and
 /// `DroneNetworkId` validates, which don't have a `TombstonedArrays` impl
 /// because their storage shape (DenseMap of structs + sibling generations
 /// vec) predates the bespoke-SoA umbrella.
@@ -143,15 +143,15 @@ pub enum StaleRefError<R> {
 
 /// Unforgeable wrapper over `FluidNetworkRef` proving that a wire
 /// request's claimed generation has been checked against the server's
-/// sidecar. Construct via `World::validate_fluid_network_ref`.
+/// sidecar. Construct via `Universe::validate_fluid_network_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so `World::validate_*_ref`
-/// can return it, and so wire handlers in `world` can consume it. If a
-/// concrete caller outside `world` needs it later, promote to `pub`
+/// Module-private to `universe`: exported only so `Universe::validate_*_ref`
+/// can return it, and so wire handlers in `universe` can consume it. If a
+/// concrete caller outside `universe` needs it later, promote to `pub`
 /// then.
 // No wire handler consumes `ValidatedFluidNetworkRef` yet — this is
 // prototype infrastructure for #76 so the pattern shape is settled before
@@ -178,15 +178,15 @@ impl ValidatedFluidNetworkRef {
 /// Unforgeable wrapper over `StorageRef` proving that a wire request's
 /// claimed generation has been checked against the server's per-slot
 /// sidecar inside `StorageArrays`. Construct via
-/// `World::validate_storage_ref`.
+/// `Universe::validate_storage_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so `World::validate_storage_ref`
-/// can return it, and so wire handlers in `world` can consume it. If a
-/// concrete caller outside `world` needs it later, promote to `pub` then.
+/// Module-private to `universe`: exported only so `Universe::validate_storage_ref`
+/// can return it, and so wire handlers in `universe` can consume it. If a
+/// concrete caller outside `universe` needs it later, promote to `pub` then.
 //
 // No wire handler consumes `ValidatedStorageRef` yet — this is infrastructure
 // for #77 so the pattern shape is settled before the remaining umbrella
@@ -213,16 +213,16 @@ impl ValidatedStorageRef {
 /// Unforgeable wrapper over `ConnectionBufferRef` proving that a wire
 /// request's claimed generation has been checked against the server's
 /// per-slot sidecar inside `ConnectionBufferArrays`. Construct via
-/// `World::validate_connection_buffer_ref`.
+/// `Universe::validate_connection_buffer_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_connection_buffer_ref` can return it, and so wire
-/// handlers in `world` can consume it. If a concrete caller outside
-/// `world` needs it later, promote to `pub` then.
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_connection_buffer_ref` can return it, and so wire
+/// handlers in `universe` can consume it. If a concrete caller outside
+/// `universe` needs it later, promote to `pub` then.
 //
 // No wire handler consumes `ValidatedConnectionBufferRef` yet — this is
 // infrastructure for #78 so the pattern shape is settled before the
@@ -250,15 +250,15 @@ impl ValidatedConnectionBufferRef {
 /// Unforgeable wrapper over `RouterRef` proving that a wire request's
 /// claimed generation has been checked against the server's per-slot
 /// sidecar inside `RouterArrays`. Construct via
-/// `World::validate_router_ref`.
+/// `Universe::validate_router_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_router_ref` can return it, and so wire handlers in
-/// `world` can consume it. If a concrete caller outside `world` needs it
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_router_ref` can return it, and so wire handlers in
+/// `universe` can consume it. If a concrete caller outside `universe` needs it
 /// later, promote to `pub` then.
 //
 // No wire handler consumes `ValidatedRouterRef` yet — this is
@@ -287,15 +287,15 @@ impl ValidatedRouterRef {
 /// Unforgeable wrapper over `BeltRef` proving that a wire request's
 /// claimed generation has been checked against the server's per-slot
 /// sidecar inside `BeltSleepArrays`. Construct via
-/// `World::validate_belt_ref`.
+/// `Universe::validate_belt_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_belt_ref` can return it, and so wire handlers in
-/// `world` can consume it. If a concrete caller outside `world` needs
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_belt_ref` can return it, and so wire handlers in
+/// `universe` can consume it. If a concrete caller outside `universe` needs
 /// it later, promote to `pub` then.
 //
 // No wire handler consumes `ValidatedBeltRef` yet — this is
@@ -324,15 +324,15 @@ impl ValidatedBeltRef {
 /// Unforgeable wrapper over `FactoryRef` proving that a wire request's
 /// claimed generation has been checked against the server's per-slot
 /// sidecar inside `FactoryArrays`. Construct via
-/// `World::validate_factory_ref`.
+/// `Universe::validate_factory_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_factory_ref` can return it, and so wire handlers in
-/// `world` can consume it. If a concrete caller outside `world` needs
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_factory_ref` can return it, and so wire handlers in
+/// `universe` can consume it. If a concrete caller outside `universe` needs
 /// it later, promote to `pub` then.
 //
 // No wire handler consumes `ValidatedFactoryRef` yet — this is
@@ -361,15 +361,15 @@ impl ValidatedFactoryRef {
 /// Unforgeable wrapper over `FluidTankRef` proving that a wire request's
 /// claimed generation has been checked against the server's per-slot
 /// sidecar inside `FluidTankArrays`. Construct via
-/// `World::validate_fluid_tank_ref`.
+/// `Universe::validate_fluid_tank_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_fluid_tank_ref` can return it, and so wire handlers
-/// in `world` can consume it.
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_fluid_tank_ref` can return it, and so wire handlers
+/// in `universe` can consume it.
 //
 // No wire handler consumes `ValidatedFluidTankRef` yet — this is
 // infrastructure for #82 so the pattern shape is settled before the
@@ -398,15 +398,15 @@ impl ValidatedFluidTankRef {
 /// Unforgeable wrapper over `FluidConsumerRef` proving that a wire
 /// request's claimed generation has been checked against the server's
 /// per-slot sidecar inside `FluidConsumerBufferArrays`. Construct via
-/// `World::validate_fluid_consumer_ref`.
+/// `Universe::validate_fluid_consumer_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_fluid_consumer_ref` can return it, and so wire
-/// handlers in `world` can consume it.
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_fluid_consumer_ref` can return it, and so wire
+/// handlers in `universe` can consume it.
 //
 // No wire handler consumes `ValidatedFluidConsumerRef` yet — this is
 // infrastructure for #90 so the pattern shape is settled before the
@@ -435,7 +435,7 @@ impl ValidatedFluidConsumerRef {
 /// Unforgeable wrapper over `FluidProducerRef` proving that a wire
 /// request's claimed generation has been checked against the server's
 /// per-slot sidecar inside `FluidProducerBufferArrays`. Construct via
-/// `World::validate_fluid_producer_ref`.
+/// `Universe::validate_fluid_producer_ref`.
 ///
 /// See [`ValidatedFluidConsumerRef`] for the full rationale; this type
 /// is the symmetric producer-side equivalent.
@@ -460,15 +460,15 @@ impl ValidatedFluidProducerRef {
 /// Unforgeable wrapper over `PassiveFluidSourceRef` proving that a wire
 /// request's claimed generation has been checked against the server's
 /// per-slot sidecar inside `PassiveFluidSourceArrays`. Construct via
-/// `World::validate_passive_fluid_source_ref`.
+/// `Universe::validate_passive_fluid_source_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_passive_fluid_source_ref` can return it, and so wire
-/// handlers in `world` can consume it.
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_passive_fluid_source_ref` can return it, and so wire
+/// handlers in `universe` can consume it.
 //
 // No wire handler consumes `ValidatedPassiveFluidSourceRef` yet — this
 // is infrastructure for #82 so the pattern shape is settled before the
@@ -497,15 +497,15 @@ impl ValidatedPassiveFluidSourceRef {
 /// Unforgeable wrapper over `PowerConsumerRef` proving that a wire
 /// request's claimed generation has been checked against the server's
 /// per-slot sidecar inside `StationPowerBuffers`. Construct via
-/// `World::validate_power_consumer_ref`.
+/// `Universe::validate_power_consumer_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_power_consumer_ref` can return it, and so wire
-/// handlers in `world` can consume it.
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_power_consumer_ref` can return it, and so wire
+/// handlers in `universe` can consume it.
 //
 // No wire handler consumes `ValidatedPowerConsumerRef` yet — this is
 // infrastructure for #82 so the pattern shape is settled before the
@@ -535,18 +535,18 @@ impl ValidatedPowerConsumerRef {
 }
 
 // =============================================================================
-// World-level power tombstoned SoA Validated*Refs (#83)
+// Universe-level power tombstoned SoA Validated*Refs (#83)
 // =============================================================================
 //
-// These wrap bare world-level ids directly — there is no `EnergyBufferRef` /
+// These wrap bare universe-level ids directly — there is no `EnergyBufferRef` /
 // `PassiveConsumerRef` etc. in factory-types because these entities live on
-// `World` rather than a segment, so there is no `{ segment, local }` pair to
-// carry. Construction goes through `World::validate_*_ref` helpers that check
+// `Universe` rather than a segment, so there is no `{ segment, local }` pair to
+// carry. Construction goes through `Universe::validate_*_ref` helpers that check
 // the caller's claimed generation against the per-slot sidecar inside the
-// corresponding SoA container in `world/power_api.rs`.
+// corresponding SoA container in `universe/power_api.rs`.
 
 /// Unforgeable wrapper over `EnergyBufferId`. Construct via
-/// `World::validate_energy_buffer_ref`.
+/// `Universe::validate_energy_buffer_ref`.
 // TODO(#86): remove the dead-code gate when a wire handler consumes this.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
@@ -564,7 +564,7 @@ impl ValidatedEnergyBufferRef {
 }
 
 /// Unforgeable wrapper over `PassiveConsumerId`. Construct via
-/// `World::validate_passive_consumer_ref`.
+/// `Universe::validate_passive_consumer_ref`.
 // TODO(#86): remove the dead-code gate when a wire handler consumes this.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
@@ -582,7 +582,7 @@ impl ValidatedPassiveConsumerRef {
 }
 
 /// Unforgeable wrapper over `ActivePowerBufferId`. Construct via
-/// `World::validate_active_power_buffer_ref`.
+/// `Universe::validate_active_power_buffer_ref`.
 // TODO(#86): remove the dead-code gate when a wire handler consumes this.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
@@ -600,7 +600,7 @@ impl ValidatedActivePowerBufferRef {
 }
 
 /// Unforgeable wrapper over `PassiveGeneratorId`. Construct via
-/// `World::validate_passive_generator_ref`.
+/// `Universe::validate_passive_generator_ref`.
 // TODO(#86): remove the dead-code gate when a wire handler consumes this.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
@@ -618,7 +618,7 @@ impl ValidatedPassiveGeneratorRef {
 }
 
 /// Unforgeable wrapper over `CyclicGeneratorId`. Construct via
-/// `World::validate_cyclic_generator_ref`.
+/// `Universe::validate_cyclic_generator_ref`.
 // TODO(#86): remove the dead-code gate when a wire handler consumes this.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
@@ -638,15 +638,15 @@ impl ValidatedCyclicGeneratorRef {
 /// Unforgeable wrapper over `StationRef` proving that a wire request's
 /// claimed generation has been checked against the server's per-slot
 /// sidecar inside `SegmentStationArrays`. Construct via
-/// `World::validate_station_ref`.
+/// `Universe::validate_station_ref`.
 ///
 /// Intentionally **not** `Copy` or `Clone` — callers should not smuggle
 /// validated refs across code paths that haven't proven the invariant
 /// holds at the point of use.
 ///
-/// Module-private to `world`: exported only so
-/// `World::validate_station_ref` can return it, and so wire handlers in
-/// `world` can consume it.
+/// Module-private to `universe`: exported only so
+/// `Universe::validate_station_ref` can return it, and so wire handlers in
+/// `universe` can consume it.
 //
 // No wire handler consumes `ValidatedStationRef` yet — this is
 // infrastructure for the protocol migration (#75), which will land
@@ -674,18 +674,18 @@ impl ValidatedStationRef {
 }
 
 // =============================================================================
-// World-level network id Validated*Refs (#83 Part B)
+// Universe-level network id Validated*Refs (#83 Part B)
 // =============================================================================
 //
-// `PowerNetworkId` and `DroneNetworkId` live directly on `World` in
+// `PowerNetworkId` and `DroneNetworkId` live directly on `Universe` in
 // `DenseMap`s with freelist reuse (post-#83 Part B). Allocation goes
 // through `PowerNetAlloc` / `DroneNetAlloc`, which bump the per-slot
 // generation sidecar on reuse. These wrappers guard the wire-ingress
-// lookup path via `World::validate_power_network_ref` /
+// lookup path via `Universe::validate_power_network_ref` /
 // `validate_drone_network_ref`.
 
 /// Unforgeable wrapper over `PowerNetworkId`. Construct via
-/// `World::validate_power_network_ref`.
+/// `Universe::validate_power_network_ref`.
 // TODO(#86): remove the dead-code gate when a wire handler consumes this.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
@@ -703,7 +703,7 @@ impl ValidatedPowerNetworkRef {
 }
 
 /// Unforgeable wrapper over `DroneNetworkId`. Construct via
-/// `World::validate_drone_network_ref`.
+/// `Universe::validate_drone_network_ref`.
 // TODO(#86): remove the dead-code gate when a wire handler consumes this.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]

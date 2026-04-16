@@ -56,10 +56,10 @@ fn transport_cost_config_round_trip() {
 
 #[test]
 fn transport_cost_config_registry_via_world() {
-    use factory_core::world::World;
+    use factory_core::world::Universe;
 
-    let mut world = World::new_sequential();
-    let config_id = world.add_transport_cost_config(TransportCostConfig {
+    let mut universe = Universe::new_sequential();
+    let config_id = universe.add_transport_cost_config(TransportCostConfig {
         local_static_energy: 10,
         local_energy_per_distance: 5,
         local_static_ticks: 20,
@@ -71,13 +71,13 @@ fn transport_cost_config_registry_via_world() {
         max_drone_capacity: 0,
     });
 
-    let config = world.transport_cost_registry().get(config_id);
+    let config = universe.transport_cost_registry().get(config_id);
     assert_eq!(config.local_static_energy, 10);
     assert_eq!(config.global_static_energy, 200);
 
     // Create a drone network using this config
-    let _network_id = world.add_drone_network_with_config(config_id);
-    assert_eq!(world.drone_network_count(), 1);
+    let _network_id = universe.add_drone_network_with_config(config_id);
+    assert_eq!(universe.drone_network_count(), 1);
 }
 
 #[test]

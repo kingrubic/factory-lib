@@ -96,7 +96,7 @@ impl Storage {
     ///
     /// Called by `StorageArrays::remove` on tombstoned slots to drop the
     /// `Vec<Option<Stack>>` allocation so dead slots don't bloat
-    /// `WorldSnapshot` payloads or retain heap across the lifetime of the
+    /// `UniverseSnapshot` payloads or retain heap across the lifetime of the
     /// container. The slot stays positionally addressable (the owning
     /// `Vec<Storage>` length is unchanged), but reads through it are
     /// gated by `is_alive` on the parent. `StorageArrays::add` overwrites

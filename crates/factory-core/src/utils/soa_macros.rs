@@ -13,8 +13,8 @@
 /// - `free_list: BTreeSet<$Width>` (min-first, so `compact_tail` can
 ///   reliably reclaim trailing tombstones)
 ///
-/// `$Width` is typically `u16` for segment-local ids and `u32` for world-level
-/// ids (per the world-global convention).
+/// `$Width` is typically `u16` for segment-local ids and `u32` for universe-level
+/// ids (per the universe-global convention).
 ///
 /// The `columns` list names every parallel data column the container owns,
 /// including `wake_at_tick` for wakeable types. Each plain name is truncated

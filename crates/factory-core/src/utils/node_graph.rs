@@ -10,7 +10,7 @@
 /// The graph doesn't own the network storage — it asks an allocator whenever a
 /// split or fresh singleton needs an ID. Each domain (fluid, power) provides
 /// its own impl: fluid's wraps a `DenseMap::allocate` call so freed slots are
-/// reused; power's currently bumps a `u32` counter stored on `World`.
+/// reused; power's currently bumps a `u32` counter stored on `Universe`.
 ///
 /// Using a trait (rather than `&mut FnMut`) keeps the graph monomorphized and
 /// gives a single, greppable mint point per domain — by construction there is
@@ -90,7 +90,7 @@ macro_rules! define_node_graph {
         ///
         /// Uses `BTreeMap`/`BTreeSet` (not hash-based containers) so that the
         /// archived form is bytewise deterministic across independently-built
-        /// instances — required by [`World::state_hash`] (gh #67).
+        /// instances — required by [`Universe::state_hash`] (gh #67).
         #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
         pub struct $GraphName {
             /// Storage for all nodes.

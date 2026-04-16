@@ -20,8 +20,8 @@ use factory_types::{StorageId, StorageRef};
 /// inputs would then be silently dropped on the next `emit_outputs` call.
 #[test]
 fn factory_does_not_consume_when_output_blocked() {
-    let (mut world, power_node, _network) = setup_powered_world(10_000);
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source (fast, cycle=3) → Processor (slow, cycle=10) → Storage
     //
@@ -45,15 +45,15 @@ fn factory_does_not_consume_when_output_blocked() {
         // Source → Processor → Storage
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run for enough ticks for the source to produce many items
-    run_checked(&mut world, segment_id, 300);
+    run_checked(&mut universe, segment_id, 300);
 
     // Count all items in the system
-    let storage_count = world
+    let storage_count = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
 
@@ -89,8 +89,8 @@ fn factory_does_not_consume_when_output_blocked() {
 /// finished products hostage.
 #[test]
 fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
-    let (mut world, power_node, _network) = setup_powered_world(10_000);
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Slow source (cycle=20) → Fast processor (cycle=5) → Storage
     //
@@ -110,15 +110,15 @@ fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
         // Source → Processor → Storage
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    run_checked(&mut world, segment_id, 200);
+    run_checked(&mut universe, segment_id, 200);
 
     // Source: 20-tick cycle, 200 ticks → ~9-10 completions.
     // Each ITEM_A is processed in 5 ticks and emitted as ITEM_B.
-    let storage_count = world
+    let storage_count = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     // Source cycle=20, 200 ticks → ~9 completions after pipeline fill.

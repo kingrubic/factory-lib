@@ -21,7 +21,7 @@ use std::time::Instant;
 use factory_core::logistics::{SlotLimitConfig, StackSizeConfig};
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
 use factory_core::utils::print_batch_metrics;
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::{BeltDistance, BeltSpeed, ItemType, SlotLimitConfigId, StorageRef};
 
 const ITEM_A: ItemType = 1;
@@ -96,7 +96,7 @@ fn build_chain_segment(
     num_chains: usize,
     chain_length: usize,
     cfg: SlotLimitConfigId,
-    world: &World,
+    universe: &Universe,
 ) -> factory_core::world::Segment {
     let mut builder = SegmentBuilder::new();
 
@@ -171,7 +171,7 @@ fn build_chain_segment(
         }
     }
 
-    builder.build_with_world(world)
+    builder.build_with_world(universe)
 }
 
 fn main() {
@@ -187,23 +187,23 @@ fn main() {
     eprintln!("Ticks:          {}", config.num_ticks);
     eprintln!();
 
-    let mut world = World::new();
-    world.set_stack_size_config(StackSizeConfig::new(1));
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    universe.set_stack_size_config(StackSizeConfig::new(1));
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let segment = build_chain_segment(config.num_chains, config.chain_length, cfg, &world);
-    let seg_id = world.add_segment(segment).unwrap();
+    let segment = build_chain_segment(config.num_chains, config.chain_length, cfg, &universe);
+    let seg_id = universe.add_segment(segment).unwrap();
 
     // Warmup: 100 ticks to fill pipeline
     for _ in 0..100 {
-        world.run();
+        universe.run();
     }
 
     eprintln!("Running {} ticks...", config.num_ticks);
     let start = Instant::now();
 
     for _ in 0..config.num_ticks {
-        world.run();
+        universe.run();
     }
 
     let elapsed = start.elapsed();
@@ -212,7 +212,7 @@ fn main() {
     let mut total_sink_items = 0u64;
     for chain in 0..config.num_chains {
         let sink_storage_id = factory_types::StorageId::new((1 + chain * 2) as u16);
-        let count = world
+        let count = universe
             .storage_item_count(StorageRef::new(seg_id, sink_storage_id))
             .unwrap_or(0);
         total_sink_items += count as u64;
@@ -234,5 +234,5 @@ fn main() {
     );
 
     let seg_ids = [seg_id];
-    print_batch_metrics(&world, &seg_ids);
+    print_batch_metrics(&universe, &seg_ids);
 }

@@ -694,35 +694,35 @@ pub struct CommitResult {
     pub item_loss: ItemLossReport,
     /// Power generators that went offline during removal.
     /// Each tuple is (network_id, power_output).
-    /// The caller (World) should call `report_capacity_offline` for each.
+    /// The caller (Universe) should call `report_capacity_offline` for each.
     pub power_generators_offline: Vec<(PowerNetworkId, Power)>,
     /// Power consumers that went offline during removal.
     /// Each tuple is (network_id, power_consumption).
-    /// The caller (World) should call `report_consumer_offline` for each.
+    /// The caller (Universe) should call `report_consumer_offline` for each.
     pub power_consumers_offline: Vec<(PowerNetworkId, Power)>,
     /// Power generators removed (theoretical capacity to unregister).
     /// Each tuple is (network_id, power_output).
-    /// The caller (World) should call `unregister_fuel_generator` for each.
+    /// The caller (Universe) should call `unregister_fuel_generator` for each.
     pub power_generators_removed: Vec<(PowerNetworkId, Power)>,
     /// Power consumers removed (theoretical capacity to unregister).
     /// Each tuple is (network_id, power_consumption).
-    /// The caller (World) should call `unregister_consumer` for each.
+    /// The caller (Universe) should call `unregister_consumer` for each.
     pub power_consumers_removed: Vec<(PowerNetworkId, Power)>,
     /// Fluid consumers that went offline during removal.
     /// Each tuple is (network_id, per_tick_rate_scaled).
-    /// The caller (World) should call `report_consumption_offline` for each.
+    /// The caller (Universe) should call `report_consumption_offline` for each.
     pub fluid_consumers_offline: Vec<(FluidNetworkId, u64)>,
     /// Fluid producers that went offline during removal.
     /// Each tuple is (network_id, per_tick_rate_scaled).
-    /// The caller (World) should call `report_production_offline` for each.
+    /// The caller (Universe) should call `report_production_offline` for each.
     pub fluid_producers_offline: Vec<(FluidNetworkId, u64)>,
     /// Implicit pool capacity to remove for detached producer buffers.
     /// Each tuple is (network_id, vpc_as_capacity).
-    /// The caller (World) should call `remove_tank_capacity` for each.
+    /// The caller (Universe) should call `remove_tank_capacity` for each.
     pub fluid_producer_capacity_removed: Vec<(FluidNetworkId, FluidVolume)>,
     /// Factories removed that had fluid ports.
     /// Each entry is (factory_id, num_fluid_inputs, num_fluid_outputs).
-    /// The caller (World) should detach these entities from the fluid node
+    /// The caller (Universe) should detach these entities from the fluid node
     /// graph and remove their implicit nodes.
     pub fluid_port_factories_removed: Vec<(FactoryId, u8, u8)>,
     /// Recipe changes applied during this mutation.
@@ -815,7 +815,7 @@ pub struct FactorySpec {
     /// How this factory interacts with the power network.
     pub power_role: PowerRole,
     /// Power node this factory attaches to.
-    /// When the segment is added to the World, the factory is automatically
+    /// When the segment is added to the Universe, the factory is automatically
     /// attached to this power node.
     pub power_node_id: Option<PowerNodeId>,
     /// Ticks per production cycle (must be >= 1, u16: max 65535). Ignored if no recipe.
@@ -924,7 +924,7 @@ impl FactorySpec {
     }
 
     /// Converts to FactoryConfig for internal use.
-    /// `network_id` is always `None` — it is set by World during power node attachment.
+    /// `network_id` is always `None` — it is set by Universe during power node attachment.
     pub(crate) fn to_config(&self) -> FactoryConfig {
         use crate::production::factory::Recipe;
         let recipe = match (&self.input_requirements, &self.output_products) {
@@ -1902,7 +1902,7 @@ impl<'a> SegmentMutation<'a> {
     /// Applies all pending changes atomically.
     ///
     /// The `registry` is used to resolve slot limit configs for initial storage
-    /// contents and sanity checking. Use `world.slot_limit_registry()` in
+    /// contents and sanity checking. Use `universe.slot_limit_registry()` in
     /// production, or the registry used to build the segment in tests.
     ///
     /// On success:
@@ -3222,7 +3222,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
 
             // Tombstone the slot. This bumps the per-slot generation sidecar
             // on the next `StorageArrays::add` into this slot, which is what
-            // `World::validate_storage_ref` consults for wire-level stale-ref
+            // `Universe::validate_storage_ref` consults for wire-level stale-ref
             // rejection. See #77.
             segment.storages.remove(id);
             result.removed_storages.push(id);
@@ -4321,7 +4321,7 @@ impl RecipeOp {
 /// factory next starts a cycle.
 /// Collects power offline reports for a factory that is about to be mutated.
 /// If the factory is online (mid-cycle) and has a power role, records the
-/// offline transition so the caller (World) can update the network.
+/// offline transition so the caller (Universe) can update the network.
 fn collect_power_offline_reports(segment: &Segment, id: FactoryId, result: &mut CommitResult) {
     if !segment.factory_arrays().is_online(id) {
         return;
@@ -4912,7 +4912,7 @@ mod tests {
         // Post-#81: `factory1` and `factory3` are equal as narrow ids —
         // the slot is alive again, so internal `is_valid` returns true.
         // Wire-level ABA protection against reuse lives in
-        // `World::validate_factory_ref` (checks the sidecar generation).
+        // `Universe::validate_factory_ref` (checks the sidecar generation).
         assert_eq!(factory1, factory3);
         assert!(segment.factory_arrays().is_valid(factory1));
     }
@@ -5479,15 +5479,15 @@ mod tests {
 
     #[test]
     fn round_trip_item_flow_after_reconnection() {
-        use crate::world::World;
+        use crate::world::Universe;
 
-        let mut world = World::new_sequential();
+        let mut universe = Universe::new_sequential();
 
         // Power setup
-        let power_node = world.add_power_node();
-        let _network = world.network_for_node(power_node).unwrap();
-        let pg = world.add_passive_generator(10_000);
-        world.attach_passive_generator(pg, power_node).unwrap();
+        let power_node = universe.add_power_node();
+        let _network = universe.network_for_node(power_node).unwrap();
+        let pg = universe.add_passive_generator(10_000);
+        universe.attach_passive_generator(pg, power_node).unwrap();
 
         // Create a source factory, storage, and a dangling belt
         let mut segment = empty_segment();
@@ -5532,13 +5532,13 @@ mod tests {
             )
         };
 
-        let segment_id = world.add_segment(segment).unwrap();
+        let segment_id = universe.add_segment(segment).unwrap();
 
         // Run for a bit - items should be produced but not flow to storage (dangling)
         for _ in 0..100 {
-            world.run();
+            universe.run();
         }
-        let count_before = world
+        let count_before = universe
             .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         assert_eq!(
@@ -5547,7 +5547,7 @@ mod tests {
         );
 
         // Now connect the belt to storage
-        world
+        universe
             .mutate_segment(segment_id, |mutation| {
                 mutation.connect_dangling_end(
                     belt_id,
@@ -5560,9 +5560,9 @@ mod tests {
 
         // Run for longer - items should now flow through
         for _ in 0..200 {
-            world.run();
+            universe.run();
         }
-        let count_after = world
+        let count_after = universe
             .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
             .unwrap();
         assert!(

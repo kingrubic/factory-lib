@@ -1,6 +1,6 @@
-//! World orchestration for multi-segment simulation.
+//! Universe orchestration for multi-segment simulation.
 //!
-//! Contains the `World` struct that coordinates segments, power networks,
+//! Contains the `Universe` struct that coordinates segments, power networks,
 //! and drone logistics into a coherent simulation tick.
 
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
@@ -102,7 +102,7 @@ impl std::fmt::Display for AddSegmentError {
 
 impl std::error::Error for AddSegmentError {}
 
-/// The world contains all segments, power networks, and drone logistics.
+/// The universe contains all segments, power networks, and drone logistics.
 ///
 /// Execution order per tick:
 /// 1. Generate power from all networks
@@ -111,7 +111,7 @@ impl std::error::Error for AddSegmentError {}
 ///
 /// Uses HashMap storage for sparse/non-contiguous IDs (supports client-side
 /// sync with server-assigned IDs).
-pub struct World {
+pub struct Universe {
     /// Segment map. **BTreeMap** (not HashMap) so iteration order is deterministic
     /// — required for lockstep multiplayer, since merge phases (drone messages,
     /// research accumulation, power propagation) drain segments in iteration order.
@@ -128,10 +128,10 @@ pub struct World {
     /// `remove`d from this map so its slot reenters the free list; the
     /// next allocation reuses it instead of climbing the id counter.
     /// Before #83 Part B this used `insert(id, ...)` with a monotonic
-    /// counter; absorbed networks leaked until world teardown.
+    /// counter; absorbed networks leaked until universe teardown.
     pub(super) power_networks: DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
     /// Per-slot generation sidecar for `PowerNetworkId`, consulted only
-    /// at wire ingress via `World::validate_power_network_ref`. See
+    /// at wire ingress via `Universe::validate_power_network_ref`. See
     /// umbrella #72 and issue #83 Part B. Length matches
     /// `power_networks.capacity()` after every `PowerNetAlloc::allocate`.
     pub(super) power_network_generations: Vec<u16>,
@@ -200,7 +200,7 @@ pub struct World {
     /// and storages emit items onto belts. Individual entities can override
     /// this via a local `output_stack_size_override`.
     ///
-    /// Owned directly by World. The sequential path passes `&self.stack_size_config`,
+    /// Owned directly by Universe. The sequential path passes `&self.stack_size_config`,
     /// the parallel path clones it into `Arc<StackSizeConfig>` for thread-safe sharing.
     stack_size_config: StackSizeConfig,
 
@@ -248,8 +248,8 @@ pub struct World {
     pub(super) pool: ThreadPool,
 }
 
-impl World {
-    /// Creates a new world with the specified number of worker threads.
+impl Universe {
+    /// Creates a new universe with the specified number of worker threads.
     ///
     /// # Arguments
     /// * `thread_count` - Number of worker threads. 0 = auto-detect.
@@ -294,12 +294,12 @@ impl World {
         }
     }
 
-    /// Creates a new world with auto-detected parallelism.
+    /// Creates a new universe with auto-detected parallelism.
     pub fn new() -> Self {
         Self::new_with_threads(0)
     }
 
-    /// Creates a new world with sequential execution (single-threaded pool).
+    /// Creates a new universe with sequential execution (single-threaded pool).
     pub fn new_sequential() -> Self {
         Self::new_with_threads(1)
     }
@@ -314,14 +314,14 @@ impl World {
         self.pool.thread_count()
     }
 
-    /// Adds a segment to the world with an auto-generated ID and returns it.
+    /// Adds a segment to the universe with an auto-generated ID and returns it.
     ///
     /// For server use where IDs are generated sequentially.
     ///
     /// # Errors
     ///
     /// Returns `AddSegmentError::PowerNodeNotFound` if any factory references
-    /// a power node that doesn't exist in the world.
+    /// a power node that doesn't exist in the universe.
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
         let id = SegmentId::new(self.next_segment as u16, 0);
         self.next_segment += 1;
@@ -335,7 +335,7 @@ impl World {
     ///
     /// Returns `AddSegmentError::DuplicateId` if a segment with that ID already exists.
     /// Returns `AddSegmentError::PowerNodeNotFound` if any factory references
-    /// a power node that doesn't exist in the world.
+    /// a power node that doesn't exist in the universe.
     pub fn insert_segment(
         &mut self,
         id: SegmentId,
@@ -379,7 +379,7 @@ impl World {
                 }
                 // Factories without power_node_id don't participate in the power
                 // node graph. Their network_id (if any) is set directly for
-                // segment-level tests that bypass World.
+                // segment-level tests that bypass Universe.
             }
         }
 
@@ -436,7 +436,7 @@ impl World {
         self.segments.get(&id).cloned()
     }
 
-    /// Returns the number of segments in the world.
+    /// Returns the number of segments in the universe.
     pub fn segment_count(&self) -> usize {
         self.segments.len()
     }
@@ -961,7 +961,7 @@ impl World {
     }
 
     /// Validates a wire-supplied `EnergyBufferId` against the per-slot
-    /// generation sidecar in `World.energy_buffer_arrays`.
+    /// generation sidecar in `Universe.energy_buffer_arrays`.
     ///
     /// Returns `NotFound` when the slot is out of range or has been
     /// tombstoned (freed without reuse). Returns `Mismatch` when the
@@ -989,7 +989,7 @@ impl World {
     }
 
     /// Validates a wire-supplied `PassiveConsumerId` against the per-slot
-    /// generation sidecar in `World.passive_consumer_arrays`. See
+    /// generation sidecar in `Universe.passive_consumer_arrays`. See
     /// `validate_energy_buffer_ref` for the shape and error semantics.
     //
     // TODO(#86): remove this dead-code gate when the first wire handler
@@ -1010,7 +1010,7 @@ impl World {
     }
 
     /// Validates a wire-supplied `ActivePowerBufferId` against the
-    /// per-slot generation sidecar in `World.active_power_buffer_arrays`.
+    /// per-slot generation sidecar in `Universe.active_power_buffer_arrays`.
     /// See `validate_energy_buffer_ref` for the shape and error
     /// semantics.
     //
@@ -1032,7 +1032,7 @@ impl World {
     }
 
     /// Validates a wire-supplied `PassiveGeneratorId` against the
-    /// per-slot generation sidecar in `World.passive_generator_arrays`.
+    /// per-slot generation sidecar in `Universe.passive_generator_arrays`.
     /// See `validate_energy_buffer_ref` for the shape and error
     /// semantics.
     //
@@ -1054,7 +1054,7 @@ impl World {
     }
 
     /// Validates a wire-supplied `CyclicGeneratorId` against the per-slot
-    /// generation sidecar in `World.cyclic_generator_arrays`. See
+    /// generation sidecar in `Universe.cyclic_generator_arrays`. See
     /// `validate_energy_buffer_ref` for the shape and error semantics.
     //
     // TODO(#86): remove this dead-code gate when the first wire handler
@@ -1075,7 +1075,7 @@ impl World {
     }
 
     /// Validates a wire-supplied `PowerNetworkId` against the per-slot
-    /// generation sidecar in `World.power_network_generations` (#83
+    /// generation sidecar in `Universe.power_network_generations` (#83
     /// Part B).
     ///
     /// Returns `NotFound` when the slot is out of range or has been
@@ -1111,7 +1111,7 @@ impl World {
     }
 
     /// Validates a wire-supplied `DroneNetworkId` against the per-slot
-    /// generation sidecar in `World.drone_network_generations` (#83
+    /// generation sidecar in `Universe.drone_network_generations` (#83
     /// Part B).
     ///
     /// See `validate_power_network_ref` for the general shape. No
@@ -1531,7 +1531,7 @@ impl World {
         mutation.remove_station_drones(station.local, mode, count)
     }
 
-    /// Returns the current world tick.
+    /// Returns the current universe tick.
     pub fn current_tick(&self) -> Ticks {
         self.current_tick
     }
@@ -1654,7 +1654,7 @@ impl World {
 
     /// Replaces the stack size configuration.
     ///
-    /// Avoids handing out `&mut StackSizeConfig` which would hold a `&mut World`
+    /// Avoids handing out `&mut StackSizeConfig` which would hold a `&mut Universe`
     /// borrow and block `run()` for the reference's lifetime.
     pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
         self.stack_size_config = config;
@@ -1668,7 +1668,7 @@ impl World {
     ///
     /// Config mutations use [`add_slot_limit_config`](Self::add_slot_limit_config)
     /// and [`set_slot_limit_config`](Self::set_slot_limit_config) instead of
-    /// handing out `&mut` references, which would hold a `&mut World` borrow
+    /// handing out `&mut` references, which would hold a `&mut Universe` borrow
     /// and block `run()` for the reference's lifetime.
     pub fn slot_limit_registry(&self) -> &SlotLimitConfigRegistry {
         &self.slot_limit_registry
@@ -1710,7 +1710,7 @@ impl World {
     ///
     /// # Example
     /// ```ignore
-    /// let result = world.mutate_segment(segment, |mutation| {
+    /// let result = universe.mutate_segment(segment, |mutation| {
     ///     let factory = mutation.add_factory(FactorySpec::simple(...));
     ///     let storage = mutation.add_storage(StorageSpec::new(100, config_id));
     ///     mutation.add_edge(PendingEdgeSpec { ... });
@@ -1903,7 +1903,7 @@ impl World {
         }
     }
 
-    /// Removes a segment from the world.
+    /// Removes a segment from the universe.
     ///
     /// This also:
     /// - Unregisters factory power consumers from power networks
@@ -1969,7 +1969,7 @@ impl World {
     // Execution
     // -------------------------------------------------------------------------
 
-    /// Run the world for a single tick.
+    /// Run the universe for a single tick.
     ///
     /// Runs one tick of simulation.
     ///
@@ -2356,16 +2356,16 @@ impl World {
 }
 
 // =========================================================================
-// World Snapshot (Serialization / Deserialization)
+// Universe Snapshot (Serialization / Deserialization)
 // =========================================================================
 
-impl World {
-    /// Creates a serializable snapshot of the entire World state.
+impl Universe {
+    /// Creates a serializable snapshot of the entire Universe state.
     ///
     /// Locks all `Arc<Mutex<T>>` / `Arc<RwLock<T>>` wrappers and clones
     /// their contents into owned values. Call during a sync barrier (no
     /// concurrent segment execution) for consistent state.
-    pub fn snapshot(&self) -> super::snapshot::WorldSnapshot {
+    pub fn snapshot(&self) -> super::snapshot::UniverseSnapshot {
         let segments: Vec<_> = self
             .segment_ids_cache
             .iter()
@@ -2393,7 +2393,7 @@ impl World {
             })
             .collect();
 
-        super::snapshot::WorldSnapshot {
+        super::snapshot::UniverseSnapshot {
             segments,
             power_networks,
             power_node_graph: self.power_node_graph.clone(),
@@ -2422,11 +2422,11 @@ impl World {
         }
     }
 
-    /// Returns a 64-bit hash of the canonical world state.
+    /// Returns a 64-bit hash of the canonical universe state.
     ///
-    /// Phase 1 implementation: serializes a [`WorldSnapshot`] via rkyv and
+    /// Phase 1 implementation: serializes a [`UniverseSnapshot`] via rkyv and
     /// hashes the resulting bytes with xxh3. Correct by construction —
-    /// anything excluded from `WorldSnapshot` (e.g. `#[rkyv(with = Skip)]`
+    /// anything excluded from `UniverseSnapshot` (e.g. `#[rkyv(with = Skip)]`
     /// fields and state rebuilt by `rebuild_derived_state`) is correctly
     /// excluded from the hash.
     ///
@@ -2436,15 +2436,15 @@ impl World {
     /// body with an incremental cached hash without changing this signature.
     /// See gh #67.
     ///
-    /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
+    /// [`UniverseSnapshot`]: super::snapshot::UniverseSnapshot
     pub fn state_hash(&self) -> u64 {
         let snapshot = self.snapshot();
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
-            .expect("WorldSnapshot rkyv serialization is infallible for valid worlds");
+            .expect("UniverseSnapshot rkyv serialization is infallible for valid worlds");
         xxhash_rust::xxh3::xxh3_64(&bytes)
     }
 
-    /// Reconstructs a `World` from a deserialized snapshot.
+    /// Reconstructs a `Universe` from a deserialized snapshot.
     ///
     /// Wraps segments in `Arc<Mutex<_>>`, networks in `Arc<RwLock<_>>` /
     /// `Arc<Mutex<_>>`, and calls `rebuild_derived_state()` on each segment
@@ -2452,8 +2452,8 @@ impl World {
     /// serialization.
     ///
     /// Uses sequential execution (single-threaded). Call
-    /// [`World::set_thread_count`] afterwards if parallel execution is needed.
-    pub fn from_snapshot(snapshot: super::snapshot::WorldSnapshot) -> Self {
+    /// [`Universe::set_thread_count`] afterwards if parallel execution is needed.
+    pub fn from_snapshot(snapshot: super::snapshot::UniverseSnapshot) -> Self {
         let mut segments = BTreeMap::new();
         let mut segment_ids_cache = BTreeSet::new();
 
@@ -2517,17 +2517,17 @@ impl World {
         }
     }
 
-    /// Serializes this world into a self-contained, versioned save blob.
+    /// Serializes this universe into a self-contained, versioned save blob.
     ///
     /// Returns a `Vec<u8>` containing the 8-byte magic [`SAVE_MAGIC`], a
     /// little-endian [`SAVE_VERSION`], and the gzip-compressed rkyv-encoded
-    /// [`WorldSnapshot`]. The caller owns the bytes and chooses the transport
+    /// [`UniverseSnapshot`]. The caller owns the bytes and chooses the transport
     /// (write to disk, stream over the network, store in a database, etc.).
     /// This function does not touch the filesystem.
     ///
     /// [`SAVE_MAGIC`]: super::snapshot::SAVE_MAGIC
     /// [`SAVE_VERSION`]: super::snapshot::SAVE_VERSION
-    /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
+    /// [`UniverseSnapshot`]: super::snapshot::UniverseSnapshot
     pub fn to_save_bytes(&self) -> Result<Vec<u8>, super::snapshot::SaveError> {
         use std::io::Write;
 
@@ -2547,18 +2547,18 @@ impl World {
         Ok(out)
     }
 
-    /// Reconstructs a `World` from a save blob previously produced by
-    /// [`World::to_save_bytes`].
+    /// Reconstructs a `Universe` from a save blob previously produced by
+    /// [`Universe::to_save_bytes`].
     ///
     /// Rejects blobs with the wrong magic or a version that does not match
-    /// [`SAVE_VERSION`]. The returned world uses a single-worker thread pool;
-    /// call [`World::set_thread_count`] to restore parallelism.
+    /// [`SAVE_VERSION`]. The returned universe uses a single-worker thread pool;
+    /// call [`Universe::set_thread_count`] to restore parallelism.
     ///
     /// [`SAVE_VERSION`]: super::snapshot::SAVE_VERSION
     pub fn from_save_bytes(bytes: &[u8]) -> Result<Self, super::snapshot::SaveError> {
         use std::io::Read;
 
-        use super::snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, WorldSnapshot};
+        use super::snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseSnapshot};
 
         let header_len = SAVE_MAGIC.len() + 4;
         if bytes.len() < header_len {
@@ -2581,13 +2581,13 @@ impl World {
         let mut rkyv_bytes = Vec::new();
         decoder.read_to_end(&mut rkyv_bytes)?;
 
-        let snapshot = rkyv::from_bytes::<WorldSnapshot, rkyv::rancor::Error>(&rkyv_bytes)
+        let snapshot = rkyv::from_bytes::<UniverseSnapshot, rkyv::rancor::Error>(&rkyv_bytes)
             .map_err(|e| SaveError::Rkyv(e.to_string()))?;
         Ok(Self::from_snapshot(snapshot))
     }
 }
 
-impl Default for World {
+impl Default for Universe {
     fn default() -> Self {
         Self::new()
     }
@@ -2596,7 +2596,7 @@ impl Default for World {
 #[cfg(test)]
 mod storage_sidecar_tests {
     //! Tests for the `StorageArrays` per-slot generation sidecar and
-    //! `World::validate_storage_ref` (#77). Mirrors the shape of
+    //! `Universe::validate_storage_ref` (#77). Mirrors the shape of
     //! `fluid_api::sidecar_tests` from the #76 prototype.
 
     use super::*;
@@ -2609,17 +2609,17 @@ mod storage_sidecar_tests {
         crate::world::mutation::StorageSpec::new(16, cfg)
     }
 
-    fn make_world_with_segment() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world_with_segment() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
     /// Adds a storage via a mutation batch and returns its `StorageRef`.
-    fn add_storage(world: &World, seg_id: SegmentId) -> StorageRef {
-        let seg_arc = world.segment(seg_id).unwrap();
+    fn add_storage(universe: &Universe, seg_id: SegmentId) -> StorageRef {
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         let pending = mutation.add_storage(storage_spec());
@@ -2629,8 +2629,8 @@ mod storage_sidecar_tests {
     }
 
     /// Removes a storage via a mutation batch.
-    fn remove_storage(world: &World, r: StorageRef) {
-        let seg_arc = world.segment(r.segment).unwrap();
+    fn remove_storage(universe: &Universe, r: StorageRef) {
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         mutation.remove_storage(r.local);
@@ -2639,50 +2639,50 @@ mod storage_sidecar_tests {
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = add_storage(&world, seg_id);
-        assert_eq!(world.storage_generation(r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = add_storage(&universe, seg_id);
+        assert_eq!(universe.storage_generation(r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = add_storage(&world, seg_id);
-        assert_eq!(world.storage_generation(r0), Some(0));
-        remove_storage(&world, r0);
-        let r1 = add_storage(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = add_storage(&universe, seg_id);
+        assert_eq!(universe.storage_generation(r0), Some(0));
+        remove_storage(&universe, r0);
+        let r1 = add_storage(&universe, seg_id);
         assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
-        assert_eq!(world.storage_generation(r1), Some(1));
+        assert_eq!(universe.storage_generation(r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (world, seg_id) = make_world_with_segment();
-        let mut last = add_storage(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let mut last = add_storage(&universe, seg_id);
         for expected in 1u16..=4 {
-            remove_storage(&world, last);
-            last = add_storage(&world, seg_id);
-            assert_eq!(world.storage_generation(last), Some(expected));
+            remove_storage(&universe, last);
+            last = add_storage(&universe, seg_id);
+            assert_eq!(universe.storage_generation(last), Some(expected));
         }
     }
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = add_storage(&world, seg_id);
-        let validated = world.validate_storage_ref(r, 0).unwrap();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = add_storage(&universe, seg_id);
+        let validated = universe.validate_storage_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = add_storage(&world, seg_id);
-        remove_storage(&world, r);
-        let r_new = add_storage(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r = add_storage(&universe, seg_id);
+        remove_storage(&universe, r);
+        let r_new = add_storage(&universe, seg_id);
         assert_eq!(r_new.local, r.local);
         // Old ref (generation 0) is stale: server is now at 1.
-        let err = world.validate_storage_ref(r, 0).unwrap_err();
+        let err = universe.validate_storage_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -2699,28 +2699,28 @@ mod storage_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = add_storage(&world, seg_id);
-        remove_storage(&world, r);
+        let (universe, seg_id) = make_world_with_segment();
+        let r = add_storage(&universe, seg_id);
+        remove_storage(&universe, r);
         // Slot is freed and not yet reused — NotFound.
-        let err = world.validate_storage_ref(r, 0).unwrap_err();
+        let err = universe.validate_storage_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _) = make_world_with_segment();
+        let (universe, _) = make_world_with_segment();
         let bogus = StorageRef::new(SegmentId::new(999, 0), StorageId::new(0));
-        let err = world.validate_storage_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_storage_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
+        let (universe, seg_id) = make_world_with_segment();
         // Segment exists but the slot index has never been allocated.
         let bogus = StorageRef::new(seg_id, StorageId::new(42));
-        let err = world.validate_storage_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_storage_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -2730,20 +2730,20 @@ mod storage_sidecar_tests {
         // `StorageArrays` with per-slot generations in its archived shape.
         // A slot that has been freed and reused must come back from the
         // round trip with generation 1, not 0.
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = add_storage(&world, seg_id);
-        remove_storage(&world, r0);
-        let r1 = add_storage(&world, seg_id);
-        assert_eq!(world.storage_generation(r1), Some(1));
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = add_storage(&universe, seg_id);
+        remove_storage(&universe, r0);
+        let r1 = add_storage(&universe, seg_id);
+        assert_eq!(universe.storage_generation(r1), Some(1));
 
-        let bytes = world.to_save_bytes().unwrap();
-        let restored = World::from_save_bytes(&bytes).unwrap();
+        let bytes = universe.to_save_bytes().unwrap();
+        let restored = Universe::from_save_bytes(&bytes).unwrap();
         assert_eq!(
             restored.storage_generation(r1),
             Some(1),
             "sidecar must survive rkyv round-trip",
         );
-        // The restored world should accept the current gen and reject
+        // The restored universe should accept the current gen and reject
         // the pre-bump one.
         assert!(restored.validate_storage_ref(r1, 1).is_ok());
         assert!(matches!(
@@ -2756,7 +2756,7 @@ mod storage_sidecar_tests {
 #[cfg(test)]
 mod connection_buffer_sidecar_tests {
     //! Tests for the `ConnectionBufferArrays` per-slot generation sidecar
-    //! and `World::validate_connection_buffer_ref` (#78). Mirrors the
+    //! and `Universe::validate_connection_buffer_ref` (#78). Mirrors the
     //! shape of `storage_sidecar_tests` from the #77 migration.
 
     use super::*;
@@ -2764,79 +2764,79 @@ mod connection_buffer_sidecar_tests {
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{ConnectionBufferId, ConnectionBufferRef, SegmentId};
 
-    fn make_world_with_segment() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world_with_segment() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
-    fn alloc_buffer(world: &World, seg_id: SegmentId) -> ConnectionBufferRef {
-        let seg_arc = world.segment(seg_id).unwrap();
+    fn alloc_buffer(universe: &Universe, seg_id: SegmentId) -> ConnectionBufferRef {
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let id = seg.connection_buffers_mut().allocate_input_stack();
         ConnectionBufferRef::new(seg_id, id)
     }
 
-    fn remove_buffer(world: &World, r: ConnectionBufferRef) {
-        let seg_arc = world.segment(r.segment).unwrap();
+    fn remove_buffer(universe: &Universe, r: ConnectionBufferRef) {
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         assert!(seg.connection_buffers_mut().remove(r.local));
     }
 
-    fn current_generation(world: &World, r: ConnectionBufferRef) -> Option<u16> {
-        let seg_arc = world.segment(r.segment)?;
+    fn current_generation(universe: &Universe, r: ConnectionBufferRef) -> Option<u16> {
+        let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
         seg.connection_buffers().generation(r.local.idx())
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_buffer(&world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_buffer(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_buffer(&world, seg_id);
-        assert_eq!(current_generation(&world, r0), Some(0));
-        remove_buffer(&world, r0);
-        let r1 = alloc_buffer(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_buffer(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r0), Some(0));
+        remove_buffer(&universe, r0);
+        let r1 = alloc_buffer(&universe, seg_id);
         assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
-        assert_eq!(current_generation(&world, r1), Some(1));
+        assert_eq!(current_generation(&universe, r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (world, seg_id) = make_world_with_segment();
-        let mut last = alloc_buffer(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let mut last = alloc_buffer(&universe, seg_id);
         for expected in 1u16..=4 {
-            remove_buffer(&world, last);
-            last = alloc_buffer(&world, seg_id);
-            assert_eq!(current_generation(&world, last), Some(expected));
+            remove_buffer(&universe, last);
+            last = alloc_buffer(&universe, seg_id);
+            assert_eq!(current_generation(&universe, last), Some(expected));
         }
     }
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_buffer(&world, seg_id);
-        let validated = world.validate_connection_buffer_ref(r, 0).unwrap();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_buffer(&universe, seg_id);
+        let validated = universe.validate_connection_buffer_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_buffer(&world, seg_id);
-        remove_buffer(&world, r);
-        let r_new = alloc_buffer(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_buffer(&universe, seg_id);
+        remove_buffer(&universe, r);
+        let r_new = alloc_buffer(&universe, seg_id);
         assert_eq!(r_new.local, r.local);
         // Old ref (generation 0) is stale: server is now at 1.
-        let err = world.validate_connection_buffer_ref(r, 0).unwrap_err();
+        let err = universe.validate_connection_buffer_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -2853,28 +2853,32 @@ mod connection_buffer_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_buffer(&world, seg_id);
-        remove_buffer(&world, r);
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_buffer(&universe, seg_id);
+        remove_buffer(&universe, r);
         // Slot is freed and not yet reused — NotFound.
-        let err = world.validate_connection_buffer_ref(r, 0).unwrap_err();
+        let err = universe.validate_connection_buffer_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _) = make_world_with_segment();
+        let (universe, _) = make_world_with_segment();
         let bogus = ConnectionBufferRef::new(SegmentId::new(999, 0), ConnectionBufferId::new(0));
-        let err = world.validate_connection_buffer_ref(bogus, 0).unwrap_err();
+        let err = universe
+            .validate_connection_buffer_ref(bogus, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
+        let (universe, seg_id) = make_world_with_segment();
         // Segment exists but the slot index has never been allocated.
         let bogus = ConnectionBufferRef::new(seg_id, ConnectionBufferId::new(42));
-        let err = world.validate_connection_buffer_ref(bogus, 0).unwrap_err();
+        let err = universe
+            .validate_connection_buffer_ref(bogus, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -2884,20 +2888,20 @@ mod connection_buffer_sidecar_tests {
         // a narrow `u16`, so `BufferRef::Buffer` payloads inside the
         // archived segment shrink. A slot that has been freed and reused
         // must come back from the round trip with generation 1.
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_buffer(&world, seg_id);
-        remove_buffer(&world, r0);
-        let r1 = alloc_buffer(&world, seg_id);
-        assert_eq!(current_generation(&world, r1), Some(1));
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_buffer(&universe, seg_id);
+        remove_buffer(&universe, r0);
+        let r1 = alloc_buffer(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r1), Some(1));
 
-        let bytes = world.to_save_bytes().unwrap();
-        let restored = World::from_save_bytes(&bytes).unwrap();
+        let bytes = universe.to_save_bytes().unwrap();
+        let restored = Universe::from_save_bytes(&bytes).unwrap();
         assert_eq!(
             current_generation(&restored, r1),
             Some(1),
             "sidecar must survive rkyv round-trip",
         );
-        // The restored world should accept the current gen and reject
+        // The restored universe should accept the current gen and reject
         // the pre-bump one.
         assert!(restored.validate_connection_buffer_ref(r1, 1).is_ok());
         assert!(matches!(
@@ -2916,7 +2920,7 @@ mod connection_buffer_sidecar_tests {
 #[cfg(test)]
 mod router_sidecar_tests {
     //! Tests for the `RouterArrays` per-slot generation sidecar and
-    //! `World::validate_router_ref` (#79). Mirrors the shape of
+    //! `Universe::validate_router_ref` (#79). Mirrors the shape of
     //! `connection_buffer_sidecar_tests` from #78.
 
     use super::*;
@@ -2924,78 +2928,78 @@ mod router_sidecar_tests {
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{RouterId, RouterRef, SegmentId};
 
-    fn make_world_with_segment() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world_with_segment() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
-    fn alloc_router(world: &World, seg_id: SegmentId) -> RouterRef {
-        let seg_arc = world.segment(seg_id).unwrap();
+    fn alloc_router(universe: &Universe, seg_id: SegmentId) -> RouterRef {
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let id = seg.router_arrays.add_buffer_only();
         RouterRef::new(seg_id, id)
     }
 
-    fn remove_router(world: &World, r: RouterRef) {
-        let seg_arc = world.segment(r.segment).unwrap();
+    fn remove_router(universe: &Universe, r: RouterRef) {
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         assert!(seg.router_arrays.remove(r.local).is_some());
     }
 
-    fn current_generation(world: &World, r: RouterRef) -> Option<u16> {
-        let seg_arc = world.segment(r.segment)?;
+    fn current_generation(universe: &Universe, r: RouterRef) -> Option<u16> {
+        let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
         seg.router_arrays().generation(r.local.idx())
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_router(&world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_router(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_router(&world, seg_id);
-        assert_eq!(current_generation(&world, r0), Some(0));
-        remove_router(&world, r0);
-        let r1 = alloc_router(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_router(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r0), Some(0));
+        remove_router(&universe, r0);
+        let r1 = alloc_router(&universe, seg_id);
         assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
-        assert_eq!(current_generation(&world, r1), Some(1));
+        assert_eq!(current_generation(&universe, r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (world, seg_id) = make_world_with_segment();
-        let mut last = alloc_router(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let mut last = alloc_router(&universe, seg_id);
         for expected in 1u16..=4 {
-            remove_router(&world, last);
-            last = alloc_router(&world, seg_id);
-            assert_eq!(current_generation(&world, last), Some(expected));
+            remove_router(&universe, last);
+            last = alloc_router(&universe, seg_id);
+            assert_eq!(current_generation(&universe, last), Some(expected));
         }
     }
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_router(&world, seg_id);
-        let validated = world.validate_router_ref(r, 0).unwrap();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_router(&universe, seg_id);
+        let validated = universe.validate_router_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_router(&world, seg_id);
-        remove_router(&world, r);
-        let r_new = alloc_router(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_router(&universe, seg_id);
+        remove_router(&universe, r);
+        let r_new = alloc_router(&universe, seg_id);
         assert_eq!(r_new.local, r.local);
-        let err = world.validate_router_ref(r, 0).unwrap_err();
+        let err = universe.validate_router_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -3012,26 +3016,26 @@ mod router_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_router(&world, seg_id);
-        remove_router(&world, r);
-        let err = world.validate_router_ref(r, 0).unwrap_err();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_router(&universe, seg_id);
+        remove_router(&universe, r);
+        let err = universe.validate_router_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _) = make_world_with_segment();
+        let (universe, _) = make_world_with_segment();
         let bogus = RouterRef::new(SegmentId::new(999, 0), RouterId::new(0));
-        let err = world.validate_router_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_router_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
+        let (universe, seg_id) = make_world_with_segment();
         let bogus = RouterRef::new(seg_id, RouterId::new(42));
-        let err = world.validate_router_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_router_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -3041,14 +3045,14 @@ mod router_sidecar_tests {
         // `u16`, so `GraphNode::Router` and `ConnectionTarget::Router`
         // payloads inside the archived segment shrink. A slot that has
         // been freed and reused must come back with generation 1.
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_router(&world, seg_id);
-        remove_router(&world, r0);
-        let r1 = alloc_router(&world, seg_id);
-        assert_eq!(current_generation(&world, r1), Some(1));
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_router(&universe, seg_id);
+        remove_router(&universe, r0);
+        let r1 = alloc_router(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r1), Some(1));
 
-        let bytes = world.to_save_bytes().unwrap();
-        let restored = World::from_save_bytes(&bytes).unwrap();
+        let bytes = universe.to_save_bytes().unwrap();
+        let restored = Universe::from_save_bytes(&bytes).unwrap();
         assert_eq!(
             current_generation(&restored, r1),
             Some(1),
@@ -3070,7 +3074,7 @@ mod router_sidecar_tests {
 #[cfg(test)]
 mod belt_sidecar_tests {
     //! Tests for the `BeltSleepArrays` per-slot generation sidecar and
-    //! `World::validate_belt_ref` (#80). Mirrors the shape of
+    //! `Universe::validate_belt_ref` (#80). Mirrors the shape of
     //! `router_sidecar_tests` from #79. Additional coverage for the
     //! atomicity-with-`wake_at_tick` invariant: a reused slot must not
     //! inherit the prior occupant's wake schedule.
@@ -3083,12 +3087,12 @@ mod belt_sidecar_tests {
         BeltDistance, BeltId, BeltRef, BeltSpeed, ITEM_SIZE, SegmentId, TICK_NEVER,
     };
 
-    fn make_world_with_segment() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world_with_segment() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
     fn tiny_belt() -> Belt {
@@ -3098,51 +3102,51 @@ mod belt_sidecar_tests {
         )
     }
 
-    fn alloc_belt(world: &World, seg_id: SegmentId) -> BeltRef {
-        let seg_arc = world.segment(seg_id).unwrap();
+    fn alloc_belt(universe: &Universe, seg_id: SegmentId) -> BeltRef {
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let id = seg.add_belt(tiny_belt());
         BeltRef::new(seg_id, id)
     }
 
-    fn remove_belt(world: &World, r: BeltRef) {
-        let seg_arc = world.segment(r.segment).unwrap();
+    fn remove_belt(universe: &Universe, r: BeltRef) {
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         assert!(seg.belt_sleep_arrays.remove(r.local));
     }
 
-    fn current_generation(world: &World, r: BeltRef) -> Option<u16> {
-        let seg_arc = world.segment(r.segment)?;
+    fn current_generation(universe: &Universe, r: BeltRef) -> Option<u16> {
+        let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
         seg.belt_sleep_arrays().generation(r.local.idx())
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_belt(&world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_belt(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_belt(&world, seg_id);
-        assert_eq!(current_generation(&world, r0), Some(0));
-        remove_belt(&world, r0);
-        let r1 = alloc_belt(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_belt(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r0), Some(0));
+        remove_belt(&universe, r0);
+        let r1 = alloc_belt(&universe, seg_id);
         assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
-        assert_eq!(current_generation(&world, r1), Some(1));
+        assert_eq!(current_generation(&universe, r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (world, seg_id) = make_world_with_segment();
-        let mut last = alloc_belt(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let mut last = alloc_belt(&universe, seg_id);
         for expected in 1u16..=4 {
-            remove_belt(&world, last);
-            last = alloc_belt(&world, seg_id);
-            assert_eq!(current_generation(&world, last), Some(expected));
+            remove_belt(&universe, last);
+            last = alloc_belt(&universe, seg_id);
+            assert_eq!(current_generation(&universe, last), Some(expected));
         }
     }
 
@@ -3152,21 +3156,21 @@ mod belt_sidecar_tests {
         // `wake_at_tick` is reset; when reallocated, `add` re-seeds it
         // from `current_tick + 1`. A new belt occupying a reused slot
         // must never inherit the prior occupant's wake schedule.
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_belt(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_belt(&universe, seg_id);
         // Schedule r0 far in the future. `wake` has only-if-earlier
         // semantics, so clear the fresh post-add wake first.
         {
-            let seg_arc = world.segment(seg_id).unwrap();
+            let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
             seg.belt_sleep_arrays.clear_scheduled_wake(r0.local);
             seg.belt_sleep_arrays.wake(r0.local, 1_000_000);
             assert_eq!(seg.belt_sleep_arrays.get_wake_at_tick(r0.local), 1_000_000);
         }
-        remove_belt(&world, r0);
+        remove_belt(&universe, r0);
         // After removal, the slot's wake is cleared.
         {
-            let seg_arc = world.segment(seg_id).unwrap();
+            let seg_arc = universe.segment(seg_id).unwrap();
             let seg = seg_arc.lock().unwrap();
             assert_eq!(
                 seg.belt_sleep_arrays.get_wake_at_tick(r0.local),
@@ -3174,11 +3178,11 @@ mod belt_sidecar_tests {
                 "tombstoned slot must reset wake_at_tick",
             );
         }
-        let r1 = alloc_belt(&world, seg_id);
+        let r1 = alloc_belt(&universe, seg_id);
         assert_eq!(r1.local, r0.local);
         // The reused slot has a fresh wake from `add` (current_tick + 1),
         // not the stale 1_000_000 schedule from r0.
-        let seg_arc = world.segment(seg_id).unwrap();
+        let seg_arc = universe.segment(seg_id).unwrap();
         let seg = seg_arc.lock().unwrap();
         let wake = seg.belt_sleep_arrays.get_wake_at_tick(r1.local);
         assert!(
@@ -3189,20 +3193,20 @@ mod belt_sidecar_tests {
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_belt(&world, seg_id);
-        let validated = world.validate_belt_ref(r, 0).unwrap();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_belt(&universe, seg_id);
+        let validated = universe.validate_belt_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_belt(&world, seg_id);
-        remove_belt(&world, r);
-        let r_new = alloc_belt(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_belt(&universe, seg_id);
+        remove_belt(&universe, r);
+        let r_new = alloc_belt(&universe, seg_id);
         assert_eq!(r_new.local, r.local);
-        let err = world.validate_belt_ref(r, 0).unwrap_err();
+        let err = universe.validate_belt_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -3219,26 +3223,26 @@ mod belt_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_belt(&world, seg_id);
-        remove_belt(&world, r);
-        let err = world.validate_belt_ref(r, 0).unwrap_err();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_belt(&universe, seg_id);
+        remove_belt(&universe, r);
+        let err = universe.validate_belt_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _) = make_world_with_segment();
+        let (universe, _) = make_world_with_segment();
         let bogus = BeltRef::new(SegmentId::new(999, 0), BeltId::new(0));
-        let err = world.validate_belt_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_belt_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
+        let (universe, seg_id) = make_world_with_segment();
         let bogus = BeltRef::new(seg_id, BeltId::new(42));
-        let err = world.validate_belt_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_belt_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -3248,14 +3252,14 @@ mod belt_sidecar_tests {
         // `u16`, so `ExecutionStep::Belt`, `GraphEdge.belt`, and other
         // `BeltId`-bearing payloads shrink. A slot that has been freed
         // and reused must come back with generation 1.
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_belt(&world, seg_id);
-        remove_belt(&world, r0);
-        let r1 = alloc_belt(&world, seg_id);
-        assert_eq!(current_generation(&world, r1), Some(1));
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_belt(&universe, seg_id);
+        remove_belt(&universe, r0);
+        let r1 = alloc_belt(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r1), Some(1));
 
-        let bytes = world.to_save_bytes().unwrap();
-        let restored = World::from_save_bytes(&bytes).unwrap();
+        let bytes = universe.to_save_bytes().unwrap();
+        let restored = Universe::from_save_bytes(&bytes).unwrap();
         assert_eq!(
             current_generation(&restored, r1),
             Some(1),
@@ -3277,7 +3281,7 @@ mod belt_sidecar_tests {
 #[cfg(test)]
 mod factory_sidecar_tests {
     //! Tests for the `FactoryArrays` per-slot generation sidecar and
-    //! `World::validate_factory_ref` (#81). Mirrors the shape of
+    //! `Universe::validate_factory_ref` (#81). Mirrors the shape of
     //! `belt_sidecar_tests` from #80. Adds the "live mutation does not
     //! bump the sidecar" assertion called out in the issue body, plus
     //! the atomicity-with-`wake_at_tick` invariant for reused slots.
@@ -3289,21 +3293,21 @@ mod factory_sidecar_tests {
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{FactoryId, FactoryRef, ItemBatch, SegmentId, TICK_NEVER};
 
-    fn make_world_with_segment() -> (World, SegmentId, factory_types::SlotLimitConfigId) {
-        let mut world = World::new();
+    fn make_world_with_segment() -> (Universe, SegmentId, factory_types::SlotLimitConfigId) {
+        let mut universe = Universe::new();
         let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id, cfg)
+        (universe, seg_id, cfg)
     }
 
     fn alloc_factory(
-        world: &World,
+        universe: &Universe,
         seg_id: SegmentId,
         cfg: factory_types::SlotLimitConfigId,
     ) -> FactoryRef {
-        let seg_arc = world.segment(seg_id).unwrap();
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         let pending = mutation.add_factory(FactorySpec::simple(
@@ -3322,46 +3326,46 @@ mod factory_sidecar_tests {
         FactoryRef::new(seg_id, id)
     }
 
-    fn remove_factory(world: &World, r: FactoryRef) {
-        let seg_arc = world.segment(r.segment).unwrap();
+    fn remove_factory(universe: &Universe, r: FactoryRef) {
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         mutation.remove_factory(r.local);
         mutation.commit_default().unwrap();
     }
 
-    fn current_generation(world: &World, r: FactoryRef) -> Option<u16> {
-        let seg_arc = world.segment(r.segment)?;
+    fn current_generation(universe: &Universe, r: FactoryRef) -> Option<u16> {
+        let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
         seg.factory_arrays().generation(r.local.idx())
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let r = alloc_factory(&world, seg_id, cfg);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&universe, seg_id, cfg);
+        assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let r0 = alloc_factory(&world, seg_id, cfg);
-        assert_eq!(current_generation(&world, r0), Some(0));
-        remove_factory(&world, r0);
-        let r1 = alloc_factory(&world, seg_id, cfg);
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let r0 = alloc_factory(&universe, seg_id, cfg);
+        assert_eq!(current_generation(&universe, r0), Some(0));
+        remove_factory(&universe, r0);
+        let r1 = alloc_factory(&universe, seg_id, cfg);
         assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
-        assert_eq!(current_generation(&world, r1), Some(1));
+        assert_eq!(current_generation(&universe, r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let mut last = alloc_factory(&world, seg_id, cfg);
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let mut last = alloc_factory(&universe, seg_id, cfg);
         for expected in 1u16..=4 {
-            remove_factory(&world, last);
-            last = alloc_factory(&world, seg_id, cfg);
-            assert_eq!(current_generation(&world, last), Some(expected));
+            remove_factory(&universe, last);
+            last = alloc_factory(&universe, seg_id, cfg);
+            assert_eq!(current_generation(&universe, last), Some(expected));
         }
     }
 
@@ -3372,13 +3376,13 @@ mod factory_sidecar_tests {
         // Structural changes to a live factory (recipe change, pause,
         // resume, power-state updates) must not bump the sidecar;
         // bumps happen only on free+reuse of a slot.
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let r = alloc_factory(&world, seg_id, cfg);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&universe, seg_id, cfg);
+        assert_eq!(current_generation(&universe, r), Some(0));
 
         // Change the recipe on the live factory via the mutation API.
         {
-            let seg_arc = world.segment(seg_id).unwrap();
+            let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
             let mut mutation = seg.begin_mutation();
             mutation.set_factory_recipe(
@@ -3399,7 +3403,7 @@ mod factory_sidecar_tests {
         }
 
         assert_eq!(
-            current_generation(&world, r),
+            current_generation(&universe, r),
             Some(0),
             "recipe change on a live factory must not bump the sidecar",
         );
@@ -3411,21 +3415,21 @@ mod factory_sidecar_tests {
         // `wake_at_tick` is reset; when reallocated, `add` re-seeds it
         // from `current_tick + 1`. A new factory occupying a reused
         // slot must never inherit the prior occupant's wake schedule.
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let r0 = alloc_factory(&world, seg_id, cfg);
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let r0 = alloc_factory(&universe, seg_id, cfg);
         // Schedule r0 far in the future. `wake` has only-if-earlier
         // semantics, so clear the fresh post-add wake first.
         {
-            let seg_arc = world.segment(seg_id).unwrap();
+            let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
             seg.factory_arrays.clear_scheduled_wake(r0.local);
             seg.factory_arrays.wake(r0.local, 1_000_000);
             assert_eq!(seg.factory_arrays.get_wake_at_tick(r0.local), 1_000_000);
         }
-        remove_factory(&world, r0);
+        remove_factory(&universe, r0);
         // After removal, the slot's wake is cleared.
         {
-            let seg_arc = world.segment(seg_id).unwrap();
+            let seg_arc = universe.segment(seg_id).unwrap();
             let seg = seg_arc.lock().unwrap();
             assert_eq!(
                 seg.factory_arrays.get_wake_at_tick(r0.local),
@@ -3433,11 +3437,11 @@ mod factory_sidecar_tests {
                 "tombstoned slot must reset wake_at_tick",
             );
         }
-        let r1 = alloc_factory(&world, seg_id, cfg);
+        let r1 = alloc_factory(&universe, seg_id, cfg);
         assert_eq!(r1.local, r0.local);
         // The reused slot has a fresh wake from `add`, not the stale
         // 1_000_000 schedule from r0.
-        let seg_arc = world.segment(seg_id).unwrap();
+        let seg_arc = universe.segment(seg_id).unwrap();
         let seg = seg_arc.lock().unwrap();
         let wake = seg.factory_arrays.get_wake_at_tick(r1.local);
         assert!(
@@ -3448,20 +3452,20 @@ mod factory_sidecar_tests {
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let r = alloc_factory(&world, seg_id, cfg);
-        let validated = world.validate_factory_ref(r, 0).unwrap();
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&universe, seg_id, cfg);
+        let validated = universe.validate_factory_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let r = alloc_factory(&world, seg_id, cfg);
-        remove_factory(&world, r);
-        let r_new = alloc_factory(&world, seg_id, cfg);
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&universe, seg_id, cfg);
+        remove_factory(&universe, r);
+        let r_new = alloc_factory(&universe, seg_id, cfg);
         assert_eq!(r_new.local, r.local);
-        let err = world.validate_factory_ref(r, 0).unwrap_err();
+        let err = universe.validate_factory_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -3478,26 +3482,26 @@ mod factory_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let r = alloc_factory(&world, seg_id, cfg);
-        remove_factory(&world, r);
-        let err = world.validate_factory_ref(r, 0).unwrap_err();
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let r = alloc_factory(&universe, seg_id, cfg);
+        remove_factory(&universe, r);
+        let err = universe.validate_factory_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _, _) = make_world_with_segment();
+        let (universe, _, _) = make_world_with_segment();
         let bogus = FactoryRef::new(SegmentId::new(999, 0), FactoryId::new(0));
-        let err = world.validate_factory_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_factory_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id, _) = make_world_with_segment();
+        let (universe, seg_id, _) = make_world_with_segment();
         let bogus = FactoryRef::new(seg_id, FactoryId::new(42));
-        let err = world.validate_factory_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_factory_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -3507,14 +3511,14 @@ mod factory_sidecar_tests {
         // narrow `u16`, so `ExecutionStep::Node(GraphNode::Factory(_))`
         // and every `FactoryId`-bearing payload shrink. A slot that has
         // been freed and reused must come back with generation 1.
-        let (world, seg_id, cfg) = make_world_with_segment();
-        let r0 = alloc_factory(&world, seg_id, cfg);
-        remove_factory(&world, r0);
-        let r1 = alloc_factory(&world, seg_id, cfg);
-        assert_eq!(current_generation(&world, r1), Some(1));
+        let (universe, seg_id, cfg) = make_world_with_segment();
+        let r0 = alloc_factory(&universe, seg_id, cfg);
+        remove_factory(&universe, r0);
+        let r1 = alloc_factory(&universe, seg_id, cfg);
+        assert_eq!(current_generation(&universe, r1), Some(1));
 
-        let bytes = world.to_save_bytes().unwrap();
-        let restored = World::from_save_bytes(&bytes).unwrap();
+        let bytes = universe.to_save_bytes().unwrap();
+        let restored = Universe::from_save_bytes(&bytes).unwrap();
         assert_eq!(
             current_generation(&restored, r1),
             Some(1),
@@ -3536,7 +3540,7 @@ mod factory_sidecar_tests {
 #[cfg(test)]
 mod power_consumer_sidecar_tests {
     //! Tests for the `StationPowerBuffers` per-slot generation sidecar
-    //! and `World::validate_power_consumer_ref` (#82). `PowerConsumerId`
+    //! and `Universe::validate_power_consumer_ref` (#82). `PowerConsumerId`
     //! is a segment-local buffer-slot handle for stations; clients
     //! don't hold `PowerConsumerRef` directly today, so this module
     //! exercises the container via the segment API rather than a
@@ -3549,16 +3553,16 @@ mod power_consumer_sidecar_tests {
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{PowerConsumerId, PowerConsumerRef, PowerNetworkId, SegmentId, StationId};
 
-    fn make_world_with_segment() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world_with_segment() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
-    fn alloc_consumer(world: &World, seg_id: SegmentId) -> PowerConsumerRef {
-        let seg_arc = world.segment(seg_id).unwrap();
+    fn alloc_consumer(universe: &Universe, seg_id: SegmentId) -> PowerConsumerRef {
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         let id = seg.power_buffers_mut().add_station_consumer(
             Some(PowerNetworkId(0)),
@@ -3570,43 +3574,43 @@ mod power_consumer_sidecar_tests {
         PowerConsumerRef::new(seg_id, id)
     }
 
-    fn remove_consumer(world: &World, r: PowerConsumerRef) {
-        let seg_arc = world.segment(r.segment).unwrap();
+    fn remove_consumer(universe: &Universe, r: PowerConsumerRef) {
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.power_buffers_mut().remove_consumer(r.local);
     }
 
-    fn current_generation(world: &World, r: PowerConsumerRef) -> Option<u16> {
-        let seg_arc = world.segment(r.segment)?;
+    fn current_generation(universe: &Universe, r: PowerConsumerRef) -> Option<u16> {
+        let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
         seg.power_buffers().generation(r.local.idx())
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
     fn slot_reuse_bumps_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_consumer(&world, seg_id);
-        remove_consumer(&world, r0);
-        let r1 = alloc_consumer(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_consumer(&universe, seg_id);
+        remove_consumer(&universe, r0);
+        let r1 = alloc_consumer(&universe, seg_id);
         assert_eq!(r1.local, r0.local, "free list should reuse the same slot");
-        assert_eq!(current_generation(&world, r1), Some(1));
+        assert_eq!(current_generation(&universe, r1), Some(1));
     }
 
     #[test]
     fn repeated_reuse_bumps_monotonically() {
-        let (world, seg_id) = make_world_with_segment();
-        let mut last = alloc_consumer(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let mut last = alloc_consumer(&universe, seg_id);
         for expected in 1u16..=4 {
-            remove_consumer(&world, last);
-            last = alloc_consumer(&world, seg_id);
-            assert_eq!(current_generation(&world, last), Some(expected));
+            remove_consumer(&universe, last);
+            last = alloc_consumer(&universe, seg_id);
+            assert_eq!(current_generation(&universe, last), Some(expected));
         }
     }
 
@@ -3617,12 +3621,12 @@ mod power_consumer_sidecar_tests {
         // Mutating a live consumer's data columns (add_energy /
         // consume_amount) must not bump the sidecar; bumps happen only
         // on free+reuse of a slot.
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
 
         {
-            let seg_arc = world.segment(seg_id).unwrap();
+            let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
             let buffers = seg.power_buffers_mut();
             buffers.add_energy(r.local, 500);
@@ -3630,7 +3634,7 @@ mod power_consumer_sidecar_tests {
         }
 
         assert_eq!(
-            current_generation(&world, r),
+            current_generation(&universe, r),
             Some(0),
             "live mutation on a power consumer must not bump the sidecar",
         );
@@ -3638,20 +3642,20 @@ mod power_consumer_sidecar_tests {
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&world, seg_id);
-        let validated = world.validate_power_consumer_ref(r, 0).unwrap();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&universe, seg_id);
+        let validated = universe.validate_power_consumer_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_stale_generation_with_mismatch() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&world, seg_id);
-        remove_consumer(&world, r);
-        let r_new = alloc_consumer(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&universe, seg_id);
+        remove_consumer(&universe, r);
+        let r_new = alloc_consumer(&universe, seg_id);
         assert_eq!(r_new.local, r.local);
-        let err = world.validate_power_consumer_ref(r, 0).unwrap_err();
+        let err = universe.validate_power_consumer_ref(r, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -3668,26 +3672,26 @@ mod power_consumer_sidecar_tests {
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_consumer(&world, seg_id);
-        remove_consumer(&world, r);
-        let err = world.validate_power_consumer_ref(r, 0).unwrap_err();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_consumer(&universe, seg_id);
+        remove_consumer(&universe, r);
+        let err = universe.validate_power_consumer_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _) = make_world_with_segment();
+        let (universe, _) = make_world_with_segment();
         let bogus = PowerConsumerRef::new(SegmentId::new(999, 0), PowerConsumerId::new(0));
-        let err = world.validate_power_consumer_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_power_consumer_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
+        let (universe, seg_id) = make_world_with_segment();
         let bogus = PowerConsumerRef::new(seg_id, PowerConsumerId::new(42));
-        let err = world.validate_power_consumer_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_power_consumer_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -3700,7 +3704,7 @@ mod power_consumer_sidecar_tests {
 #[cfg(test)]
 mod station_sidecar_tests {
     //! Tests for the `SegmentStationArrays` per-slot generation sidecar
-    //! and `World::validate_station_ref`. `StationId` is a narrow `u16`
+    //! and `Universe::validate_station_ref`. `StationId` is a narrow `u16`
     //! segment-local slot index.
     //!
     //! Stations use the standard `TombstonedArrays` lifecycle: `add`
@@ -3716,12 +3720,12 @@ mod station_sidecar_tests {
         Coordinates, DroneNetworkId, SegmentId, SlotLimitConfigId, StationId, StationRef,
     };
 
-    fn make_world_with_segment() -> (World, SegmentId) {
-        let mut world = World::new();
-        let seg_id = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+    fn make_world_with_segment() -> (Universe, SegmentId) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        (world, seg_id)
+        (universe, seg_id)
     }
 
     fn test_station_config() -> StationConfig {
@@ -3737,8 +3741,8 @@ mod station_sidecar_tests {
         .with_charge_rate(10)
     }
 
-    fn alloc_station(world: &World, seg_id: SegmentId) -> StationRef {
-        let seg_arc = world.segment(seg_id).unwrap();
+    fn alloc_station(universe: &Universe, seg_id: SegmentId) -> StationRef {
+        let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.add_station(
             test_station_config(),
@@ -3748,25 +3752,25 @@ mod station_sidecar_tests {
         )
     }
 
-    fn remove_station(world: &World, r: StationRef) -> bool {
-        let seg_arc = world.segment(r.segment).unwrap();
+    fn remove_station(universe: &Universe, r: StationRef) -> bool {
+        let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
         seg.drone_state_mut()
             .station_arrays_mut()
             .remove_station(r.local)
     }
 
-    fn current_generation(world: &World, r: StationRef) -> Option<u16> {
-        let seg_arc = world.segment(r.segment)?;
+    fn current_generation(universe: &Universe, r: StationRef) -> Option<u16> {
+        let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
         seg.drone_state().station_arrays().generation(r.local.idx())
     }
 
     #[test]
     fn fresh_allocate_starts_at_generation_zero() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_station(&world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_station(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
     }
 
     #[test]
@@ -3774,11 +3778,11 @@ mod station_sidecar_tests {
         // `remove_station` marks the slot dead but does not bump the
         // sidecar — the bump happens on reuse. A tombstoned-but-unreused
         // slot keeps its pre-remove generation.
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_station(&world, seg_id);
-        assert!(remove_station(&world, r));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_station(&universe, seg_id);
+        assert!(remove_station(&universe, r));
         assert_eq!(
-            current_generation(&world, r),
+            current_generation(&universe, r),
             Some(0),
             "tombstoned slot should keep its pre-remove generation until reuse",
         );
@@ -3791,19 +3795,19 @@ mod station_sidecar_tests {
         // The reused slot has the same index as the removed slot but a
         // distinct generation, enabling wire-ABA detection through
         // `validate_station_ref`.
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_station(&world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_station(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
 
-        assert!(remove_station(&world, r));
+        assert!(remove_station(&universe, r));
 
-        let r2 = alloc_station(&world, seg_id);
+        let r2 = alloc_station(&universe, seg_id);
         assert_eq!(
             r2.local, r.local,
             "min-first reuse should hand back the same slot index",
         );
         assert_eq!(
-            current_generation(&world, r2),
+            current_generation(&universe, r2),
             Some(1),
             "reuse should bump the generation sidecar",
         );
@@ -3811,34 +3815,34 @@ mod station_sidecar_tests {
 
     #[test]
     fn validate_accepts_current_generation() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_station(&world, seg_id);
-        let validated = world.validate_station_ref(r, 0).unwrap();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_station(&universe, seg_id);
+        let validated = universe.validate_station_ref(r, 0).unwrap();
         assert_eq!(validated.raw(), r);
     }
 
     #[test]
     fn validate_rejects_tombstoned_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_station(&world, seg_id);
-        assert!(remove_station(&world, r));
-        let err = world.validate_station_ref(r, 0).unwrap_err();
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_station(&universe, seg_id);
+        assert!(remove_station(&universe, r));
+        let err = universe.validate_station_ref(r, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_unknown_segment_with_not_found() {
-        let (world, _) = make_world_with_segment();
+        let (universe, _) = make_world_with_segment();
         let bogus = StationRef::new(SegmentId::new(999, 0), StationId::new(0));
-        let err = world.validate_station_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_station_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn validate_rejects_out_of_range_slot_with_not_found() {
-        let (world, seg_id) = make_world_with_segment();
+        let (universe, seg_id) = make_world_with_segment();
         let bogus = StationRef::new(seg_id, StationId::new(42));
-        let err = world.validate_station_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_station_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -3849,17 +3853,19 @@ mod station_sidecar_tests {
         // the generation), then try to validate the old ref. The slot
         // index still matches but the claimed generation is stale, so
         // validation hits `Mismatch`.
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_station(&world, seg_id);
-        let stale_generation = current_generation(&world, r).unwrap();
-        assert!(remove_station(&world, r));
-        let r2 = alloc_station(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_station(&universe, seg_id);
+        let stale_generation = current_generation(&universe, r).unwrap();
+        assert!(remove_station(&universe, r));
+        let r2 = alloc_station(&universe, seg_id);
         assert_eq!(
             r2.local, r.local,
             "min-first reuse should hand back the same slot index",
         );
 
-        let err = world.validate_station_ref(r, stale_generation).unwrap_err();
+        let err = universe
+            .validate_station_ref(r, stale_generation)
+            .unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r: got_r,
@@ -3874,7 +3880,7 @@ mod station_sidecar_tests {
         }
 
         // The new ref with the current generation validates cleanly.
-        assert!(world.validate_station_ref(r2, 1).is_ok());
+        assert!(universe.validate_station_ref(r2, 1).is_ok());
     }
 
     #[test]
@@ -3884,17 +3890,17 @@ mod station_sidecar_tests {
         // refactor, `compact_tail` walks every parallel column (including
         // the per-station `Vec<StationSlots>`) and drops trailing dead
         // slots.
-        let (world, seg_id) = make_world_with_segment();
-        let r0 = alloc_station(&world, seg_id);
-        let r1 = alloc_station(&world, seg_id);
-        let r2 = alloc_station(&world, seg_id);
+        let (universe, seg_id) = make_world_with_segment();
+        let r0 = alloc_station(&universe, seg_id);
+        let r1 = alloc_station(&universe, seg_id);
+        let r2 = alloc_station(&universe, seg_id);
 
         // Tombstone the trailing two.
-        assert!(remove_station(&world, r1));
-        assert!(remove_station(&world, r2));
+        assert!(remove_station(&universe, r1));
+        assert!(remove_station(&universe, r2));
 
         {
-            let seg_arc = world.segment(seg_id).unwrap();
+            let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
             let arrays = seg.drone_state_mut().station_arrays_mut();
             arrays.compact_tail();
@@ -3904,19 +3910,19 @@ mod station_sidecar_tests {
         }
 
         // r0 still validates; r1/r2 are now out of range.
-        assert!(world.validate_station_ref(r0, 0).is_ok());
-        let err = world.validate_station_ref(r1, 0).unwrap_err();
+        assert!(universe.validate_station_ref(r0, 0).is_ok());
+        let err = universe.validate_station_ref(r1, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn rkyv_roundtrip_preserves_sidecar() {
-        let (world, seg_id) = make_world_with_segment();
-        let r = alloc_station(&world, seg_id);
-        assert_eq!(current_generation(&world, r), Some(0));
+        let (universe, seg_id) = make_world_with_segment();
+        let r = alloc_station(&universe, seg_id);
+        assert_eq!(current_generation(&universe, r), Some(0));
 
-        let bytes = world.to_save_bytes().unwrap();
-        let restored = World::from_save_bytes(&bytes).unwrap();
+        let bytes = universe.to_save_bytes().unwrap();
+        let restored = Universe::from_save_bytes(&bytes).unwrap();
         assert_eq!(
             current_generation(&restored, r),
             Some(0),
@@ -3934,7 +3940,7 @@ mod station_sidecar_tests {
 #[cfg(test)]
 mod world_network_sidecar_tests {
     //! Tests for the `PowerNetworkId` and `DroneNetworkId` generation
-    //! sidecars on `World` (#83 Part B). Both migrated from monotonic
+    //! sidecars on `Universe` (#83 Part B). Both migrated from monotonic
     //! counters to `DenseMap::allocate` + sidecar bump via
     //! `PowerNetAlloc` / `DroneNetAlloc`. The power network path
     //! additionally exercises the merge-releases-absorbed-slot flow —
@@ -3947,29 +3953,29 @@ mod world_network_sidecar_tests {
 
     // ---------- PowerNetworkId ----------
 
-    fn make_world() -> World {
-        let mut world = World::new();
+    fn make_world() -> Universe {
+        let mut universe = Universe::new();
         // Most power-network tests also need a segment (for factories
         // that might later attach to nodes). Add one.
-        let _: SegmentId = world
-            .add_segment(SegmentBuilder::new().build_with_world(&world))
+        let _: SegmentId = universe
+            .add_segment(SegmentBuilder::new().build_with_world(&universe))
             .unwrap();
-        world
+        universe
     }
 
-    fn current_power_generation(world: &World, id: PowerNetworkId) -> Option<u16> {
-        world.power_network_generations.get(id.idx()).copied()
+    fn current_power_generation(universe: &Universe, id: PowerNetworkId) -> Option<u16> {
+        universe.power_network_generations.get(id.idx()).copied()
     }
 
     #[test]
     fn power_fresh_allocate_starts_at_generation_zero() {
-        let mut world = make_world();
-        let node = world.add_power_node();
-        let net = world
+        let mut universe = make_world();
+        let node = universe.add_power_node();
+        let net = universe
             .power_node_graph
             .network_for_node(node)
             .expect("singleton network");
-        assert_eq!(current_power_generation(&world, net), Some(0));
+        assert_eq!(current_power_generation(&universe, net), Some(0));
     }
 
     #[test]
@@ -3978,16 +3984,16 @@ mod world_network_sidecar_tests {
         // absorbed network from `power_networks`, returning its slot
         // to the free list. The next `add_power_node` reuses that slot
         // and the sidecar bumps to generation 1.
-        let mut world = make_world();
-        let a = world.add_power_node();
-        let b = world.add_power_node();
-        let net_a = world.power_node_graph.network_for_node(a).unwrap();
-        let net_b = world.power_node_graph.network_for_node(b).unwrap();
+        let mut universe = make_world();
+        let a = universe.add_power_node();
+        let b = universe.add_power_node();
+        let net_a = universe.power_node_graph.network_for_node(a).unwrap();
+        let net_b = universe.power_node_graph.network_for_node(b).unwrap();
         assert_ne!(net_a, net_b);
-        assert_eq!(current_power_generation(&world, net_a), Some(0));
-        assert_eq!(current_power_generation(&world, net_b), Some(0));
+        assert_eq!(current_power_generation(&universe, net_a), Some(0));
+        assert_eq!(current_power_generation(&universe, net_b), Some(0));
 
-        let result = world.connect_power_nodes(a, b).unwrap();
+        let result = universe.connect_power_nodes(a, b).unwrap();
         let survivor = result.connection.resulting_network;
         let absorbed = result
             .connection
@@ -3996,21 +4002,21 @@ mod world_network_sidecar_tests {
         assert_ne!(survivor, absorbed);
 
         // The absorbed slot is no longer present in power_networks.
-        assert!(!world.power_networks.contains_key(absorbed));
+        assert!(!universe.power_networks.contains_key(absorbed));
         // The survivor is still alive with its pre-merge generation.
-        assert!(world.power_networks.contains_key(survivor));
-        assert_eq!(current_power_generation(&world, survivor), Some(0));
+        assert!(universe.power_networks.contains_key(survivor));
+        assert_eq!(current_power_generation(&universe, survivor), Some(0));
 
         // Allocate a new node. PowerNetAlloc pops the freed slot and
         // bumps its generation to 1.
-        let c = world.add_power_node();
-        let net_c = world.power_node_graph.network_for_node(c).unwrap();
+        let c = universe.add_power_node();
+        let net_c = universe.power_node_graph.network_for_node(c).unwrap();
         assert_eq!(
             net_c.idx(),
             absorbed.idx(),
             "free list should reuse the absorbed slot",
         );
-        assert_eq!(current_power_generation(&world, net_c), Some(1));
+        assert_eq!(current_power_generation(&universe, net_c), Some(1));
     }
 
     #[test]
@@ -4019,34 +4025,34 @@ mod world_network_sidecar_tests {
         // one specific slot index to avoid the DenseMap free-list
         // "pop smallest first" nondeterminism that made a multi-slot
         // variant of this test flaky.
-        let mut world = make_world();
+        let mut universe = make_world();
 
         // Prime: create a slot we can watch. After this merge, `watch`
         // is the reused slot index for the rest of the test.
-        let a = world.add_power_node();
-        let b = world.add_power_node();
-        let result = world.connect_power_nodes(a, b).unwrap();
+        let a = universe.add_power_node();
+        let b = universe.add_power_node();
+        let result = universe.connect_power_nodes(a, b).unwrap();
         let _ = result.connection.absorbed_network.unwrap();
-        let c = world.add_power_node();
-        let watch = world.power_node_graph.network_for_node(c).unwrap();
-        assert_eq!(current_power_generation(&world, watch), Some(1));
+        let c = universe.add_power_node();
+        let watch = universe.power_node_graph.network_for_node(c).unwrap();
+        assert_eq!(current_power_generation(&universe, watch), Some(1));
 
         // Each iteration: free `watch` by merging it into another
         // network, then the next add should reuse `watch.idx()` again
         // (it's the lowest freed slot). Generation climbs 1 per iter.
         for expected in 2u16..=4 {
             // Add a fresh singleton to give us a merge partner.
-            let partner = world.add_power_node();
-            let partner_net = world.power_node_graph.network_for_node(partner).unwrap();
+            let partner = universe.add_power_node();
+            let partner_net = universe.power_node_graph.network_for_node(partner).unwrap();
             // Find a node currently in the `watch` network to merge from.
-            let watch_node = *world
+            let watch_node = *universe
                 .power_node_graph
                 .nodes_in_network(watch)
                 .first()
                 .expect("watch network should have at least one node");
             // Merge watch → partner. Tiebreaker keeps larger network; if
             // equal, keeps lower id. We need `watch` to lose.
-            let result = world.connect_power_nodes(watch_node, partner).unwrap();
+            let result = universe.connect_power_nodes(watch_node, partner).unwrap();
             let absorbed = result.connection.absorbed_network.unwrap();
             // Skip iterations where the tiebreaker saved `watch`.
             if absorbed != watch {
@@ -4060,15 +4066,15 @@ mod world_network_sidecar_tests {
             }
             // Reallocate — should reuse watch.idx() as the smallest
             // freed slot and bump its generation.
-            let next = world.add_power_node();
-            let next_net = world.power_node_graph.network_for_node(next).unwrap();
+            let next = universe.add_power_node();
+            let next_net = universe.power_node_graph.network_for_node(next).unwrap();
             assert_eq!(
                 next_net.idx(),
                 watch.idx(),
                 "iter {expected}: expected same slot reuse",
             );
             assert_eq!(
-                current_power_generation(&world, next_net),
+                current_power_generation(&universe, next_net),
                 Some(expected),
                 "iter {expected}: reused slot should bump to {expected}",
             );
@@ -4077,30 +4083,32 @@ mod world_network_sidecar_tests {
 
     #[test]
     fn power_validate_accepts_current_generation() {
-        let mut world = make_world();
-        let node = world.add_power_node();
-        let net = world.power_node_graph.network_for_node(node).unwrap();
-        let validated = world.validate_power_network_ref(net, 0).unwrap();
+        let mut universe = make_world();
+        let node = universe.add_power_node();
+        let net = universe.power_node_graph.network_for_node(node).unwrap();
+        let validated = universe.validate_power_network_ref(net, 0).unwrap();
         assert_eq!(validated.raw(), net);
     }
 
     #[test]
     fn power_validate_rejects_merged_slot_with_not_found() {
-        let mut world = make_world();
-        let a = world.add_power_node();
-        let b = world.add_power_node();
-        let net_a = world.power_node_graph.network_for_node(a).unwrap();
-        let net_b = world.power_node_graph.network_for_node(b).unwrap();
-        let result = world.connect_power_nodes(a, b).unwrap();
+        let mut universe = make_world();
+        let a = universe.add_power_node();
+        let b = universe.add_power_node();
+        let net_a = universe.power_node_graph.network_for_node(a).unwrap();
+        let net_b = universe.power_node_graph.network_for_node(b).unwrap();
+        let result = universe.connect_power_nodes(a, b).unwrap();
         let absorbed = result.connection.absorbed_network.unwrap();
 
         // The absorbed network is no longer in power_networks, so its
         // old stale ref resolves to NotFound.
-        let err = world.validate_power_network_ref(absorbed, 0).unwrap_err();
+        let err = universe
+            .validate_power_network_ref(absorbed, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
         // The survivor is still valid.
         let survivor = if absorbed == net_a { net_b } else { net_a };
-        assert!(world.validate_power_network_ref(survivor, 0).is_ok());
+        assert!(universe.validate_power_network_ref(survivor, 0).is_ok());
     }
 
     #[test]
@@ -4108,18 +4116,18 @@ mod world_network_sidecar_tests {
         // After a merge + reuse, validating the old ref against its
         // old (now stale) generation must return Mismatch, because the
         // slot is alive but the sidecar has advanced.
-        let mut world = make_world();
-        let a = world.add_power_node();
-        let b = world.add_power_node();
-        let result = world.connect_power_nodes(a, b).unwrap();
+        let mut universe = make_world();
+        let a = universe.add_power_node();
+        let b = universe.add_power_node();
+        let result = universe.connect_power_nodes(a, b).unwrap();
         let absorbed = result.connection.absorbed_network.unwrap();
 
         // Reuse the slot by adding a new singleton.
-        let c = world.add_power_node();
-        let net_c = world.power_node_graph.network_for_node(c).unwrap();
+        let c = universe.add_power_node();
+        let net_c = universe.power_node_graph.network_for_node(c).unwrap();
         assert_eq!(net_c.idx(), absorbed.idx());
 
-        let err = world.validate_power_network_ref(net_c, 0).unwrap_err();
+        let err = universe.validate_power_network_ref(net_c, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 claimed_generation,
@@ -4135,24 +4143,24 @@ mod world_network_sidecar_tests {
 
     #[test]
     fn power_validate_rejects_out_of_range_with_not_found() {
-        let world = make_world();
+        let universe = make_world();
         let bogus = PowerNetworkId::new(99);
-        let err = world.validate_power_network_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_power_network_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn power_rkyv_roundtrip_preserves_sidecar() {
-        let mut world = make_world();
-        let a = world.add_power_node();
-        let b = world.add_power_node();
-        world.connect_power_nodes(a, b).unwrap();
-        let c = world.add_power_node();
-        let net_c = world.power_node_graph.network_for_node(c).unwrap();
-        assert_eq!(current_power_generation(&world, net_c), Some(1));
+        let mut universe = make_world();
+        let a = universe.add_power_node();
+        let b = universe.add_power_node();
+        universe.connect_power_nodes(a, b).unwrap();
+        let c = universe.add_power_node();
+        let net_c = universe.power_node_graph.network_for_node(c).unwrap();
+        assert_eq!(current_power_generation(&universe, net_c), Some(1));
 
-        let bytes = world.to_save_bytes().unwrap();
-        let restored = World::from_save_bytes(&bytes).unwrap();
+        let bytes = universe.to_save_bytes().unwrap();
+        let restored = Universe::from_save_bytes(&bytes).unwrap();
         assert_eq!(
             current_power_generation(&restored, net_c),
             Some(1),
@@ -4167,34 +4175,34 @@ mod world_network_sidecar_tests {
 
     // ---------- DroneNetworkId ----------
 
-    fn current_drone_generation(world: &World, id: DroneNetworkId) -> Option<u16> {
-        world.drone_network_generations.get(id.idx()).copied()
+    fn current_drone_generation(universe: &Universe, id: DroneNetworkId) -> Option<u16> {
+        universe.drone_network_generations.get(id.idx()).copied()
     }
 
     #[test]
     fn drone_fresh_allocate_starts_at_generation_zero() {
-        let mut world = World::new();
-        let id = world.add_drone_network();
-        assert_eq!(current_drone_generation(&world, id), Some(0));
+        let mut universe = Universe::new();
+        let id = universe.add_drone_network();
+        assert_eq!(current_drone_generation(&universe, id), Some(0));
     }
 
     #[test]
     fn drone_multiple_allocates_grow_sidecar_without_bumping() {
-        let mut world = World::new();
-        let a = world.add_drone_network();
-        let b = world.add_drone_network();
-        let c = world.add_drone_network();
-        assert_eq!(current_drone_generation(&world, a), Some(0));
-        assert_eq!(current_drone_generation(&world, b), Some(0));
-        assert_eq!(current_drone_generation(&world, c), Some(0));
-        assert_eq!(world.drone_network_generations.len(), 3);
+        let mut universe = Universe::new();
+        let a = universe.add_drone_network();
+        let b = universe.add_drone_network();
+        let c = universe.add_drone_network();
+        assert_eq!(current_drone_generation(&universe, a), Some(0));
+        assert_eq!(current_drone_generation(&universe, b), Some(0));
+        assert_eq!(current_drone_generation(&universe, c), Some(0));
+        assert_eq!(universe.drone_network_generations.len(), 3);
     }
 
     #[test]
     fn drone_validate_accepts_current_generation() {
-        let mut world = World::new();
-        let id = world.add_drone_network();
-        let validated = world.validate_drone_network_ref(id, 0).unwrap();
+        let mut universe = Universe::new();
+        let id = universe.add_drone_network();
+        let validated = universe.validate_drone_network_ref(id, 0).unwrap();
         assert_eq!(validated.raw(), id);
     }
 
@@ -4202,9 +4210,9 @@ mod world_network_sidecar_tests {
     fn drone_validate_rejects_generation_mismatch_on_live_slot() {
         // With no remove path today, synthesize a mismatch by claiming
         // a non-zero generation on a freshly-allocated slot.
-        let mut world = World::new();
-        let id = world.add_drone_network();
-        let err = world.validate_drone_network_ref(id, 7).unwrap_err();
+        let mut universe = Universe::new();
+        let id = universe.add_drone_network();
+        let err = universe.validate_drone_network_ref(id, 7).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 claimed_generation,
@@ -4220,20 +4228,20 @@ mod world_network_sidecar_tests {
 
     #[test]
     fn drone_validate_rejects_out_of_range_with_not_found() {
-        let world = World::new();
+        let universe = Universe::new();
         let bogus = DroneNetworkId::new(99);
-        let err = world.validate_drone_network_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_drone_network_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn drone_rkyv_roundtrip_preserves_sidecar() {
-        let mut world = World::new();
-        let a = world.add_drone_network();
-        let b = world.add_drone_network();
+        let mut universe = Universe::new();
+        let a = universe.add_drone_network();
+        let b = universe.add_drone_network();
 
-        let bytes = world.to_save_bytes().unwrap();
-        let restored = World::from_save_bytes(&bytes).unwrap();
+        let bytes = universe.to_save_bytes().unwrap();
+        let restored = Universe::from_save_bytes(&bytes).unwrap();
         assert_eq!(current_drone_generation(&restored, a), Some(0));
         assert_eq!(current_drone_generation(&restored, b), Some(0));
         assert!(restored.validate_drone_network_ref(a, 0).is_ok());
@@ -4243,10 +4251,10 @@ mod world_network_sidecar_tests {
 
 #[cfg(test)]
 mod world_power_sidecar_tests {
-    //! Tests for the per-slot generation sidecars on the five world-level
+    //! Tests for the per-slot generation sidecars on the five universe-level
     //! power tombstoned SoA containers and their
-    //! `World::validate_*_ref` helpers (#83). These containers live on
-    //! `World` directly (not on a segment), so validation does not need
+    //! `Universe::validate_*_ref` helpers (#83). These containers live on
+    //! `Universe` directly (not on a segment), so validation does not need
     //! a segment lookup. Mirrors the shape of prior sidecar test
     //! modules; the bump-on-reuse + Validated ref flow is covered for
     //! each id in turn.
@@ -4264,23 +4272,23 @@ mod world_power_sidecar_tests {
 
     #[test]
     fn energy_buffer_fresh_allocate_starts_at_generation_zero() {
-        let mut world = World::new();
-        let id = world.add_energy_buffer(1_000);
-        assert_eq!(world.energy_buffer_arrays.generation(id.idx()), Some(0));
-        let validated = world.validate_energy_buffer_ref(id, 0).unwrap();
+        let mut universe = Universe::new();
+        let id = universe.add_energy_buffer(1_000);
+        assert_eq!(universe.energy_buffer_arrays.generation(id.idx()), Some(0));
+        let validated = universe.validate_energy_buffer_ref(id, 0).unwrap();
         assert_eq!(validated.raw(), id);
     }
 
     #[test]
     fn energy_buffer_slot_reuse_bumps_generation() {
-        let mut world = World::new();
-        let id0 = world.add_energy_buffer(1_000);
-        world.remove_energy_buffer(id0).unwrap();
-        let id1 = world.add_energy_buffer(2_000);
+        let mut universe = Universe::new();
+        let id0 = universe.add_energy_buffer(1_000);
+        universe.remove_energy_buffer(id0).unwrap();
+        let id1 = universe.add_energy_buffer(2_000);
         assert_eq!(id1.idx(), id0.idx(), "free list should reuse the slot");
-        assert_eq!(world.energy_buffer_arrays.generation(id1.idx()), Some(1));
+        assert_eq!(universe.energy_buffer_arrays.generation(id1.idx()), Some(1));
 
-        let err = world.validate_energy_buffer_ref(id0, 0).unwrap_err();
+        let err = universe.validate_energy_buffer_ref(id0, 0).unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r,
@@ -4293,23 +4301,23 @@ mod world_power_sidecar_tests {
             }
             StaleRefError::NotFound { .. } => panic!("expected Mismatch"),
         }
-        assert!(world.validate_energy_buffer_ref(id1, 1).is_ok());
+        assert!(universe.validate_energy_buffer_ref(id1, 1).is_ok());
     }
 
     #[test]
     fn energy_buffer_validate_rejects_tombstoned_slot() {
-        let mut world = World::new();
-        let id = world.add_energy_buffer(1_000);
-        world.remove_energy_buffer(id).unwrap();
-        let err = world.validate_energy_buffer_ref(id, 0).unwrap_err();
+        let mut universe = Universe::new();
+        let id = universe.add_energy_buffer(1_000);
+        universe.remove_energy_buffer(id).unwrap();
+        let err = universe.validate_energy_buffer_ref(id, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn energy_buffer_validate_rejects_out_of_range_slot() {
-        let world = World::new();
+        let universe = Universe::new();
         let bogus = EnergyBufferId::new(42);
-        let err = world.validate_energy_buffer_ref(bogus, 0).unwrap_err();
+        let err = universe.validate_energy_buffer_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -4319,23 +4327,28 @@ mod world_power_sidecar_tests {
 
     #[test]
     fn passive_consumer_slot_reuse_bumps_generation() {
-        let mut world = World::new();
-        let id0 = world.add_passive_consumer(100);
-        world.remove_passive_consumer(id0).unwrap();
-        let id1 = world.add_passive_consumer(200);
+        let mut universe = Universe::new();
+        let id0 = universe.add_passive_consumer(100);
+        universe.remove_passive_consumer(id0).unwrap();
+        let id1 = universe.add_passive_consumer(200);
         assert_eq!(id1.idx(), id0.idx());
-        assert_eq!(world.passive_consumer_arrays.generation(id1.idx()), Some(1));
-        let err = world.validate_passive_consumer_ref(id0, 0).unwrap_err();
+        assert_eq!(
+            universe.passive_consumer_arrays.generation(id1.idx()),
+            Some(1)
+        );
+        let err = universe.validate_passive_consumer_ref(id0, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::Mismatch { .. }));
-        let validated = world.validate_passive_consumer_ref(id1, 1).unwrap();
+        let validated = universe.validate_passive_consumer_ref(id1, 1).unwrap();
         assert_eq!(validated.raw(), id1);
     }
 
     #[test]
     fn passive_consumer_validate_rejects_out_of_range_slot() {
-        let world = World::new();
+        let universe = Universe::new();
         let bogus = PassiveConsumerId::new(99);
-        let err = world.validate_passive_consumer_ref(bogus, 0).unwrap_err();
+        let err = universe
+            .validate_passive_consumer_ref(bogus, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -4345,28 +4358,30 @@ mod world_power_sidecar_tests {
 
     #[test]
     fn passive_generator_slot_reuse_bumps_generation() {
-        let mut world = World::new();
-        let id0 = world.add_passive_generator(100);
-        world.remove_passive_generator(id0).unwrap();
-        let id1 = world.add_passive_generator(200);
+        let mut universe = Universe::new();
+        let id0 = universe.add_passive_generator(100);
+        universe.remove_passive_generator(id0).unwrap();
+        let id1 = universe.add_passive_generator(200);
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
-            world.passive_generator_arrays.generation(id1.idx()),
+            universe.passive_generator_arrays.generation(id1.idx()),
             Some(1)
         );
         assert!(matches!(
-            world.validate_passive_generator_ref(id0, 0).unwrap_err(),
+            universe.validate_passive_generator_ref(id0, 0).unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = world.validate_passive_generator_ref(id1, 1).unwrap();
+        let validated = universe.validate_passive_generator_ref(id1, 1).unwrap();
         assert_eq!(validated.raw(), id1);
     }
 
     #[test]
     fn passive_generator_validate_rejects_out_of_range_slot() {
-        let world = World::new();
+        let universe = Universe::new();
         let bogus = PassiveGeneratorId::new(7);
-        let err = world.validate_passive_generator_ref(bogus, 0).unwrap_err();
+        let err = universe
+            .validate_passive_generator_ref(bogus, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -4376,27 +4391,32 @@ mod world_power_sidecar_tests {
 
     #[test]
     fn cyclic_generator_slot_reuse_bumps_generation() {
-        let mut world = World::new();
-        let node = world.add_power_node();
-        let cycle = world.add_power_cycle(PowerCycle::solar(1_000, 100, 200, 800, 900, 1));
-        let id0 = world.add_cyclic_generator(node, cycle, 100).unwrap();
-        world.remove_cyclic_generator(id0).unwrap();
-        let id1 = world.add_cyclic_generator(node, cycle, 200).unwrap();
+        let mut universe = Universe::new();
+        let node = universe.add_power_node();
+        let cycle = universe.add_power_cycle(PowerCycle::solar(1_000, 100, 200, 800, 900, 1));
+        let id0 = universe.add_cyclic_generator(node, cycle, 100).unwrap();
+        universe.remove_cyclic_generator(id0).unwrap();
+        let id1 = universe.add_cyclic_generator(node, cycle, 200).unwrap();
         assert_eq!(id1.idx(), id0.idx());
-        assert_eq!(world.cyclic_generator_arrays.generation(id1.idx()), Some(1));
+        assert_eq!(
+            universe.cyclic_generator_arrays.generation(id1.idx()),
+            Some(1)
+        );
         assert!(matches!(
-            world.validate_cyclic_generator_ref(id0, 0).unwrap_err(),
+            universe.validate_cyclic_generator_ref(id0, 0).unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = world.validate_cyclic_generator_ref(id1, 1).unwrap();
+        let validated = universe.validate_cyclic_generator_ref(id1, 1).unwrap();
         assert_eq!(validated.raw(), id1);
     }
 
     #[test]
     fn cyclic_generator_validate_rejects_out_of_range_slot() {
-        let world = World::new();
+        let universe = Universe::new();
         let bogus = CyclicGeneratorId::new(3);
-        let err = world.validate_cyclic_generator_ref(bogus, 0).unwrap_err();
+        let err = universe
+            .validate_cyclic_generator_ref(bogus, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -4406,28 +4426,30 @@ mod world_power_sidecar_tests {
 
     #[test]
     fn active_power_buffer_slot_reuse_bumps_generation() {
-        let mut world = World::new();
-        let id0 = world.add_active_power_buffer(1_000, 100);
-        world.remove_active_power_buffer(id0).unwrap();
-        let id1 = world.add_active_power_buffer(2_000, 200);
+        let mut universe = Universe::new();
+        let id0 = universe.add_active_power_buffer(1_000, 100);
+        universe.remove_active_power_buffer(id0).unwrap();
+        let id1 = universe.add_active_power_buffer(2_000, 200);
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
-            world.active_power_buffer_arrays.generation(id1.idx()),
+            universe.active_power_buffer_arrays.generation(id1.idx()),
             Some(1)
         );
         assert!(matches!(
-            world.validate_active_power_buffer_ref(id0, 0).unwrap_err(),
+            universe
+                .validate_active_power_buffer_ref(id0, 0)
+                .unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = world.validate_active_power_buffer_ref(id1, 1).unwrap();
+        let validated = universe.validate_active_power_buffer_ref(id1, 1).unwrap();
         assert_eq!(validated.raw(), id1);
     }
 
     #[test]
     fn active_power_buffer_validate_rejects_out_of_range_slot() {
-        let world = World::new();
+        let universe = Universe::new();
         let bogus = ActivePowerBufferId::new(5);
-        let err = world
+        let err = universe
             .validate_active_power_buffer_ref(bogus, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
@@ -4439,7 +4461,7 @@ mod world_power_sidecar_tests {
 
     #[test]
     fn world_power_id_sizes_are_four_bytes() {
-        // World-level power ids are u32-indexed (no generation field).
+        // Universe-level power ids are u32-indexed (no generation field).
         assert_eq!(core::mem::size_of::<EnergyBufferId>(), 4);
         assert_eq!(core::mem::size_of::<PassiveConsumerId>(), 4);
         assert_eq!(core::mem::size_of::<ActivePowerBufferId>(), 4);

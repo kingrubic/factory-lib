@@ -449,7 +449,7 @@ impl std::fmt::Display for ValidationWarning {
 // Flow Graph Types
 // =============================================================================
 
-// Note: GraphNode has been replaced by GraphNode from world/graph.rs
+// Note: GraphNode has been replaced by GraphNode from universe/graph.rs
 // which provides a unified representation for all node types including routers.
 
 /// An edge in the flow graph (belt connecting two graph nodes).

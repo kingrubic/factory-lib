@@ -7,17 +7,17 @@
 use super::super::common::{ITEM_A, add_power_network, run_checked, with_segment};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 
 /// Tests that a belt can pull items from storage to feed a factory.
 /// Layout: Source Factory -> Belt -> Storage -> Belt -> Sink Factory
 #[test]
 fn storage_to_factory_flow() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Add power node and network
-    let (power_node_id, _network_id) = add_power_network(&mut world, 1000);
+    let (power_node_id, _network_id) = add_power_network(&mut universe, 1000);
 
     // Build segment: source -> storage -> sink
     let segment = SegmentBuilder::new()
@@ -26,21 +26,21 @@ fn storage_to_factory_flow() {
         .storage(100, cfg)
         .connect_factory_to_storage(0, 0) // source -> storage
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run for enough ticks for items to flow through the system
     // Source produces every 5 ticks, items need to:
     // 1. Travel to storage via belt
     // 2. Be pulled from storage by the next belt
     // 3. Travel to sink factory
-    run_checked(&mut world, segment_id, 100);
+    run_checked(&mut universe, segment_id, 100);
 
     // Verify items have flowed through the system
     // The sink factory should have consumed items (observable via storage count)
     // If items don't flow from storage, they would pile up there
-    let storage_count = with_segment(&world, segment_id, |seg| {
+    let storage_count = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()
     });
 
@@ -64,13 +64,13 @@ fn storage_to_factory_flow() {
 /// Fast producer -> Storage -> Slow consumer
 #[test]
 fn storage_buffers_between_factories() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     // Limited buffer config for factories — small buffers force items to flow through storage.
-    let buf_cfg = world.add_slot_limit_config(SlotLimitConfig::new(10));
+    let buf_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(10));
 
     // Add power node and network
-    let (power_node_id, _network_id) = add_power_network(&mut world, 1000);
+    let (power_node_id, _network_id) = add_power_network(&mut universe, 1000);
 
     // Build segment: fast source -> storage -> slow sink
     let segment = SegmentBuilder::new()
@@ -87,14 +87,14 @@ fn storage_buffers_between_factories() {
         .storage(1000, cfg) // Large buffer
         .connect_factory_to_storage(0, 0)
         .connect_storage_to_factory(0, 1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run simulation
-    run_checked(&mut world, segment_id, 200);
+    run_checked(&mut universe, segment_id, 200);
 
-    let storage_count = with_segment(&world, segment_id, |seg| {
+    let storage_count = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()
     });
 

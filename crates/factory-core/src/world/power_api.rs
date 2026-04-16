@@ -1,16 +1,16 @@
-//! Power network APIs for the World orchestrator.
+//! Power network APIs for the Universe orchestrator.
 //!
 //! Power node graph management, energy buffer (battery) management,
 //! generator CRUD, network merge/split reconciliation, and satisfaction
 //! queries.
 //!
-//! ## World-level tombstoned SoA slot lifecycle invariants (#83)
+//! ## Universe-level tombstoned SoA slot lifecycle invariants (#83)
 //!
 //! `EnergyBufferId`, `PassiveConsumerId`, `PassiveGeneratorId`,
 //! `CyclicGeneratorId`, and `ActivePowerBufferId` are narrow `u32` slot
 //! indices (post-#83). Each of the five SoA containers carries a per-slot
 //! `generations: Vec<u16>` sidecar that is consulted only at wire ingress
-//! via `World::validate_*_ref` + the corresponding `Validated*Ref` newtype.
+//! via `Universe::validate_*_ref` + the corresponding `Validated*Ref` newtype.
 //! Internal `is_valid` checks are pure liveness (`is_alive` bitmap).
 //!
 //! The `add` and `remove` methods are the only sanctioned slot-lifecycle
@@ -39,7 +39,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
 
-use super::World;
+use super::Universe;
 use super::orchestrator::InsertError;
 
 /// Sentinel: charge is pooled in the network (not locally owned).
@@ -50,7 +50,7 @@ pub(crate) const CHARGE_POOLED: CompactEnergy = CompactEnergy::MAX;
 // =============================================================================
 
 /// Bespoke tombstoned SoA for energy buffers (batteries): narrow `u32`
-/// `EnergyBufferId` keys (world-level scale) with a `PackedBitmap` liveness
+/// `EnergyBufferId` keys (universe-level scale) with a `PackedBitmap` liveness
 /// bitmap and parallel `Vec` columns. See the module doc block for the
 /// slot lifecycle invariants and the atomicity contract in
 /// `crates/factory-core/src/utils/soa_lifecycle.rs`.
@@ -488,7 +488,7 @@ fn proportional_charge_wide(network: &PowerNetwork, buffer_capacity: Energy) -> 
     ((network.pool_level() as u128 * buffer_capacity as u128) / pool_capacity as u128) as Energy
 }
 
-impl World {
+impl Universe {
     // =========================================================================
     // Sanity Checks
     // =========================================================================
@@ -715,7 +715,7 @@ impl World {
         self.power_networks.get(id).cloned()
     }
 
-    /// Returns the number of power networks in the world.
+    /// Returns the number of power networks in the universe.
     pub fn power_network_count(&self) -> usize {
         self.power_networks.len()
     }

@@ -12,7 +12,7 @@
 //! sanctioned slot-lifecycle mutators. All other methods treat slot state as
 //! read-only. Any new lifecycle-mutating method **must** update `is_alive`,
 //! `free_list`, and `generations` in the same function body. The sidecar
-//! invariant that `World::validate_storage_ref` relies on is structural: the
+//! invariant that `Universe::validate_storage_ref` relies on is structural: the
 //! mint and bump points live here and cannot be bypassed by a disjoint
 //! borrow.
 //!
@@ -45,7 +45,7 @@ pub struct StorageArrays {
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Per-slot generation counters. Bumped on slot reuse via `add`. Used
-    /// only by `World::validate_storage_ref` for wire-level ABA protection;
+    /// only by `Universe::validate_storage_ref` for wire-level ABA protection;
     /// `is_valid` itself is pure liveness on the narrow-id path.
     generations: Vec<u16>,
     /// Min-first set of reusable slot indices.
@@ -90,7 +90,7 @@ impl StorageArrays {
     /// if the ID was already dead or out of range. The storage value is
     /// released via `Storage::clear_for_tombstone`, dropping the
     /// `Vec<Option<Stack>>` slot buffer so dead slots don't retain heap
-    /// or bloat `WorldSnapshot` payloads. Positional reads into `items()`
+    /// or bloat `UniverseSnapshot` payloads. Positional reads into `items()`
     /// stay stable (the `Vec<Storage>` length is unchanged), but callers
     /// must still consult `is_alive` before treating a slot as live.
     pub fn remove(&mut self, id: StorageId) -> bool {
@@ -290,7 +290,7 @@ mod tests {
     fn remove_drops_slot_heap() {
         // Regression for gh#92: tombstoned slots must release their
         // `Vec<Option<Stack>>` backing buffer so dead slots don't bloat
-        // `WorldSnapshot` or retain heap across the container's lifetime.
+        // `UniverseSnapshot` or retain heap across the container's lifetime.
         let mut arr = StorageArrays::new();
         let id = arr.add(Storage::new(64, SlotLimitConfigId::default()));
         assert_eq!(arr.items()[id.idx()].capacity(), 64);

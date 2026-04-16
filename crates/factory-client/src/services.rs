@@ -1,7 +1,7 @@
 //! Client-side rendering and observation services.
 //!
 //! This module contains `ClientServices`, which manages observation caches for
-//! efficient rendering. These services work with any World/Segment source
+//! efficient rendering. These services work with any Universe/Segment source
 //! and do not own simulation state.
 //!
 //! Used by all game modes that have a local player (single player, remote client,
@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{ActivePowerBufferId, FactoryId, SegmentId, Ticks};
 
@@ -22,7 +22,7 @@ use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 
 /// Client-side rendering and observation services.
 ///
-/// Works with any World/Segment source - does not own simulation state.
+/// Works with any Universe/Segment source - does not own simulation state.
 /// Manages per-segment_id caches for factories and belts with:
 ///
 /// - **Sync-on-change**: Sync entities that executed or had state changes (e.g., power satisfaction)
@@ -45,10 +45,10 @@ pub struct ClientServices {
     /// Mirrors the factory observation set — observed factories automatically
     /// have their fluid buffers cached for sub-tick interpolation.
     fluid_buffer_caches: HashMap<SegmentId, EntityCache<FactoryId, FluidBufferCacheEntry>>,
-    /// World-level active power buffer cache with observation tracking.
+    /// Universe-level active power buffer cache with observation tracking.
     ///
     /// Unlike segment-level caches, this is a single cache (not per-segment)
-    /// because active power buffers are world-level entities.
+    /// because active power buffers are universe-level entities.
     active_power_buffer_cache: EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>,
 }
 
@@ -257,15 +257,15 @@ impl ClientServices {
         self.active_power_buffer_cache.unobserve(id);
     }
 
-    /// Syncs observed active power buffer caches from world state.
+    /// Syncs observed active power buffer caches from universe state.
     ///
     /// Unlike segment-level caches (which sync from execution bitmaps),
     /// active power buffers always charge every tick, so all observed
     /// buffers are synced unconditionally.
-    pub fn sync_active_power_buffers(&mut self, world: &World, tick: Ticks) {
+    pub fn sync_active_power_buffers(&mut self, universe: &Universe, tick: Ticks) {
         let observed: Vec<ActivePowerBufferId> = self.active_power_buffer_cache.observed().to_vec();
         for id in observed {
-            if let Some(info) = world.active_power_buffer_info(id) {
+            if let Some(info) = universe.active_power_buffer_info(id) {
                 let entry = self.active_power_buffer_cache.get_or_create(id);
                 entry.sync(
                     info.capacity,
@@ -287,13 +287,13 @@ impl ClientServices {
     pub fn sync_single_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
-        world: &World,
+        universe: &Universe,
         tick: Ticks,
     ) {
         if !self.active_power_buffer_cache.is_observed(id) {
             return;
         }
-        if let Some(info) = world.active_power_buffer_info(id) {
+        if let Some(info) = universe.active_power_buffer_info(id) {
             let entry = self.active_power_buffer_cache.get_or_create(id);
             entry.sync(
                 info.capacity,

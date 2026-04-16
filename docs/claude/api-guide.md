@@ -6,7 +6,7 @@
 ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
        │
        ▼
-    World (factory-core)          ← Orchestration, power networks, queries
+    Universe (factory-core)          ← Orchestration, power networks, queries
        │
        ▼
    Segment (factory-core)         ← Self-contained simulation unit
@@ -14,7 +14,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 
 ## Layer Selection Guide
 
-**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. All mutations should go through `ClientSubsystem`, which keeps render caches in sync. Use `client.world()` for read-only queries only.
+**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. All mutations should go through `ClientSubsystem`, which keeps render caches in sync. Use `client.universe()` for read-only queries only.
 
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
@@ -28,7 +28,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | Research accumulation | `ClientSubsystem` | `drain_research()`, `research_points()` |
 | Research caps | `ClientSubsystem` | `set_research_cap()`, `remove_research_cap()`, `is_research_capped()` |
 | Query entity counts | `ClientSubsystem` | `factory_count()`, `belt_count()`, `storage_count()` |
-| Query via world (read-only) | `client.world()` | `segment_count()`, `segment_ids()` |
+| Query via universe (read-only) | `client.universe()` | `segment_count()`, `segment_ids()` |
 | Add entities at runtime | `ClientSubsystem` | `mutate_segment()` → `SegmentMutation` |
 | Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()` |
 
@@ -41,19 +41,19 @@ Avoid reaching into `FactoryArrays`, `RouterArrays`, `BeltSleepArrays`, etc. dir
 **Bad:**
 ```rust
 // Reaching into internals
-let segment = world.segment(id).unwrap().lock().unwrap();
+let segment = universe.segment(id).unwrap().lock().unwrap();
 let progress = segment.factory_arrays.remaining_ticks_in_cycle[factory_id.0 as usize];
 ```
 
 **Good:**
 ```rust
-// Use World query API
-let stats = world.factory_network_stats(FactoryRef::new(segment_id, factory_id))?;
+// Use Universe query API
+let stats = universe.factory_network_stats(FactoryRef::new(segment_id, factory_id))?;
 ```
 
 ## ListenHost Usage (Single-Player / Game Engines)
 
-`ListenHost` is the single-process deployment that hosts both the authoritative server and an in-process local client against a shared `World`. It replaces the old "offline" `ClientSubsystem::new_offline()` shortcut and exercises the same server pipeline that networked play uses, so single-player and multiplayer behave identically.
+`ListenHost` is the single-process deployment that hosts both the authoritative server and an in-process local client against a shared `Universe`. It replaces the old "offline" `ClientSubsystem::new_offline()` shortcut and exercises the same server pipeline that networked play uses, so single-player and multiplayer behave identically.
 
 ```rust
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
@@ -61,8 +61,8 @@ use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 // Create a listen-host game.
 let mut client = ListenHost::new();
 
-// Setup-time: build the initial shared world (segments, power, fluid, …).
-// These are direct forwarders — they mutate the shared `World` before any
+// Setup-time: build the initial shared universe (segments, power, fluid, …).
+// These are direct forwarders — they mutate the shared `Universe` before any
 // gameplay starts. For gameplay mutations (the player placing a factory),
 // use `LocalClientRequest::Mutation` via `tick` instead.
 let segment_id = client.add_segment(segment)?;
@@ -77,7 +77,7 @@ loop {
     let inputs = drain_player_actions_this_frame();
 
     // Run one tick (32 TPS). Routes the inputs through the authoritative
-    // server pipeline, runs `World::run`, routes commits into the client
+    // server pipeline, runs `Universe::run`, routes commits into the client
     // cache layer, and returns the events addressed to the local client.
     let events: Vec<LocalClientEvent> = client.tick(inputs);
 
@@ -111,10 +111,10 @@ loop {
 
 `ListenHost` exposes two families of mutators, and the distinction matters:
 
-- **Setup-time direct forwarders** (`add_segment`, `add_slot_limit_config`, `add_power_node`, `add_passive_generator`, `add_fluid_node`, …): mutate the shared `World` directly. Use these when building the initial world before gameplay starts.
+- **Setup-time direct forwarders** (`add_segment`, `add_slot_limit_config`, `add_power_node`, `add_passive_generator`, `add_fluid_node`, …): mutate the shared `Universe` directly. Use these when building the initial universe before gameplay starts.
 - **Gameplay mutations** via `LocalClientRequest::Mutation(MutationRequest { ... })` through `tick`: route through the authoritative server pipeline under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, produce `MutationScheduled` / `MutationApplied` / `MutationRejected` events, and exercise the exact code path a networked client would. Use this for anything the player does during play.
 
-Mixing the two is allowed but intentional: setup-time mutators are for "build the starting world," not for "the player placed a factory."
+Mixing the two is allowed but intentional: setup-time mutators are for "build the starting universe," not for "the player placed a factory."
 
 ## Rendering Caches
 
@@ -184,35 +184,35 @@ if let Some(entry) = client.active_power_buffer_cache().get(buffer_id) {
 
 **Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts; factory caches sync for executed factories and those with power/fluid satisfaction changes. Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches sync for all observed buffers every tick.
 
-## World Usage (Direct Simulation)
+## Universe Usage (Direct Simulation)
 
 ```rust
-let mut world = World::new_sequential();
+let mut universe = Universe::new_sequential();
 
 // Power setup
-let power_node = world.add_power_node();
-let network_id = world.network_for_node(power_node).unwrap();
-let pg = world.add_passive_generator(1000);
-world.attach_passive_generator(pg, power_node)?;
+let power_node = universe.add_power_node();
+let network_id = universe.network_for_node(power_node).unwrap();
+let pg = universe.add_passive_generator(1000);
+universe.attach_passive_generator(pg, power_node)?;
 
 // Add segment
-let segment_id = world.add_segment(segment)?;
+let segment_id = universe.add_segment(segment)?;
 
 // Run simulation
 for _ in 0..100 {
-    let woken = world.run();  // One tick
+    let woken = universe.run();  // One tick
 }
 
-// Query state via World APIs
-let items = world.storage_item_count(StorageRef::new(segment_id, storage_id))?;
-let satisfaction = world.power_satisfaction(network_id)?;  // 0-1024 (1024 = 100%)
+// Query state via Universe APIs
+let items = universe.storage_item_count(StorageRef::new(segment_id, storage_id))?;
+let satisfaction = universe.power_satisfaction(network_id)?;  // 0-1024 (1024 = 100%)
 ```
 
 ## Segment Mutation (Runtime Changes)
 
 **Preferred for gameplay mutations (listen-host):** submit a `LocalClientRequest::Mutation(MutationRequest { ... })` through `ListenHost::tick`. Routes the mutation through the authoritative server pipeline, produces `MutationAccepted`/`MutationApplied`/`MutationRejected` events at the local-client boundary, and exercises the same code path networked clients use. See [networking.md](networking.md) for the full listen-host loopback semantics.
 
-**Preferred for setup-time fixture construction:** `ListenHost::mutate_segment()` / `NetworkedClient::mutate_segment()` closure form. Mutates the shared world directly and prunes render caches for removed entities. Appropriate for building the initial world before gameplay starts or for tests that need a specific starting state. Using `World::mutate_segment()` directly (via a raw `&mut World`) bypasses cache invalidation and should only appear in factory-core internals.
+**Preferred for setup-time fixture construction:** `ListenHost::mutate_segment()` / `NetworkedClient::mutate_segment()` closure form. Mutates the shared universe directly and prunes render caches for removed entities. Appropriate for building the initial universe before gameplay starts or for tests that need a specific starting state. Using `Universe::mutate_segment()` directly (via a raw `&mut Universe`) bypasses cache invalidation and should only appear in factory-core internals.
 
 ```rust
 // Setup-time / test fixture: direct closure form (keeps caches in sync).
@@ -248,7 +248,7 @@ client.mutate_segment(segment_id, |mutation| {
 Routers can be created, connected, and disconnected at runtime:
 
 ```rust
-world.mutate_segment(segment_id, |mutation| {
+universe.mutate_segment(segment_id, |mutation| {
     // Create router with port counts (buffers pre-allocated)
     let router = mutation.add_router(RouterSpec {
         priority_input_count: 1,
@@ -326,15 +326,15 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 
 #[test]
 fn production_chain() {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
 
     // Power
-    let power_node = world.add_power_node();
-    let pg = world.add_passive_generator(1000);
-    world.attach_passive_generator(pg, power_node).unwrap();
+    let power_node = universe.add_power_node();
+    let pg = universe.add_passive_generator(1000);
+    universe.attach_passive_generator(pg, power_node).unwrap();
 
     // Slot limit config for storages
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment with builder pattern
     let segment = SegmentBuilder::new()
@@ -348,16 +348,16 @@ fn production_chain() {
         .storage(1000, cfg)
         .connect_factories(0, 0, 1, 0)  // factory 0 output 0 → factory 1 input 0
         .connect_factory_to_storage(1, 0)  // factory 1 → storage 0
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run and verify
     for _ in 0..200 {
-        world.run();
+        universe.run();
     }
 
-    assert!(world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0))).unwrap() > 0);
+    assert!(universe.storage_item_count(StorageRef::new(segment_id, StorageId::new(0))).unwrap() > 0);
 }
 ```
 
@@ -388,14 +388,14 @@ SegmentBuilder::new()
 
 ## Quick Reference: Common Operations
 
-Game clients should use `ClientSubsystem` for all mutations. Use `client.world()` for read-only queries.
+Game clients should use `ClientSubsystem` for all mutations. Use `client.universe()` for read-only queries.
 
 | Operation | Crate | API |
 |-----------|-------|-----|
 | Create listen-host game | factory-host | `ListenHost::new()` |
 | Run one tick | factory-host | `client.tick(vec![])` (or with `LocalClientRequest`s) |
-| Run one tick (direct) | factory-core | `world.run()` |
-| Get current tick | both | `client.current_tick()` / `world.current_tick()` |
+| Run one tick (direct) | factory-core | `universe.run()` |
+| Get current tick | both | `client.current_tick()` / `universe.current_tick()` |
 | Add segment (auto-ID) | factory-client | `client.add_segment(seg)` |
 | Insert segment (fixed ID) | factory-client | `client.insert_segment(id, seg)` |
 | Remove segment | factory-client | `client.remove_segment(id)` |
@@ -405,9 +405,9 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Attach generator | factory-client | `client.attach_passive_generator(id, node)` |
 | Detach generator | factory-client | `client.detach_passive_generator(id)` |
 | Remove generator | factory-client | `client.remove_passive_generator(id)` |
-| Add power cycle | factory-core | `world.add_power_cycle(cycle)` |
-| Add cyclic generator | factory-core | `world.add_cyclic_generator(node, cycle_id, peak_power)` |
-| Remove cyclic generator | factory-core | `world.remove_cyclic_generator(id)` |
+| Add power cycle | factory-core | `universe.add_power_cycle(cycle)` |
+| Add cyclic generator | factory-core | `universe.add_cyclic_generator(node, cycle_id, peak_power)` |
+| Remove cyclic generator | factory-core | `universe.remove_cyclic_generator(id)` |
 | Add consumer | factory-client | `client.add_passive_consumer(power)` |
 | Remove consumer | factory-client | `client.remove_passive_consumer(id)` |
 | Mutate segment | factory-client | `client.mutate_segment(id, \|m\| { ... })` |
@@ -509,4 +509,4 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 | Observe active buffers | factory-client | `client.set_observed_active_power_buffers(&[id])` |
 | Render active buffers | factory-client | `client.active_power_buffer_cache().get(id)` |
 | **Testing** | | |
-| Build test segment | factory-core | `SegmentBuilder::new()...build_with_world(&world)` |
+| Build test segment | factory-core | `SegmentBuilder::new()...build_with_world(&universe)` |

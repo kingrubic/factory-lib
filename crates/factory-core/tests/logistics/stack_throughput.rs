@@ -7,12 +7,12 @@
 //!
 //! Stack size can be configured three ways, all of which are tested here:
 //! - Per-factory override: `FactoryBuilder::with_output_stack_size(n)`
-//! - Global default: `world.set_stack_size_config(StackSizeConfig::new(n))`
+//! - Global default: `universe.set_stack_size_config(StackSizeConfig::new(n))`
 //! - Global per-item override: `StackSizeConfig::set_for_item(item, n)`
 
 use factory_core::logistics::{SlotLimitConfig, StackSizeConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::{ItemType, StorageId, StorageRef};
 
 const ITEM_A: ItemType = 1;
@@ -34,8 +34,8 @@ const EXPECTED_CYCLES: u32 = 9;
 /// `with_output_stack_size(stack_size)` ensures each belt trip carries the full
 /// factory output as a single stack, so throughput scales with `stack_size`.
 fn measure_throughput(stack_size: u16) -> u32 {
-    let mut world = World::new_sequential();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new_sequential();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Default EdgeSpec belt: length=128 (ITEM_SIZE), speed=128 (ITEM_SIZE) = 1-tick transit.
     // with_output_stack_size ensures items are emitted as a single stack per cycle.
@@ -46,39 +46,39 @@ fn measure_throughput(stack_size: u16) -> u32 {
         )
         .storage(1_000_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let seg_id = world.add_segment(segment).unwrap();
+    let seg_id = universe.add_segment(segment).unwrap();
 
     for _ in 0..NUM_TICKS {
-        world.run();
+        universe.run();
     }
 
-    world
+    universe
         .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap()
 }
 
-/// Same chain as `measure_throughput` but uses `world.set_stack_size_config()`
+/// Same chain as `measure_throughput` but uses `universe.set_stack_size_config()`
 /// (global default) instead of a per-factory override.
 fn measure_throughput_global_default(stack_size: u16) -> u32 {
-    let mut world = World::new_sequential();
-    world.set_stack_size_config(StackSizeConfig::new(stack_size));
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new_sequential();
+    universe.set_stack_size_config(StackSizeConfig::new(stack_size));
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, stack_size, CYCLE_TICKS))
         .storage(1_000_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let seg_id = world.add_segment(segment).unwrap();
+    let seg_id = universe.add_segment(segment).unwrap();
 
     for _ in 0..NUM_TICKS {
-        world.run();
+        universe.run();
     }
 
-    world
+    universe
         .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap()
 }
@@ -88,26 +88,26 @@ fn measure_throughput_global_default(stack_size: u16) -> u32 {
 /// Verifies that `set_for_item` takes precedence over the default stack size,
 /// and that the default (1) still applies to other item types.
 fn measure_throughput_per_item_override(stack_size: u16) -> u32 {
-    let mut world = World::new_sequential();
+    let mut universe = Universe::new_sequential();
     // Default=1, but ITEM_B gets a per-item override. ITEM_A (unused here) stays at 1.
     let mut ssc = StackSizeConfig::new(1);
     ssc.set_for_item(ITEM_B, stack_size);
-    world.set_stack_size_config(ssc);
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    universe.set_stack_size_config(ssc);
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_B, stack_size, CYCLE_TICKS))
         .storage(1_000_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let seg_id = world.add_segment(segment).unwrap();
+    let seg_id = universe.add_segment(segment).unwrap();
 
     for _ in 0..NUM_TICKS {
-        world.run();
+        universe.run();
     }
 
-    world
+    universe
         .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
         .unwrap()
 }

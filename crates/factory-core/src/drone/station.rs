@@ -1,6 +1,6 @@
 //! Logistics station types and SoA storage.
 //!
-//! Stations are world-level entities that store items and coordinate drone delivery.
+//! Stations are universe-level entities that store items and coordinate drone delivery.
 //! Each station has multiple storage slots, each locked to a specific item type.
 
 use super::DroneError;
@@ -665,7 +665,7 @@ pub trait StationSlotOps {
 ///
 /// `StationId` is a narrow `u16` slot index. The per-slot `generations:
 /// Vec<u16>` sidecar is consulted only at wire ingress via
-/// `World::validate_station_ref` + `ValidatedStationRef`. Internal `is_valid`
+/// `Universe::validate_station_ref` + `ValidatedStationRef`. Internal `is_valid`
 /// checks are pure liveness.
 ///
 /// Stations participate in the standard `TombstonedArrays` lifecycle:

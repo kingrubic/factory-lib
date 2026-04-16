@@ -9,7 +9,7 @@ use super::super::common::{BeltOrderChecker, run_segment_checked};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::{FactoryId, ItemType};
 
 // Item type constants
@@ -29,16 +29,16 @@ const ITEM_A: ItemType = 1;
 /// - Eventually produces items (takes ~2x as long as full power)
 #[test]
 fn factory_produces_at_partial_satisfaction() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with weak passive generator
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = world.add_passive_generator(50);
-    world
+    let _gen = universe.add_passive_generator(50);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Only 50% of what consumer needs
 
@@ -50,16 +50,16 @@ fn factory_produces_at_partial_satisfaction() {
         .storage(1000, cfg)
         // Connect: Consumer → Storage
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Initially, factory is idle (hasn't started a cycle yet)
     // So online_consumption = 0, and satisfaction = 100%
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
-    world.run();
-    checker.verify_world(&world);
-    let initial_satisfaction = world.power_satisfaction(network_id);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
+    universe.run();
+    checker.verify_world(&universe);
+    let initial_satisfaction = universe.power_satisfaction(network_id);
     assert_eq!(
         initial_satisfaction, POWER_SCALE,
         "Initial satisfaction should be 100% (idle factory doesn't consume), got {}",
@@ -69,9 +69,9 @@ fn factory_produces_at_partial_satisfaction() {
     // After a few ticks, the factory should start and satisfaction should drop to 50%
     let mut saw_partial_satisfaction = false;
     for _ in 0..30 {
-        world.run();
-        checker.verify_world(&world);
-        let satisfaction = world.power_satisfaction(network_id);
+        universe.run();
+        checker.verify_world(&universe);
+        let satisfaction = universe.power_satisfaction(network_id);
         if satisfaction == POWER_SCALE / 2 {
             saw_partial_satisfaction = true;
         }
@@ -83,7 +83,7 @@ fn factory_produces_at_partial_satisfaction() {
     );
 
     // Verify items were produced
-    let storage_items = world
+    let storage_items = universe
         .segment(segment_id)
         .unwrap()
         .lock()
@@ -111,15 +111,15 @@ fn factory_produces_at_partial_satisfaction() {
 /// 4. Fuel generator starts → satisfaction jumps to 100%+
 #[test]
 fn partial_power_bootstraps_to_full_power() {
-    let mut world = World::new();
+    let mut universe = Universe::new();
 
     // Create power node and network with weak passive generator
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = world.add_passive_generator(50);
-    world
+    let _gen = universe.add_passive_generator(50);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Only 50% of what coal producer needs
 
@@ -132,19 +132,19 @@ fn partial_power_bootstraps_to_full_power() {
         .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 200))
         // Connect: CoalProducer output 0 → PowerProducer input 0
         .connect_factories(0, 0, 1, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Track satisfaction progression
     let mut saw_partial_satisfaction = false;
     let mut saw_full_satisfaction = false;
 
     // Initial satisfaction should be 50%
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
-    world.run();
-    checker.verify_world(&world);
-    let initial_satisfaction = world.power_satisfaction(network_id);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
+    universe.run();
+    checker.verify_world(&universe);
+    let initial_satisfaction = universe.power_satisfaction(network_id);
     if initial_satisfaction < POWER_SCALE {
         saw_partial_satisfaction = true;
     }
@@ -152,10 +152,10 @@ fn partial_power_bootstraps_to_full_power() {
     // Run simulation - coal producer needs ~10 ticks at 50% to complete first cycle
     // Then coal travels to fuel gen, fuel gen starts cycle
     for _ in 0..50 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
 
-        let satisfaction = world.power_satisfaction(network_id);
+        let satisfaction = universe.power_satisfaction(network_id);
         if satisfaction < POWER_SCALE {
             saw_partial_satisfaction = true;
         }
@@ -175,7 +175,7 @@ fn partial_power_bootstraps_to_full_power() {
     );
 
     // Verify fuel generator is online
-    let segment_arc = world.segment(segment_id).unwrap();
+    let segment_arc = universe.segment(segment_id).unwrap();
     let guard = segment_arc.lock().unwrap();
     let gen_id = FactoryId::new(1);
     assert!(
@@ -199,16 +199,16 @@ fn partial_power_bootstraps_to_full_power() {
 /// 4. Even with additional consumers, satisfaction remains high
 #[test]
 fn fuel_generator_adds_capacity() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = world.add_passive_generator(100);
-    world
+    let _gen = universe.add_passive_generator(100);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Constant 100
 
@@ -227,27 +227,27 @@ fn fuel_generator_adds_capacity() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Track states
     let mut saw_fuel_generator_online = false;
     let mut saw_100_satisfaction_with_gen_online = false;
 
     // Run simulation
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
 
-        let segment_arc = world.segment(segment_id).unwrap();
+        let segment_arc = universe.segment(segment_id).unwrap();
         let guard = segment_arc.lock().unwrap();
         let gen_id = FactoryId::new(0);
         let is_online = guard.factory_arrays().state(gen_id).unwrap().is_online;
         drop(guard);
 
-        let satisfaction = world.power_satisfaction(network_id);
+        let satisfaction = universe.power_satisfaction(network_id);
 
         if is_online {
             saw_fuel_generator_online = true;
@@ -267,7 +267,7 @@ fn fuel_generator_adds_capacity() {
     );
 
     // Verify consumer produced items
-    let segment_arc = world.segment(segment_id).unwrap();
+    let segment_arc = universe.segment(segment_id).unwrap();
     let guard = segment_arc.lock().unwrap();
     let storage_items = guard.storages()[1].total_item_count();
     assert!(
@@ -286,16 +286,16 @@ fn fuel_generator_adds_capacity() {
 /// - Adding a fuel generator increases capacity headroom
 #[test]
 fn fuel_generator_increases_capacity_headroom() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator providing exactly enough
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = world.add_passive_generator(200);
-    world
+    let _gen = universe.add_passive_generator(200);
+    universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Covers 2 consumers exactly
 
@@ -315,15 +315,15 @@ fn fuel_generator_increases_capacity_headroom() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer1 → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Initial satisfaction should be 100% (200/200)
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
-    world.run();
-    checker.verify_world(&world);
-    let initial_satisfaction = world.power_satisfaction(network_id);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
+    universe.run();
+    checker.verify_world(&universe);
+    let initial_satisfaction = universe.power_satisfaction(network_id);
     assert_eq!(
         initial_satisfaction, POWER_SCALE,
         "Initial satisfaction should be 100%"
@@ -332,10 +332,10 @@ fn fuel_generator_increases_capacity_headroom() {
     // Run until fuel generator comes online
     let mut saw_generator_online = false;
     for _ in 0..50 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
 
-        let segment_arc = world.segment(segment_id).unwrap();
+        let segment_arc = universe.segment(segment_id).unwrap();
         let guard = segment_arc.lock().unwrap();
         let gen_id = FactoryId::new(0);
         if guard.factory_arrays().state(gen_id).unwrap().is_online {
@@ -350,7 +350,7 @@ fn fuel_generator_increases_capacity_headroom() {
     );
 
     // Satisfaction should still be 100% (now with extra headroom)
-    let final_satisfaction = world.power_satisfaction(network_id);
+    let final_satisfaction = universe.power_satisfaction(network_id);
     assert_eq!(
         final_satisfaction, POWER_SCALE,
         "Satisfaction should remain 100% with extra capacity"

@@ -221,12 +221,12 @@ pub const TICK_NEVER: Ticks = Ticks::MAX;
 /// Constrained to `1..=ITEM_SIZE` (128), so u8 is sufficient.
 pub type BeltSpeed = u8;
 
-/// Belt distance in world units.
+/// Belt distance in universe units.
 ///
 /// Max belt = 65535 distance units = ~511 items (at ITEM_SIZE=128).
 pub type BeltDistance = u16;
 
-/// The size of a single item in world units.
+/// The size of a single item in universe units.
 /// This value should remain a power of two for performance reasons.
 pub const ITEM_SIZE: u16 = 128;
 
@@ -275,10 +275,10 @@ pub struct FluidBatch {
 }
 
 // =============================================================================
-// World and Segment IDs
+// Universe and Segment IDs
 // =============================================================================
 
-/// Unique identifier for a segment within the world.
+/// Unique identifier for a segment within the universe.
 ///
 /// Uses generational indexing for stale segment detection:
 /// - `index`: Slot index (0-65535)
@@ -506,6 +506,12 @@ pub enum NodeId {
 // =============================================================================
 
 define_simple_id!(SlotLimitConfigId, u32);
+
+// =============================================================================
+// World ID (Universe-scoped)
+// =============================================================================
+
+define_simple_id!(WorldId, u16);
 
 // =============================================================================
 // Power IDs (Globally Unique - no segment qualifier needed)
@@ -1119,7 +1125,7 @@ define_simple_id!(ResearchTypeId, u8);
 ///
 /// When a factory with this config completes a production cycle, the specified
 /// amount is accumulated into a segment-local counter. After all segments run,
-/// the World merges counters into a persistent accumulator that game code drains.
+/// the Universe merges counters into a persistent accumulator that game code drains.
 #[derive(
     Debug,
     Clone,

@@ -42,7 +42,7 @@
 //! For single-player games with no network, use `factory_host::ListenHost`
 //! (in the `factory-host` crate) instead of `NetworkedClient`. `ListenHost`
 //! runs the authoritative server tick path and a local client sidecar
-//! against one shared `World` in a single process.
+//! against one shared `Universe` in a single process.
 //!
 //! ```ignore
 //! use factory_host::ListenHost;
@@ -133,7 +133,7 @@ use std::sync::{Arc, Mutex};
 use factory_core::logistics::StorageMode;
 use factory_core::power::PowerNetwork;
 use factory_core::world::segment::Segment;
-use factory_core::world::{World, WorldSnapshot};
+use factory_core::world::{Universe, UniverseSnapshot};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, CommitMode, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
@@ -188,7 +188,7 @@ pub enum ClientInput {
         /// Mutations that were applied at this tick (from `ServerTick::mutations_applied`).
         /// Client uses these for ID mapping confirmations.
         mutations_applied: Vec<AppliedMutation>,
-        /// Authoritative `World::state_hash` for this tick if the server
+        /// Authoritative `Universe::state_hash` for this tick if the server
         /// emitted one (only non-`None` on `CHECKSUM_INTERVAL_TICKS`
         /// cadence ticks). Client compares against its own post-tick
         /// `state_hash` and emits `ClientOutput::RequestResync` on
@@ -199,9 +199,9 @@ pub enum ClientInput {
     ReceiveMutationScheduled(MutationScheduled),
     /// Received a mutation rejection from server (for our request).
     ReceiveMutationRejected(MutationRejected),
-    /// Received a full world snapshot from server (initial sync or resync).
-    ReceiveWorldSnapshot {
-        snapshot: Box<WorldSnapshot>,
+    /// Received a full universe snapshot from server (initial sync or resync).
+    ReceiveUniverseSnapshot {
+        snapshot: Box<UniverseSnapshot>,
         /// Mutations scheduled but not yet applied. Client queues these
         /// for future application at their `apply_at_tick`.
         pending_mutations: Vec<MutationScheduled>,
@@ -235,10 +235,10 @@ pub enum ClientOutput {
     MutationApplied(Box<AppliedMutation>),
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
-    /// Local `World::state_hash` diverged from the authoritative checksum
+    /// Local `Universe::state_hash` diverged from the authoritative checksum
     /// broadcast in `ServerTick::world_checksum`. Game layer should forward
     /// this to the server as `ServerInput::ClientRequestResync { at_tick,
-    /// local_checksum }` so the server ships a fresh `WorldSnapshot`.
+    /// local_checksum }` so the server ships a fresh `UniverseSnapshot`.
     /// The client auto-rate-limits: no further `RequestResync` outputs
     /// fire until the snapshot arrives and clears the in-flight flag.
     RequestResync { at_tick: Ticks, local_checksum: u64 },
@@ -263,14 +263,14 @@ pub struct ClientSubsystem {
     next_request_id: u64,
     /// Set when `handle_tick` detected a checksum mismatch and emitted a
     /// `RequestResync` output. Suppresses further resync requests until a
-    /// `WorldSnapshot` arrives (which clears the flag in
+    /// `UniverseSnapshot` arrives (which clears the flag in
     /// `handle_world_snapshot`). Rate-limit fallback so a persistent
     /// desync can't spam the server.
     awaiting_resync: bool,
 }
 
 /// Owns a `SimHost` plus a `ClientSubsystem` sidecar. Top-level container
-/// for networked and offline client deployments; sole owner of `World` on
+/// for networked and offline client deployments; sole owner of `Universe` on
 /// the client side.
 pub struct NetworkedClient {
     host: factory_core::SimHost,
@@ -278,18 +278,18 @@ pub struct NetworkedClient {
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ClientSubsystem` plus a
-/// `World` borrowed from an external `SimHost`. Methods that need to mutate
-/// `World` and `ClientSubsystem` fields (caches, scheduled mutations, etc.) at
+/// `Universe` borrowed from an external `SimHost`. Methods that need to mutate
+/// `Universe` and `ClientSubsystem` fields (caches, scheduled mutations, etc.) at
 /// the same time live here instead of on `ClientSubsystem`, so the borrow
 /// checker can see the two borrows as disjoint fields of the view.
 ///
 /// Constructed by `NetworkedClient::view_mut` (and in the future by
-/// `ListenHost`), which owns the `SimHost` and hands out the `&mut World`.
+/// `ListenHost`), which owns the `SimHost` and hands out the `&mut Universe`.
 /// Internal helpers called from multiple `ClientView` methods take disjoint
-/// field parameters directly (`&mut World`, `&mut ClientServices`, …) as
+/// field parameters directly (`&mut Universe`, `&mut ClientServices`, …) as
 /// free functions to avoid coarse `&mut self` reborrows.
 pub struct ClientView<'a> {
-    world: &'a mut World,
+    universe: &'a mut Universe,
     client: &'a mut ClientSubsystem,
 }
 
@@ -297,7 +297,7 @@ impl NetworkedClient {
     /// Creates a new networked client (starts in `AwaitingWelcome` state).
     pub fn new() -> Self {
         Self {
-            host: factory_core::SimHost::new(World::new()),
+            host: factory_core::SimHost::new(Universe::new()),
             client: ClientSubsystem {
                 services: ClientServices::new(),
                 state: ClientState::AwaitingWelcome,
@@ -318,10 +318,10 @@ impl NetworkedClient {
     /// server tick path, so it is NOT appropriate for gameplay. Use
     /// [`factory_host::ListenHost`] for single-player, which wraps a
     /// standalone client plus an authoritative `ServerSubsystem` against
-    /// one shared `World`.
+    /// one shared `Universe`.
     pub fn new_standalone() -> Self {
         Self {
-            host: factory_core::SimHost::new(World::new()),
+            host: factory_core::SimHost::new(Universe::new()),
             client: ClientSubsystem {
                 services: ClientServices::new(),
                 state: ClientState::Running,
@@ -334,10 +334,10 @@ impl NetworkedClient {
         }
     }
 
-    /// Returns a transient `ClientView` bundling `&mut World` with the sidecar.
+    /// Returns a transient `ClientView` bundling `&mut Universe` with the sidecar.
     pub fn view_mut(&mut self) -> ClientView<'_> {
         ClientView {
-            world: self.host.world_mut(),
+            universe: self.host.universe_mut(),
             client: &mut self.client,
         }
     }
@@ -350,7 +350,7 @@ impl NetworkedClient {
     /// Returns a mutable reference to the underlying `SimHost`.
     ///
     /// Used by `factory-host::ListenHost` to construct transient `ServerView`s
-    /// over the client's world without duplicating `World` ownership.
+    /// over the client's universe without duplicating `Universe` ownership.
     pub fn host_mut(&mut self) -> &mut factory_core::SimHost {
         &mut self.host
     }
@@ -372,7 +372,7 @@ impl NetworkedClient {
 
     /// Returns the current simulation tick.
     pub fn current_tick(&self) -> Ticks {
-        self.host.world().current_tick()
+        self.host.universe().current_tick()
     }
 
     // -------------------------------------------------------------------------
@@ -381,17 +381,17 @@ impl NetworkedClient {
 
     /// Drains all accumulated research points, resetting the accumulator.
     pub fn drain_research(&mut self) -> DenseMap<ResearchTypeId, u64> {
-        self.host.world_mut().drain_research()
+        self.host.universe_mut().drain_research()
     }
 
     /// Returns the current accumulated research points without draining.
     pub fn research_accumulated(&self) -> &DenseMap<ResearchTypeId, u64> {
-        self.host.world().research_accumulated()
+        self.host.universe().research_accumulated()
     }
 
     /// Returns accumulated points for a specific research type.
     pub fn research_points(&self, research_type: ResearchTypeId) -> u64 {
-        self.host.world().research_points(research_type)
+        self.host.universe().research_points(research_type)
     }
 
     // -------------------------------------------------------------------------
@@ -401,37 +401,37 @@ impl NetworkedClient {
     /// Sets a cap for a research type. Factories producing that type are
     /// output-blocked when accumulated >= cap.
     pub fn set_research_cap(&mut self, rt: ResearchTypeId, cap: u64) {
-        self.host.world_mut().set_research_cap(rt, cap);
+        self.host.universe_mut().set_research_cap(rt, cap);
     }
 
     /// Removes a cap for a research type, unblocking any blocked factories.
     pub fn remove_research_cap(&mut self, rt: ResearchTypeId) {
-        self.host.world_mut().remove_research_cap(rt);
+        self.host.universe_mut().remove_research_cap(rt);
     }
 
     /// Returns the cap for a research type, or None if uncapped.
     pub fn research_cap(&self, rt: ResearchTypeId) -> Option<u64> {
-        self.host.world().research_cap(rt)
+        self.host.universe().research_cap(rt)
     }
 
     /// Returns all research caps.
     pub fn research_caps(&self) -> &DenseMap<ResearchTypeId, u64> {
-        self.host.world().research_caps()
+        self.host.universe().research_caps()
     }
 
     /// Returns true if a research type is currently at or above its cap.
     pub fn is_research_capped(&self, rt: ResearchTypeId) -> bool {
-        self.host.world().is_research_capped(rt)
+        self.host.universe().is_research_capped(rt)
     }
 
-    /// Returns a reference to the world.
-    pub fn world(&self) -> &World {
-        self.host.world()
+    /// Returns a reference to the universe.
+    pub fn universe(&self) -> &Universe {
+        self.host.universe()
     }
 
     /// Returns a copy of the stack size configuration.
     pub fn stack_size_config(&self) -> StackSizeConfig {
-        self.host.world().stack_size_config().clone()
+        self.host.universe().stack_size_config().clone()
     }
 
     /// Replaces the stack size configuration.
@@ -440,17 +440,17 @@ impl NetworkedClient {
     /// `&mut ClientSubsystem` borrow and block `tick()` for the reference's
     /// lifetime.
     pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
-        self.host.world_mut().set_stack_size_config(config);
+        self.host.universe_mut().set_stack_size_config(config);
     }
 
     /// Registers a new slot limit config and returns its ID.
     pub fn add_slot_limit_config(&mut self, config: SlotLimitConfig) -> SlotLimitConfigId {
-        self.host.world_mut().add_slot_limit_config(config)
+        self.host.universe_mut().add_slot_limit_config(config)
     }
 
     /// Returns a copy of the slot limit config for the given ID.
     pub fn slot_limit_config(&self, id: SlotLimitConfigId) -> Option<SlotLimitConfig> {
-        self.host.world().slot_limit_config(id).cloned()
+        self.host.universe().slot_limit_config(id).cloned()
     }
 
     /// Replaces the slot limit config at `id`. Returns `true` if the ID was valid.
@@ -459,7 +459,7 @@ impl NetworkedClient {
         id: SlotLimitConfigId,
         config: SlotLimitConfig,
     ) -> bool {
-        self.host.world_mut().set_slot_limit_config(id, config)
+        self.host.universe_mut().set_slot_limit_config(id, config)
     }
 
     /// Returns a reference to the client services.
@@ -477,7 +477,7 @@ impl NetworkedClient {
         match input {
             ClientInput::ReceiveWelcome {
                 assigned_segments,
-                initial_tick: _, // TODO(netcode): Use initial_tick to sync world tick counter on mid-session join
+                initial_tick: _, // TODO(netcode): Use initial_tick to sync universe tick counter on mid-session join
             } => self.handle_welcome(assigned_segments),
             ClientInput::LoadSegment {
                 segment_id,
@@ -495,7 +495,7 @@ impl NetworkedClient {
             ClientInput::ReceiveMutationRejected(rejected) => {
                 self.handle_mutation_rejected(rejected)
             }
-            ClientInput::ReceiveWorldSnapshot {
+            ClientInput::ReceiveUniverseSnapshot {
                 snapshot,
                 pending_mutations,
             } => self.handle_world_snapshot(*snapshot, pending_mutations),
@@ -579,7 +579,7 @@ impl NetworkedClient {
     /// Use this in offline mode for setup. In networked mode, use the
     /// `ReceiveWelcome` + `LoadSegment` protocol instead.
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
-        self.host.world_mut().add_segment(segment)
+        self.host.universe_mut().add_segment(segment)
     }
 
     /// Inserts a segment with a specific ID (for client sync with server-assigned IDs).
@@ -590,10 +590,10 @@ impl NetworkedClient {
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        self.host.world_mut().insert_segment(id, segment)
+        self.host.universe_mut().insert_segment(id, segment)
     }
 
-    /// Directly adds a power network to the client's world.
+    /// Directly adds a power network to the client's universe.
     ///
     /// Use this in offline mode for setup.
     pub fn add_power_network(
@@ -601,13 +601,13 @@ impl NetworkedClient {
         id: PowerNetworkId,
         network: PowerNetwork,
     ) -> Result<(), InsertError<PowerNetworkId>> {
-        self.host.world_mut().insert_power_network(id, network)
+        self.host.universe_mut().insert_power_network(id, network)
     }
 
     /// Mutates a segment and automatically prunes caches for removed entities.
     ///
     /// This is the preferred way to mutate segments from game code. It wraps
-    /// [`World::mutate_segment()`] and handles:
+    /// [`Universe::mutate_segment()`] and handles:
     /// - Removing belt cache entries for removed belts (including cascade)
     /// - Unobserving removed factories from factory and fluid buffer caches
     /// - Selectively invalidating buffer ID caches for removed or resized factories
@@ -627,105 +627,105 @@ impl NetworkedClient {
 
     /// Returns an Arc to a local segment for locking.
     pub fn segment(&self, id: SegmentId) -> Option<Arc<Mutex<Segment>>> {
-        self.host.world().segment(id)
+        self.host.universe().segment(id)
     }
 
     // === Entity Query Methods ===
 
     /// Returns connection topology info for a router.
     pub fn router_info(&self, router: RouterRef) -> Option<RouterInfo> {
-        self.host.world().router_info(router)
+        self.host.universe().router_info(router)
     }
 
     /// Returns the current status of a factory (producing, stalled, idle, etc.).
     pub fn factory_status(&self, factory: FactoryRef) -> Option<FactoryStatus> {
-        self.host.world().factory_status(factory)
+        self.host.universe().factory_status(factory)
     }
 
     /// Returns the power satisfaction ratio for a factory (0-1024, where 1024 = 100%).
     pub fn factory_satisfaction(&self, factory: FactoryRef) -> Option<u64> {
-        self.host.world().factory_satisfaction(factory)
+        self.host.universe().factory_satisfaction(factory)
     }
 
     /// Returns which power network a factory is connected to.
     pub fn factory_power_network(&self, factory: FactoryRef) -> Option<PowerNetworkId> {
-        self.host.world().factory_power_network(factory)
+        self.host.universe().factory_power_network(factory)
     }
 
     /// Returns full network stats for a factory's power network.
     pub fn factory_network_stats(&self, factory: FactoryRef) -> Option<NetworkStats> {
-        self.host.world().factory_network_stats(factory)
+        self.host.universe().factory_network_stats(factory)
     }
 
     /// Returns the actual joules delivered per tick to a factory.
     ///
     /// This is the absolute energy amount, unlike satisfaction which is a ratio.
     pub fn factory_power_delivered(&self, factory: FactoryRef) -> Option<u64> {
-        self.host.world().factory_power_delivered(factory)
+        self.host.universe().factory_power_delivered(factory)
     }
 
     // === Segment Queries ===
 
     /// Returns the number of factories in a segment.
     pub fn factory_count(&self, segment: SegmentId) -> Option<usize> {
-        self.host.world().factory_count(segment)
+        self.host.universe().factory_count(segment)
     }
 
     /// Returns the number of alive belts in a segment.
     pub fn belt_count(&self, segment: SegmentId) -> Option<usize> {
-        self.host.world().belt_count(segment)
+        self.host.universe().belt_count(segment)
     }
 
     /// Returns the number of storages in a segment.
     pub fn storage_count(&self, segment: SegmentId) -> Option<usize> {
-        self.host.world().storage_count(segment)
+        self.host.universe().storage_count(segment)
     }
 
     /// Returns the number of alive routers in a segment.
     pub fn router_count(&self, segment: SegmentId) -> Option<usize> {
-        self.host.world().router_count(segment)
+        self.host.universe().router_count(segment)
     }
 
     // === Power Network Queries ===
 
     /// Returns the power satisfaction ratio for a network (0-1024, where 1024 = 100%).
     pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
-        self.host.world().power_satisfaction(network_id)
+        self.host.universe().power_satisfaction(network_id)
     }
 
     /// Returns full stats for a power network (production, consumption, satisfaction, capacity).
     pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
-        self.host.world().network_stats(network_id)
+        self.host.universe().network_stats(network_id)
     }
 
     /// Returns network stats for the network containing a specific power node.
     pub fn power_node_stats(&self, node_id: PowerNodeId) -> Option<NetworkStats> {
-        self.host.world().power_node_stats(node_id)
+        self.host.universe().power_node_stats(node_id)
     }
 
     /// Returns the network ID that contains a specific power node.
     pub fn network_for_node(&self, node: PowerNodeId) -> Option<PowerNetworkId> {
-        self.host.world().network_for_node(node)
+        self.host.universe().network_for_node(node)
     }
 
     /// Returns the network ID that a powered entity is attached to.
     pub fn network_for_entity(&self, entity: PoweredEntityId) -> Option<PowerNetworkId> {
-        self.host.world().network_for_entity(entity)
+        self.host.universe().network_for_entity(entity)
     }
 
     /// Returns all power nodes in a network.
     pub fn nodes_in_network(&self, network: PowerNetworkId) -> Vec<PowerNodeId> {
-        self.host.world().nodes_in_network(network)
+        self.host.universe().nodes_in_network(network)
     }
 
     /// Returns all powered entities attached to a specific power node.
     pub fn entities_on_node(&self, node: PowerNodeId) -> Vec<PoweredEntityId> {
-        self.host.world().entities_on_node(node)
+        self.host.universe().entities_on_node(node)
     }
 
     /// Returns the number of power networks.
     pub fn power_network_count(&self) -> usize {
-        self.host.world().power_network_count()
+        self.host.universe().power_network_count()
     }
 
     // === Fluid Network Management ===
@@ -738,27 +738,27 @@ impl NetworkedClient {
         &mut self,
         network: FluidNetworkRef,
     ) -> Result<FluidFlushResult, FluidNetworkError> {
-        self.host.world_mut().flush_fluid_network(network)
+        self.host.universe_mut().flush_fluid_network(network)
     }
 
     /// Returns the number of fluid networks.
     pub fn fluid_network_count(&self) -> usize {
-        self.host.world().fluid_network_count()
+        self.host.universe().fluid_network_count()
     }
 
     /// Returns the fluid satisfaction ratio for a network (0-1024, where 1024 = 100%).
     pub fn fluid_satisfaction(&self, network: FluidNetworkRef) -> u64 {
-        self.host.world().fluid_satisfaction(network)
+        self.host.universe().fluid_satisfaction(network)
     }
 
     /// Returns the pool level and capacity for a fluid network.
     pub fn fluid_pool_level(&self, network: FluidNetworkRef) -> Option<(FluidVolume, FluidVolume)> {
-        self.host.world().fluid_pool_level(network)
+        self.host.universe().fluid_pool_level(network)
     }
 
     /// Returns full stats for a fluid network.
     pub fn fluid_network_stats(&self, network: FluidNetworkRef) -> Option<FluidNetworkStats> {
-        self.host.world().fluid_network_stats(network)
+        self.host.universe().fluid_network_stats(network)
     }
 
     // === Fluid Node Management ===
@@ -771,7 +771,7 @@ impl NetworkedClient {
         &mut self,
         segment_id: SegmentId,
     ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
-        self.host.world_mut().add_fluid_node(segment_id)
+        self.host.universe_mut().add_fluid_node(segment_id)
     }
 
     /// Removes a fluid node and all its connections.
@@ -782,7 +782,7 @@ impl NetworkedClient {
         &mut self,
         node: FluidNodeRef,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
-        let result = self.host.world_mut().remove_fluid_node(node)?;
+        let result = self.host.universe_mut().remove_fluid_node(node)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
@@ -796,7 +796,7 @@ impl NetworkedClient {
         a: FluidNodeRef,
         b: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        let result = self.host.world_mut().connect_fluid_nodes(a, b)?;
+        let result = self.host.universe_mut().connect_fluid_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
@@ -811,34 +811,34 @@ impl NetworkedClient {
         a: FluidNodeRef,
         b: FluidNodeRef,
     ) -> Result<FluidDisconnectionMutationResult, FluidNodeError> {
-        let result = self.host.world_mut().disconnect_fluid_nodes(a, b)?;
+        let result = self.host.universe_mut().disconnect_fluid_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
 
     /// Returns the network ref for a fluid node.
     pub fn network_for_fluid_node(&self, node: FluidNodeRef) -> Option<FluidNetworkRef> {
-        self.host.world().network_for_fluid_node(node)
+        self.host.universe().network_for_fluid_node(node)
     }
 
     /// Returns all nodes in a fluid network.
     pub fn fluid_nodes_in_network(&self, network: FluidNetworkRef) -> Vec<FluidNodeId> {
-        self.host.world().fluid_nodes_in_network(network)
+        self.host.universe().fluid_nodes_in_network(network)
     }
 
     /// Returns all entities attached to a fluid node.
     pub fn entities_on_fluid_node(&self, node: FluidNodeRef) -> Vec<FluidEntityId> {
-        self.host.world().entities_on_fluid_node(node)
+        self.host.universe().entities_on_fluid_node(node)
     }
 
     /// Returns all entities in a fluid network (across all nodes).
     pub fn entities_in_fluid_network(&self, network: FluidNetworkRef) -> Vec<FluidEntityId> {
-        self.host.world().entities_in_fluid_network(network)
+        self.host.universe().entities_in_fluid_network(network)
     }
 
     /// Returns all fluid network refs currently in use.
     pub fn fluid_network_ids(&self) -> Vec<FluidNetworkRef> {
-        self.host.world().fluid_network_ids()
+        self.host.universe().fluid_network_ids()
     }
 
     // === Fluid Tank Management (Node-based) ===
@@ -851,7 +851,7 @@ impl NetworkedClient {
         node: FluidNodeRef,
         capacity: FluidVolume,
     ) -> Result<FluidTankId, FluidNodeError> {
-        self.host.world_mut().add_tank(node, capacity)
+        self.host.universe_mut().add_tank(node, capacity)
     }
 
     /// Removes a tank from its fluid node.
@@ -860,7 +860,7 @@ impl NetworkedClient {
         segment_id: SegmentId,
         tank_id: FluidTankId,
     ) -> Result<FluidVolume, FluidNodeError> {
-        self.host.world_mut().remove_tank(segment_id, tank_id)
+        self.host.universe_mut().remove_tank(segment_id, tank_id)
     }
 
     /// Returns the capacity of a tank.
@@ -869,12 +869,12 @@ impl NetworkedClient {
         segment_id: SegmentId,
         tank_id: FluidTankId,
     ) -> Option<FluidVolume> {
-        self.host.world().tank_capacity(segment_id, tank_id)
+        self.host.universe().tank_capacity(segment_id, tank_id)
     }
 
     /// Returns the node a tank is attached to.
     pub fn tank_node(&self, segment_id: SegmentId, tank_id: FluidTankId) -> Option<FluidNodeId> {
-        self.host.world().tank_node(segment_id, tank_id)
+        self.host.universe().tank_node(segment_id, tank_id)
     }
 
     // === Fluid Passive Source Management ===
@@ -888,7 +888,7 @@ impl NetworkedClient {
         rate: FluidRate,
     ) -> Result<PassiveFluidSourceId, FluidNodeError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .add_passive_fluid_source(segment_id, rate)
     }
 
@@ -899,7 +899,7 @@ impl NetworkedClient {
         source_id: PassiveFluidSourceId,
     ) -> Result<FluidRate, PassiveFluidSourceError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .remove_passive_fluid_source(segment_id, source_id)
     }
 
@@ -913,7 +913,7 @@ impl NetworkedClient {
         node: FluidNodeId,
     ) -> Result<(), FluidNodeError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .attach_passive_fluid_source(segment_id, source_id, node)
     }
 
@@ -924,7 +924,7 @@ impl NetworkedClient {
         source_id: PassiveFluidSourceId,
     ) -> Result<(), PassiveFluidSourceError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .detach_passive_fluid_source(segment_id, source_id)
     }
 
@@ -934,7 +934,9 @@ impl NetworkedClient {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Option<FluidRate> {
-        self.host.world().passive_source_rate(segment_id, source_id)
+        self.host
+            .universe()
+            .passive_source_rate(segment_id, source_id)
     }
 
     /// Returns the node a passive fluid source is attached to, or `None` if unattached.
@@ -943,7 +945,9 @@ impl NetworkedClient {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Option<FluidNodeId> {
-        self.host.world().passive_source_node(segment_id, source_id)
+        self.host
+            .universe()
+            .passive_source_node(segment_id, source_id)
     }
 
     // === Fluid Factory Port Connection ===
@@ -958,10 +962,10 @@ impl NetworkedClient {
         input_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        let result = self
-            .host
-            .world_mut()
-            .connect_fluid_input(factory, input_index, junction)?;
+        let result =
+            self.host
+                .universe_mut()
+                .connect_fluid_input(factory, input_index, junction)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
@@ -977,7 +981,7 @@ impl NetworkedClient {
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         let result = self
             .host
-            .world_mut()
+            .universe_mut()
             .disconnect_fluid_input(factory, input_index)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
@@ -993,10 +997,10 @@ impl NetworkedClient {
         output_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        let result = self
-            .host
-            .world_mut()
-            .connect_fluid_output(factory, output_index, junction)?;
+        let result =
+            self.host
+                .universe_mut()
+                .connect_fluid_output(factory, output_index, junction)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
@@ -1012,7 +1016,7 @@ impl NetworkedClient {
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         let result = self
             .host
-            .world_mut()
+            .universe_mut()
             .disconnect_fluid_output(factory, output_index)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
@@ -1029,7 +1033,7 @@ impl NetworkedClient {
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
         let result = self
             .host
-            .world_mut()
+            .universe_mut()
             .connect_factory_fluid_ports(port_a, port_b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
@@ -1039,12 +1043,12 @@ impl NetworkedClient {
 
     /// Returns full storage state including raw slot contents.
     pub fn storage_info(&self, storage: StorageRef) -> Option<ObservedStorageState> {
-        self.host.world().storage_info(storage)
+        self.host.universe().storage_info(storage)
     }
 
     /// Returns the total item count in a storage.
     pub fn storage_item_count(&self, storage: StorageRef) -> Option<u32> {
-        self.host.world().storage_item_count(storage)
+        self.host.universe().storage_item_count(storage)
     }
 
     /// Returns the item count for a specific type in a storage.
@@ -1054,7 +1058,7 @@ impl NetworkedClient {
         item_type: ItemType,
     ) -> Option<u32> {
         self.host
-            .world()
+            .universe()
             .storage_item_count_by_type(storage, item_type)
     }
 
@@ -1066,7 +1070,7 @@ impl NetworkedClient {
         stack: Stack,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .storage_set_slot(storage, index, stack)
     }
 
@@ -1076,7 +1080,7 @@ impl NetworkedClient {
         storage: StorageRef,
         index: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.host.world_mut().storage_take_slot(storage, index)
+        self.host.universe_mut().storage_take_slot(storage, index)
     }
 
     /// Moves a stack from one slot to another within a storage.
@@ -1086,7 +1090,9 @@ impl NetworkedClient {
         from: usize,
         to: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.host.world_mut().storage_move_stack(storage, from, to)
+        self.host
+            .universe_mut()
+            .storage_move_stack(storage, from, to)
     }
 
     /// Splits items from one slot into another within a storage.
@@ -1098,7 +1104,7 @@ impl NetworkedClient {
         to: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .storage_split_stack(storage, from, count, to)
     }
 
@@ -1108,7 +1114,9 @@ impl NetworkedClient {
         storage: StorageRef,
         stacks: &[Stack],
     ) -> Result<Vec<Stack>, SegmentEntityError> {
-        self.host.world_mut().storage_push_stacks(storage, stacks)
+        self.host
+            .universe_mut()
+            .storage_push_stacks(storage, stacks)
     }
 
     /// Pulls items from a storage as stacks.
@@ -1119,7 +1127,7 @@ impl NetworkedClient {
         stack_size: u16,
     ) -> Result<Vec<MultiStack>, SegmentEntityError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .storage_pull(storage, max_stacks, stack_size)
     }
 
@@ -1129,14 +1137,14 @@ impl NetworkedClient {
         storage: StorageRef,
         mode: StorageMode,
     ) -> Result<(), SegmentEntityError> {
-        self.host.world_mut().set_storage_mode(storage, mode)
+        self.host.universe_mut().set_storage_mode(storage, mode)
     }
 
     /// Returns the slot limit config ID for a storage.
     ///
     /// Returns `None` if the segment or storage doesn't exist.
     pub fn storage_slot_limit_config_id(&self, storage: StorageRef) -> Option<SlotLimitConfigId> {
-        self.host.world().storage_slot_limit_config_id(storage)
+        self.host.universe().storage_slot_limit_config_id(storage)
     }
 
     /// Sets the slot limit config ID for a storage.
@@ -1146,7 +1154,7 @@ impl NetworkedClient {
         config_id: SlotLimitConfigId,
     ) -> Result<(), SegmentEntityError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .set_storage_slot_limit_config_id(storage, config_id)
     }
 
@@ -1163,7 +1171,7 @@ impl NetworkedClient {
         if let Some(cache) = self.client.services.buffer_cache(factory.segment)
             && let Some(cached) = cache.get(factory.local)
         {
-            let arc = self.host.world().segment(factory.segment)?;
+            let arc = self.host.universe().segment(factory.segment)?;
             let seg = arc.lock().expect("segment lock poisoned");
             return Some(FactoryBufferInfo {
                 inputs: cached
@@ -1178,7 +1186,7 @@ impl NetworkedClient {
                     .collect(),
             });
         }
-        self.host.world().factory_buffer_info(factory)
+        self.host.universe().factory_buffer_info(factory)
     }
 
     /// Returns the number of input and output buffer ports for a factory.
@@ -1197,7 +1205,7 @@ impl NetworkedClient {
             return Some((cached.inputs.len(), cached.outputs.len()));
         }
         // Cache miss — fall back to segment lock
-        let info = self.host.world().factory_buffer_info(factory)?;
+        let info = self.host.universe().factory_buffer_info(factory)?;
         Some((info.inputs.len(), info.outputs.len()))
     }
 
@@ -1220,12 +1228,12 @@ impl NetworkedClient {
                 FactoryBufferPort::Input(idx) => *cached.inputs.get(idx)?,
                 FactoryBufferPort::Output(idx) => *cached.outputs.get(idx)?,
             };
-            let arc = self.host.world().segment(factory.segment)?;
+            let arc = self.host.universe().segment(factory.segment)?;
             let seg = arc.lock().expect("segment lock poisoned");
             return seg.buffer_slot_info(buffer_id);
         }
         // Cache miss — build full info and extract the requested slot
-        let info = self.host.world().factory_buffer_info(factory)?;
+        let info = self.host.universe().factory_buffer_info(factory)?;
         match port {
             FactoryBufferPort::Input(idx) => info.inputs.into_iter().nth(idx),
             FactoryBufferPort::Output(idx) => info.outputs.into_iter().nth(idx),
@@ -1245,7 +1253,7 @@ impl NetworkedClient {
         stack: Stack,
     ) -> Result<u16, SegmentEntityError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .factory_buffer_push(factory, port, stack)
     }
 
@@ -1262,7 +1270,7 @@ impl NetworkedClient {
         count: u16,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .factory_buffer_pull(factory, port, count)
     }
 
@@ -1274,7 +1282,10 @@ impl NetworkedClient {
         entity: PoweredEntityId,
         node: PowerNodeId,
     ) -> Result<PowerAttachResult, PowerNodeError> {
-        let result = self.host.world_mut().attach_to_power_node(entity, node)?;
+        let result = self
+            .host
+            .universe_mut()
+            .attach_to_power_node(entity, node)?;
         let PoweredEntityId::Factory(factory_ref) = entity;
         self.sync_factory_cache_for_ref(factory_ref);
         Ok(result)
@@ -1285,7 +1296,7 @@ impl NetworkedClient {
         &mut self,
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
-        let result = self.host.world_mut().detach_from_power(entity)?;
+        let result = self.host.universe_mut().detach_from_power(entity)?;
         let PoweredEntityId::Factory(factory_ref) = entity;
         self.sync_factory_cache_for_ref(factory_ref);
         Ok(result)
@@ -1297,7 +1308,7 @@ impl NetworkedClient {
         a: PowerNodeId,
         b: PowerNodeId,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
-        let result = self.host.world_mut().connect_power_nodes(a, b)?;
+        let result = self.host.universe_mut().connect_power_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
@@ -1308,7 +1319,7 @@ impl NetworkedClient {
         a: PowerNodeId,
         b: PowerNodeId,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
-        let result = self.host.world_mut().disconnect_power_nodes(a, b)?;
+        let result = self.host.universe_mut().disconnect_power_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
@@ -1317,21 +1328,23 @@ impl NetworkedClient {
     ///
     /// The node is created in its own singleton network.
     pub fn add_power_node(&mut self) -> PowerNodeId {
-        self.host.world_mut().add_power_node()
+        self.host.universe_mut().add_power_node()
     }
 
     /// Removes a power node and all its connections.
     ///
     /// Attached entities become unpowered. May cause network splits.
     pub fn remove_power_node(&mut self, node_id: PowerNodeId) -> Result<(), PowerNodeError> {
-        self.host.world_mut().remove_power_node(node_id)
+        self.host.universe_mut().remove_power_node(node_id)
     }
 
     /// Creates a new passive generator with the given output rate.
     ///
     /// Starts unattached. Attach to a power node via [`attach_passive_generator`].
     pub fn add_passive_generator(&mut self, output_per_tick: CompactPower) -> PassiveGeneratorId {
-        self.host.world_mut().add_passive_generator(output_per_tick)
+        self.host
+            .universe_mut()
+            .add_passive_generator(output_per_tick)
     }
 
     /// Removes a passive generator. If attached, detaches from its network first.
@@ -1339,7 +1352,7 @@ impl NetworkedClient {
         &mut self,
         id: PassiveGeneratorId,
     ) -> Result<CompactPower, PassiveGeneratorError> {
-        self.host.world_mut().remove_passive_generator(id)
+        self.host.universe_mut().remove_passive_generator(id)
     }
 
     /// Attaches a passive generator to a power node.
@@ -1350,7 +1363,7 @@ impl NetworkedClient {
         id: PassiveGeneratorId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
-        self.host.world_mut().attach_passive_generator(id, node)
+        self.host.universe_mut().attach_passive_generator(id, node)
     }
 
     /// Detaches a passive generator from its power node.
@@ -1358,7 +1371,7 @@ impl NetworkedClient {
         &mut self,
         id: PassiveGeneratorId,
     ) -> Result<(), PassiveGeneratorError> {
-        self.host.world_mut().detach_passive_generator(id)
+        self.host.universe_mut().detach_passive_generator(id)
     }
 
     // === Energy Buffer Management ===
@@ -1366,7 +1379,7 @@ impl NetworkedClient {
     /// Creates a new energy buffer with the given capacity (Joules).
     /// Starts empty and unattached.
     pub fn add_energy_buffer(&mut self, capacity: CompactEnergy) -> EnergyBufferId {
-        self.host.world_mut().add_energy_buffer(capacity)
+        self.host.universe_mut().add_energy_buffer(capacity)
     }
 
     /// Removes an energy buffer. If attached, detaches first.
@@ -1374,7 +1387,7 @@ impl NetworkedClient {
         &mut self,
         id: EnergyBufferId,
     ) -> Result<EnergyBufferInfo, EnergyBufferError> {
-        self.host.world_mut().remove_energy_buffer(id)
+        self.host.universe_mut().remove_energy_buffer(id)
     }
 
     /// Attaches an energy buffer to a power node.
@@ -1383,7 +1396,7 @@ impl NetworkedClient {
         id: EnergyBufferId,
         node: PowerNodeId,
     ) -> Result<(), EnergyBufferError> {
-        self.host.world_mut().attach_energy_buffer(id, node)
+        self.host.universe_mut().attach_energy_buffer(id, node)
     }
 
     /// Detaches an energy buffer from its power node.
@@ -1393,17 +1406,17 @@ impl NetworkedClient {
         &mut self,
         id: EnergyBufferId,
     ) -> Result<CompactEnergy, EnergyBufferError> {
-        self.host.world_mut().detach_energy_buffer(id)
+        self.host.universe_mut().detach_energy_buffer(id)
     }
 
     /// Returns info about an energy buffer.
     pub fn energy_buffer_info(&self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
-        self.host.world().energy_buffer_info(id)
+        self.host.universe().energy_buffer_info(id)
     }
 
     /// Returns the current charge of an energy buffer.
     pub fn energy_buffer_charge(&self, id: EnergyBufferId) -> Option<CompactEnergy> {
-        self.host.world().energy_buffer_charge(id)
+        self.host.universe().energy_buffer_charge(id)
     }
 
     // =========================================================================
@@ -1414,7 +1427,7 @@ impl NetworkedClient {
     ///
     /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
     pub fn add_passive_consumer(&mut self, power: CompactPower) -> PassiveConsumerId {
-        self.host.world_mut().add_passive_consumer(power)
+        self.host.universe_mut().add_passive_consumer(power)
     }
 
     /// Removes a passive consumer. If attached, detaches from its network first.
@@ -1422,7 +1435,7 @@ impl NetworkedClient {
         &mut self,
         id: PassiveConsumerId,
     ) -> Result<CompactPower, PassiveConsumerError> {
-        self.host.world_mut().remove_passive_consumer(id)
+        self.host.universe_mut().remove_passive_consumer(id)
     }
 
     /// Attaches a passive consumer to a power node.
@@ -1431,7 +1444,7 @@ impl NetworkedClient {
         id: PassiveConsumerId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
-        self.host.world_mut().attach_passive_consumer(id, node)
+        self.host.universe_mut().attach_passive_consumer(id, node)
     }
 
     /// Detaches a passive consumer from its power node.
@@ -1439,7 +1452,7 @@ impl NetworkedClient {
         &mut self,
         id: PassiveConsumerId,
     ) -> Result<(), PassiveConsumerError> {
-        self.host.world_mut().detach_passive_consumer(id)
+        self.host.universe_mut().detach_passive_consumer(id)
     }
 
     /// Updates the drain rate of a passive consumer.
@@ -1448,12 +1461,14 @@ impl NetworkedClient {
         id: PassiveConsumerId,
         power: CompactPower,
     ) -> Result<(), PassiveConsumerError> {
-        self.host.world_mut().set_passive_consumer_power(id, power)
+        self.host
+            .universe_mut()
+            .set_passive_consumer_power(id, power)
     }
 
     /// Returns info about a passive consumer.
     pub fn passive_consumer_info(&self, id: PassiveConsumerId) -> Option<PassiveConsumerInfo> {
-        self.host.world().passive_consumer_info(id)
+        self.host.universe().passive_consumer_info(id)
     }
 
     // =========================================================================
@@ -1469,7 +1484,7 @@ impl NetworkedClient {
         charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
         self.host
-            .world_mut()
+            .universe_mut()
             .add_active_power_buffer(capacity, charge_rate)
     }
 
@@ -1480,7 +1495,7 @@ impl NetworkedClient {
         &mut self,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        let result = self.host.world_mut().remove_active_power_buffer(id);
+        let result = self.host.universe_mut().remove_active_power_buffer(id);
         if result.is_ok() {
             self.client.services.unobserve_active_power_buffer(id);
             self.client
@@ -1497,7 +1512,9 @@ impl NetworkedClient {
         id: ActivePowerBufferId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
-        self.host.world_mut().attach_active_power_buffer(id, node)
+        self.host
+            .universe_mut()
+            .attach_active_power_buffer(id, node)
     }
 
     /// Detaches an active power buffer from its power node.
@@ -1507,7 +1524,7 @@ impl NetworkedClient {
         &mut self,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.host.world_mut().detach_active_power_buffer(id)
+        self.host.universe_mut().detach_active_power_buffer(id)
     }
 
     /// Drains energy from an active power buffer.
@@ -1519,14 +1536,17 @@ impl NetworkedClient {
         id: ActivePowerBufferId,
         amount: CompactEnergy,
     ) -> Result<(), ActivePowerBufferError> {
-        let result = self.host.world_mut().drain_active_power_buffer(id, amount);
+        let result = self
+            .host
+            .universe_mut()
+            .drain_active_power_buffer(id, amount);
         if result.is_ok() {
             {
-                let tick = self.host.world().current_tick();
-                let world = self.host.world();
+                let tick = self.host.universe().current_tick();
+                let universe = self.host.universe();
                 self.client
                     .services
-                    .sync_single_active_power_buffer(id, world, tick);
+                    .sync_single_active_power_buffer(id, universe, tick);
             }
         }
         result
@@ -1537,12 +1557,12 @@ impl NetworkedClient {
         &self,
         id: ActivePowerBufferId,
     ) -> Option<ActivePowerBufferInfo> {
-        self.host.world().active_power_buffer_info(id)
+        self.host.universe().active_power_buffer_info(id)
     }
 
     /// Returns the current charge of an active power buffer.
     pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<CompactEnergy> {
-        self.host.world().active_power_buffer_charge(id)
+        self.host.universe().active_power_buffer_charge(id)
     }
 
     // === Active Power Buffer Cache ===
@@ -1567,10 +1587,10 @@ impl NetworkedClient {
     /// Immediately syncs cache entries for all observed buffers.
     pub fn set_observed_active_power_buffers(&mut self, ids: &[ActivePowerBufferId]) {
         self.client.services.set_observed_active_power_buffers(ids);
-        let tick = self.host.world().current_tick();
+        let tick = self.host.universe().current_tick();
         self.client
             .services
-            .sync_active_power_buffers(self.host.world(), tick);
+            .sync_active_power_buffers(self.host.universe(), tick);
     }
 
     /// Adds an active power buffer to the observation set.
@@ -1580,8 +1600,8 @@ impl NetworkedClient {
         self.client.services.observe_active_power_buffer(id);
         self.client.services.sync_single_active_power_buffer(
             id,
-            self.host.world(),
-            self.host.world().current_tick(),
+            self.host.universe(),
+            self.host.universe().current_tick(),
         );
     }
 
@@ -1605,7 +1625,7 @@ impl NetworkedClient {
         }
 
         // Collect satisfactions once for the entire batch
-        let power_satisfactions = self.host.world_mut().collect_network_satisfactions();
+        let power_satisfactions = self.host.universe_mut().collect_network_satisfactions();
 
         // Group factory IDs by segment to minimize segment locks
         let mut by_segment: HashMap<SegmentId, Vec<FactoryId>> = HashMap::new();
@@ -1617,7 +1637,7 @@ impl NetworkedClient {
         }
 
         for (segment_id, factory_ids) in by_segment {
-            if let Some(segment_arc) = self.host.world_mut().segment(segment_id) {
+            if let Some(segment_arc) = self.host.universe_mut().segment(segment_id) {
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 segment.set_network_satisfactions(&power_satisfactions);
                 for &factory_id in &factory_ids {
@@ -1716,14 +1736,14 @@ impl NetworkedClient {
 
     // === Segment Management ===
 
-    /// Removes a segment from the world.
+    /// Removes a segment from the universe.
     ///
     /// Clears all render caches for the segment and unregisters factory power
     /// consumers from power networks.
     ///
     /// Returns `true` if the segment was removed, `false` if it didn't exist.
     pub fn remove_segment(&mut self, segment_id: SegmentId) -> bool {
-        if !self.host.world_mut().remove_segment(segment_id) {
+        if !self.host.universe_mut().remove_segment(segment_id) {
             return false;
         }
         self.client.services.remove_segment(segment_id);
@@ -1734,7 +1754,7 @@ impl NetworkedClient {
 
     /// Adds a drone network and returns its ID.
     pub fn add_drone_network(&mut self) -> DroneNetworkId {
-        self.host.world_mut().add_drone_network()
+        self.host.universe_mut().add_drone_network()
     }
 
     /// Registers a transport cost config and returns its ID.
@@ -1742,7 +1762,7 @@ impl NetworkedClient {
         &mut self,
         config: factory_core::drone::TransportCostConfig,
     ) -> TransportCostConfigId {
-        self.host.world_mut().add_transport_cost_config(config)
+        self.host.universe_mut().add_transport_cost_config(config)
     }
 
     /// Replaces the transport cost config at the given ID.
@@ -1754,7 +1774,9 @@ impl NetworkedClient {
         id: TransportCostConfigId,
         config: factory_core::drone::TransportCostConfig,
     ) -> bool {
-        self.host.world_mut().set_transport_cost_config(id, config)
+        self.host
+            .universe_mut()
+            .set_transport_cost_config(id, config)
     }
 
     /// Sets the transport cost config ID for a drone network.
@@ -1766,7 +1788,7 @@ impl NetworkedClient {
         config_id: TransportCostConfigId,
     ) {
         self.host
-            .world_mut()
+            .universe_mut()
             .set_drone_network_transport_cost_config(network_id, config_id)
     }
 
@@ -1776,23 +1798,23 @@ impl NetworkedClient {
         transport_cost_config_id: TransportCostConfigId,
     ) -> DroneNetworkId {
         self.host
-            .world_mut()
+            .universe_mut()
             .add_drone_network_with_config(transport_cost_config_id)
     }
 
     /// Sets coordinates for a drone station.
     pub fn set_station_coords(&mut self, station: StationRef, coords: Coordinates) {
-        self.host.world_mut().set_station_coords(station, coords);
+        self.host.universe_mut().set_station_coords(station, coords);
     }
 
     /// Returns the coordinates of a station, if the segment and station exist.
     pub fn station_coords(&self, station: StationRef) -> Option<Coordinates> {
-        self.host.world().station_coords(station)
+        self.host.universe().station_coords(station)
     }
 
     /// Returns the number of drone networks.
     pub fn drone_network_count(&self) -> usize {
-        self.host.world().drone_network_count()
+        self.host.universe().drone_network_count()
     }
 
     /// Sets the total drone count for a station.
@@ -1805,24 +1827,24 @@ impl NetworkedClient {
         count: u16,
     ) -> Result<u16, DroneError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .set_station_drone_count(station, mode, count)
     }
 
     /// Returns a full snapshot of station state, including config, energy,
     /// slot contents, and drone counts.
     pub fn station_info(&self, station: StationRef) -> Option<StationInfo> {
-        self.host.world().station_info(station)
+        self.host.universe().station_info(station)
     }
 
     /// Returns the number of stations in a segment.
     pub fn station_count(&self, segment_id: SegmentId) -> Option<usize> {
-        self.host.world().station_count(segment_id)
+        self.host.universe().station_count(segment_id)
     }
 
     /// Returns the current energy level of a station's power buffer.
     pub fn station_energy_level(&self, station: StationRef) -> Option<CompactEnergy> {
-        self.host.world().station_energy_level(station)
+        self.host.universe().station_energy_level(station)
     }
 
     /// Returns `(available, in_flight, total)` drone counts for a station and transport mode.
@@ -1831,7 +1853,7 @@ impl NetworkedClient {
         station: StationRef,
         mode: TransportMode,
     ) -> Option<(u16, u16, u16)> {
-        self.host.world().station_drone_counts(station, mode)
+        self.host.universe().station_drone_counts(station, mode)
     }
 
     /// Adds items to a station slot. Returns the new item count.
@@ -1843,7 +1865,7 @@ impl NetworkedClient {
         quantity: u16,
     ) -> Option<u16> {
         self.host
-            .world_mut()
+            .universe_mut()
             .station_slot_add_items(station, slot, quantity)
     }
 
@@ -1856,7 +1878,7 @@ impl NetworkedClient {
         quantity: u16,
     ) -> Option<u16> {
         self.host
-            .world_mut()
+            .universe_mut()
             .station_slot_remove_items(station, slot, quantity)
     }
 
@@ -1869,7 +1891,7 @@ impl NetworkedClient {
         count: u16,
     ) -> Option<u16> {
         self.host
-            .world_mut()
+            .universe_mut()
             .add_station_drones(station, mode, count)
     }
 
@@ -1882,7 +1904,7 @@ impl NetworkedClient {
         count: u16,
     ) -> Result<u16, DroneError> {
         self.host
-            .world_mut()
+            .universe_mut()
             .remove_station_drones(station, mode, count)
     }
 
@@ -1894,7 +1916,7 @@ impl NetworkedClient {
     /// segment data, not defaults. This is important for factories that never
     /// wake (e.g. no-recipe), which would otherwise never get synced.
     fn sync_single_factory(&mut self, segment_id: SegmentId, factory_id: FactoryId) {
-        let Some(segment_arc) = self.host.world_mut().segment(segment_id) else {
+        let Some(segment_arc) = self.host.universe_mut().segment(segment_id) else {
             return;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -1917,7 +1939,7 @@ impl NetworkedClient {
     }
 
     fn sync_observed_factories(&mut self, segment_id: SegmentId) {
-        let Some(segment_arc) = self.host.world_mut().segment(segment_id) else {
+        let Some(segment_arc) = self.host.universe_mut().segment(segment_id) else {
             return;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
@@ -2002,17 +2024,17 @@ impl NetworkedClient {
 
     fn handle_world_snapshot(
         &mut self,
-        snapshot: WorldSnapshot,
+        snapshot: UniverseSnapshot,
         pending_mutations: Vec<MutationScheduled>,
     ) -> Vec<ClientOutput> {
         info!(
-            "Received world snapshot at tick {} with {} segments",
+            "Received universe snapshot at tick {} with {} segments",
             snapshot.current_tick,
             snapshot.segments.len()
         );
 
-        // Replace local world with the snapshot state
-        *self.host.world_mut() = World::from_snapshot(snapshot);
+        // Replace local universe with the snapshot state
+        *self.host.universe_mut() = Universe::from_snapshot(snapshot);
 
         // Queue pending mutations for future application
         self.client.scheduled_mutations.clear();
@@ -2028,11 +2050,11 @@ impl NetworkedClient {
         self.client.pending_requests.clear();
 
         // Snapshot delivery clears any in-flight resync request: the local
-        // world is now authoritative and the next checksum comparison
+        // universe is now authoritative and the next checksum comparison
         // starts from a clean slate.
         self.client.awaiting_resync = false;
 
-        // Clear and rebuild render caches for the new world state
+        // Clear and rebuild render caches for the new universe state
         self.client.services = ClientServices::new();
 
         // Clear pending segment loads (snapshot replaces the LoadSegment flow)
@@ -2068,8 +2090,8 @@ impl NetworkedClient {
         segment_id: SegmentId,
         segment: Segment,
     ) -> Vec<ClientOutput> {
-        // Add segment to world
-        if let Err(e) = self.host.world_mut().insert_segment(segment_id, segment) {
+        // Add segment to universe
+        if let Err(e) = self.host.universe_mut().insert_segment(segment_id, segment) {
             tracing::error!("Failed to load segment {:?}: {:?}", segment_id, e);
             return vec![];
         }
@@ -2113,17 +2135,17 @@ impl NetworkedClient {
         }
 
         // Desync detection: if the server broadcast an authoritative checksum
-        // for this tick, hash the local world and compare. Mismatch emits a
+        // for this tick, hash the local universe and compare. Mismatch emits a
         // single `RequestResync` output; the client then suppresses further
-        // resync requests (via `awaiting_resync`) until a `WorldSnapshot`
+        // resync requests (via `awaiting_resync`) until a `UniverseSnapshot`
         // arrives and clears the flag, so a persistent mismatch can't spam
         // the server.
         if let Some(server_hash) = world_checksum
             && !self.client.awaiting_resync
         {
-            let local_hash = self.host.world().state_hash();
+            let local_hash = self.host.universe().state_hash();
             if local_hash != server_hash {
-                let at_tick = self.host.world().current_tick();
+                let at_tick = self.host.universe().current_tick();
                 warn!(
                     "Client-side desync detected at tick {}: local={:016x}, \
                      server={:016x}; requesting resync",
@@ -2301,10 +2323,10 @@ fn prune_commit_caches(
 impl<'a> ClientView<'a> {
     /// Constructs a `ClientView` from disjoint borrows. Used by
     /// `NetworkedClient::view_mut` and by `factory-host::ListenHost` to run
-    /// client-side cache sync against a world borrowed from an external
+    /// client-side cache sync against a universe borrowed from an external
     /// `SimHost`.
-    pub fn new(world: &'a mut World, client: &'a mut ClientSubsystem) -> Self {
-        Self { world, client }
+    pub fn new(universe: &'a mut Universe, client: &'a mut ClientSubsystem) -> Self {
+        Self { universe, client }
     }
 
     /// Mutates a segment and synchronizes render caches in a single step.
@@ -2316,11 +2338,11 @@ impl<'a> ClientView<'a> {
     where
         F: FnOnce(&mut SegmentMutation<'_>),
     {
-        let result = self.world.mutate_segment(segment_id, f);
+        let result = self.universe.mutate_segment(segment_id, f);
 
         if let Some(Ok(ref commit)) = result {
             apply_commit_cache_effects_impl(
-                self.world,
+                self.universe,
                 &mut self.client.services,
                 segment_id,
                 commit,
@@ -2334,50 +2356,55 @@ impl<'a> ClientView<'a> {
     /// listen-host path can route server-originated commits back into the
     /// client cache without duplicating the logic here.
     pub fn apply_commit_cache_effects(&mut self, segment_id: SegmentId, commit: &CommitResult) {
-        apply_commit_cache_effects_impl(self.world, &mut self.client.services, segment_id, commit);
+        apply_commit_cache_effects_impl(
+            self.universe,
+            &mut self.client.services,
+            segment_id,
+            commit,
+        );
     }
 
     /// Runs one local simulation tick and syncs render caches.
     ///
     /// Used by `NetworkedClient::tick` / `process(ReceiveTick)`. Listen-host
-    /// mode uses `post_tick_sync` instead (no local world run).
+    /// mode uses `post_tick_sync` instead (no local universe run).
     pub fn tick_local(
         &mut self,
-        // TODO(netcode): apply incoming drone flights to the local world
+        // TODO(netcode): apply incoming drone flights to the local universe
         // before running the tick. Intentionally unused today — the
         // networked handle_tick path already carries these but the apply
         // logic is not wired up yet. Not a Phase 2 regression.
         _incoming_flights: &[DroneFlightSchedule],
     ) -> Vec<ClientOutput> {
         apply_scheduled_mutations_impl(
-            self.world,
+            self.universe,
             &mut self.client.services,
             &mut self.client.scheduled_mutations,
         );
 
         let world_run_span =
-            tracing::info_span!("world_run", tick = self.world.current_tick()).entered();
-        self.world.run();
+            tracing::info_span!("world_run", tick = self.universe.current_tick()).entered();
+        self.universe.run();
         world_run_span.exit();
 
         self.post_tick_sync_impl();
 
-        let tick = self.world.current_tick();
+        let tick = self.universe.current_tick();
         vec![ClientOutput::TickCompleted { tick }]
     }
 
-    /// Sync render caches against current world state without advancing the
-    /// world. For listen-host mode where the server already ticked the world.
+    /// Sync render caches against current universe state without advancing the
+    /// universe. For listen-host mode where the server already ticked the universe.
     pub fn post_tick_sync(&mut self) -> Vec<ClientOutput> {
         self.post_tick_sync_impl();
-        let tick = self.world.current_tick();
+        let tick = self.universe.current_tick();
         vec![ClientOutput::TickCompleted { tick }]
     }
 
     fn post_tick_sync_impl(&mut self) {
         let sync_span = tracing::info_span!("sync_entities").entered();
-        for segment_id in self.world.segment_ids() {
-            if let Some(segment_arc) = self.world.segment(segment_id) {
+        for segment_id in self.universe.segment_ids() {
+            if let Some(segment_arc) = self.universe.segment(segment_id) {
                 let segment = segment_arc.lock().expect("segment lock poisoned");
                 self.client
                     .services
@@ -2386,7 +2413,7 @@ impl<'a> ClientView<'a> {
         }
         self.client
             .services
-            .sync_active_power_buffers(self.world, self.world.current_tick());
+            .sync_active_power_buffers(self.universe, self.universe.current_tick());
         sync_span.exit();
     }
 }
@@ -2394,7 +2421,7 @@ impl<'a> ClientView<'a> {
 /// Disjoint-field helper so callers inside `ClientView` methods can invoke
 /// it without a coarse `&mut self` borrow.
 fn apply_commit_cache_effects_impl(
-    world: &mut World,
+    universe: &mut Universe,
     services: &mut ClientServices,
     segment_id: SegmentId,
     commit: &CommitResult,
@@ -2410,7 +2437,7 @@ fn apply_commit_cache_effects_impl(
         })
         .collect();
     if !fluid_resized.is_empty()
-        && let Some(segment_arc) = world.segment(segment_id)
+        && let Some(segment_arc) = universe.segment(segment_id)
     {
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
@@ -2427,11 +2454,11 @@ fn apply_commit_cache_effects_impl(
 
 /// Disjoint-field helper for applying scheduled mutations.
 fn apply_scheduled_mutations_impl(
-    world: &mut World,
+    universe: &mut Universe,
     services: &mut ClientServices,
     scheduled: &mut BTreeMap<Ticks, Vec<MutationScheduled>>,
 ) {
-    let apply_tick = world.current_tick() + 1;
+    let apply_tick = universe.current_tick() + 1;
     let mutations = match scheduled.remove(&apply_tick) {
         Some(m) => m,
         None => return,
@@ -2439,7 +2466,7 @@ fn apply_scheduled_mutations_impl(
 
     for mutation in &mutations {
         let segment_id = mutation.segment_id;
-        let result = world.mutate_segment(segment_id, |m| {
+        let result = universe.mutate_segment(segment_id, |m| {
             apply_ops_to_mutation(m, &mutation.operations);
         });
 
@@ -2451,7 +2478,7 @@ fn apply_scheduled_mutations_impl(
                     segment_id,
                     apply_tick,
                 );
-                apply_commit_cache_effects_impl(world, services, segment_id, &commit);
+                apply_commit_cache_effects_impl(universe, services, segment_id, &commit);
             }
             Some(Err(e)) => {
                 tracing::warn!(

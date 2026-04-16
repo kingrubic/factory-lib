@@ -7,7 +7,7 @@ use super::super::common::BeltOrderChecker;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::World;
+use factory_core::world::Universe;
 use factory_types::ItemType;
 
 // Item type constants
@@ -37,12 +37,12 @@ const CONSUMER_CYCLE_TICKS: u16 = 5;
 /// 4. Consumer factory starts producing
 #[test]
 fn fuel_generator_enables_powered_factories() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -67,26 +67,26 @@ fn fuel_generator_enables_powered_factories() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Track intermediate states
     let mut saw_zero_satisfaction = false;
     let mut saw_full_satisfaction = false;
 
     // Initial state: no power yet
-    let initial_satisfaction = world.power_satisfaction(network_id);
+    let initial_satisfaction = universe.power_satisfaction(network_id);
     if initial_satisfaction == 0 {
         saw_zero_satisfaction = true;
     }
 
     // Run simulation and track satisfaction progression
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for tick in 0..100 {
-        world.run();
-        checker.verify_world(&world);
-        let satisfaction = world.power_satisfaction(network_id);
+        universe.run();
+        checker.verify_world(&universe);
+        let satisfaction = universe.power_satisfaction(network_id);
 
         if tick < 5 && satisfaction == 0 {
             saw_zero_satisfaction = true;
@@ -107,14 +107,14 @@ fn fuel_generator_enables_powered_factories() {
     );
 
     // Verify final state
-    let final_satisfaction = world.power_satisfaction(network_id);
+    let final_satisfaction = universe.power_satisfaction(network_id);
     assert_eq!(
         final_satisfaction, POWER_SCALE,
         "Final satisfaction should be 100%"
     );
 
     // Verify consumer produced items
-    let storage_items = world
+    let storage_items = universe
         .segment(segment_id)
         .unwrap()
         .lock()
@@ -132,12 +132,12 @@ fn fuel_generator_enables_powered_factories() {
 /// Tests that without fuel, there is no power and no production.
 #[test]
 fn no_power_without_fuel() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -161,23 +161,23 @@ fn no_power_without_fuel() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run simulation
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
 
         // Satisfaction should always be 0 (no fuel = no power)
-        let satisfaction = world.power_satisfaction(network_id);
+        let satisfaction = universe.power_satisfaction(network_id);
         assert_eq!(satisfaction, 0, "Satisfaction should remain 0 without fuel");
     }
 
     // Verify no items were produced
-    let storage_items = world
+    let storage_items = universe
         .segment(segment_id)
         .unwrap()
         .lock()
@@ -197,12 +197,12 @@ fn no_power_without_fuel() {
 /// this test has NO generators at all (neither constant nor fuel-based).
 #[test]
 fn consumer_on_empty_network_remains_idle() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node - network has zero generation capacity
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -217,18 +217,18 @@ fn consumer_on_empty_network_remains_idle() {
         .storage(1000, cfg)
         // Connect: Consumer → Storage
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
     // Run simulation
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
 
         // Satisfaction should always be 0 (no generators at all)
-        let satisfaction = world.power_satisfaction(network_id);
+        let satisfaction = universe.power_satisfaction(network_id);
         assert_eq!(
             satisfaction, 0,
             "Satisfaction should remain 0 with no generators"
@@ -236,7 +236,7 @@ fn consumer_on_empty_network_remains_idle() {
     }
 
     // Verify no items were produced
-    let storage_items = world
+    let storage_items = universe
         .segment(segment_id)
         .unwrap()
         .lock()
@@ -257,11 +257,11 @@ fn consumer_on_empty_network_remains_idle() {
 /// go idle with no progress.
 #[test]
 fn fuel_depletion_stops_consumer_production() {
-    let mut world = World::new();
-    let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node_id = world.add_power_node();
-    let network_id = world
+    let power_node_id = universe.add_power_node();
+    let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
@@ -285,19 +285,19 @@ fn fuel_depletion_stops_consumer_production() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&world);
+        .build_with_world(&universe);
 
-    let segment_id = world.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(segment).unwrap();
 
-    let mut checker = BeltOrderChecker::from_world(&world, &[segment_id]);
+    let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     let mut saw_full_satisfaction = false;
     let mut saw_zero_after_full = false;
 
     // Phase 1: Run through bootstrap, production, and depletion
     for _ in 0..100 {
-        world.run();
-        checker.verify_world(&world);
-        let satisfaction = world.power_satisfaction(network_id);
+        universe.run();
+        checker.verify_world(&universe);
+        let satisfaction = universe.power_satisfaction(network_id);
 
         if satisfaction == POWER_SCALE {
             saw_full_satisfaction = true;
@@ -317,7 +317,7 @@ fn fuel_depletion_stops_consumer_production() {
     );
 
     // Verify consumer DID produce some items during the powered phase
-    let items_after_depletion = world
+    let items_after_depletion = universe
         .segment(segment_id)
         .unwrap()
         .lock()
@@ -331,7 +331,7 @@ fn fuel_depletion_stops_consumer_production() {
 
     // Final satisfaction must be 0
     assert_eq!(
-        world.power_satisfaction(network_id),
+        universe.power_satisfaction(network_id),
         0,
         "Satisfaction should be 0% after fuel depletion"
     );
@@ -339,11 +339,11 @@ fn fuel_depletion_stops_consumer_production() {
     // Phase 2: Verify consumer is truly idle — no new items produced
     let snapshot = items_after_depletion;
     for _ in 0..50 {
-        world.run();
-        checker.verify_world(&world);
+        universe.run();
+        checker.verify_world(&universe);
     }
 
-    let items_final = world
+    let items_final = universe
         .segment(segment_id)
         .unwrap()
         .lock()
