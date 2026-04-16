@@ -15,7 +15,7 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{FactorySpec, StationSpec};
 use factory_types::{
-    Coordinates, DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, SegmentId,
+    DroneNetworkId, FactoryId, GlobalPosition, ItemBatch, PowerNetworkId, PowerNodeId, SegmentId,
     SlotLimitConfigId, StationSlotId, TICK_NEVER,
 };
 
@@ -554,7 +554,7 @@ fn drone_logistics_end_to_end() {
         let mut mutation = seg.begin_mutation();
         let pending = mutation.add_station(StationSpec {
             config: supplier_config,
-            coordinates: Coordinates::new(0, 0),
+            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_network_id),
         });
@@ -588,7 +588,7 @@ fn drone_logistics_end_to_end() {
         let mut mutation = seg.begin_mutation();
         let pending = mutation.add_station(StationSpec {
             config: demander_config,
-            coordinates: Coordinates::new(30, 40),
+            coordinates: GlobalPosition::at_origin(30, 40),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_network_id),
         });
@@ -690,7 +690,7 @@ fn segment_local_capacity_broadcasting() {
         let mut mutation = seg.begin_mutation();
         let pending = mutation.add_station(StationSpec {
             config: supplier_config,
-            coordinates: Coordinates::new(10, 20),
+            coordinates: GlobalPosition::at_origin(10, 20),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_network_id),
         });
@@ -738,7 +738,7 @@ fn segment_local_capacity_broadcasting() {
         .supplier_cache();
 
     // Try to find the supplier in segment 1's cache
-    let demander_coords = Coordinates::new(50, 50);
+    let demander_coords = GlobalPosition::at_origin(50, 50);
     let found = cache.find_supplier(item_type, 1, demander_coords);
 
     assert!(

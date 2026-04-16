@@ -574,7 +574,7 @@ impl TripCost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::Coordinates;
+    use factory_types::{GlobalPosition, LocalCoords, WorldCoords};
 
     fn test_config() -> TransportCostConfig {
         TransportCostConfig {
@@ -598,9 +598,9 @@ mod tests {
     fn local_cost_same_position() {
         let config = test_config();
         // distance = 50
-        let from = Coordinates::new(0, 0);
-        let to = Coordinates::new(30, 40);
-        let distance = from.distance_to(&to);
+        let from = GlobalPosition::at_origin(0, 0);
+        let to = GlobalPosition::at_origin(30, 40);
+        let distance = from.local_distance_to(&to);
 
         let cost = config.local_cost(distance);
         // energy = 10 + ceil(50 * 2) = 110
@@ -612,9 +612,9 @@ mod tests {
     #[test]
     fn local_cost_cross_global_is_impossible() {
         let config = test_config();
-        let from = Coordinates::with_global(0, 0, 0, 0, 0);
-        let to = Coordinates::with_global(30, 40, 1, 0, 0);
-        let distance = from.distance_to(&to);
+        let from = GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0));
+        let to = GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(30, 40));
+        let distance = from.local_distance_to(&to);
 
         let cost = config.local_cost(distance);
         assert!(cost.is_impossible());

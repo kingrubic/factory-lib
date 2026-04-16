@@ -46,6 +46,7 @@
 //! ```
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use factory_core::world::{
     CommitResult, ItemLossReport, MutationError, Universe, UniverseSnapshot,
@@ -112,12 +113,15 @@ pub enum ServerOutput {
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
         mutations_applied: Vec<AppliedMutation>,
-        /// Authoritative `Universe::state_hash` at the end of this tick.
-        /// `Some` on every `CHECKSUM_INTERVAL_TICKS`-th tick, `None` otherwise.
+        /// Authoritative `Universe::state_hash` entries at the end of this
+        /// tick. Non-empty on every `CHECKSUM_INTERVAL_TICKS`-th tick, empty
+        /// otherwise.
+        ///
         /// Shared across all clients for the same tick (the server computes
-        /// it once). Clients compare against their local hash and issue a
-        /// [`ServerInput::ClientRequestResync`] on mismatch.
-        world_checksums: Vec<(WorldId, u64)>,
+        /// it once): `Arc<[...]>` so the same allocation fans out to every
+        /// connected client. Clients compare against their local hash and
+        /// issue a [`ServerInput::ClientRequestResync`] on mismatch.
+        world_checksums: Arc<[(WorldId, u64)]>,
     },
     /// Send welcome message to a newly assigned client.
     SendWelcome {
@@ -945,13 +949,15 @@ fn execute_tick_impl(
     let mut outputs = Vec::with_capacity(server.clients.len() + 1);
 
     // Compute per-World checksums once per cadence tick. Off-cadence ticks
-    // send an empty vec (clients skip comparison).
-    let world_checksums: Vec<(WorldId, u64)> =
+    // send an empty slice (clients skip comparison). Wrapped in `Arc<[_]>` so
+    // all clients share the same allocation this tick.
+    let world_checksums: Arc<[(WorldId, u64)]> =
         if current.is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS) {
-            // For now, single default world — hash the full universe state
-            vec![(universe.default_world_id(), universe.state_hash())]
+            // For now, single default world — hash the full universe state.
+            // Per-world hashing lands with gh #93.
+            Arc::from([(universe.default_world_id(), universe.state_hash())])
         } else {
-            vec![]
+            Arc::from([])
         };
 
     // SendTick for each client
@@ -963,7 +969,7 @@ fn execute_tick_impl(
             tick: current,
             incoming_flights,
             mutations_applied: applied.clone(),
-            world_checksums: world_checksums.clone(),
+            world_checksums: Arc::clone(&world_checksums),
         });
     }
 

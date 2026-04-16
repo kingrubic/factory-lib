@@ -10,7 +10,7 @@ use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
-    CompactEnergy, CompactPower, ConnectionBufferId, Coordinates, DroneNetworkId, ItemType,
+    CompactEnergy, CompactPower, ConnectionBufferId, DroneNetworkId, GlobalPosition, ItemType,
     PowerConsumerId, SegmentId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks,
     TransportMode,
 };
@@ -27,7 +27,7 @@ pub struct StationInfo {
     /// Station configuration.
     pub config: StationConfig,
     /// Station coordinates.
-    pub coordinates: Coordinates,
+    pub coordinates: GlobalPosition,
     /// Drone network ID.
     pub network_id: DroneNetworkId,
     /// Current energy buffer level (Joules).
@@ -703,7 +703,7 @@ pub struct SegmentStationArrays {
 
     // === WARM PATH (scheduling decisions) ===
     /// 2D coordinates for distance calculation.
-    coordinates: Vec<Coordinates>,
+    coordinates: Vec<GlobalPosition>,
     /// Drone network membership.
     network_ids: Vec<DroneNetworkId>,
     /// Segment-local power consumer ID.
@@ -781,7 +781,7 @@ impl SegmentStationArrays {
         &mut self,
         segment: SegmentId,
         config: StationConfig,
-        coordinates: Coordinates,
+        coordinates: GlobalPosition,
         network_id: DroneNetworkId,
         power_consumer_id: PowerConsumerId,
     ) -> StationId {
@@ -1098,13 +1098,13 @@ impl SegmentStationArrays {
 
     /// Returns the coordinates of a station.
     #[inline]
-    pub fn coordinates(&self, id: StationId) -> Coordinates {
+    pub fn coordinates(&self, id: StationId) -> GlobalPosition {
         self.coordinates.get(id.idx()).copied().unwrap_or_default()
     }
 
     /// Sets the coordinates for a station.
     #[inline]
-    pub fn set_coordinates(&mut self, id: StationId, coords: Coordinates) {
+    pub fn set_coordinates(&mut self, id: StationId, coords: GlobalPosition) {
         if let Some(c) = self.coordinates.get_mut(id.idx()) {
             *c = coords;
         }
@@ -1231,8 +1231,8 @@ impl SegmentStationArrays {
     /// Calculates the distance to a target coordinate.
     ///
     /// Returns `None` if the station and target are in different dimensions.
-    pub fn distance_to(&self, station_id: StationId, target: Coordinates) -> Option<f32> {
-        self.coordinates(station_id).distance_to(&target)
+    pub fn distance_to(&self, station_id: StationId, target: GlobalPosition) -> Option<f32> {
+        self.coordinates(station_id).local_distance_to(&target)
     }
 
     /// Returns an iterator over all awake station IDs.
@@ -1747,7 +1747,8 @@ mod tests {
 
     use super::super::config::{DroneModeConfig, StationSlotConfig};
     use factory_types::{
-        Coordinates, DroneNetworkId, PowerConsumerId, SegmentId, SlotLimitConfigId, TransportMode,
+        DroneNetworkId, GlobalPosition, PowerConsumerId, SegmentId, SlotLimitConfigId,
+        TransportMode,
     };
 
     /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots
@@ -1773,8 +1774,8 @@ mod tests {
         SegmentId::new(0, 0)
     }
 
-    fn test_coords() -> Coordinates {
-        Coordinates::new(10, 20)
+    fn test_coords() -> GlobalPosition {
+        GlobalPosition::at_origin(10, 20)
     }
 
     // ---- add() initializes all fields correctly ----
@@ -1819,7 +1820,7 @@ mod tests {
     #[test]
     fn segment_station_add_initializes_coordinates_and_network() {
         let mut arrays = SegmentStationArrays::new();
-        let coords = Coordinates::new(42, 99);
+        let coords = GlobalPosition::at_origin(42, 99);
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 0),

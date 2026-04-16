@@ -8,7 +8,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::StationSpec;
 use factory_types::{
-    Coordinates, DroneNetworkId, ItemType, SlotLimitConfigId, StationRef, StationSlotId,
+    DroneNetworkId, GlobalPosition, ItemType, SlotLimitConfigId, StationRef, StationSlotId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -26,7 +26,7 @@ fn setup_world_with_drone_network() -> (Universe, factory_types::PowerNetworkId)
 
 fn supply_station(
     item: ItemType,
-    coords: Coordinates,
+    coords: GlobalPosition,
     power: Option<factory_types::PowerNetworkId>,
 ) -> StationSpec {
     StationSpec {
@@ -44,7 +44,7 @@ fn supply_station(
 
 fn demand_station(
     item: ItemType,
-    coords: Coordinates,
+    coords: GlobalPosition,
     power: Option<factory_types::PowerNetworkId>,
 ) -> StationSpec {
     StationSpec {
@@ -85,7 +85,7 @@ fn set_and_get_station_coords() {
         .mutate_segment(segment_id, |m| {
             m.add_station(supply_station(
                 ITEM_A,
-                Coordinates::new(10, 20),
+                GlobalPosition::at_origin(10, 20),
                 Some(power_net),
             ));
         })
@@ -97,14 +97,14 @@ fn set_and_get_station_coords() {
 
     // Verify initial coords
     let coords = universe.station_coords(station_ref).unwrap();
-    assert_eq!(coords, Coordinates::new(10, 20));
+    assert_eq!(coords, GlobalPosition::at_origin(10, 20));
 
     // Update coords
-    universe.set_station_coords(station_ref, Coordinates::new(50, 100));
+    universe.set_station_coords(station_ref, GlobalPosition::at_origin(50, 100));
 
     // Verify updated coords
     let coords = universe.station_coords(station_ref).unwrap();
-    assert_eq!(coords, Coordinates::new(50, 100));
+    assert_eq!(coords, GlobalPosition::at_origin(50, 100));
 }
 
 /// Changing station coordinates mid-simulation persists through ticks
@@ -133,12 +133,12 @@ fn coord_change_persists_through_simulation() {
         .mutate_segment(segment_id, |m| {
             m.add_station(supply_station(
                 ITEM_A,
-                Coordinates::new(10, 0),
+                GlobalPosition::at_origin(10, 0),
                 Some(power_net),
             ));
             m.add_station(demand_station(
                 ITEM_A,
-                Coordinates::new(0, 0),
+                GlobalPosition::at_origin(0, 0),
                 Some(power_net),
             ));
         })
@@ -158,17 +158,17 @@ fn coord_change_persists_through_simulation() {
     }
 
     // Change coords mid-simulation
-    universe.set_station_coords(supplier, Coordinates::new(500, 500));
-    universe.set_station_coords(demander, Coordinates::new(100, 100));
+    universe.set_station_coords(supplier, GlobalPosition::at_origin(500, 500));
+    universe.set_station_coords(demander, GlobalPosition::at_origin(100, 100));
 
     // Verify coords persisted
     assert_eq!(
         universe.station_coords(supplier).unwrap(),
-        Coordinates::new(500, 500)
+        GlobalPosition::at_origin(500, 500)
     );
     assert_eq!(
         universe.station_coords(demander).unwrap(),
-        Coordinates::new(100, 100)
+        GlobalPosition::at_origin(100, 100)
     );
 
     // Run more ticks — should not panic
@@ -179,6 +179,6 @@ fn coord_change_persists_through_simulation() {
     // Coords still correct after simulation ticks
     assert_eq!(
         universe.station_coords(supplier).unwrap(),
-        Coordinates::new(500, 500)
+        GlobalPosition::at_origin(500, 500)
     );
 }

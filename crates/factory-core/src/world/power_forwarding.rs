@@ -1,8 +1,12 @@
 //! Power API forwarding methods for `Universe`.
 //!
-//! Each method delegates to the default world, using `self.default_world()`
-//! for `&self` methods and
-//! `self.worlds.get_mut(self.default_world).unwrap()` for `&mut self` methods.
+//! Every method here is a thin wrapper that routes to the default world. The
+//! `&self` wrappers go through [`Universe::default_world`] and the `&mut self`
+//! wrappers go through [`Universe::default_world_mut`].
+//!
+//! Once multi-world execution lands (gh #93), callers will address a world
+//! explicitly and these wrappers will either go away or become opinionated
+//! "default world" helpers.
 
 use crate::power::cycle::PowerCycleId;
 use crate::power::{
@@ -26,10 +30,7 @@ impl Universe {
 
     /// Creates a new energy buffer with the given capacity (Joules).
     pub fn add_energy_buffer(&mut self, capacity: CompactEnergy) -> EnergyBufferId {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .add_energy_buffer(capacity)
+        self.default_world_mut().add_energy_buffer(capacity)
     }
 
     /// Removes an energy buffer. If attached, detaches from its network first.
@@ -37,10 +38,7 @@ impl Universe {
         &mut self,
         id: EnergyBufferId,
     ) -> Result<EnergyBufferInfo, EnergyBufferError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .remove_energy_buffer(id)
+        self.default_world_mut().remove_energy_buffer(id)
     }
 
     /// Attaches an energy buffer to a power node.
@@ -49,10 +47,7 @@ impl Universe {
         id: EnergyBufferId,
         node: PowerNodeId,
     ) -> Result<(), EnergyBufferError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .attach_energy_buffer(id, node)
+        self.default_world_mut().attach_energy_buffer(id, node)
     }
 
     /// Detaches an energy buffer from its power node.
@@ -60,10 +55,7 @@ impl Universe {
         &mut self,
         id: EnergyBufferId,
     ) -> Result<CompactEnergy, EnergyBufferError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .detach_energy_buffer(id)
+        self.default_world_mut().detach_energy_buffer(id)
     }
 
     /// Returns info about an energy buffer.
@@ -82,10 +74,7 @@ impl Universe {
 
     /// Creates a new passive consumer with the given drain rate.
     pub fn add_passive_consumer(&mut self, power: CompactPower) -> PassiveConsumerId {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .add_passive_consumer(power)
+        self.default_world_mut().add_passive_consumer(power)
     }
 
     /// Removes a passive consumer. If attached, detaches from its network first.
@@ -93,10 +82,7 @@ impl Universe {
         &mut self,
         id: PassiveConsumerId,
     ) -> Result<CompactPower, PassiveConsumerError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .remove_passive_consumer(id)
+        self.default_world_mut().remove_passive_consumer(id)
     }
 
     /// Updates the drain rate of a passive consumer.
@@ -105,9 +91,7 @@ impl Universe {
         id: PassiveConsumerId,
         new_power: CompactPower,
     ) -> Result<(), PassiveConsumerError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
+        self.default_world_mut()
             .set_passive_consumer_power(id, new_power)
     }
 
@@ -117,10 +101,7 @@ impl Universe {
         id: PassiveConsumerId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .attach_passive_consumer(id, node)
+        self.default_world_mut().attach_passive_consumer(id, node)
     }
 
     /// Returns info about a passive consumer.
@@ -133,10 +114,7 @@ impl Universe {
         &mut self,
         id: PassiveConsumerId,
     ) -> Result<(), PassiveConsumerError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .detach_passive_consumer(id)
+        self.default_world_mut().detach_passive_consumer(id)
     }
 
     // =========================================================================
@@ -149,9 +127,7 @@ impl Universe {
         capacity: CompactEnergy,
         charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
+        self.default_world_mut()
             .add_active_power_buffer(capacity, charge_rate)
     }
 
@@ -160,10 +136,7 @@ impl Universe {
         &mut self,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .remove_active_power_buffer(id)
+        self.default_world_mut().remove_active_power_buffer(id)
     }
 
     /// Attaches an active power buffer to a power node.
@@ -172,9 +145,7 @@ impl Universe {
         id: ActivePowerBufferId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
+        self.default_world_mut()
             .attach_active_power_buffer(id, node)
     }
 
@@ -183,10 +154,7 @@ impl Universe {
         &mut self,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .detach_active_power_buffer(id)
+        self.default_world_mut().detach_active_power_buffer(id)
     }
 
     /// Drains energy from an active power buffer.
@@ -195,9 +163,7 @@ impl Universe {
         id: ActivePowerBufferId,
         amount: CompactEnergy,
     ) -> Result<(), ActivePowerBufferError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
+        self.default_world_mut()
             .drain_active_power_buffer(id, amount)
     }
 
@@ -220,9 +186,7 @@ impl Universe {
 
     /// Creates a new passive generator with the given output rate.
     pub fn add_passive_generator(&mut self, output_per_tick: CompactPower) -> PassiveGeneratorId {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
+        self.default_world_mut()
             .add_passive_generator(output_per_tick)
     }
 
@@ -231,10 +195,7 @@ impl Universe {
         &mut self,
         id: PassiveGeneratorId,
     ) -> Result<CompactPower, PassiveGeneratorError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .remove_passive_generator(id)
+        self.default_world_mut().remove_passive_generator(id)
     }
 
     /// Attaches a passive generator to a power node.
@@ -243,10 +204,7 @@ impl Universe {
         id: PassiveGeneratorId,
         node: PowerNodeId,
     ) -> Result<(), PowerNodeError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .attach_passive_generator(id, node)
+        self.default_world_mut().attach_passive_generator(id, node)
     }
 
     /// Detaches a passive generator from its power node.
@@ -254,10 +212,7 @@ impl Universe {
         &mut self,
         id: PassiveGeneratorId,
     ) -> Result<(), PassiveGeneratorError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .detach_passive_generator(id)
+        self.default_world_mut().detach_passive_generator(id)
     }
 
     // =========================================================================
@@ -271,9 +226,7 @@ impl Universe {
         cycle_id: PowerCycleId,
         peak_power: CompactPower,
     ) -> Result<CyclicGeneratorId, PowerNodeError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
+        self.default_world_mut()
             .add_cyclic_generator(node, cycle_id, peak_power)
     }
 
@@ -282,10 +235,7 @@ impl Universe {
         &mut self,
         id: CyclicGeneratorId,
     ) -> Result<(PowerCycleId, CompactPower), PowerNodeError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .remove_cyclic_generator(id)
+        self.default_world_mut().remove_cyclic_generator(id)
     }
 
     // =========================================================================
@@ -298,10 +248,7 @@ impl Universe {
         entity: PoweredEntityId,
         node: PowerNodeId,
     ) -> Result<PowerAttachResult, PowerNodeError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .attach_to_power_node(entity, node)
+        self.default_world_mut().attach_to_power_node(entity, node)
     }
 
     /// Detaches an entity from power.
@@ -309,10 +256,7 @@ impl Universe {
         &mut self,
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .detach_from_power(entity)
+        self.default_world_mut().detach_from_power(entity)
     }
 
     /// Returns network statistics for a power node.
@@ -326,18 +270,12 @@ impl Universe {
 
     /// Adds a new power node.
     pub fn add_power_node(&mut self) -> PowerNodeId {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .add_power_node()
+        self.default_world_mut().add_power_node()
     }
 
     /// Removes a power node and all its connections.
     pub fn remove_power_node(&mut self, node_id: PowerNodeId) -> Result<(), PowerNodeError> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .remove_power_node(node_id)
+        self.default_world_mut().remove_power_node(node_id)
     }
 
     /// Connects two power nodes. Computes cyclic multipliers from the default world.
@@ -347,9 +285,7 @@ impl Universe {
         b: PowerNodeId,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
         let cyclic_multipliers = self.cyclic_multipliers();
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
+        self.default_world_mut()
             .connect_power_nodes(a, b, &cyclic_multipliers)
     }
 
@@ -360,9 +296,7 @@ impl Universe {
         b: PowerNodeId,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
         let cyclic_multipliers = self.cyclic_multipliers();
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
+        self.default_world_mut()
             .disconnect_power_nodes(a, b, &cyclic_multipliers)
     }
 
@@ -421,9 +355,6 @@ impl Universe {
         id: PowerNetworkId,
         network: PowerNetwork,
     ) -> Result<(), InsertError<PowerNetworkId>> {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .insert_power_network(id, network)
+        self.default_world_mut().insert_power_network(id, network)
     }
 }

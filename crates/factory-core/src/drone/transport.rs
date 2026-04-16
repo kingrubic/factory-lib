@@ -1,60 +1,42 @@
 //! Transport distance calculation for drone logistics.
 //!
-//! Determines whether transport between two stations is local (same global
-//! position) or global (cross-position), and computes the Euclidean distance.
+//! Computes the transport mode and distance between two [`GlobalPosition`]s,
+//! delegating to the local frame when both positions are in the same world
+//! and to the world-space metric when they are not.
 //!
 //! Cost configuration and registries are in [`super::config`].
 
-use factory_types::{Coordinates, TransportMode, WorldCoords};
+use factory_types::{GlobalPosition, TransportMode};
 
 // =============================================================================
 // TransportDistance
 // =============================================================================
 
-/// Distance between two stations, determining the transport mode.
+/// Distance between two stations, carrying the transport mode that applies.
 ///
-/// Local transport is for intra-World flights (same world, any position).
-/// Global transport is for cross-World flights (different worlds).
+/// `Local` is Euclidean in the shared local frame (same world). `Global` is
+/// Euclidean in Universe-space between the two owning worlds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TransportDistance {
-    /// Intra-World flight: uses local coords and local cost.
+    /// Intra-world flight. Distance is in the local frame.
     Local(f32),
-    /// Cross-World flight: uses World coords and global cost.
+    /// Cross-world flight. Distance is between the two worlds.
     Global(f32),
 }
 
 impl TransportDistance {
-    /// Computes the transport distance for an intra-World flight.
+    /// Computes the transport distance between two positions.
     ///
-    /// Uses `Coordinates::distance_to` for stations at the same global
-    /// position, or falls back to `global_distance_to` for stations at
-    /// different global positions within the same World. Intra-World
-    /// flights always use Local transport mode.
-    pub fn within_world(from: &Coordinates, to: &Coordinates) -> Self {
-        // Within a World, the stations may be at different global tile positions.
-        // Use whichever distance metric applies — both map to Local transport.
-        let d = from
-            .distance_to(to)
-            .unwrap_or_else(|| from.global_distance_to(to));
-        Self::Local(d)
-    }
-
-    /// Computes the transport distance for a cross-World flight using
-    /// World positions in Universe coordinate space.
-    pub fn across_worlds(from: &WorldCoords, to: &WorldCoords) -> Self {
-        Self::Global(from.distance_to(to))
-    }
-
-    /// Computes the transport distance between two coordinate positions
-    /// (legacy API used by single-World scheduling code).
+    /// - Same world → `Local(local_dist)`
+    /// - Different worlds → `Global(world_dist)`
     ///
-    /// Same global position → `Local`, different global position → `Global`.
-    /// Callers with World context should prefer `within_world` / `across_worlds`.
-    pub fn between(from: &Coordinates, to: &Coordinates) -> Self {
-        if let Some(local) = from.distance_to(to) {
-            Self::Local(local)
+    /// Because the frame is chosen by world-equality, the returned f32 is
+    /// always in a single well-defined metric.
+    pub fn between(from: &GlobalPosition, to: &GlobalPosition) -> Self {
+        if from.same_world(to) {
+            Self::Local(from.local.distance_to(&to.local))
         } else {
-            Self::Global(from.global_distance_to(to))
+            Self::Global(from.world.distance_to(&to.world))
         }
     }
 
@@ -70,34 +52,28 @@ impl TransportDistance {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_types::{LocalCoords, WorldCoords};
 
     #[test]
-    fn within_world_always_local() {
-        // Same global position
-        let a = Coordinates::new(0, 0);
-        let b = Coordinates::new(10, 0);
-        assert!(matches!(
-            TransportDistance::within_world(&a, &b),
-            TransportDistance::Local(_)
-        ));
-
-        // Different global position — still Local within the same World
-        let a = Coordinates::with_global(0, 0, 0, 0, 0);
-        let b = Coordinates::with_global(0, 0, 5, 0, 0);
-        assert!(matches!(
-            TransportDistance::within_world(&a, &b),
-            TransportDistance::Local(_)
-        ));
+    fn same_world_is_local() {
+        let a = GlobalPosition::at_origin(0, 0);
+        let b = GlobalPosition::at_origin(3, 4);
+        match TransportDistance::between(&a, &b) {
+            TransportDistance::Local(d) => assert!((d - 5.0).abs() < 1e-3),
+            other => panic!("expected Local, got {other:?}"),
+        }
     }
 
     #[test]
-    fn across_worlds_always_global() {
-        let a = WorldCoords::new(0, 0, 0);
-        let b = WorldCoords::new(10, 0, 0);
-        let d = TransportDistance::across_worlds(&a, &b);
-        assert!(matches!(d, TransportDistance::Global(_)));
-        if let TransportDistance::Global(dist) = d {
-            assert!((dist - 10.0).abs() < 0.001);
+    fn different_worlds_is_global() {
+        let a = GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 10));
+        let b = GlobalPosition::new(WorldCoords::new(3, 4, 0), LocalCoords::new(0, 0));
+        match TransportDistance::between(&a, &b) {
+            TransportDistance::Global(d) => {
+                // Local coords are ignored for cross-world.
+                assert!((d - 5.0).abs() < 1e-3);
+            }
+            other => panic!("expected Global, got {other:?}"),
         }
     }
 }

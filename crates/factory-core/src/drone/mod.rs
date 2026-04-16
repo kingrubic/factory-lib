@@ -267,7 +267,7 @@ impl SegmentDroneState {
         &mut self,
         segment: SegmentId,
         config: StationConfig,
-        coordinates: factory_types::Coordinates,
+        coordinates: factory_types::GlobalPosition,
         network_id: DroneNetworkId,
         consumer_id: PowerConsumerId,
     ) -> StationId {
@@ -842,7 +842,7 @@ mod tests {
     };
     use crate::power::StationPowerBuffers;
     use factory_types::{
-        Coordinates, DroneNetworkId, FlightId, PowerNetworkId, SegmentId, SlotLimitConfigId,
+        DroneNetworkId, FlightId, GlobalPosition, PowerNetworkId, SegmentId, SlotLimitConfigId,
         StationId, StationRef, StationSlotId, TransportMode,
     };
 
@@ -884,7 +884,7 @@ mod tests {
         state.add_station(
             segment_id(),
             config,
-            Coordinates::new(0, 0),
+            GlobalPosition::at_origin(0, 0),
             DroneNetworkId(0),
             consumer_id,
         )
@@ -1070,7 +1070,7 @@ mod tests {
         let local_id = state.add_station(
             segment_id(),
             config,
-            Coordinates::new(0, 0),
+            GlobalPosition::at_origin(0, 0),
             DroneNetworkId(0),
             consumer_id,
         );
@@ -1188,7 +1188,7 @@ mod tests {
         let local_id = state.add_station(
             segment_id(),
             config,
-            Coordinates::new(0, 0),
+            GlobalPosition::at_origin(0, 0),
             DroneNetworkId(0),
             consumer_id,
         );
@@ -1308,7 +1308,7 @@ mod tests {
         state.add_station(
             segment_id(),
             config,
-            Coordinates::new(0, 0),
+            GlobalPosition::at_origin(0, 0),
             DroneNetworkId(0),
             consumer_id,
         );
@@ -1324,7 +1324,7 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 42,
             available: 200,
-            coordinates: Coordinates::new(10, 0),
+            coordinates: GlobalPosition::at_origin(10, 0),
             network_id: DroneNetworkId(0),
             tick: 0,
             push_enabled: false,

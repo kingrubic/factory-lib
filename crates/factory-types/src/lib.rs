@@ -1150,9 +1150,10 @@ pub struct ResearchContribution {
 
 /// Position of a `World` within the Universe coordinate space.
 ///
-/// Worlds are at discrete integer positions. The Universe-space position
-/// of a station within this world is `world.coords + station.global_coords`
-/// (for cross-World drone distance calculations — see Phase 7).
+/// Worlds are at discrete integer positions. Cross-World drone distance uses
+/// this as the outer frame; the inner-frame position of a station within its
+/// world is stored as [`LocalCoords`] and the pair is wrapped in
+/// [`GlobalPosition`].
 #[derive(
     Debug,
     Clone,
@@ -1181,21 +1182,17 @@ impl WorldCoords {
 
     /// Euclidean distance between two world positions.
     pub fn distance_to(&self, other: &Self) -> f32 {
-        let dx = (other.x - self.x) as f32;
-        let dy = (other.y - self.y) as f32;
-        let dz = (other.z - self.z) as f32;
-        (dx * dx + dy * dy + dz * dz).sqrt()
+        let dx = (other.x - self.x) as f64;
+        let dy = (other.y - self.y) as f64;
+        let dz = (other.z - self.z) as f64;
+        (dx * dx + dy * dy + dz * dz).sqrt() as f32
     }
 }
 
-/// Dual-space coordinates: local position + global-space position.
+/// An entity's position within its owning [`World`](WorldCoords).
 ///
-/// Local coordinates `(x, y, z)` define a station's position within its global location.
-/// Local drones travel between stations at the same global position using local distance.
-///
-/// Global coordinates `(global_x, global_y, global_z)` define position on the integer global grid.
-/// Global drones can travel between any two stations; trip cost uses global distance.
-/// Stations at the same global position can be reached by local drones.
+/// Same reference frame for any two stations in the same world. Not comparable
+/// to a station in another world without going through [`GlobalPosition`].
 #[derive(
     Debug,
     Clone,
@@ -1210,122 +1207,115 @@ impl WorldCoords {
     RkyvDeserialize,
     RkyvSerialize,
 )]
-pub struct Coordinates {
-    /// Local position (x) on tile grid.
+pub struct LocalCoords {
     pub x: i32,
-    /// Local position (y) on tile grid.
     pub y: i32,
-    /// Local position (z) on tile grid.
     pub z: i32,
-    /// Global-space position (x) on integer grid.
-    pub global_x: i32,
-    /// Global-space position (y) on integer grid.
-    pub global_y: i32,
-    /// Global-space position (z) on integer grid.
-    pub global_z: i32,
 }
 
-impl Coordinates {
-    /// Creates 2D local coordinates at the default global position `(0,0,0)`.
-    pub fn new(x: i32, y: i32) -> Self {
-        Self {
-            x,
-            y,
-            z: 0,
-            global_x: 0,
-            global_y: 0,
-            global_z: 0,
-        }
+impl LocalCoords {
+    /// 2D local coordinates at z=0.
+    pub const fn new(x: i32, y: i32) -> Self {
+        Self { x, y, z: 0 }
     }
 
-    /// Creates 3D local coordinates at the default global position `(0,0,0)`.
-    pub fn new_3d(x: i32, y: i32, z: i32) -> Self {
-        Self {
-            x,
-            y,
-            z,
-            global_x: 0,
-            global_y: 0,
-            global_z: 0,
-        }
+    /// 3D local coordinates.
+    pub const fn new_3d(x: i32, y: i32, z: i32) -> Self {
+        Self { x, y, z }
     }
 
-    /// Creates 2D local coordinates at a specific global position.
-    pub fn with_global(x: i32, y: i32, global_x: i32, global_y: i32, global_z: i32) -> Self {
-        Self {
-            x,
-            y,
-            z: 0,
-            global_x,
-            global_y,
-            global_z,
-        }
-    }
-
-    /// Creates 3D local coordinates at a specific global position.
-    pub fn with_global_3d(
-        x: i32,
-        y: i32,
-        z: i32,
-        global_x: i32,
-        global_y: i32,
-        global_z: i32,
-    ) -> Self {
-        Self {
-            x,
-            y,
-            z,
-            global_x,
-            global_y,
-            global_z,
-        }
-    }
-
-    /// Returns true if both coordinates share the same global position.
-    ///
-    /// Stations at the same global position can use local drones.
-    pub fn same_global_position(&self, other: &Coordinates) -> bool {
-        self.global_x == other.global_x
-            && self.global_y == other.global_y
-            && self.global_z == other.global_z
-    }
-
-    /// Calculates Euclidean local distance within the same global position.
-    ///
-    /// Returns `None` if the coordinates have different global positions,
-    /// since local distance is only meaningful within the same global location.
-    pub fn distance_to(&self, other: &Coordinates) -> Option<f32> {
-        if !self.same_global_position(other) {
-            return None;
-        }
-        let dx = (self.x - other.x) as f32;
-        let dy = (self.y - other.y) as f32;
-        let dz = (self.z - other.z) as f32;
-        Some((dx * dx + dy * dy + dz * dz).sqrt())
-    }
-
-    /// Calculates Manhattan local distance within the same global position.
-    ///
-    /// Returns `None` if the coordinates have different global positions.
-    pub fn linear_distance_to(&self, other: &Coordinates) -> Option<f32> {
-        if !self.same_global_position(other) {
-            return None;
-        }
-        let dx = (self.x - other.x).abs();
-        let dy = (self.y - other.y).abs();
-        let dz = (self.z - other.z).abs();
-        Some((dx + dy + dz) as f32)
-    }
-
-    /// Calculates Euclidean distance between global-space positions.
-    ///
-    /// Always returns a value — global distance is defined between any two points.
-    /// Uses `f64` intermediates to avoid precision loss from squaring `i32` values.
-    pub fn global_distance_to(&self, other: &Coordinates) -> f32 {
-        let dx = (self.global_x - other.global_x) as f64;
-        let dy = (self.global_y - other.global_y) as f64;
-        let dz = (self.global_z - other.global_z) as f64;
+    /// Euclidean distance between two points in the same local frame.
+    pub fn distance_to(&self, other: &Self) -> f32 {
+        let dx = (self.x - other.x) as f64;
+        let dy = (self.y - other.y) as f64;
+        let dz = (self.z - other.z) as f64;
         (dx * dx + dy * dy + dz * dz).sqrt() as f32
+    }
+
+    /// Manhattan distance between two points in the same local frame.
+    pub fn linear_distance_to(&self, other: &Self) -> f32 {
+        let dx = (self.x - other.x).unsigned_abs() as u64;
+        let dy = (self.y - other.y).unsigned_abs() as u64;
+        let dz = (self.z - other.z).unsigned_abs() as u64;
+        (dx + dy + dz) as f32
+    }
+}
+
+/// Fully qualified position in the Universe: `(world, local)`.
+///
+/// Two positions are in the same drone-transport reference frame iff their
+/// [`WorldCoords`] are equal; otherwise transport is [`TransportMode::Global`]
+/// and distance is measured between the two worlds.
+///
+/// Moving the validation into the type system means the ambiguity in the old
+/// `Coordinates` struct — which carried both local and global fields flat and
+/// silently swapped frames mid-computation — is not expressible anymore.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct GlobalPosition {
+    pub world: WorldCoords,
+    pub local: LocalCoords,
+}
+
+impl GlobalPosition {
+    pub const fn new(world: WorldCoords, local: LocalCoords) -> Self {
+        Self { world, local }
+    }
+
+    /// Convenience: position at the origin world, 2D local.
+    pub const fn at_origin(x: i32, y: i32) -> Self {
+        Self {
+            world: WorldCoords::new(0, 0, 0),
+            local: LocalCoords::new(x, y),
+        }
+    }
+
+    /// Convenience: position at the origin world, 3D local.
+    pub const fn at_origin_3d(x: i32, y: i32, z: i32) -> Self {
+        Self {
+            world: WorldCoords::new(0, 0, 0),
+            local: LocalCoords::new_3d(x, y, z),
+        }
+    }
+
+    /// True when both positions are in the same world.
+    pub fn same_world(&self, other: &Self) -> bool {
+        self.world == other.world
+    }
+
+    /// Euclidean local distance, or `None` if the positions are in different
+    /// worlds (the frames aren't comparable).
+    pub fn local_distance_to(&self, other: &Self) -> Option<f32> {
+        if !self.same_world(other) {
+            return None;
+        }
+        Some(self.local.distance_to(&other.local))
+    }
+
+    /// Manhattan local distance, or `None` if the positions are in different
+    /// worlds.
+    pub fn linear_local_distance_to(&self, other: &Self) -> Option<f32> {
+        if !self.same_world(other) {
+            return None;
+        }
+        Some(self.local.linear_distance_to(&other.local))
+    }
+
+    /// Distance between the two owning worlds, always defined.
+    pub fn world_distance_to(&self, other: &Self) -> f32 {
+        self.world.distance_to(&other.world)
     }
 }
 

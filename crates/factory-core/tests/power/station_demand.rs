@@ -6,7 +6,7 @@ use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
-use factory_types::{Coordinates, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId};
+use factory_types::{DroneNetworkId, GlobalPosition, ItemType, SegmentId, SlotLimitConfigId};
 
 const ITEM_A: ItemType = 1;
 
@@ -52,7 +52,7 @@ fn station_charging_counts_as_demand() {
     let mut mutation = segment.begin_mutation();
     mutation.add_station(StationSpec {
         config: station_config,
-        coordinates: Coordinates::new(0, 0),
+        coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id),
     });
@@ -133,7 +133,7 @@ fn station_demand_causes_brownout() {
     let mut mutation = segment.begin_mutation();
     mutation.add_station(StationSpec {
         config: station_config,
-        coordinates: Coordinates::new(0, 0),
+        coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id),
     });
@@ -190,7 +190,7 @@ fn remove_segment_cleans_up_station_demand() {
     let mut mutation = segment.begin_mutation();
     mutation.add_station(StationSpec {
         config: station_config,
-        coordinates: Coordinates::new(0, 0),
+        coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id),
     });

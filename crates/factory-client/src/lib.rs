@@ -140,9 +140,9 @@ use factory_protocol::mutation::{
     MutationScheduled,
 };
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, CompactPower, Coordinates, DroneNetworkId, EnergyBufferId,
+    ActivePowerBufferId, CompactEnergy, CompactPower, DroneNetworkId, EnergyBufferId,
     FactoryFluidPort, FactoryId, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId,
-    FluidNodeRef, FluidRate, FluidTankId, FluidVolume, ItemType, PassiveConsumerId,
+    FluidNodeRef, FluidRate, FluidTankId, FluidVolume, GlobalPosition, ItemType, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId,
     RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
     TransportCostConfigId, TransportMode, WorldId,
@@ -188,12 +188,12 @@ pub enum ClientInput {
         /// Mutations that were applied at this tick (from `ServerTick::mutations_applied`).
         /// Client uses these for ID mapping confirmations.
         mutations_applied: Vec<AppliedMutation>,
-        /// Authoritative `Universe::state_hash` for this tick if the server
-        /// emitted one (only non-`None` on `CHECKSUM_INTERVAL_TICKS`
-        /// cadence ticks). Client compares against its own post-tick
-        /// `state_hash` and emits `ClientOutput::RequestResync` on
-        /// mismatch.
-        world_checksums: Vec<(WorldId, u64)>,
+        /// Authoritative checksums for this tick if the server emitted any
+        /// (non-empty only on `CHECKSUM_INTERVAL_TICKS` cadence ticks).
+        /// Client compares against its own post-tick `state_hash` and emits
+        /// `ClientOutput::RequestResync` on mismatch. `Arc<[_]>` so the
+        /// server can fan the same allocation out to all clients.
+        world_checksums: Arc<[(WorldId, u64)]>,
     },
     /// Received a mutation scheduled broadcast from server.
     ReceiveMutationScheduled(MutationScheduled),
@@ -1803,12 +1803,12 @@ impl NetworkedClient {
     }
 
     /// Sets coordinates for a drone station.
-    pub fn set_station_coords(&mut self, station: StationRef, coords: Coordinates) {
+    pub fn set_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
         self.host.universe_mut().set_station_coords(station, coords);
     }
 
     /// Returns the coordinates of a station, if the segment and station exist.
-    pub fn station_coords(&self, station: StationRef) -> Option<Coordinates> {
+    pub fn station_coords(&self, station: StationRef) -> Option<GlobalPosition> {
         self.host.universe().station_coords(station)
     }
 
@@ -2121,7 +2121,7 @@ impl NetworkedClient {
         _tick: Ticks, // TODO(netcode): Validate server tick matches expected next tick
         incoming_flights: Vec<DroneFlightSchedule>,
         mutations_applied: Vec<AppliedMutation>,
-        world_checksums: Vec<(WorldId, u64)>,
+        world_checksums: Arc<[(WorldId, u64)]>,
     ) -> Vec<ClientOutput> {
         if !matches!(self.client.state, ClientState::Running) {
             return vec![];
@@ -2143,7 +2143,7 @@ impl NetworkedClient {
         if !world_checksums.is_empty() && !self.client.awaiting_resync {
             // For now, single default world — compare the first checksum
             let local_hash = self.host.universe().state_hash();
-            for &(world_id, server_hash) in &world_checksums {
+            for &(world_id, server_hash) in world_checksums.iter() {
                 if local_hash != server_hash {
                     let at_tick = self.host.universe().current_tick();
                     warn!(

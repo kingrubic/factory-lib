@@ -44,8 +44,12 @@ pub struct ServerTick {
     /// Per-World authoritative checksums, emitted every
     /// `CHECKSUM_INTERVAL_TICKS` ticks (empty on off-cadence ticks).
     /// Each entry is `(WorldId, hash)` for the client's subscribed worlds.
-    /// The client compares each against its local `World::state_hash()`
-    /// and emits a `ClientRequestResync` on mismatch.
+    /// The client compares each against its local per-world hash and emits
+    /// a `ClientRequestResync` on mismatch.
+    ///
+    /// Today the server emits a single `(default_world_id, Universe::state_hash())`
+    /// entry because the execution loop only ticks the default world; per-world
+    /// hashing lands with gh #93.
     pub world_checksums: Vec<(WorldId, u64)>,
 }
 

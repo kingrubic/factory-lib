@@ -18,14 +18,14 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
-    ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, Coordinates,
-    CyclicGeneratorId, DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId,
-    FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
+    ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
+    DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef,
+    GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
     PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
     SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
     TransportMode, WorldCoords, WorldId,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
 use tracing::info_span;
 
@@ -110,6 +110,7 @@ impl std::error::Error for AddSegmentError {}
 /// and other state remain on Universe until later phases move them.
 pub struct World {
     /// Unique identifier for this world within the universe.
+    /// Set by [`DenseMap::allocate_with`] at construction; immutable thereafter.
     pub(super) id: WorldId,
     /// Position of this world within the Universe coordinate space.
     /// Set at construction, immutable (Worlds can't move).
@@ -145,7 +146,7 @@ pub struct World {
 }
 
 impl World {
-    /// Creates a new empty world with the given ID.
+    /// Creates a new empty world with the given ID and default (origin) coords.
     fn new(id: WorldId) -> Self {
         Self::new_with_coords(id, WorldCoords::default())
     }
@@ -215,7 +216,11 @@ pub struct Universe {
     /// `add_segment(segment)` route here.
     pub(super) default_world: WorldId,
     /// Reverse index: segment ID → owning world ID. Updated on add/remove.
-    pub(super) segment_to_world: HashMap<SegmentId, WorldId>,
+    ///
+    /// `BTreeMap` (not `HashMap`) for deterministic iteration order, matching
+    /// the rest of the Universe/World-level maps. Iteration only happens on
+    /// cold paths (debug dumps, validation); hot-path lookups are O(log n).
+    pub(super) segment_to_world: BTreeMap<SegmentId, WorldId>,
 
     // Drone logistics
     /// Drone networks indexed by `DroneNetworkId`. **DenseMap with
@@ -292,12 +297,12 @@ impl Universe {
         };
 
         let mut worlds = DenseMap::new();
-        let default_world = worlds.allocate(World::new(WorldId(0)));
+        let default_world = worlds.allocate_with(World::new);
 
         Self {
             worlds,
             default_world,
-            segment_to_world: HashMap::new(),
+            segment_to_world: BTreeMap::new(),
             drone_networks: DenseMap::new(),
             drone_network_generations: Vec::new(),
             network_config_ids: DenseMap::new(),
@@ -344,12 +349,8 @@ impl Universe {
     /// Creates a new world at the given position and returns its ID.
     /// Worlds cannot move once created.
     pub fn add_world(&mut self, coords: WorldCoords) -> WorldId {
-        let proto = World::new(WorldId(0));
-        let id = self.worlds.allocate(proto);
-        // Set coords after allocation (since allocate takes a value)
-        self.worlds.get_mut(id).unwrap().id = id;
-        self.worlds.get_mut(id).unwrap().coords = coords;
-        id
+        self.worlds
+            .allocate_with(|id| World::new_with_coords(id, coords))
     }
 
     /// Returns a reference to a world by ID.
@@ -366,6 +367,13 @@ impl Universe {
     pub(super) fn default_world(&self) -> &World {
         self.worlds
             .get(self.default_world)
+            .expect("default world missing")
+    }
+
+    /// Returns the default world for mutation. Counterpart to [`default_world`].
+    pub(super) fn default_world_mut(&mut self) -> &mut World {
+        self.worlds
+            .get_mut(self.default_world)
             .expect("default world missing")
     }
 
@@ -433,7 +441,7 @@ impl Universe {
         id: SegmentId,
         mut segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        // Ensure the segment's internal ID matches the HashMap key
+        // Ensure the segment's internal ID matches the map key
         segment.set_id(id);
 
         // Collect power node attachments BEFORE inserting.
@@ -570,10 +578,7 @@ impl Universe {
         &mut self,
         cycle: crate::power::PowerCycle,
     ) -> crate::power::PowerCycleId {
-        self.worlds
-            .get_mut(self.default_world)
-            .unwrap()
-            .add_power_cycle(cycle)
+        self.default_world_mut().add_power_cycle(cycle)
     }
 
     /// Returns the current multiplier for a power cycle (0-1024).
@@ -1567,12 +1572,12 @@ impl Universe {
         &self.transport_cost_registry
     }
 
-    // === Station Coordinates ===
+    // === Station GlobalPosition ===
 
     /// Sets the coordinates for a drone station.
     ///
     /// This is a convenience wrapper that delegates to the segment containing the station.
-    pub fn set_station_coords(&mut self, station: StationRef, coords: Coordinates) {
+    pub fn set_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
         if let Some(segment) = self.segment_arc(station.segment) {
             let mut seg = segment.lock().unwrap();
             let mut mutation = seg.begin_mutation();
@@ -1600,7 +1605,7 @@ impl Universe {
     /// Gets the coordinates of a drone station.
     ///
     /// Returns None if the segment or station doesn't exist.
-    pub fn station_coords(&self, station: StationRef) -> Option<Coordinates> {
+    pub fn station_coords(&self, station: StationRef) -> Option<GlobalPosition> {
         self.segment_arc(station.segment)?
             .lock()
             .unwrap()
@@ -1951,9 +1956,17 @@ impl Universe {
         segment_arc: &Arc<Mutex<Segment>>,
         commit_result: &super::mutation::CommitResult,
     ) {
+        // Resolve the segment's owning world — power state is segment-local-to-world
+        // as of Phase 3. All power bookkeeping below must go through this world.
+        let world_id = *self
+            .segment_to_world
+            .get(&segment)
+            .expect("segment missing from reverse index");
+
         // Resolve power_node_id for newly added factories (like insert_segment_internal does).
         // This sets network_id, registers theoretical capacity, and attaches to the node graph.
         {
+            let world = self.worlds.get(world_id).expect("world not found");
             let mut seg = segment_arc.lock().expect("segment lock poisoned");
             for &factory_id in commit_result.factory_id_map.values() {
                 let power_info = seg.factory_arrays().config(factory_id).and_then(|config| {
@@ -1965,13 +1978,10 @@ impl Universe {
                     }
                 });
                 if let Some((node_id, power_role)) = power_info
-                    && let Some(network_id) = self
-                        .default_world()
-                        .power_node_graph
-                        .network_for_node(node_id)
+                    && let Some(network_id) = world.power_node_graph.network_for_node(node_id)
                 {
                     seg.set_factory_network(factory_id, Some(network_id));
-                    if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
+                    if let Some(network_arc) = world.power_networks.get(network_id) {
                         let mut net = network_arc.write().expect("network lock poisoned");
                         match power_role {
                             PowerRole::Consumer { power } => net.register_consumer(power),
@@ -1979,20 +1989,41 @@ impl Universe {
                             PowerRole::None => {}
                         }
                     }
-                    let factory_ref = FactoryRef::new(segment, factory_id);
-                    let _ = self
-                        .worlds
-                        .get_mut(self.default_world)
-                        .unwrap()
-                        .power_node_graph
-                        .attach_entity(PoweredEntityId::Factory(factory_ref), node_id);
                 }
             }
         }
 
+        // Attach newly added factories to the node graph (needs mutable access to the world).
+        {
+            let factory_attachments: Vec<(FactoryId, PowerNodeId)> = {
+                let seg = segment_arc.lock().expect("segment lock poisoned");
+                commit_result
+                    .factory_id_map
+                    .values()
+                    .filter_map(|&factory_id| {
+                        let config = seg.factory_arrays().config(factory_id)?;
+                        let node_id = config.power_node_id?;
+                        if config.power_role.participates() {
+                            Some((factory_id, node_id))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            };
+            let world = self.worlds.get_mut(world_id).expect("world not found");
+            for (factory_id, node_id) in factory_attachments {
+                let factory_ref = FactoryRef::new(segment, factory_id);
+                let _ = world
+                    .power_node_graph
+                    .attach_entity(PoweredEntityId::Factory(factory_ref), node_id);
+            }
+        }
+
         // Process power side effects (segment lock is released)
+        let world = self.worlds.get(world_id).expect("world not found");
         for &(network_id, power_output) in &commit_result.power_generators_offline {
-            if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
+            if let Some(network_arc) = world.power_networks.get(network_id) {
                 network_arc
                     .read()
                     .expect("network lock poisoned")
@@ -2000,7 +2031,7 @@ impl Universe {
             }
         }
         for &(network_id, power) in &commit_result.power_consumers_offline {
-            if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
+            if let Some(network_arc) = world.power_networks.get(network_id) {
                 network_arc
                     .read()
                     .expect("network lock poisoned")
@@ -2008,7 +2039,7 @@ impl Universe {
             }
         }
         for &(network_id, power) in &commit_result.power_generators_removed {
-            if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
+            if let Some(network_arc) = world.power_networks.get(network_id) {
                 network_arc
                     .write()
                     .expect("network lock poisoned")
@@ -2016,7 +2047,7 @@ impl Universe {
             }
         }
         for &(network_id, power) in &commit_result.power_consumers_removed {
-            if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
+            if let Some(network_arc) = world.power_networks.get(network_id) {
                 network_arc
                     .write()
                     .expect("network lock poisoned")
@@ -2093,15 +2124,17 @@ impl Universe {
             return false;
         };
 
-        // Unregister power for all factories in this segment
+        // Unregister power for all factories in this segment.
+        // Power networks live on the segment's owning world (Phase 3).
         {
-            let segment_arc = self.segment_arc(segment).unwrap();
+            let world = self.worlds.get(world_id).expect("world not found");
+            let segment_arc = world.segments.get(&segment).unwrap();
             let seg = segment_arc.lock().expect("segment lock poisoned");
             for i in 0..seg.factory_arrays().len() {
                 let factory_id = FactoryId::new(i as u16);
                 if let Some(config) = seg.factory_arrays().config(factory_id)
                     && let Some(network_id) = config.network_id
-                    && let Some(network_arc) = self.default_world().power_networks.get(network_id)
+                    && let Some(network_arc) = world.power_networks.get(network_id)
                 {
                     let is_online = seg.factory_arrays().is_online(factory_id);
                     let mut net = network_arc.write().expect("network lock poisoned");
@@ -2124,7 +2157,7 @@ impl Universe {
             }
 
             for (network_id, charge_rate) in seg.power_buffers().online_charging_demand() {
-                if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
+                if let Some(network_arc) = world.power_networks.get(network_id) {
                     network_arc
                         .read()
                         .unwrap()
@@ -2162,6 +2195,15 @@ impl Universe {
     /// - `executed_factories_bitmap()` / `executed_belts_bitmap()` / `executed_routers_bitmap()`
     /// - `satisfaction_changed_bitmap()` — factories with power or fluid satisfaction changes
     pub fn run(&mut self) {
+        // Multi-world execution is scaffolding only — the power phase, segment
+        // phase, and drone coordination all assume a single world today.
+        // See gh #93.
+        debug_assert_eq!(
+            self.worlds.len(),
+            1,
+            "Universe::run() only supports a single World today; see gh #93"
+        );
+
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
@@ -2183,8 +2225,13 @@ impl Universe {
         {
             let _span = info_span!("power_phase").entered();
 
-            // Update power cycles and collect multipliers
-            let dw = self.worlds.get_mut(self.default_world).unwrap();
+            // Update power cycles and collect multipliers.
+            // Direct field access (not `default_world_mut()`) so the borrow
+            // of `self.worlds` stays disjoint from `&self.pool` below.
+            let dw = self
+                .worlds
+                .get_mut(self.default_world)
+                .expect("default world missing");
             let mut any_cycle_changed = false;
             for cycle in &mut dw.power_cycles {
                 cycle.update(current_tick);
@@ -2231,7 +2278,7 @@ impl Universe {
         // PHASE 1a: Fill Active Power Buffers
         // =====================================================================
         {
-            let dw = self.worlds.get_mut(self.default_world).unwrap();
+            let dw = self.default_world_mut();
             if dw.active_power_buffer_arrays.alive_count() > 0 {
                 let _span = info_span!("fill_active_power_buffers").entered();
                 dw.fill_active_power_buffers();
@@ -2311,11 +2358,11 @@ impl Universe {
                 .power_delivered(current_tick);
         }
 
-        // Clone Arcs for parallel access - collect in ID order for deterministic iteration
-        let mut drone_network_entries: Vec<_> = self.drone_networks.iter().collect();
-        drone_network_entries.sort_by_key(|(id, _)| id.0);
-        let drone_networks: Vec<_> = drone_network_entries
-            .into_iter()
+        // Clone Arcs for parallel access. `DenseMap::iter` yields slots in
+        // index (= id) order, which is the deterministic order we need.
+        let drone_networks: Vec<_> = self
+            .drone_networks
+            .iter()
             .map(|(_, arc)| arc.clone())
             .collect();
 
@@ -2575,6 +2622,14 @@ impl Universe {
     /// their contents into owned values. Call during a sync barrier (no
     /// concurrent segment execution) for consistent state.
     pub fn snapshot(&self) -> super::snapshot::UniverseSnapshot {
+        // UniverseSnapshot is single-world today. Multi-world serialization is
+        // pending; see gh #93.
+        debug_assert_eq!(
+            self.worlds.len(),
+            1,
+            "Universe::snapshot() silently drops non-default worlds; see gh #93"
+        );
+
         let segments: Vec<_> = self
             .segment_ids()
             .map(|id| {
@@ -2666,7 +2721,7 @@ impl Universe {
     /// [`Universe::set_thread_count`] afterwards if parallel execution is needed.
     pub fn from_snapshot(snapshot: super::snapshot::UniverseSnapshot) -> Self {
         let mut default_world = World::new(WorldId(0));
-        let mut segment_to_world = HashMap::new();
+        let mut segment_to_world = BTreeMap::new();
 
         for (id, mut segment) in snapshot.segments {
             segment.rebuild_derived_state();
@@ -2686,10 +2741,7 @@ impl Universe {
                 default_world
                     .power_networks
                     .insert(id, Arc::new(RwLock::new(network)));
-                let idx = id.idx();
-                if power_network_generations.len() <= idx {
-                    power_network_generations.resize(idx + 1, 0);
-                }
+                grow_generations_to_fit(&mut power_network_generations, id.idx());
             }
             default_world.power_network_generations = power_network_generations;
             default_world.power_node_graph = snapshot.power_node_graph;
@@ -2712,13 +2764,13 @@ impl Universe {
         for (id, network) in snapshot.drone_networks {
             network_config_ids.insert(id, network.transport_cost_config_id());
             drone_networks.insert(id, Arc::new(Mutex::new(network)));
-            let idx = id.idx();
-            if drone_network_generations.len() <= idx {
-                drone_network_generations.resize(idx + 1, 0);
-            }
+            grow_generations_to_fit(&mut drone_network_generations, id.idx());
         }
 
         let mut worlds = DenseMap::new();
+        // Preserve the `WorldId(0)` invariant: default_world was constructed
+        // with id = WorldId(0), and DenseMap::allocate on an empty map hands
+        // out index 0, so the in-struct id still matches the key.
         let default_world_id = worlds.allocate(default_world);
         debug_assert_eq!(default_world_id, WorldId(0));
 
@@ -2813,6 +2865,17 @@ impl Universe {
 impl Default for Universe {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Ensures `gens[idx]` is a valid slot by zero-extending the Vec if needed.
+///
+/// Generational sidecars must be at least as long as the highest live id for
+/// their container; rkyv-restored snapshots can have shorter sidecars when the
+/// snapshot was produced on an older schema.
+fn grow_generations_to_fit(gens: &mut Vec<u16>, idx: usize) {
+    if gens.len() <= idx {
+        gens.resize(idx + 1, 0);
     }
 }
 
@@ -3940,7 +4003,7 @@ mod station_sidecar_tests {
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
     use factory_types::{
-        Coordinates, DroneNetworkId, SegmentId, SlotLimitConfigId, StationId, StationRef,
+        DroneNetworkId, GlobalPosition, SegmentId, SlotLimitConfigId, StationId, StationRef,
     };
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
@@ -3969,7 +4032,7 @@ mod station_sidecar_tests {
         let mut seg = seg_arc.lock().unwrap();
         seg.add_station(
             test_station_config(),
-            Coordinates::new(0, 0),
+            GlobalPosition::at_origin(0, 0),
             DroneNetworkId(0),
             None,
         )

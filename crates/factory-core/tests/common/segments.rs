@@ -15,8 +15,9 @@ use factory_core::world::graph::{
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId, StationSlotId, StorageId,
+    BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
+    ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId, StationSlotId,
+    StorageId,
 };
 
 /// Builds a production chain segment with two sources feeding two processors.
@@ -111,7 +112,7 @@ pub fn build_drone_supplier_segment(
     power_net: PowerNetworkId,
     drone_network: DroneNetworkId,
     item_type: ItemType,
-    coords: Coordinates,
+    coords: GlobalPosition,
     initial_items: u16,
     cfg: SlotLimitConfigId,
 ) -> Segment {
@@ -202,7 +203,7 @@ pub fn build_drone_demander_segment(
     power_net: PowerNetworkId,
     drone_network: DroneNetworkId,
     item_type: ItemType,
-    coords: Coordinates,
+    coords: GlobalPosition,
     cfg: SlotLimitConfigId,
 ) -> Segment {
     let mut segment = Segment::with_id(

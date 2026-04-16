@@ -152,89 +152,92 @@ impl Universe {
 
     /// Syncs drone queues at the barrier between phases.
     ///
-    /// 1. Pushes network outputs to segment write buffers
-    /// 2. Collects all capacity broadcasts from segments
-    /// 3. Distributes capacity updates to all segment caches
-    /// 4. Swaps all buffers for next tick
+    /// 1. Bucket network outputs by destination segment, push them in one lock
+    ///    per segment.
+    /// 2. Collect capacity broadcasts, distribute to caches, and swap buffers
+    ///    in one lock per segment.
     pub(super) fn sync_drone_queues(&self, outputs: NetworkOutputs) {
         let _span = info_span!("sync_phase").entered();
 
-        // Push network outputs to segment write buffers
+        // Bucket all routed messages by destination segment so we take each
+        // segment's lock exactly once during the push phase.
+        let mut per_segment: std::collections::BTreeMap<SegmentId, SegmentInbox> =
+            std::collections::BTreeMap::new();
         for (segment_id, pickup) in outputs.pickups {
-            if let Some(segment_arc) = self.segment_arc(segment_id) {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_state_mut()
-                    .drone_queues_mut()
-                    .push_pickup(pickup);
-            }
+            per_segment
+                .entry(segment_id)
+                .or_default()
+                .pickups
+                .push(pickup);
         }
         for (segment_id, cargo) in outputs.cargo {
-            if let Some(segment_arc) = self.segment_arc(segment_id) {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_state_mut()
-                    .drone_queues_mut()
-                    .push_cargo(cargo);
-            }
+            per_segment.entry(segment_id).or_default().cargo.push(cargo);
         }
         for (segment_id, drone_return) in outputs.returns {
-            if let Some(segment_arc) = self.segment_arc(segment_id) {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_state_mut()
-                    .drone_queues_mut()
-                    .push_drone_return(drone_return);
-            }
+            per_segment
+                .entry(segment_id)
+                .or_default()
+                .returns
+                .push(drone_return);
         }
-        // Route dispatch notifications to dispatcher segments
         for (segment_id, dispatch) in outputs.dispatches {
-            if let Some(segment_arc) = self.segment_arc(segment_id) {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .drone_state_mut()
-                    .drone_queues_mut()
-                    .push_dispatch(dispatch);
+            per_segment
+                .entry(segment_id)
+                .or_default()
+                .dispatches
+                .push(dispatch);
+        }
+
+        for (segment_id, inbox) in per_segment {
+            let Some(segment_arc) = self.segment_arc(segment_id) else {
+                continue;
+            };
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
+            let queues = segment.drone_state_mut().drone_queues_mut();
+            for p in inbox.pickups {
+                queues.push_pickup(p);
+            }
+            for c in inbox.cargo {
+                queues.push_cargo(c);
+            }
+            for r in inbox.returns {
+                queues.push_drone_return(r);
+            }
+            for d in inbox.dispatches {
+                queues.push_dispatch(d);
             }
         }
 
-        // Collect all capacity updates that were broadcast this tick
+        // Collect all capacity updates that were broadcast this tick.
         let mut all_capacity_updates: Vec<CapacityUpdate> = Vec::new();
         for segment_arc in self.all_segment_arcs() {
             all_capacity_updates.extend(
                 segment_arc
                     .lock()
-                    .unwrap()
+                    .expect("segment lock poisoned")
                     .drone_state_mut()
                     .drone_queues_mut()
                     .get_outgoing_capacity(),
             );
         }
 
-        // Broadcast capacity to all segment caches
+        // Broadcast capacity + swap buffers in a single lock per segment.
         let current_tick = self.current_tick;
         for segment_arc in self.all_segment_arcs() {
-            segment_arc
-                .lock()
-                .unwrap()
-                .drone_state_mut()
-                .drone_queues_mut()
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
+            let queues = segment.drone_state_mut().drone_queues_mut();
+            queues
                 .supplier_cache_mut()
                 .apply_updates(&all_capacity_updates, current_tick);
-        }
-
-        // Swap all buffers for next tick's processing
-        for segment_arc in self.all_segment_arcs() {
-            segment_arc
-                .lock()
-                .unwrap()
-                .drone_state_mut()
-                .drone_queues_mut()
-                .swap_buffers();
+            queues.swap_buffers();
         }
     }
+}
+
+#[derive(Default)]
+struct SegmentInbox {
+    pickups: Vec<CargoPickup>,
+    cargo: Vec<CargoDelivery>,
+    returns: Vec<DroneReturn>,
+    dispatches: Vec<DispatchNotification>,
 }

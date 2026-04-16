@@ -141,7 +141,7 @@ fn receive_tick_produces_ack_and_completed() {
         tick: 0,
         incoming_flights: vec![],
         mutations_applied: vec![],
-        world_checksums: vec![],
+        world_checksums: std::sync::Arc::from([]),
     });
 
     assert!(
@@ -1456,7 +1456,7 @@ fn mutations_applied_output_forwarded_from_server() {
         tick: 0,
         incoming_flights: vec![],
         mutations_applied: vec![applied],
-        world_checksums: vec![],
+        world_checksums: std::sync::Arc::from([]),
     });
 
     assert!(

@@ -62,7 +62,7 @@ use factory_core::utils::print_batch_metrics;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{BeltEndpointRef, PendingEdgeSpec, StationSpec};
 use factory_types::{
-    BeltDistance, BeltSpeed, Coordinates, DroneNetworkId, ItemType, PowerNetworkId, PowerNodeId,
+    BeltDistance, BeltSpeed, DroneNetworkId, GlobalPosition, ItemType, PowerNetworkId, PowerNodeId,
     SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId, StorageRef,
 };
 
@@ -343,7 +343,7 @@ fn add_supply_station(
     collection_storage_id: StorageId,
     drone_net: DroneNetworkId,
     power_net: Option<PowerNetworkId>,
-    coords: Coordinates,
+    coords: GlobalPosition,
 ) -> StationId {
     let result = universe
         .mutate_segment(seg_id, |m| {
@@ -385,7 +385,7 @@ fn add_demand_station(
     demand_storage_id: StorageId,
     drone_net: DroneNetworkId,
     power_net: Option<PowerNetworkId>,
-    coords: Coordinates,
+    coords: GlobalPosition,
 ) -> StationId {
     let result = universe
         .mutate_segment(seg_id, |m| {
@@ -587,7 +587,7 @@ fn main() {
         StorageId::new(0),
         drone_net,
         Some(power_nets[0]),
-        Coordinates::new(0, 0),
+        GlobalPosition::at_origin(0, 0),
     );
 
     // --- Segment 1: imports ITEM_1, exports ITEM_2 ---
@@ -598,7 +598,7 @@ fn main() {
         StorageId::new(0),
         drone_net,
         Some(power_nets[1]),
-        Coordinates::new(300, 0),
+        GlobalPosition::at_origin(300, 0),
     );
     let _seg1_supply = add_supply_station(
         &mut universe,
@@ -607,7 +607,7 @@ fn main() {
         StorageId::new(1),
         drone_net,
         Some(power_nets[1]),
-        Coordinates::new(310, 0),
+        GlobalPosition::at_origin(310, 0),
     );
 
     // --- Segment 2: imports ITEM_2, exports ITEM_3 ---
@@ -618,7 +618,7 @@ fn main() {
         StorageId::new(0),
         drone_net,
         Some(power_nets[2]),
-        Coordinates::new(600, 0),
+        GlobalPosition::at_origin(600, 0),
     );
     let _seg2_supply = add_supply_station(
         &mut universe,
@@ -627,7 +627,7 @@ fn main() {
         StorageId::new(1),
         drone_net,
         Some(power_nets[2]),
-        Coordinates::new(610, 0),
+        GlobalPosition::at_origin(610, 0),
     );
 
     // --- Segment 3: imports ITEM_3, exports ITEM_4 ---
@@ -638,7 +638,7 @@ fn main() {
         StorageId::new(0),
         drone_net,
         Some(power_nets[3]),
-        Coordinates::new(900, 0),
+        GlobalPosition::at_origin(900, 0),
     );
     let _seg3_supply = add_supply_station(
         &mut universe,
@@ -647,7 +647,7 @@ fn main() {
         StorageId::new(1),
         drone_net,
         Some(power_nets[3]),
-        Coordinates::new(910, 0),
+        GlobalPosition::at_origin(910, 0),
     );
 
     // --- Segment 4: imports ITEM_4, exports ITEM_5 ---
@@ -658,7 +658,7 @@ fn main() {
         StorageId::new(0),
         drone_net,
         Some(power_nets[4]),
-        Coordinates::new(1200, 0),
+        GlobalPosition::at_origin(1200, 0),
     );
     let _seg4_supply = add_supply_station(
         &mut universe,
@@ -667,7 +667,7 @@ fn main() {
         StorageId::new(1),
         drone_net,
         Some(power_nets[4]),
-        Coordinates::new(1210, 0),
+        GlobalPosition::at_origin(1210, 0),
     );
 
     // --- Segment 5: imports ITEM_5, exports ITEM_6 ---
@@ -678,7 +678,7 @@ fn main() {
         StorageId::new(0),
         drone_net,
         Some(power_nets[5]),
-        Coordinates::new(1500, 0),
+        GlobalPosition::at_origin(1500, 0),
     );
     let _seg5_supply = add_supply_station(
         &mut universe,
@@ -687,7 +687,7 @@ fn main() {
         StorageId::new(1),
         drone_net,
         Some(power_nets[5]),
-        Coordinates::new(1510, 0),
+        GlobalPosition::at_origin(1510, 0),
     );
 
     // --- Segment 6: imports ITEM_6, exports ITEM_7 ---
@@ -698,7 +698,7 @@ fn main() {
         StorageId::new(0),
         drone_net,
         Some(power_nets[6]),
-        Coordinates::new(1800, 0),
+        GlobalPosition::at_origin(1800, 0),
     );
     let _seg6_supply = add_supply_station(
         &mut universe,
@@ -707,7 +707,7 @@ fn main() {
         StorageId::new(1),
         drone_net,
         Some(power_nets[6]),
-        Coordinates::new(1810, 0),
+        GlobalPosition::at_origin(1810, 0),
     );
 
     // --- Segment 7: imports ITEM_7 (storage 0), no export ---
@@ -718,7 +718,7 @@ fn main() {
         StorageId::new(0),
         drone_net,
         Some(power_nets[7]),
-        Coordinates::new(2100, 0),
+        GlobalPosition::at_origin(2100, 0),
     );
 
     eprintln!("Drone stations connected.");

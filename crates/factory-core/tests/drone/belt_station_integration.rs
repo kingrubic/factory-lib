@@ -10,7 +10,7 @@ use factory_core::world::mutation::{
 };
 use factory_core::world::{StorageSpec, Universe};
 use factory_types::{
-    Coordinates, DroneNetworkId, FactoryId, ItemType, PowerNetworkId, PowerNodeId,
+    DroneNetworkId, FactoryId, GlobalPosition, ItemType, PowerNetworkId, PowerNodeId,
     SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER,
 };
 
@@ -106,7 +106,7 @@ fn supply_station_spec(
         .with_drones(drones)
         .with_energy_buffer_capacity(10_000)
         .with_charge_rate(1000),
-        coordinates: Coordinates::new(0, 0),
+        coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: power_network,
     }
@@ -128,7 +128,7 @@ fn demand_station_spec(
         .with_drones(drones)
         .with_energy_buffer_capacity(10_000)
         .with_charge_rate(1000),
-        coordinates: Coordinates::new(10, 0),
+        coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
         power_network_id: power_network,
     }
@@ -318,7 +318,7 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
                 )
                 .with_drones(0)
                 .with_energy_buffer_capacity(0),
-                coordinates: Coordinates::new(0, 0),
+                coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });
@@ -389,7 +389,7 @@ fn station_timed_wake_retries_demand() {
                 )
                 .with_drones(2)
                 .with_energy_buffer_capacity(1000),
-                coordinates: Coordinates::new(0, 0),
+                coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });
@@ -473,7 +473,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
                 )
                 .with_drones(0)
                 .with_energy_buffer_capacity(0),
-                coordinates: Coordinates::new(0, 0),
+                coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });

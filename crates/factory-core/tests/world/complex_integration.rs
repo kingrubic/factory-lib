@@ -27,7 +27,8 @@ use factory_core::utils::builders::{
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_types::{
-    Coordinates, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
+    DroneNetworkId, GlobalPosition, ItemType, SegmentId, SlotLimitConfigId, StationId,
+    StationSlotId,
 };
 
 // =========================================================================
@@ -96,7 +97,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         let mut mutation = seg.begin_mutation();
         mutation.add_station(StationSpec {
             config: supplier_config,
-            coordinates: Coordinates::new(0, 0),
+            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net_0),
         });
@@ -124,7 +125,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         let mut mutation = segment_1.begin_mutation();
         mutation.add_station(StationSpec {
             config: demander_config,
-            coordinates: Coordinates::new(30, 0),
+            coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net_1),
         });
@@ -447,7 +448,7 @@ fn battery_and_drone_station_share_power_network() {
         let mut mutation = seg.begin_mutation();
         mutation.add_station(StationSpec {
             config: station_config,
-            coordinates: Coordinates::new(0, 0),
+            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(network),
         });
@@ -1365,7 +1366,7 @@ fn three_segment_drone_relay_chain() {
             .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
-            coordinates: Coordinates::new(0, 0),
+            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net),
         });
@@ -1398,7 +1399,7 @@ fn three_segment_drone_relay_chain() {
             .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
-            coordinates: Coordinates::new(30, 0),
+            coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net),
         });
@@ -1411,7 +1412,7 @@ fn three_segment_drone_relay_chain() {
             .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
-            coordinates: Coordinates::new(30, 0),
+            coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(1),
             power_network_id: Some(power_net),
         });
@@ -1442,7 +1443,7 @@ fn three_segment_drone_relay_chain() {
             .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
-            coordinates: Coordinates::new(60, 0),
+            coordinates: GlobalPosition::at_origin(60, 0),
             network_id: DroneNetworkId(1),
             power_network_id: Some(power_net),
         });
@@ -1580,7 +1581,7 @@ fn router_splits_items_to_drone_supplier_station() {
             .with_drones(3)
             .with_energy_buffer_capacity(1000)
             .with_charge_rate(100),
-            coordinates: Coordinates::new(0, 0),
+            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net),
         });

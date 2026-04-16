@@ -113,6 +113,13 @@ impl<K: DenseId, V> DenseMap<K, V> {
     /// externally-assigned key (client sync, deserialization) should use
     /// [`insert`](Self::insert) instead.
     pub fn allocate(&mut self, value: V) -> K {
+        self.allocate_with(|_| value)
+    }
+
+    /// Like [`allocate`](Self::allocate), but builds the value from the key it
+    /// will be stored under. Use when the stored type needs to know its own
+    /// key at construction time (e.g. `World::new(id)`).
+    pub fn allocate_with<F: FnOnce(K) -> V>(&mut self, f: F) -> K {
         let idx = if let Some(first) = self.free_list.pop_first() {
             debug_assert!(
                 self.entries[first].is_none(),
@@ -124,9 +131,10 @@ impl<K: DenseId, V> DenseMap<K, V> {
             self.entries.push(None);
             i
         };
-        self.entries[idx] = Some(value);
+        let key = K::from_index(idx);
+        self.entries[idx] = Some(f(key));
         self.len += 1;
-        K::from_index(idx)
+        key
     }
 
     /// Truncates trailing `None` slots from the backing storage, reclaiming

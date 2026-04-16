@@ -16,8 +16,8 @@ use factory_core::world::graph::{
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, Coordinates, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId, StationSlotId, StorageId,
+    BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
+    ItemType, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId, StationSlotId, StorageId,
 };
 
 const ITEM_C: ItemType = 3;
@@ -63,7 +63,7 @@ fn build_supplier_segment(
     power_node: PowerNodeId,
     power_net: PowerNetworkId,
     output: ItemType,
-    coords: Coordinates,
+    coords: GlobalPosition,
     initial_items: u16,
     cfg: SlotLimitConfigId,
 ) -> Segment {
@@ -149,7 +149,7 @@ fn build_supplier_segment(
 fn build_demander_segment(
     segment_id: SegmentId,
     power_net: PowerNetworkId,
-    demand_items: &[(ItemType, Coordinates)],
+    demand_items: &[(ItemType, GlobalPosition)],
     cfg: SlotLimitConfigId,
 ) -> Segment {
     let mut segment = Segment::with_id(
@@ -208,7 +208,7 @@ fn drone_mid_flight_roundtrip() {
         power_node_0,
         power_net_0,
         ITEM_C,
-        Coordinates::new(0, 0),
+        GlobalPosition::at_origin(0, 0),
         20,
         cfg,
     );
@@ -218,7 +218,7 @@ fn drone_mid_flight_roundtrip() {
     let segment_1 = build_demander_segment(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_C, Coordinates::new(50, 0))],
+        &[(ITEM_C, GlobalPosition::at_origin(50, 0))],
         cfg,
     );
     let seg_1_id = universe.add_segment(segment_1).unwrap();

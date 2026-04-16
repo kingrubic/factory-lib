@@ -605,7 +605,9 @@ impl DroneNetwork {
 mod tests {
     use super::*;
     use crate::drone::messages::CapacityUpdate;
-    use factory_types::{Coordinates, ItemType, RequestId, StationId, StationRef, TransportMode};
+    use factory_types::{
+        GlobalPosition, ItemType, RequestId, StationId, StationRef, TransportMode,
+    };
 
     fn test_cost_config() -> TransportCostConfig {
         TransportCostConfig::default_config()
@@ -617,7 +619,7 @@ mod tests {
         slot_id: StationSlotId,
         item_type: ItemType,
         available: u16,
-        coordinates: Coordinates,
+        coordinates: GlobalPosition,
         tick: Ticks,
     ) -> CapacityUpdate {
         CapacityUpdate {
@@ -645,7 +647,7 @@ mod tests {
                 local: StationId::new(0),
             },
             demander_slot: StationSlotId(0),
-            demander_coords: Coordinates::new(0, 0),
+            demander_coords: GlobalPosition::at_origin(0, 0),
             item_type: 0,
             quantity: 0,
             min_batch: 1,
@@ -672,7 +674,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         )];
         network.ingest_capacity_updates(&updates);
@@ -735,7 +737,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         );
         capacity_update.push_enabled = true;
@@ -795,7 +797,7 @@ mod tests {
             StationSlotId(0),
             42,
             100, // Enough for both demands
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         );
         capacity_update.push_enabled = true;
@@ -828,7 +830,7 @@ mod tests {
             DemandRequest {
                 request_id: RequestId::new(0, 0, 2),
                 demander: demander2,
-                demander_coords: Coordinates::new(5, 0),
+                demander_coords: GlobalPosition::at_origin(5, 0),
                 item_type: 42,
                 quantity: 10,
                 ..base_demand_request()
@@ -885,7 +887,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         ); // push_enabled = false by default
         network.ingest_capacity_updates(&[capacity_update]);
@@ -943,7 +945,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(50, 0), // Distance 50
+            GlobalPosition::at_origin(50, 0), // Distance 50
             0,
         )];
         network.ingest_capacity_updates(&updates);
@@ -1055,7 +1057,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         )]);
 
@@ -1113,7 +1115,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         )]);
 
@@ -1168,7 +1170,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         )]);
 
@@ -1235,7 +1237,7 @@ mod tests {
             StationSlotId(0),
             42,
             15, // Only 15 available
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         )]);
 
@@ -1308,7 +1310,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 5000,
-                Coordinates::new(10, 0),
+                GlobalPosition::at_origin(10, 0),
                 0,
             ),
             make_capacity_update(
@@ -1316,7 +1318,7 @@ mod tests {
                 StationSlotId(0),
                 42,
                 5000,
-                Coordinates::new(20, 0),
+                GlobalPosition::at_origin(20, 0),
                 0,
             ),
         ]);
@@ -1383,7 +1385,7 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            Coordinates::new(10, 0),
+            GlobalPosition::at_origin(10, 0),
             0,
         )]);
 

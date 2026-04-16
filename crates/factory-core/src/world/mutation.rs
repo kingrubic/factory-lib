@@ -75,10 +75,11 @@ use crate::world::graph::{
 };
 use crate::world::segment::NO_EDGE;
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, Coordinates, DroneNetworkId, FactoryId,
-    FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, FluidVolume, ItemBatch,
-    NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
-    SlotLimitConfigId, StationId, StationSlotId, StorageId, TransportMode,
+    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
+    FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, FluidVolume,
+    GlobalPosition, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
+    ResearchContribution, RouterId, SlotLimitConfigId, StationId, StationSlotId, StorageId,
+    TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -1027,7 +1028,7 @@ pub struct StationSpec {
     /// Station configuration (slots, drones, energy buffer, charge rate).
     pub config: StationConfig,
     /// 2D coordinates for distance-based drone matching.
-    pub coordinates: Coordinates,
+    pub coordinates: GlobalPosition,
     /// Drone network this station belongs to.
     pub network_id: DroneNetworkId,
     /// Power network for energy buffer charging.
@@ -1719,7 +1720,7 @@ impl<'a> SegmentMutation<'a> {
     // =========================================================================
 
     /// Sets the coordinates for a station in this segment.
-    pub fn set_station_coords(&mut self, station_id: StationId, coords: Coordinates) {
+    pub fn set_station_coords(&mut self, station_id: StationId, coords: GlobalPosition) {
         self.segment
             .drone_state
             .station_arrays_mut()
@@ -4678,7 +4679,7 @@ mod tests {
     #[test]
     fn test_remove_station_reports_slot_items() {
         use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_types::{Coordinates, DroneNetworkId, ItemType};
+        use factory_types::{DroneNetworkId, GlobalPosition, ItemType};
 
         let mut segment = empty_segment();
 
@@ -4692,7 +4693,7 @@ mod tests {
                     TEST_CONFIG_ID,
                 )
                 .with_local_drones(DroneModeConfig::new(1)),
-                coordinates: Coordinates::new(0, 0),
+                coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });
@@ -4741,7 +4742,7 @@ mod tests {
     #[test]
     fn test_remove_station_cascade_drops_connected_belts() {
         use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_types::{Coordinates, DroneNetworkId, ItemType};
+        use factory_types::{DroneNetworkId, GlobalPosition, ItemType};
 
         let mut segment = empty_segment();
         const ITEM: ItemType = 7;
@@ -4755,7 +4756,7 @@ mod tests {
                     TEST_CONFIG_ID,
                 )
                 .with_local_drones(DroneModeConfig::new(1)),
-                coordinates: Coordinates::new(0, 0),
+                coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });
@@ -4790,7 +4791,7 @@ mod tests {
     #[test]
     fn test_remove_station_only_leaves_belts_dangling() {
         use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_types::{Coordinates, DroneNetworkId, ItemType};
+        use factory_types::{DroneNetworkId, GlobalPosition, ItemType};
 
         let mut segment = empty_segment();
         const ITEM: ItemType = 7;
@@ -4803,7 +4804,7 @@ mod tests {
                     TEST_CONFIG_ID,
                 )
                 .with_local_drones(DroneModeConfig::new(1)),
-                coordinates: Coordinates::new(0, 0),
+                coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
             });

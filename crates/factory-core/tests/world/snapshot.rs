@@ -1064,7 +1064,7 @@ fn strong_roundtrip_segment_equality() {
 /// `reserved_incoming` / `SupplierCache.entries` / `flight_arrays` all hold
 /// non-trivial state at snapshot time.
 fn build_rich_drone_world() -> Universe {
-    use factory_types::{Coordinates, SegmentId};
+    use factory_types::{GlobalPosition, SegmentId};
 
     let mut universe = Universe::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
@@ -1093,7 +1093,7 @@ fn build_rich_drone_world() -> Universe {
         power_net_0,
         drone_network,
         ITEM_A,
-        Coordinates::new(0, 0),
+        GlobalPosition::at_origin(0, 0),
         40,
         cfg,
     );
@@ -1104,7 +1104,7 @@ fn build_rich_drone_world() -> Universe {
         power_net_1,
         drone_network,
         ITEM_A,
-        Coordinates::new(50, 0),
+        GlobalPosition::at_origin(50, 0),
         cfg,
     );
     universe.add_segment(demander).unwrap();

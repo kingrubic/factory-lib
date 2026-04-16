@@ -19,7 +19,7 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, CompactEnergy, Coordinates, DenseId, DroneNetworkId, FactoryId, FluidNetworkId,
+    BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, GlobalPosition,
     PowerNetworkId, ResearchTypeId, RouterId, SegmentId, StationId, StationRef, StationSlotId,
     StorageId, Ticks, TransportCostConfigId, TransportMode,
 };
@@ -1126,7 +1126,7 @@ impl Segment {
     pub(in crate::world) fn add_station(
         &mut self,
         config: StationConfig,
-        coordinates: Coordinates,
+        coordinates: GlobalPosition,
         network_id: DroneNetworkId,
         power_network_id: Option<PowerNetworkId>,
     ) -> StationRef {
@@ -1577,7 +1577,7 @@ impl Segment {
     /// Gets the coordinates of a station in this segment.
     ///
     /// Returns None if the station does not exist.
-    pub fn station_coords(&self, station_id: StationId) -> Option<Coordinates> {
+    pub fn station_coords(&self, station_id: StationId) -> Option<GlobalPosition> {
         if (station_id.0 as usize) < self.drone_state.station_arrays().len() {
             Some(self.drone_state.station_arrays().coordinates(station_id))
         } else {
