@@ -8,6 +8,7 @@
 //! explicitly and these wrappers will either go away or become opinionated
 //! "default world" helpers.
 
+use super::orchestrator::{InsertError, Universe};
 use crate::power::cycle::PowerCycleId;
 use crate::power::{
     ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
@@ -19,9 +20,6 @@ use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId,
     PassiveConsumerId, PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
 };
-use std::sync::{Arc, RwLock};
-
-use super::orchestrator::{InsertError, Universe};
 
 impl Universe {
     // =========================================================================
@@ -304,9 +302,14 @@ impl Universe {
     // Power Network Queries
     // =========================================================================
 
-    /// Returns an Arc to a power network for locking.
-    pub fn power_network(&self, id: PowerNetworkId) -> Option<Arc<RwLock<PowerNetwork>>> {
+    /// Returns a reference to a power network.
+    pub fn power_network(&self, id: PowerNetworkId) -> Option<&PowerNetwork> {
         self.default_world().power_network(id)
+    }
+
+    /// Returns a mutable reference to a power network.
+    pub fn power_network_mut(&mut self, id: PowerNetworkId) -> Option<&mut PowerNetwork> {
+        self.default_world_mut().power_network_mut(id)
     }
 
     /// Returns the number of power networks.

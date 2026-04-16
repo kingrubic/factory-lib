@@ -159,19 +159,17 @@ fn decompile_on_no_power() {
     let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
-    let network_arc = universe
-        .power_network(network_id)
-        .expect("network should exist");
-
     // Initialize network (needed since empty networks start at 0%)
-    network_arc.write().unwrap().update(0, &[]);
+    universe
+        .power_network_mut(network_id)
+        .expect("network should exist")
+        .update(0, &[]);
 
     // Run some ticks to prime (let items flow through)
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..20 {
         segment.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -185,8 +183,7 @@ fn decompile_on_no_power() {
     // Run one tick with full power
     segment.set_network_satisfactions(&[1024]);
     {
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
     }
@@ -195,8 +192,7 @@ fn decompile_on_no_power() {
     // Run a tick with zero power - should decompile
     segment.set_network_satisfactions(&[0]); // No power
     {
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
     }
@@ -228,16 +224,11 @@ fn decompile_restores_state() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let network_arc = universe
-        .power_network(network_id)
-        .expect("network should exist");
-
     // Run for a few ticks to prime
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -250,8 +241,7 @@ fn decompile_restores_state() {
     // Run a few ticks in compiled mode
     for _ in 0..5 {
         segment.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -264,8 +254,7 @@ fn decompile_restores_state() {
     // Verify we can continue running in interpreted mode
     let tick_before = segment.current_tick();
     segment.set_network_satisfactions(&[1024]);
-    let network_guard = network_arc.read().unwrap();
-    let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+    let network_ref = universe.power_network(network_id).unwrap();
     segment.prepare_sync_bitmaps();
     segment.run(&[network_ref], &config, &registry);
     assert!(
@@ -295,16 +284,11 @@ fn compiled_advances_tick_counter() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let network_arc = universe
-        .power_network(network_id)
-        .expect("network should exist");
-
     // Run a few ticks in interpreted mode
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..5 {
         segment.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -317,8 +301,7 @@ fn compiled_advances_tick_counter() {
     // Run 10 ticks in compiled mode
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -367,20 +350,18 @@ fn factory_classification() {
     let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
 
-    let network_arc = universe
-        .power_network(network_id)
-        .expect("network should exist");
-
     // Initialize network satisfaction (needed since empty networks start at 0%)
-    network_arc.write().unwrap().update(0, &[]);
+    universe
+        .power_network_mut(network_id)
+        .expect("network should exist")
+        .update(0, &[]);
 
     // Run to prime (let some products flow through)
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..20 {
         segment.set_network_satisfactions(&[1024]);
 
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -433,16 +414,11 @@ fn compilation_captures_factory_state() {
         .connect_factory_to_storage(0, 0)
         .build();
 
-    let network_arc = universe
-        .power_network(network_id)
-        .expect("network should exist");
-
     // Run to prime
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -646,16 +622,11 @@ fn balanced_chain_compiles() {
         .connect_factories(0, 0, 1, 0)
         .build_with_world(&universe);
 
-    let network_arc = universe
-        .power_network(network_id)
-        .expect("network should exist");
-
     // Run to let items flow
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..30 {
         segment.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -673,8 +644,7 @@ fn balanced_chain_compiles() {
     // Run in compiled mode
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -714,10 +684,6 @@ fn compiled_vs_interpreted_output_equivalence() {
             .build()
     };
 
-    let network_arc = universe
-        .power_network(network_id)
-        .expect("network should exist");
-
     // Create two identical segments
     let mut interpreted = build_segment(SegmentId::new(0, 0));
     let mut compiled = build_segment(SegmentId::new(1, 0));
@@ -729,8 +695,7 @@ fn compiled_vs_interpreted_output_equivalence() {
     for _ in 0..prime_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
         compiled.prepare_sync_bitmaps();
@@ -756,8 +721,7 @@ fn compiled_vs_interpreted_output_equivalence() {
     for tick in 0..test_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
         compiled.prepare_sync_bitmaps();
@@ -826,10 +790,6 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
             .build_with_world(&universe)
     };
 
-    let network_arc = universe
-        .power_network(network_id)
-        .expect("network should exist");
-
     let mut interpreted = build_segment(SegmentId::new(0, 0));
     let mut compiled = build_segment(SegmentId::new(1, 0));
 
@@ -840,8 +800,7 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     for _ in 0..prime_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
         compiled.prepare_sync_bitmaps();
@@ -858,8 +817,7 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     for _ in 0..test_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
         compiled.prepare_sync_bitmaps();

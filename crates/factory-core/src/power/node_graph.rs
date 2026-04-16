@@ -7,8 +7,6 @@
 //! This design keeps core spatial-agnostic: the game layer decides what "nearby"
 //! means and builds the graph accordingly (3D distance, 2D grid, hex, etc.).
 
-use std::sync::{Arc, RwLock};
-
 use factory_types::{PowerNetworkId, PowerNodeId, PoweredEntityId};
 
 use crate::power::PowerNetwork;
@@ -34,13 +32,13 @@ use crate::utils::node_graph::NetworkIdAllocator;
 /// `DenseMap` — callers that need to write into the network after mint
 /// look it up by the returned id.
 pub struct PowerNetAlloc<'a> {
-    pub networks: &'a mut DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
+    pub networks: &'a mut DenseMap<PowerNetworkId, PowerNetwork>,
     pub generations: &'a mut Vec<u16>,
 }
 
 impl<'a> PowerNetAlloc<'a> {
     pub fn new(
-        networks: &'a mut DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
+        networks: &'a mut DenseMap<PowerNetworkId, PowerNetwork>,
         generations: &'a mut Vec<u16>,
     ) -> Self {
         Self {
@@ -52,9 +50,7 @@ impl<'a> PowerNetAlloc<'a> {
 
 impl NetworkIdAllocator<PowerNetworkId> for PowerNetAlloc<'_> {
     fn allocate(&mut self) -> PowerNetworkId {
-        let id = self
-            .networks
-            .allocate(Arc::new(RwLock::new(PowerNetwork::new())));
+        let id = self.networks.allocate(PowerNetwork::new());
         bump_generation_on_allocate(self.generations, id.idx());
         debug_assert_eq!(
             self.generations.len(),

@@ -145,20 +145,13 @@ fn segment_determinism_with_power_and_routers() {
         segment_b.set_network_satisfactions(&[1024]);
 
         // Update the power network to track power delivery over time
-        {
-            let network_arc = universe
-                .power_network(network_id)
-                .expect("network should exist");
-            let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick, &[]);
-        }
+        universe
+            .power_network_mut(network_id)
+            .expect("network should exist")
+            .update(tick, &[]);
 
         // Get power network reference
-        let network_arc = universe
-            .power_network(network_id)
-            .expect("network should exist");
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
 
         // Run both segments
         segment_a.prepare_sync_bitmaps();
@@ -237,19 +230,12 @@ fn segment_determinism_simple_fuel_bootstrap() {
         segment_b.set_network_satisfactions(&[1024]);
 
         // Update the power network to track power delivery over time
-        {
-            let network_arc = universe
-                .power_network(network_id)
-                .expect("network should exist");
-            let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick, &[]);
-        }
+        universe
+            .power_network_mut(network_id)
+            .expect("network should exist")
+            .update(tick, &[]);
 
-        let network_arc = universe
-            .power_network(network_id)
-            .expect("network should exist");
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment_a.prepare_sync_bitmaps();
         segment_a.run(&[network_ref], &config, &registry);
         segment_b.prepare_sync_bitmaps();
@@ -321,19 +307,12 @@ fn segment_determinism_router_distribution() {
         segment_b.set_network_satisfactions(&[1024]);
 
         // Update the power network to track power delivery over time
-        {
-            let network_arc = universe
-                .power_network(network_id)
-                .expect("network should exist");
-            let mut network_guard = network_arc.write().unwrap();
-            network_guard.update(tick, &[]);
-        }
+        universe
+            .power_network_mut(network_id)
+            .expect("network should exist")
+            .update(tick, &[]);
 
-        let network_arc = universe
-            .power_network(network_id)
-            .expect("network should exist");
-        let network_guard = network_arc.read().unwrap();
-        let network_ref: &factory_core::power::PowerNetwork = &network_guard;
+        let network_ref = universe.power_network(network_id).unwrap();
         segment_a.prepare_sync_bitmaps();
         segment_a.run(&[network_ref], &config, &registry);
         segment_b.prepare_sync_bitmaps();

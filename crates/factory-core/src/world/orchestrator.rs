@@ -26,7 +26,7 @@ use factory_types::{
     TransportMode, WorldCoords, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 use tracing::info_span;
 
 use super::drone_coord::NetworkOutputs;
@@ -128,7 +128,7 @@ pub struct World {
     // =========================================================================
     // Power networks (moved from Universe in Phase 3)
     // =========================================================================
-    pub(super) power_networks: DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
+    pub(super) power_networks: DenseMap<PowerNetworkId, PowerNetwork>,
     pub(super) power_network_generations: Vec<u16>,
     pub(super) power_node_graph: PowerNodeGraph,
     pub(super) energy_buffer_arrays: super::power_api::EnergyBufferArrays,
@@ -508,16 +508,15 @@ impl Universe {
 
         // Set network_id and register capacity (mutable access to world)
         {
-            let w = self.worlds.get(world_id).expect("world not found");
+            let w = self.worlds.get_mut(world_id).expect("world not found");
             for (idx, node_id) in &to_attach {
                 let network_id = w.power_node_graph.network_for_node(*node_id).unwrap();
                 let factory_id = FactoryId::new(*idx as u16);
                 segment.set_factory_network(factory_id, Some(network_id));
 
                 if let Some(config) = segment.factory_arrays().config(factory_id)
-                    && let Some(network_arc) = w.power_networks.get(network_id)
+                    && let Some(net) = w.power_networks.get_mut(network_id)
                 {
-                    let mut net = network_arc.write().expect("network lock poisoned");
                     match config.power_role {
                         PowerRole::Consumer { power } => net.register_consumer(power),
                         PowerRole::Producer { power } => net.register_fuel_generator(power),
@@ -1987,7 +1986,7 @@ impl Universe {
         // Resolve power_node_id for newly added factories (like insert_segment_internal does).
         // This sets network_id, registers theoretical capacity, and attaches to the node graph.
         {
-            let world = self.worlds.get(world_id).expect("world not found");
+            let world = self.worlds.get_mut(world_id).expect("world not found");
             let mut seg = segment_arc.lock().expect("segment lock poisoned");
             for &factory_id in commit_result.factory_id_map.values() {
                 let power_info = seg.factory_arrays().config(factory_id).and_then(|config| {
@@ -2002,8 +2001,7 @@ impl Universe {
                     && let Some(network_id) = world.power_node_graph.network_for_node(node_id)
                 {
                     seg.set_factory_network(factory_id, Some(network_id));
-                    if let Some(network_arc) = world.power_networks.get(network_id) {
-                        let mut net = network_arc.write().expect("network lock poisoned");
+                    if let Some(net) = world.power_networks.get_mut(network_id) {
                         match power_role {
                             PowerRole::Consumer { power } => net.register_consumer(power),
                             PowerRole::Producer { power } => net.register_fuel_generator(power),
@@ -2042,37 +2040,25 @@ impl Universe {
         }
 
         // Process power side effects (segment lock is released)
-        let world = self.worlds.get(world_id).expect("world not found");
+        let world = self.worlds.get_mut(world_id).expect("world not found");
         for &(network_id, power_output) in &commit_result.power_generators_offline {
-            if let Some(network_arc) = world.power_networks.get(network_id) {
-                network_arc
-                    .read()
-                    .expect("network lock poisoned")
-                    .report_capacity_offline(power_output);
+            if let Some(net) = world.power_networks.get(network_id) {
+                net.report_capacity_offline(power_output);
             }
         }
         for &(network_id, power) in &commit_result.power_consumers_offline {
-            if let Some(network_arc) = world.power_networks.get(network_id) {
-                network_arc
-                    .read()
-                    .expect("network lock poisoned")
-                    .report_consumer_offline(power);
+            if let Some(net) = world.power_networks.get(network_id) {
+                net.report_consumer_offline(power);
             }
         }
         for &(network_id, power) in &commit_result.power_generators_removed {
-            if let Some(network_arc) = world.power_networks.get(network_id) {
-                network_arc
-                    .write()
-                    .expect("network lock poisoned")
-                    .unregister_fuel_generator(power);
+            if let Some(net) = world.power_networks.get_mut(network_id) {
+                net.unregister_fuel_generator(power);
             }
         }
         for &(network_id, power) in &commit_result.power_consumers_removed {
-            if let Some(network_arc) = world.power_networks.get(network_id) {
-                network_arc
-                    .write()
-                    .expect("network lock poisoned")
-                    .unregister_consumer(power);
+            if let Some(net) = world.power_networks.get_mut(network_id) {
+                net.unregister_consumer(power);
             }
         }
 
@@ -2148,41 +2134,38 @@ impl Universe {
         // Unregister power for all factories in this segment.
         // Power networks live on the segment's owning world (Phase 3).
         {
-            let world = self.worlds.get(world_id).expect("world not found");
-            let segment_arc = world.segments.get(&segment).unwrap();
+            let world = self.worlds.get_mut(world_id).expect("world not found");
+            let segment_arc = world.segments.get(&segment).unwrap().clone();
             let seg = segment_arc.lock().expect("segment lock poisoned");
             for i in 0..seg.factory_arrays().len() {
                 let factory_id = FactoryId::new(i as u16);
                 if let Some(config) = seg.factory_arrays().config(factory_id)
                     && let Some(network_id) = config.network_id
-                    && let Some(network_arc) = world.power_networks.get(network_id)
                 {
                     let is_online = seg.factory_arrays().is_online(factory_id);
-                    let mut net = network_arc.write().expect("network lock poisoned");
-                    match config.power_role {
-                        PowerRole::Producer { power } => {
-                            net.unregister_fuel_generator(power);
-                            if is_online {
-                                net.report_capacity_offline(power);
+                    if let Some(net) = world.power_networks.get_mut(network_id) {
+                        match config.power_role {
+                            PowerRole::Producer { power } => {
+                                net.unregister_fuel_generator(power);
+                                if is_online {
+                                    net.report_capacity_offline(power);
+                                }
                             }
-                        }
-                        PowerRole::Consumer { power } => {
-                            net.unregister_consumer(power);
-                            if is_online {
-                                net.report_consumer_offline(power);
+                            PowerRole::Consumer { power } => {
+                                net.unregister_consumer(power);
+                                if is_online {
+                                    net.report_consumer_offline(power);
+                                }
                             }
+                            PowerRole::None => {}
                         }
-                        PowerRole::None => {}
                     }
                 }
             }
 
             for (network_id, charge_rate) in seg.power_buffers().online_charging_demand() {
-                if let Some(network_arc) = world.power_networks.get(network_id) {
-                    network_arc
-                        .read()
-                        .unwrap()
-                        .report_consumer_offline(charge_rate);
+                if let Some(net) = world.power_networks.get(network_id) {
+                    net.report_consumer_offline(charge_rate);
                 }
             }
         }
@@ -2271,22 +2254,14 @@ impl Universe {
             let networks_to_wake: HashSet<_> = dw
                 .power_networks
                 .iter()
-                .filter(|(_, n)| {
-                    n.read()
-                        .expect("network lock poisoned")
-                        .satisfaction_increased()
-                })
+                .filter(|(_, n)| n.satisfaction_increased())
                 .map(|(id, _)| id)
                 .collect();
 
             let networks_changed: HashSet<_> = dw
                 .power_networks
                 .iter()
-                .filter(|(_, n)| {
-                    n.read()
-                        .expect("network lock poisoned")
-                        .satisfaction_changed()
-                })
+                .filter(|(_, n)| n.satisfaction_changed())
                 .map(|(id, _)| id)
                 .collect();
 
@@ -2393,10 +2368,7 @@ impl Universe {
             .unwrap_or(0);
         let mut power_delivered: Vec<u64> = vec![0; max_network_id as usize + 1];
         for (id, network) in &self.default_world().power_networks {
-            power_delivered[id.0 as usize] = network
-                .write()
-                .expect("network lock poisoned")
-                .power_delivered(current_tick);
+            power_delivered[id.0 as usize] = network.power_delivered(current_tick);
         }
 
         // Research blocked bitmap.
@@ -2459,23 +2431,19 @@ impl Universe {
             .map(|(_, arc)| Arc::clone(arc))
             .collect();
 
-        // Read-lock every power network and build an index-addressed ref
-        // table. Factories look networks up by `network_id.0` as an index,
-        // so arbitrary iteration order would mis-map them.
-        let network_guards: Vec<_> = self
-            .worlds
-            .get(self.default_world)
-            .unwrap()
-            .power_networks
-            .iter()
-            .map(|(id, arc)| (id.0 as usize, arc.read().expect("network lock poisoned")))
-            .collect();
+        // Build an index-addressed ref table pointing directly into the
+        // world's `power_networks`. Factories look networks up by
+        // `network_id.0` as an index, so arbitrary iteration order would
+        // mis-map them. Mutation of the map is a compile error through
+        // the `&World` borrow for the lifetime of this table.
+        let default_world = self.worlds.get(self.default_world).unwrap();
         let max_idx = satisfactions.len();
         let dummy_power = PowerNetwork::new();
         let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
-        for (id, guard) in &network_guards {
-            if *id < max_idx {
-                network_refs[*id] = &**guard;
+        for (id, net) in default_world.power_networks.iter() {
+            let i = id.0 as usize;
+            if i < max_idx {
+                network_refs[i] = net;
             }
         }
 
@@ -2537,12 +2505,10 @@ impl Universe {
             });
         }
 
-        // Release power network read-guards so subsequent &mut self work
-        // (research merge, outgoing-request generation) can freely touch
-        // other fields. `network_refs` borrows from `network_guards`, so
-        // drop the ref-table first.
+        // Release the ref-table's borrow on `default_world.power_networks`
+        // so subsequent &mut self work (research merge, outgoing-request
+        // generation) can freely touch other fields.
         drop(network_refs);
-        drop(network_guards);
 
         // ---- &mut self post-work ----------------------------------------
 
@@ -2645,10 +2611,7 @@ impl Universe {
         let power_networks: Vec<_> = dw
             .power_networks
             .iter()
-            .map(|(id, arc)| {
-                let net = arc.read().unwrap().clone();
-                (id, net)
-            })
+            .map(|(id, net)| (id, net.clone()))
             .collect();
 
         let drone_networks: Vec<_> = self
@@ -2740,9 +2703,7 @@ impl Universe {
         {
             let mut power_network_generations = snapshot.power_network_generations;
             for (id, network) in snapshot.power_networks {
-                default_world
-                    .power_networks
-                    .insert(id, Arc::new(RwLock::new(network)));
+                default_world.power_networks.insert(id, network);
                 grow_generations_to_fit(&mut power_network_generations, id.idx());
             }
             default_world.power_network_generations = power_network_generations;
