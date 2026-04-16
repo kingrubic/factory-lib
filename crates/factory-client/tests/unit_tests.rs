@@ -25,7 +25,7 @@ use factory_client::factory_core::world::segment::Segment;
 use factory_client::{
     ClientInput, ClientOutput, ClientState, NetworkedClient, RenderTick, SlotLimitConfig,
 };
-use factory_host::ListenHost;
+use factory_host::{ListenHost, LocalClientEvent};
 use factory_protocol::mutation::{
     AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
     MutationRequest, MutationScheduled,
@@ -53,9 +53,11 @@ fn new_client_starts_in_awaiting_welcome() {
 }
 
 #[test]
-fn offline_client_starts_in_running() {
+fn listen_host_starts_at_tick_zero() {
     let client = ListenHost::new();
-    assert_eq!(client.state(), ClientState::Running);
+    // `ListenHost` has no user-visible `state()` — the in-process
+    // local client is always running by construction. The observable
+    // is the shared world's tick counter.
     assert_eq!(client.current_tick(), 0);
 }
 
@@ -155,24 +157,21 @@ fn receive_tick_produces_ack_and_completed() {
 }
 
 #[test]
-fn offline_tick_only_produces_completed() {
+fn listen_host_tick_emits_tick_completed() {
     let mut client = ListenHost::new();
     client
         .insert_segment(SegmentId::new(0, 0), empty_segment())
         .unwrap();
 
-    let outputs = client.tick();
+    let events = client.tick(vec![]);
 
-    // Should have TickCompleted but NOT SendTickAck (no server)
+    // The loopback emits a single `TickCompleted` event per tick.
+    // Networked-mode `SendTickAck` is internal to the loopback and
+    // not observable at the local-client boundary.
     assert!(
-        outputs
+        events
             .iter()
-            .any(|o| matches!(o, ClientOutput::TickCompleted { .. }))
-    );
-    assert!(
-        !outputs
-            .iter()
-            .any(|o| matches!(o, ClientOutput::SendTickAck { .. }))
+            .any(|e| matches!(e, LocalClientEvent::TickCompleted { .. }))
     );
 }
 
@@ -242,7 +241,7 @@ fn detach_from_power_syncs_cache_immediately() {
     client
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
-    client.tick();
+    client.tick(vec![]);
 
     // Verify factory has full power satisfaction in cache
     let cache = client.services().factory_cache(segment_id).unwrap();
@@ -286,7 +285,7 @@ fn attach_to_power_syncs_cache_immediately() {
     client
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
-    client.tick();
+    client.tick(vec![]);
 
     // Verify factory has 0 satisfaction (consumer, no network)
     let cache = client.services().factory_cache(segment_id).unwrap();
@@ -447,7 +446,7 @@ fn connect_power_nodes_syncs_cache_immediately() {
     client
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.services().factory_cache(segment_id).unwrap();
     let entry = cache.get(factory_id).unwrap();
@@ -497,7 +496,7 @@ fn disconnect_power_nodes_syncs_cache_immediately() {
     client
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.services().factory_cache(segment_id).unwrap();
     let entry = cache.get(factory_id).unwrap();
@@ -550,7 +549,7 @@ fn split_cache_reports_correct_satisfaction_after_execution() {
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..5 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Verify factory is running with full power
@@ -571,7 +570,7 @@ fn split_cache_reports_correct_satisfaction_after_execution() {
     );
 
     // After one more tick: still 0
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.services().factory_cache(segment_id).unwrap();
     let entry = cache.get(factory_id).unwrap();
@@ -623,7 +622,7 @@ fn merge_cache_reports_improved_satisfaction_after_execution() {
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..5 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let cache = client.services().factory_cache(segment_id).unwrap();
@@ -648,7 +647,7 @@ fn merge_cache_reports_improved_satisfaction_after_execution() {
     );
 
     // After tick: still 100%
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.services().factory_cache(segment_id).unwrap();
     let entry = cache.get(factory_id).unwrap();
@@ -700,7 +699,7 @@ fn cache_updates_within_one_tick_on_satisfaction_increase() {
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..5 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let cache = client.services().factory_cache(segment_id).unwrap();
@@ -715,7 +714,7 @@ fn cache_updates_within_one_tick_on_satisfaction_increase() {
     client.attach_passive_generator(pg, power_node).unwrap();
 
     // ONE tick should be enough to update the cache
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.services().factory_cache(segment_id).unwrap();
     assert_eq!(
@@ -761,7 +760,7 @@ fn cache_updates_within_one_tick_on_satisfaction_decrease() {
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..5 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let cache = client.services().factory_cache(segment_id).unwrap();
@@ -775,7 +774,7 @@ fn cache_updates_within_one_tick_on_satisfaction_decrease() {
     client.remove_passive_generator(gen_to_remove).unwrap();
 
     // ONE tick should be enough to update the cache
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.services().factory_cache(segment_id).unwrap();
     assert_eq!(
@@ -829,7 +828,7 @@ fn split_cache_reports_correct_satisfaction_both_sides() {
         .services_mut()
         .set_observed_factories(segment_id, &[factory_a, factory_b]);
     for _ in 0..5 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Both at 100% (200W gen / 200W cons)
@@ -854,7 +853,7 @@ fn split_cache_reports_correct_satisfaction_both_sides() {
     );
 
     // After tick: same values
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.services().factory_cache(segment_id).unwrap();
     assert_eq!(
@@ -910,7 +909,7 @@ fn fuel_generator_merge_cache_syncs_when_consumer_network_survives() {
         .services_mut()
         .set_observed_factories(segment_id, &[consumer_factory_id]);
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Consumer should have 0% (no generator on its network)
@@ -995,7 +994,7 @@ fn fluid_merge_cache_syncs_when_consumer_network_survives() {
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Consumer should have 0% fluid satisfaction (no source on its network)
@@ -1068,7 +1067,7 @@ fn mixed_input_factory_no_progress_without_fluid_client() {
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..100 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Factory should have 0% fluid satisfaction
@@ -1128,7 +1127,7 @@ fn active_buffer_cache_syncs_on_tick() {
     client.observe_active_power_buffer(buf);
 
     // Run one tick — buffer charges
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.active_power_buffer_cache();
     let entry = cache.get(buf).unwrap();
@@ -1148,7 +1147,7 @@ fn active_buffer_cache_interpolates_between_ticks() {
     client.attach_active_power_buffer(buf, node).unwrap();
     client.observe_active_power_buffer(buf);
 
-    client.tick();
+    client.tick(vec![]);
 
     let tick = client.current_tick();
     let cache = client.active_power_buffer_cache();
@@ -1178,7 +1177,7 @@ fn drain_resyncs_active_buffer_cache() {
 
     // Run several ticks to accumulate charge
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let tick = client.current_tick();
@@ -1234,8 +1233,8 @@ fn unobserved_buffer_not_in_cache() {
     client.attach_active_power_buffer(buf, node).unwrap();
 
     // Don't observe — run ticks
-    client.tick();
-    client.tick();
+    client.tick(vec![]);
+    client.tick(vec![]);
 
     // Cache should have no entry for this buffer
     assert!(client.active_power_buffer_cache().get(buf).is_none());
@@ -1431,11 +1430,11 @@ fn scheduled_mutation_applied_at_correct_tick() {
 
     // Tick 1: mutation should NOT be applied yet (apply_at_tick = 2, drain
     // point is current+1 = 1).
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(client.storage_count(segment_id), Some(1));
 
     // Tick 2: drain point is 2, mutation applies.
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(client.storage_count(segment_id), Some(2));
 }
 

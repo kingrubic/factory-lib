@@ -197,6 +197,17 @@ struct ScheduledMutation {
 /// Default apply delay: apply on the very next tick.
 const DEFAULT_APPLY_DELAY: Ticks = 1;
 
+/// Reserved [`ClientHandle`] for `factory_host::ListenHost`'s in-process
+/// local client. Listen-host registers exactly one client via this handle
+/// on construction; Phase 5 of Refactor A routes every
+/// `LocalClientRequest` through `ServerView::process` under this identity
+/// so the loopback exercises the same pipeline as a networked client.
+///
+/// Picked at the far end of the `u64` range so sequential test handles
+/// (`ClientHandle(1)`, `ClientHandle(2)`, …) never collide with it by
+/// accident.
+pub const LISTEN_HOST_LOCAL_CLIENT: ClientHandle = ClientHandle(u64::MAX);
+
 /// Ticks of silence (no `ClientTickAck`) after which the server
 /// unilaterally disconnects a client.
 ///
@@ -466,6 +477,42 @@ impl ServerSubsystem {
     /// Returns the last acked tick for a client.
     pub fn client_acked_tick(&self, client: ClientHandle) -> Option<Ticks> {
         self.clients.get(&client).map(|c| c.acked_tick)
+    }
+
+    /// Registers the in-process local client for `factory_host::ListenHost`.
+    /// Must be called exactly once, typically during `ListenHost::new()`.
+    /// Subsequent segment additions must be mirrored via
+    /// [`append_client_segment`](Self::append_client_segment) so the
+    /// local client's ownership set matches the shared world.
+    ///
+    /// Does NOT emit welcome / snapshot outputs (those are pointless for
+    /// loopback; the client already shares memory with the server).
+    pub fn register_listen_host_local_client(&mut self, current_tick: Ticks) {
+        debug_assert!(
+            !self.clients.contains_key(&LISTEN_HOST_LOCAL_CLIENT),
+            "listen-host local client already registered"
+        );
+        self.clients.insert(
+            LISTEN_HOST_LOCAL_CLIENT,
+            ClientState {
+                assigned_segments: Vec::new(),
+                acked_tick: current_tick,
+                sync_state: ClientSyncState::Healthy,
+                resync_sent_at: None,
+            },
+        );
+    }
+
+    /// Appends `segment` to a client's assigned-segment list if not
+    /// already present. Used by `factory_host::ListenHost::add_segment`
+    /// to keep the local client's ownership in sync with the shared
+    /// world. No-op for unknown clients.
+    pub fn append_client_segment(&mut self, client: ClientHandle, segment: SegmentId) {
+        if let Some(state) = self.clients.get_mut(&client)
+            && !state.assigned_segments.contains(&segment)
+        {
+            state.assigned_segments.push(segment);
+        }
     }
 
     /// Stamp `tick` as the last-ack timestamp for a registered client

@@ -1,9 +1,9 @@
-//! Integration tests for offline client mode.
+//! Integration tests for listen-host (formerly "offline") mode.
 
-use factory_client::{ClientOutput, RenderTick, SlotLimitConfig};
+use factory_client::{RenderTick, SlotLimitConfig};
 use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
-use factory_host::ListenHost;
+use factory_host::{ListenHost, LocalClientEvent};
 
 fn slot_cfg(client: &mut ListenHost, limit: u16) -> SlotLimitConfigId {
     client.add_slot_limit_config(SlotLimitConfig::new(limit))
@@ -13,13 +13,13 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
 use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, SegmentId, SlotLimitConfigId};
 
-/// Assert that a TickCompleted output is present.
-fn assert_tick_completed(outputs: &[ClientOutput]) {
+/// Assert that a `TickCompleted` event is present in the loopback output.
+fn assert_tick_completed(events: &[LocalClientEvent]) {
     assert!(
-        outputs
+        events
             .iter()
-            .any(|o| matches!(o, ClientOutput::TickCompleted { .. })),
-        "Expected TickCompleted output"
+            .any(|e| matches!(e, LocalClientEvent::TickCompleted { .. })),
+        "Expected TickCompleted event"
     );
 }
 
@@ -46,7 +46,7 @@ fn offline_client_runs_ticks() {
 
     // Run 100 ticks without any networking
     for i in 0..100 {
-        let outputs = client.tick();
+        let outputs = client.tick(vec![]);
         assert_tick_completed(&outputs);
 
         // Verify tick progression via segment
@@ -74,7 +74,7 @@ fn offline_client_multiple_segments() {
     assert_eq!(client.world().segment_count(), 3);
 
     // Run a tick
-    let outputs = client.tick();
+    let outputs = client.tick(vec![]);
     assert_tick_completed(&outputs);
 }
 
@@ -91,7 +91,7 @@ fn offline_client_services_integration() {
     assert_eq!(client.services().factory_cache_count(), 0);
 
     // Run a tick - belt cache is created during sync_entities
-    client.tick();
+    client.tick(vec![]);
 
     // Belt cache now exists (created during tick even if empty)
     assert_eq!(client.services().belt_cache_count(), 1);
@@ -191,7 +191,7 @@ fn belt_observation_sees_items_moving() {
 
     // Tick 1-4: Factory is producing, belt is empty
     for tick in 1..=4 {
-        client.tick();
+        client.tick(vec![]);
         assert_eq!(
             get_display(&mut client, tick),
             "F<[ _ _ _ _ _ ]",
@@ -201,7 +201,7 @@ fn belt_observation_sees_items_moving() {
     }
 
     // Tick 5: First item enters belt at the BACK (rightmost slot)
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(
         get_display(&mut client, 5),
         "F<[ _ _ _ _ + ]",
@@ -209,7 +209,7 @@ fn belt_observation_sees_items_moving() {
     );
 
     // Tick 6: Item moves toward front (interpolated by cache)
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(
         get_display(&mut client, 6),
         "F<[ _ _ _ + _ ]",
@@ -218,7 +218,7 @@ fn belt_observation_sees_items_moving() {
 
     // Tick 7: Factory completes second cycle, second item enters at back
     // Belt wakes when back_space >= ITEM_SIZE and factory has item ready
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(
         get_display(&mut client, 7),
         "F<[ _ _ + _ + ]",
@@ -226,7 +226,7 @@ fn belt_observation_sees_items_moving() {
     );
 
     // Tick 8: Items move toward front
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(
         get_display(&mut client, 8),
         "F<[ _ + _ + _ ]",
@@ -236,7 +236,7 @@ fn belt_observation_sees_items_moving() {
     // Tick 9: First item delivered, third item enters at back
     // Factory cycle: ticks 4, 7, 10 (3-tick cycle starting at tick 1)
     // With new wake scheduling, belt pulls as soon as factory is ready
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(
         get_display(&mut client, 9),
         "F<[ _ _ + _ + ]",
@@ -244,7 +244,7 @@ fn belt_observation_sees_items_moving() {
     );
 
     // Tick 10: Second item advances toward front, third moves
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(
         get_display(&mut client, 10),
         "F<[ _ + _ + _ ]",
@@ -252,7 +252,7 @@ fn belt_observation_sees_items_moving() {
     );
 
     // Tick 11: Second item delivered, fourth item enters at back
-    client.tick();
+    client.tick(vec![]);
     assert_eq!(
         get_display(&mut client, 11),
         "F<[ _ _ + _ + ]",
@@ -273,7 +273,7 @@ fn belt_observation_sees_items_moving() {
 
     // Run more ticks to see the cycle repeat
     for tick in 12..=20 {
-        client.tick();
+        client.tick(vec![]);
         let _display = get_display(&mut client, tick);
     }
 
@@ -335,7 +335,7 @@ fn belt_observation_shows_backup_when_full() {
     // Storage holds 2, belt holds 5, so items back up
     let ticks_to_run = 40;
     for _ in 0..ticks_to_run {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Verify storage filled up
@@ -482,7 +482,7 @@ fn factory_stalls_when_belt_backed_up() {
     // Storage: 1 item, Belt: 3 items, so after 4+ items produced, should back up
     let ticks_to_run = 20;
     for _ in 0..ticks_to_run {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Verify storage is full
@@ -557,7 +557,7 @@ fn factory_stalls_when_belt_backed_up() {
 
     // Run 10 more ticks
     for _ in 0..10 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Re-check counts
@@ -865,7 +865,7 @@ fn slow_belt_backup_maintains_invariants() {
     // Run for many ticks to let the belt fill up and back up.
     // The bug manifested after ~2000 ticks when belt compression accumulated errors.
     for _ in 0..5000u64 {
-        client.tick();
+        client.tick(vec![]);
 
         // Access the segment and check belt invariants after each tick
         let segment_arc = client.world().segment(segment_id).unwrap();
@@ -915,7 +915,7 @@ fn factory_status_source_in_cycle() {
         .set_observed_factories(segment_id, &[factory_id]);
 
     // Run one tick - factory should start its cycle
-    client.tick();
+    client.tick(vec![]);
 
     // Verify status is InCycle (mid-production)
     let status = client
@@ -972,7 +972,7 @@ fn factory_status_waiting_for_inputs() {
         .set_observed_factories(segment_id, &[factory_id]);
 
     // Run a tick
-    client.tick();
+    client.tick(vec![]);
 
     // Verify status is WaitingForInputs
     let status = client
@@ -1020,7 +1020,7 @@ fn factory_status_outputs_full() {
     // Tick 2: Factory completes cycle, emits to output buffer (now full)
     // Tick 3: Factory tries to start new cycle, but output is full -> OutputsFull
     for _ in 0..10 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Verify status is OutputsFull
@@ -1072,7 +1072,7 @@ fn factory_status_transitions_to_outputs_full() {
 
     // Run until we see OutputsFull
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
 
         let status = client
             .services()
@@ -1135,7 +1135,7 @@ fn factory_status_sink_waiting_for_inputs() {
         .set_observed_factories(segment_id, &[factory_id]);
 
     // Run a tick
-    client.tick();
+    client.tick(vec![]);
 
     // Verify status is WaitingForInputs
     let status = client
@@ -1193,7 +1193,7 @@ fn factory_status_processor_transitions() {
 
     // Run enough ticks to see transitions
     for _ in 0..40 {
-        client.tick();
+        client.tick(vec![]);
 
         let status = client
             .services()
@@ -1268,7 +1268,7 @@ fn factory_status_no_power_when_network_empty() {
     client
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
-    client.tick();
+    client.tick(vec![]);
 
     let cache = client.services().factory_cache(segment_id).unwrap();
     let entry = cache.get(factory_id).unwrap();
@@ -1319,7 +1319,7 @@ fn factory_status_producer_has_full_satisfaction() {
     // Run enough ticks for fuel to transfer and factory to start
     let mut saw_in_cycle = false;
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
 
         let cache = client.services().factory_cache(segment_id).unwrap();
         let entry = cache.get(producer_id).unwrap();
@@ -1396,7 +1396,7 @@ fn factory_status_transitions_no_power_to_in_cycle() {
 
     // Run enough ticks for power to come online and consumer to start
     for _ in 0..30 {
-        client.tick();
+        client.tick(vec![]);
 
         let status = client
             .services()
@@ -1452,7 +1452,7 @@ fn factory_status_unpowered_has_full_satisfaction() {
     client
         .services_mut()
         .set_observed_factories(segment_id, &[factory_id]);
-    client.tick();
+    client.tick(vec![]);
 
     let entry = client
         .services()
@@ -1636,7 +1636,7 @@ fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
 
     // Run enough ticks for fuel to bootstrap power, consumer to produce, then fuel to deplete
     for _ in 0..100 {
-        client.tick();
+        client.tick(vec![]);
 
         let cache = client.services().factory_cache(segment_id).unwrap();
         let entry = cache.get(consumer_id).unwrap();
@@ -1824,7 +1824,7 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
     // Phase 1: Let the generator start burning fuel (no power node yet)
     // Consumer should be NoPower (no generators on its network)
     for _ in 0..10 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let cache = client.services().factory_cache(segment_id).unwrap();
@@ -1847,7 +1847,7 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
     let mut saw_full_satisfaction = false;
     let mut saw_consumer_powered = false;
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
         let satisfaction = client.power_satisfaction(network_id);
         if satisfaction == POWER_SCALE {
             saw_full_satisfaction = true;
@@ -1871,7 +1871,7 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
     // Phase 3: Let fuel deplete — satisfaction should drop to 0, NOT overflow
     // 20 fuel items × 5 tick cycle = ~100 ticks. Run 200 to be safe.
     for _ in 0..200 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let final_satisfaction = client.power_satisfaction(network_id);
@@ -1961,7 +1961,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     // Phase 1 — prime the belt: first item arrives around tick 385-400.
     // Run 400 ticks to match the factory-core drain rate test timing.
     for _ in 0..400 {
-        client.tick();
+        client.tick(vec![]);
     }
     let tick = client.current_tick();
 
@@ -1998,7 +1998,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     // item arrives in storage per window.
     let baseline = client.storage_item_count(storage_ref).unwrap();
     for _ in 0..128 {
-        client.tick();
+        client.tick(vec![]);
     }
     let after_one_window = client.storage_item_count(storage_ref).unwrap();
     assert_eq!(
@@ -2011,7 +2011,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
 
     // Run another 128-tick window.
     for _ in 0..128 {
-        client.tick();
+        client.tick(vec![]);
     }
     let after_two_windows = client.storage_item_count(storage_ref).unwrap();
     assert_eq!(
@@ -2082,7 +2082,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
 
     // Prime: 9 ticks for first item to traverse 10-slot belt.
     for _ in 0..12 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Belt cache should have items and positions should be valid.
@@ -2103,7 +2103,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
     // Steady state: exactly 1 item/tick for 100 ticks.
     let baseline = client.storage_item_count(storage_ref).unwrap();
     for _ in 0..100 {
-        client.tick();
+        client.tick(vec![]);
     }
     let after_100 = client.storage_item_count(storage_ref).unwrap();
     assert_eq!(
@@ -2185,7 +2185,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
     // Observe the factory and run a few ticks so it's producing
     client.set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..5 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let status_before = client
@@ -2210,7 +2210,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
         .unwrap();
 
     // Run one tick — cache should update to NoRecipe without manual sync
-    client.tick();
+    client.tick(vec![]);
 
     let status_after = client
         .services()
@@ -2275,7 +2275,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
 
     // Prime the belt with some items
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Record belt length before extension
@@ -2300,7 +2300,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
         .unwrap();
 
     // Tick to process the disconnect
-    client.tick();
+    client.tick(vec![]);
 
     // Now extend the dangling back end
     client
@@ -2311,7 +2311,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
         .unwrap();
 
     // The belt should appear in executed entities after one tick (because wake was set)
-    let outputs = client.tick();
+    let outputs = client.tick(vec![]);
     assert_tick_completed(&outputs);
 
     // Check the segment's executed_belts bitmap for the belt
@@ -2387,7 +2387,7 @@ fn belt_cache_after_belt_removal() {
 
     // Run 20 ticks to fill belt cache
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Belt cache should have items
@@ -2414,7 +2414,7 @@ fn belt_cache_after_belt_removal() {
     );
 
     // Tick after removal — should not panic
-    client.tick();
+    client.tick(vec![]);
 }
 
 /// After removing an observed factory via `client.mutate_segment()`, the factory
@@ -2464,7 +2464,7 @@ fn factory_cache_after_factory_removal() {
     // Observe the factory and run a few ticks
     client.set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..10 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Factory cache should have an entry
@@ -2498,7 +2498,7 @@ fn factory_cache_after_factory_removal() {
     );
 
     // Tick after removal — should not panic
-    client.tick();
+    client.tick(vec![]);
 }
 
 /// After reconnecting a belt from storage A to storage B, items flow to
@@ -2556,7 +2556,7 @@ fn belt_cache_after_reconnect_edge() {
 
     // Run 50 ticks — items flow to storage A
     for _ in 0..50 {
-        client.tick();
+        client.tick(vec![]);
     }
     let items_a = client.storage_item_count(storage_a_ref).unwrap();
     assert!(items_a > 0, "items should flow to storage A");
@@ -2581,7 +2581,7 @@ fn belt_cache_after_reconnect_edge() {
 
     // Run 100 ticks — items should now flow to storage B
     for _ in 0..100 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let items_b = client.storage_item_count(storage_b_ref).unwrap();
@@ -2665,7 +2665,7 @@ fn factory_cache_after_set_recipe_with_buffers() {
 
     // Run 20 ticks
     for _ in 0..20 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Factory cache should now show InCycle
@@ -2705,7 +2705,7 @@ fn add_factory_then_observe_cache_syncs() {
 
     // Run 10 ticks with empty segment
     for _ in 0..10 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Add a source factory via mutation
@@ -2735,7 +2735,7 @@ fn add_factory_then_observe_cache_syncs() {
 
     // Run 10 ticks — factory should integrate into execution
     for _ in 0..10 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Factory cache should have a valid entry
@@ -2800,7 +2800,7 @@ fn belt_cache_after_shrink_belt() {
 
     // Run 50 ticks to fill the belt
     for _ in 0..50 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     // Disconnect front end so we can shrink
@@ -2834,7 +2834,7 @@ fn belt_cache_after_shrink_belt() {
     }
 
     // Tick to sync cache
-    client.tick();
+    client.tick(vec![]);
 
     // Belt cache distances should all be within the new (shorter) belt length
     let new_length = ITEM_SIZE as u32 * 7; // 10 - 3 = 7 slots (u32 for comparison with cache distances)
@@ -2918,7 +2918,7 @@ fn factory_buffer_push_pull_via_port() {
 
     // Run ticks — factory should consume inputs and produce output
     for _ in 0..10 {
-        client.tick();
+        client.tick(vec![]);
     }
     let info = client.factory_buffer_info(factory_ref).unwrap();
     assert!(
@@ -3251,7 +3251,7 @@ fn recipe_change_buffer_correctness() {
 
     // Run ticks to produce
     for _ in 0..15 {
-        client.tick();
+        client.tick(vec![]);
     }
 
     let info = client.factory_buffer_info(factory_ref).unwrap();

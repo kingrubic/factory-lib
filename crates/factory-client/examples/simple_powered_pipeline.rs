@@ -131,7 +131,7 @@ fn main() {
 
         // Run simulation at 32 Hz
         while now >= next_tick {
-            client.tick();
+            client.tick(vec![]);
             tick_count += 1;
             next_tick += tick_duration;
         }

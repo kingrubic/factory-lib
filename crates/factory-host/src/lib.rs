@@ -15,47 +15,59 @@
 //!
 //! The `SimHost` inside `client` is the single owner of the `World`. The
 //! `ServerSubsystem` sidecar borrows `&mut World` transiently through a
-//! `ServerView` during `tick()`. Because both [`ListenHost::client_view`] and
-//! [`ListenHost::server_view`] take `&mut self`, they cannot coexist — exactly
-//! one side holds `&mut World` at any instant, enforced at compile time.
+//! `ServerView` during [`ListenHost::tick`]. Because both
+//! [`ListenHost::client_view`] and [`ListenHost::server_view`] take `&mut
+//! self`, they cannot coexist — exactly one side holds `&mut World` at any
+//! instant, enforced at compile time.
 //!
 //! Every successful per-segment commit produced by the server tick is routed
 //! back into the client's cache layer via `ClientView::apply_commit_cache_effects`,
-//! so a pure server-side mutation immediately appears in client-side caches
-//! without any explicit client-side `mutate_segment` call.
+//! so a mutation submitted through the loopback (or through `server_view()`
+//! directly) immediately appears in client-side caches without any
+//! explicit client-side `mutate_segment` call.
 //!
-//! # Forwarders, not `Deref`
+//! # The loopback boundary
 //!
-//! `ListenHost` does NOT implement `Deref<Target = NetworkedClient>`. An
-//! earlier prototype did, but that hid two footguns:
+//! `ListenHost::tick` takes a `Vec<LocalClientRequest>` and returns a
+//! `Vec<LocalClientEvent>`. This is the boundary-shaped API: every
+//! request a networked client could send the server has a
+//! `LocalClientRequest` variant, and every per-tick event observable at
+//! a networked client's boundary has a `LocalClientEvent` variant. The
+//! listen-host is physically *one process* hosting an in-process
+//! local client, registered under the reserved
+//! [`factory_server::LISTEN_HOST_LOCAL_CLIENT`] handle, whose requests
+//! flow through the authoritative server pipeline the same way a
+//! remote client's would.
 //!
-//! - `ListenHost::tick` is inherent and would silently shadow
-//!   `NetworkedClient::tick` for the Deref resolution of any call expecting
-//!   `&mut NetworkedClient`. A future helper written as
-//!   `fn helper(c: &mut NetworkedClient) { c.tick() }` would bypass the
-//!   server tick path without warning.
-//! - Any new `NetworkedClient` method auto-propagates through `Deref`, so
-//!   listen-host would silently expose new client-direct methods that might
-//!   need server routing in listen mode.
+//! `ClientInput` is NOT reused here: its variants (`ReceiveWelcome`,
+//! `LoadSegment`, `ReceiveTick`, `ReceiveMutationScheduled`,
+//! `ReceiveWorldSnapshot`, `Disconnected`) are all "the server sent me
+//! something", which is meaningless in a single-process loopback. A
+//! `ClientInput::ReceiveTick` hypothetically routed through listen-host
+//! would double-tick the world (the original Phase 4 review finding).
 //!
-//! Instead, `ListenHost` exposes explicit forwarders for the subset of
-//! methods its callers actually need. Each forwarder is a conscious choice:
-//! read accessors and setup-time mutators forward directly to the client
-//! (these configure the shared world or read render caches); per-tick
-//! gameplay mutations should go through [`ListenHost::server_view`] plus
-//! `ServerInput::ClientMutation`, which routes through the server pipeline.
-//! The direct-path forwarders below are documented as such where relevant.
+//! Setup-time world construction (`add_segment`, `add_slot_limit_config`,
+//! initial power/fluid topology, …) stays on [`ListenHost`] as direct
+//! forwarders — those are one-shot fixture building, not gameplay, so
+//! routing them through a request enum would be pointless ceremony.
 //!
 //! # Example
 //!
 //! ```ignore
-//! use factory_host::ListenHost;
+//! use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 //!
 //! let mut listen = ListenHost::new();
 //! let segment_id = listen.add_segment(my_segment)?;
-//! // Run a tick — drives the server path, routes commits into client caches,
-//! // and syncs client render caches against the post-tick world.
-//! let outputs = listen.tick();
+//!
+//! // Submit a mutation and advance one tick.
+//! let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
+//! for event in events {
+//!     match event {
+//!         LocalClientEvent::MutationApplied(applied) => { /* rebind pending IDs */ }
+//!         LocalClientEvent::TickCompleted { tick } => { /* render */ }
+//!         _ => {}
+//!     }
+//! }
 //! ```
 
 use factory_client::factory_core::fluid::{FluidConnectionMutationResult, FluidNodeError};
@@ -70,11 +82,12 @@ use factory_client::factory_core::world::mutation::{CommitResult, MutationError,
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, World};
 use factory_client::{
-    ActivePowerBufferCacheEntry, ClientInput, ClientOutput, ClientState, ClientView, EntityCache,
-    LocalBeltCache, NetworkedClient,
+    ActivePowerBufferCacheEntry, ClientView, EntityCache, LocalBeltCache, NetworkedClient,
 };
-use factory_protocol::mutation::{MutationOp, MutationRequest};
-use factory_server::{ServerSubsystem, ServerView};
+use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationRequest};
+use factory_server::{
+    LISTEN_HOST_LOCAL_CLIENT, ServerInput, ServerOutput, ServerSubsystem, ServerView,
+};
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId,
@@ -83,6 +96,67 @@ use factory_types::{
 };
 
 use std::sync::{Arc, Mutex};
+
+/// Per-tick input from the in-process local client. The listen-host
+/// boundary is deliberately narrow: every request a networked client
+/// could send the server maps to a variant here, and every per-tick
+/// client behavior the core cares about is expressible as a sequence of
+/// these. Setup-time world construction (`add_segment`, recipe registry
+/// population, initial power/fluid topology, …) stays on [`ListenHost`]
+/// as direct forwarders — those are one-shot fixture building, not
+/// gameplay.
+///
+/// `ClientInput` (which includes `ReceiveWelcome`, `LoadSegment`,
+/// `ReceiveTick`, `ReceiveMutationScheduled`, `ReceiveWorldSnapshot`,
+/// `Disconnected`) is deliberately NOT reused here: those variants are
+/// all "the server sent me something," which is meaningless in a
+/// single-process loopback where the server's output feeds directly
+/// back in. Reusing `ClientInput` would be an invitation to call
+/// `process(ReceiveTick)` and double-tick the world (one of the
+/// review findings from Phase 4).
+#[derive(Debug)]
+pub enum LocalClientRequest {
+    /// Request a gameplay mutation. Routed through
+    /// `ServerView::process(ServerInput::ClientMutation)` — the same
+    /// pipeline a networked client's `MutationRequest` would take.
+    Mutation(MutationRequest),
+    /// Force a resync. Listen-host shares memory with the server so in
+    /// practice the local and server checksums always match and this
+    /// variant is exercised only by tests, but it exists so the
+    /// loopback surface is complete. Routed through
+    /// `ServerView::process(ServerInput::ClientRequestResync)`.
+    RequestResync { at_tick: Ticks, local_checksum: u64 },
+}
+
+/// Per-tick event observable by the game layer running the listen-host.
+/// This is the boundary analog of a networked client's `ClientOutput`,
+/// trimmed to variants that make sense in a single-process deployment.
+/// Wire-only events (`SendTickAck`, `SendMutationRequest`, `Ready`) are
+/// omitted — the loopback satisfies those internally.
+#[derive(Debug, Clone)]
+pub enum LocalClientEvent {
+    /// The server completed a tick. Fires once per [`ListenHost::tick`]
+    /// call on the normal path.
+    TickCompleted { tick: Ticks },
+    /// The server accepted a previously-submitted
+    /// [`LocalClientRequest::Mutation`] and scheduled it for
+    /// `apply_at_tick`. Matches networked `ClientOutput::MutationAccepted`.
+    MutationAccepted {
+        request_id: u64,
+        apply_at_tick: Ticks,
+    },
+    /// The server rejected a previously-submitted
+    /// [`LocalClientRequest::Mutation`].
+    MutationRejected {
+        request_id: u64,
+        error: MutationErrorKind,
+    },
+    /// The server applied a mutation at this tick. Carries the full
+    /// [`AppliedMutation`] (request id + id mappings + item loss), so
+    /// callers can rebind pending-ID references without spelunking
+    /// through the client cache.
+    MutationApplied(Box<AppliedMutation>),
+}
 
 /// Top-level container for listen-host deployment: one process that runs both
 /// the authoritative server and a local client against a single shared
@@ -119,10 +193,14 @@ impl ListenHost {
     /// function. The closure is called for every incoming [`MutationRequest`]
     /// and returns the number of ticks to delay before applying it.
     pub fn with_apply_delay(apply_delay_fn: Box<dyn Fn(&MutationRequest) -> Ticks>) -> Self {
-        Self {
-            client: NetworkedClient::new_standalone(),
-            server: ServerSubsystem::new_bare(apply_delay_fn),
-        }
+        let client = NetworkedClient::new_standalone();
+        let mut server = ServerSubsystem::new_bare(apply_delay_fn);
+        // Register the in-process local client. The handle is a reserved
+        // const (`u64::MAX`) so it cannot collide with sequential test
+        // handles. Empty segment list at construction; `add_segment` /
+        // `insert_segment` mirror the assignment as segments are added.
+        server.register_listen_host_local_client(client.world().current_tick());
+        Self { client, server }
     }
 
     // -----------------------------------------------------------------------
@@ -173,57 +251,87 @@ impl ListenHost {
     // Tick
     // -----------------------------------------------------------------------
 
-    /// Advances the simulation by one tick, driving the authoritative server
-    /// tick path and routing every resulting commit into the client cache
-    /// layer.
+    /// Advances the simulation by one tick via the loopback: forwards any
+    /// local-client requests as `ServerInput` events, runs the authoritative
+    /// server tick, routes every resulting commit through the client
+    /// cache layer, and translates the server's per-client outputs back
+    /// into [`LocalClientEvent`]s addressed to the in-process local
+    /// client.
     ///
     /// Sequence:
-    /// 1. **Auto-ack all registered clients.** Listen-host has no real
-    ///    network peers, so any `ClientHandle` registered via
-    ///    `ServerInput::AssignClient` (test stubs typically register
-    ///    `ClientHandle(1)`) will never send a real `ClientTickAck`. Without
-    ///    this step, the server's drift detector would progressively mark
-    ///    every registered client as `Drifting` → `NeedsResync` →
-    ///    `DisconnectClient` over the course of ~600 ticks and silently
-    ///    drop the client from the registry. We pre-ack every registered
-    ///    client at the current tick so drift stays zero.
-    /// 2. **Run the server tick.** `ServerView::force_tick` executes the
-    ///    authoritative tick with a `cache_sink` closure that captures
-    ///    owned `CommitResult` clones into a local buffer. The sink cannot
-    ///    touch `&mut World` while the server holds it, hence the buffer.
-    /// 3. **Drain commits into the client cache layer.** After `force_tick`
-    ///    returns the `&mut World` borrow is released, so we can take a new
-    ///    `ClientView` and feed each buffered commit to
-    ///    `ClientView::apply_commit_cache_effects` (which prunes caches and
-    ///    re-syncs fluid-buffer caches against post-tick world state).
-    /// 4. **Refresh render caches** via `ClientView::post_tick_sync`. No
-    ///    local `World::run` — the server already ran it in step 2.
+    /// 1. **Stamp liveness.** The in-process local client always counts
+    ///    as current, so we stamp `acked_tick = world.current_tick()`
+    ///    before the tick runs. No other clients are touched — if a
+    ///    real remote peer were registered, its liveness signal must
+    ///    come from genuine `ClientTickAck` inputs.
+    /// 2. **Forward local requests as `ServerInput`s.** Each
+    ///    `LocalClientRequest` maps 1:1 onto a `ServerInput` variant
+    ///    under the `LISTEN_HOST_LOCAL_CLIENT` handle. Outputs from
+    ///    `process()` (e.g. `BroadcastMutationScheduled`,
+    ///    `RejectMutation`, `SendWorldSnapshot` for resync requests)
+    ///    are collected into the same buffer as the tick outputs.
+    /// 3. **Run the server tick** via `ServerView::force_tick` with a
+    ///    cache-sink closure that captures owned `CommitResult` clones.
+    ///    The sink cannot touch `&mut World` while the server holds it,
+    ///    hence the buffer.
+    /// 4. **Drain commits into the client cache layer** via
+    ///    `ClientView::apply_commit_cache_effects`.
+    /// 5. **Refresh render caches** via `ClientView::post_tick_sync`.
+    ///    No local `World::run` — the server already ran it in step 3.
+    /// 6. **Translate server outputs** addressed to the local client
+    ///    into `LocalClientEvent`s and return them.
     ///
-    /// Returns the client outputs (`TickCompleted`, etc.). Server outputs
-    /// (`SendTick`, `SendWorldSnapshot`, `DisconnectClient`, …) are
-    /// intentionally dropped because listen-host has no network peers.
-    /// Callers that need them should use
-    /// [`server_view`](Self::server_view) and call `force_tick` directly.
-    pub fn tick(&mut self) -> Vec<ClientOutput> {
-        // Step 1: auto-ack every registered client so drift stays at zero.
-        {
-            let current = self.client.world().current_tick();
-            let handles: Vec<_> = self.server.clients().collect();
-            for handle in handles {
-                self.server.ack_client_for_listen_host(handle, current);
-            }
+    /// Returns a flat `Vec<LocalClientEvent>`. `TickCompleted` fires
+    /// exactly once per tick; `MutationAccepted` / `MutationRejected` /
+    /// `MutationApplied` fire as produced by the server during this
+    /// tick. `SendWorldSnapshot` responses (from resync requests) are
+    /// intentionally swallowed: listen-host shares memory with the
+    /// server, so the snapshot would be identical to the in-memory
+    /// world. Tests that need to observe resync flow should use
+    /// [`server_view`](Self::server_view) directly.
+    pub fn tick(&mut self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
+        // Step 1: stamp liveness for the local client so the liveness
+        // timeout never fires on the in-process participant.
+        let current = self.client.world().current_tick();
+        self.server
+            .ack_client_for_listen_host(LISTEN_HOST_LOCAL_CLIENT, current);
+
+        // Step 2: forward local requests as ServerInputs under the local
+        // client handle. Collect outputs for Step 6 translation.
+        let mut server_out: Vec<ServerOutput> = Vec::new();
+        for input in inputs {
+            let input_outputs = match input {
+                LocalClientRequest::Mutation(request) => {
+                    self.server_view().process(ServerInput::ClientMutation {
+                        client: LISTEN_HOST_LOCAL_CLIENT,
+                        request,
+                    })
+                }
+                LocalClientRequest::RequestResync {
+                    at_tick,
+                    local_checksum,
+                } => self
+                    .server_view()
+                    .process(ServerInput::ClientRequestResync {
+                        client: LISTEN_HOST_LOCAL_CLIENT,
+                        at_tick,
+                        local_checksum,
+                    }),
+            };
+            server_out.extend(input_outputs);
         }
 
-        // Step 2: run the server tick with a capturing sink.
+        // Step 3: run the authoritative tick with a capturing cache sink.
         let mut buffered: Vec<(SegmentId, CommitResult)> = Vec::new();
         {
             let mut view = ServerView::new(self.client.host_mut().world_mut(), &mut self.server);
-            let _server_out = view.force_tick(&mut |segment_id, commit| {
+            let tick_outputs = view.force_tick(&mut |segment_id, commit| {
                 buffered.push((segment_id, commit.clone()));
             });
+            server_out.extend(tick_outputs);
         }
 
-        // Step 3: drain captured commits into the client cache layer.
+        // Step 4: drain captured commits into the client cache layer.
         {
             let mut view = self.client.view_mut();
             for (segment_id, commit) in buffered.drain(..) {
@@ -231,8 +339,14 @@ impl ListenHost {
             }
         }
 
-        // Step 4: refresh render caches against the post-tick world.
-        self.client.view_mut().post_tick_sync()
+        // Step 5: refresh render caches against the post-tick world.
+        // Discard the returned `ClientOutput::TickCompleted` — the
+        // loopback emits its own `LocalClientEvent::TickCompleted` from
+        // the server's `SendTick` in Step 6.
+        let _ = self.client.view_mut().post_tick_sync();
+
+        // Step 6: translate server outputs into local-client events.
+        translate_server_outputs(server_out)
     }
 
     // -----------------------------------------------------------------------
@@ -245,19 +359,9 @@ impl ListenHost {
     // which routes through the authoritative server pipeline.
     // -----------------------------------------------------------------------
 
-    /// Returns the current client state.
-    pub fn state(&self) -> ClientState {
-        self.client.state()
-    }
-
     /// Returns the current simulation tick.
     pub fn current_tick(&self) -> Ticks {
         self.client.current_tick()
-    }
-
-    /// Processes a [`ClientInput`] event directly on the embedded client.
-    pub fn process(&mut self, input: ClientInput) -> Vec<ClientOutput> {
-        self.client.process(input)
     }
 
     /// Returns a reference to the client services (render caches).
@@ -293,30 +397,6 @@ impl ListenHost {
         self.client.set_observed_factories(segment, ids)
     }
 
-    /// Submits a mutation request on the client transport side, returning the
-    /// request id and the outbound `SendMutationRequest` output. This does
-    /// NOT apply anything locally; it is the networked-mode code path.
-    pub fn request_mutation(
-        &mut self,
-        segment_id: SegmentId,
-        operations: Vec<MutationOp>,
-        metadata: Vec<Option<Vec<u8>>>,
-    ) -> (u64, Vec<ClientOutput>) {
-        self.client
-            .request_mutation(segment_id, operations, metadata)
-    }
-
-    /// Returns the number of pending client-side mutation requests.
-    pub fn pending_mutation_count(&self) -> usize {
-        self.client.pending_mutation_count()
-    }
-
-    /// Returns the number of client-side scheduled (but not yet applied)
-    /// mutations.
-    pub fn scheduled_mutation_count(&self) -> usize {
-        self.client.scheduled_mutation_count()
-    }
-
     // --- Direct world-setup mutators -----------------------------------------
     //
     // These forward straight to `NetworkedClient`, which mutates the shared
@@ -325,18 +405,28 @@ impl ListenHost {
     // ownership to gate gameplay mutations on). Gameplay mutations should
     // go through `server_view().process(ClientMutation { ... })` instead.
 
-    /// Adds a segment with an auto-generated id.
+    /// Adds a segment with an auto-generated id. Mirrors the new segment
+    /// onto the in-process local client's assigned-segment set so that
+    /// `LocalClientRequest::Mutation` submissions are accepted by the
+    /// server's segment-ownership check.
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
-        self.client.add_segment(segment)
+        let id = self.client.add_segment(segment)?;
+        self.server
+            .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
+        Ok(id)
     }
 
-    /// Inserts a segment with a caller-chosen id.
+    /// Inserts a segment with a caller-chosen id. Mirrors the segment
+    /// onto the local client's ownership list (see [`add_segment`](Self::add_segment)).
     pub fn insert_segment(
         &mut self,
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        self.client.insert_segment(id, segment)
+        self.client.insert_segment(id, segment)?;
+        self.server
+            .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
+        Ok(())
     }
 
     /// Mutates a segment via a closure. Direct client-side path; see the
@@ -608,6 +698,61 @@ impl ListenHost {
     pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
         self.client.network_stats(network_id)
     }
+}
+
+/// Translates `ServerOutput`s produced during `ListenHost::tick` into
+/// the `LocalClientEvent` surface exposed to listen-host callers.
+///
+/// Exhaustive match: every `ServerOutput` variant has a deliberate
+/// decision here. If a new variant is added to `ServerOutput` upstream,
+/// the compiler forces an explicit call about whether it's observable
+/// at the local-client boundary.
+fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent> {
+    let mut events = Vec::with_capacity(outputs.len());
+    for out in outputs {
+        match out {
+            ServerOutput::SendTick {
+                client,
+                tick,
+                incoming_flights: _,
+                mutations_applied,
+                world_checksum: _,
+            } if client == LISTEN_HOST_LOCAL_CLIENT => {
+                events.push(LocalClientEvent::TickCompleted { tick });
+                for applied in mutations_applied {
+                    events.push(LocalClientEvent::MutationApplied(Box::new(applied)));
+                }
+            }
+            ServerOutput::BroadcastMutationScheduled(scheduled) => {
+                events.push(LocalClientEvent::MutationAccepted {
+                    request_id: scheduled.request_id,
+                    apply_at_tick: scheduled.apply_at_tick,
+                });
+            }
+            ServerOutput::RejectMutation { client, rejection }
+                if client == LISTEN_HOST_LOCAL_CLIENT =>
+            {
+                events.push(LocalClientEvent::MutationRejected {
+                    request_id: rejection.request_id,
+                    error: rejection.error,
+                });
+            }
+            // Boundary-invisible: listen-host shares memory with the
+            // server, so the welcome / snapshot / per-server TickCompleted
+            // signals have no analog on the local client side. A
+            // disconnect on the local client handle would indicate a bug
+            // in liveness bookkeeping (the loopback stamps liveness
+            // every tick), so we deliberately drop it rather than
+            // propagate.
+            ServerOutput::SendTick { .. }
+            | ServerOutput::SendWelcome { .. }
+            | ServerOutput::SendWorldSnapshot { .. }
+            | ServerOutput::RejectMutation { .. }
+            | ServerOutput::DisconnectClient { .. }
+            | ServerOutput::TickCompleted { .. } => {}
+        }
+    }
+    events
 }
 
 impl Default for ListenHost {
