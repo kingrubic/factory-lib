@@ -5,7 +5,7 @@
 //!
 //! Cost configuration and registries are in [`super::config`].
 
-use factory_types::{Coordinates, TransportMode};
+use factory_types::{Coordinates, TransportMode, WorldCoords};
 
 // =============================================================================
 // TransportDistance
@@ -13,21 +13,43 @@ use factory_types::{Coordinates, TransportMode};
 
 /// Distance between two stations, determining the transport mode.
 ///
-/// Local distance means same global position — only Local transport is allowed.
-/// Global distance means different global position — only Global transport is allowed.
+/// Local transport is for intra-World flights (same world, any position).
+/// Global transport is for cross-World flights (different worlds).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TransportDistance {
-    /// Same global position: local Euclidean distance. Uses Local transport.
+    /// Intra-World flight: uses local coords and local cost.
     Local(f32),
-    /// Different global position: global-space Euclidean distance. Uses Global transport.
+    /// Cross-World flight: uses World coords and global cost.
     Global(f32),
 }
 
 impl TransportDistance {
-    /// Computes the transport distance between two coordinate positions.
+    /// Computes the transport distance for an intra-World flight.
     ///
-    /// Same global position → `Local` (Euclidean local distance).
-    /// Different global position → `Global` (Euclidean global distance).
+    /// Uses `Coordinates::distance_to` for stations at the same global
+    /// position, or falls back to `global_distance_to` for stations at
+    /// different global positions within the same World. Intra-World
+    /// flights always use Local transport mode.
+    pub fn within_world(from: &Coordinates, to: &Coordinates) -> Self {
+        // Within a World, the stations may be at different global tile positions.
+        // Use whichever distance metric applies — both map to Local transport.
+        let d = from
+            .distance_to(to)
+            .unwrap_or_else(|| from.global_distance_to(to));
+        Self::Local(d)
+    }
+
+    /// Computes the transport distance for a cross-World flight using
+    /// World positions in Universe coordinate space.
+    pub fn across_worlds(from: &WorldCoords, to: &WorldCoords) -> Self {
+        Self::Global(from.distance_to(to))
+    }
+
+    /// Computes the transport distance between two coordinate positions
+    /// (legacy API used by single-World scheduling code).
+    ///
+    /// Same global position → `Local`, different global position → `Global`.
+    /// Callers with World context should prefer `within_world` / `across_worlds`.
     pub fn between(from: &Coordinates, to: &Coordinates) -> Self {
         if let Some(local) = from.distance_to(to) {
             Self::Local(local)
@@ -41,6 +63,41 @@ impl TransportDistance {
         match self {
             Self::Local(_) => TransportMode::Local,
             Self::Global(_) => TransportMode::Global,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn within_world_always_local() {
+        // Same global position
+        let a = Coordinates::new(0, 0);
+        let b = Coordinates::new(10, 0);
+        assert!(matches!(
+            TransportDistance::within_world(&a, &b),
+            TransportDistance::Local(_)
+        ));
+
+        // Different global position — still Local within the same World
+        let a = Coordinates::with_global(0, 0, 0, 0, 0);
+        let b = Coordinates::with_global(0, 0, 5, 0, 0);
+        assert!(matches!(
+            TransportDistance::within_world(&a, &b),
+            TransportDistance::Local(_)
+        ));
+    }
+
+    #[test]
+    fn across_worlds_always_global() {
+        let a = WorldCoords::new(0, 0, 0);
+        let b = WorldCoords::new(10, 0, 0);
+        let d = TransportDistance::across_worlds(&a, &b);
+        assert!(matches!(d, TransportDistance::Global(_)));
+        if let TransportDistance::Global(dist) = d {
+            assert!((dist - 10.0).abs() < 0.001);
         }
     }
 }

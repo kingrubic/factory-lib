@@ -66,7 +66,7 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
     ActivePowerBufferId, CyclicGeneratorId, DroneNetworkId, EnergyBufferId, PassiveConsumerId,
-    PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks,
+    PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldCoords,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::fmt;
@@ -143,6 +143,11 @@ pub struct UniverseSnapshot {
 
     /// ID generation counter.
     pub next_segment: usize,
+
+    /// Default world's position in Universe coordinate space.
+    /// (Snapshot is for a single-world Universe for now; multi-world
+    /// snapshots will store a Vec<(WorldId, WorldCoords)> later.)
+    pub default_world_coords: WorldCoords,
 
     /// Per-slot generation sidecar for `PowerNetworkId`. Grows in
     /// lockstep with `power_networks` and is consulted only at wire

@@ -1148,6 +1148,46 @@ pub struct ResearchContribution {
 // Spatial Types
 // =============================================================================
 
+/// Position of a `World` within the Universe coordinate space.
+///
+/// Worlds are at discrete integer positions. The Universe-space position
+/// of a station within this world is `world.coords + station.global_coords`
+/// (for cross-World drone distance calculations — see Phase 7).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct WorldCoords {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+impl WorldCoords {
+    /// Creates WorldCoords at the given integer position.
+    pub const fn new(x: i32, y: i32, z: i32) -> Self {
+        Self { x, y, z }
+    }
+
+    /// Euclidean distance between two world positions.
+    pub fn distance_to(&self, other: &Self) -> f32 {
+        let dx = (other.x - self.x) as f32;
+        let dy = (other.y - self.y) as f32;
+        let dz = (other.z - self.z) as f32;
+        (dx * dx + dy * dy + dz * dz).sqrt()
+    }
+}
+
 /// Dual-space coordinates: local position + global-space position.
 ///
 /// Local coordinates `(x, y, z)` define a station's position within its global location.

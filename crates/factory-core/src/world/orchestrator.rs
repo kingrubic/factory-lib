@@ -23,7 +23,7 @@ use factory_types::{
     FluidNodeRef, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
     PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
     SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
-    TransportMode, WorldId,
+    TransportMode, WorldCoords, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, RwLock};
@@ -111,6 +111,9 @@ impl std::error::Error for AddSegmentError {}
 pub struct World {
     /// Unique identifier for this world within the universe.
     pub(super) id: WorldId,
+    /// Position of this world within the Universe coordinate space.
+    /// Set at construction, immutable (Worlds can't move).
+    pub(super) coords: WorldCoords,
     /// Segment map. **BTreeMap** (not HashMap) so iteration order is deterministic
     /// — required for lockstep multiplayer, since merge phases (drone messages,
     /// research accumulation, power propagation) drain segments in iteration order.
@@ -144,8 +147,14 @@ pub struct World {
 impl World {
     /// Creates a new empty world with the given ID.
     fn new(id: WorldId) -> Self {
+        Self::new_with_coords(id, WorldCoords::default())
+    }
+
+    /// Creates a new empty world with the given ID and position.
+    fn new_with_coords(id: WorldId, coords: WorldCoords) -> Self {
         Self {
             id,
+            coords,
             segments: BTreeMap::new(),
             segment_ids_cache: BTreeSet::new(),
             next_segment: 0,
@@ -169,6 +178,11 @@ impl World {
     /// Returns this world's ID.
     pub fn id(&self) -> WorldId {
         self.id
+    }
+
+    /// Returns this world's position in Universe coordinate space.
+    pub fn coords(&self) -> WorldCoords {
+        self.coords
     }
 
     /// Returns the segment map.
@@ -325,6 +339,17 @@ impl Universe {
     /// Returns the default world ID (created at construction).
     pub fn default_world_id(&self) -> WorldId {
         self.default_world
+    }
+
+    /// Creates a new world at the given position and returns its ID.
+    /// Worlds cannot move once created.
+    pub fn add_world(&mut self, coords: WorldCoords) -> WorldId {
+        let proto = World::new(WorldId(0));
+        let id = self.worlds.allocate(proto);
+        // Set coords after allocation (since allocate takes a value)
+        self.worlds.get_mut(id).unwrap().id = id;
+        self.worlds.get_mut(id).unwrap().coords = coords;
+        id
     }
 
     /// Returns a reference to a world by ID.
@@ -2602,6 +2627,7 @@ impl Universe {
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
             power_cycles: dw.power_cycles.clone(),
             next_segment: dw.next_segment,
+            default_world_coords: dw.coords,
             power_network_generations: dw.power_network_generations.clone(),
             drone_network_generations: self.drone_network_generations.clone(),
         }
@@ -2651,6 +2677,7 @@ impl Universe {
             segment_to_world.insert(id, WorldId(0));
         }
         default_world.next_segment = snapshot.next_segment;
+        default_world.coords = snapshot.default_world_coords;
 
         // Restore power networks onto the default world
         {
