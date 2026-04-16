@@ -57,7 +57,7 @@ fn subsystem_tick_produces_outputs() {
     // Assign a client
     subsystem.process(ServerInput::AssignClient {
         client: ClientHandle(1),
-        segments: vec![SegmentId::new(0, 0)],
+        worlds: vec![factory_types::WorldId(0)],
     });
 
     // Run a tick
@@ -85,11 +85,11 @@ fn lockstep_waits_for_all_clients() {
     // Add two clients
     subsystem.process(ServerInput::AssignClient {
         client: ClientHandle(1),
-        segments: vec![],
+        worlds: vec![factory_types::WorldId(0)],
     });
     subsystem.process(ServerInput::AssignClient {
         client: ClientHandle(2),
-        segments: vec![],
+        worlds: vec![factory_types::WorldId(0)],
     });
 
     // First tick (clients start acked)
@@ -124,7 +124,7 @@ fn force_tick_ignores_ack_requirement() {
     // Add a client that won't ack
     subsystem.process(ServerInput::AssignClient {
         client: ClientHandle(1),
-        segments: vec![],
+        worlds: vec![factory_types::WorldId(0)],
     });
 
     // First tick

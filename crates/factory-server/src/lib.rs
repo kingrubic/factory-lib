@@ -25,7 +25,7 @@
 //! // Client connects (your networking layer handles this)
 //! let outputs = server.process(ServerInput::AssignClient {
 //!     client: ClientHandle(1),
-//!     segments: vec![SegmentId::new(0, 0)],
+//!     worlds: vec![factory_types::WorldId(0)],
 //! });
 //!
 //! // Client sends mutation
@@ -55,7 +55,7 @@ use factory_protocol::mutation::{
     AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
     MutationRequest, MutationScheduled, OperationFailureInfo,
 };
-use factory_types::{SegmentId, Ticks};
+use factory_types::{SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
 
 /// Unique identifier for a connected client.
@@ -72,10 +72,10 @@ pub enum ServerInput {
     ClientTickAck { client: ClientHandle, tick: Ticks },
     /// Client disconnected.
     ClientDisconnected { client: ClientHandle },
-    /// Assign segments to a client.
+    /// Assign worlds to a client.
     AssignClient {
         client: ClientHandle,
-        segments: Vec<SegmentId>,
+        worlds: Vec<WorldId>,
     },
     /// Client requests a mutation on a segment.
     ClientMutation {
@@ -97,6 +97,7 @@ pub enum ServerInput {
     /// [`Universe::state_hash`]: factory_core::world::Universe::state_hash
     ClientRequestResync {
         client: ClientHandle,
+        world: WorldId,
         at_tick: Ticks,
         local_checksum: u64,
     },
@@ -116,7 +117,7 @@ pub enum ServerOutput {
         /// Shared across all clients for the same tick (the server computes
         /// it once). Clients compare against their local hash and issue a
         /// [`ServerInput::ClientRequestResync`] on mismatch.
-        world_checksum: Option<u64>,
+        world_checksums: Vec<(WorldId, u64)>,
     },
     /// Send welcome message to a newly assigned client.
     SendWelcome {
@@ -175,7 +176,10 @@ pub enum ClientSyncState {
 
 /// Internal state for a connected client.
 struct ClientState {
-    /// Segments this client is responsible for.
+    /// Worlds this client is subscribed to.
+    #[allow(dead_code)] // Read when multi-World support is added
+    assigned_worlds: Vec<WorldId>,
+    /// Segments derived from assigned worlds (cached for mutation validation).
     assigned_segments: Vec<SegmentId>,
     /// Last tick this client acknowledged.
     acked_tick: Ticks,
@@ -497,6 +501,7 @@ impl ServerSubsystem {
         self.clients.insert(
             LISTEN_HOST_LOCAL_CLIENT,
             ClientState {
+                assigned_worlds: Vec::new(),
                 assigned_segments: Vec::new(),
                 acked_tick: current_tick,
                 sync_state: ClientSyncState::Healthy,
@@ -599,14 +604,15 @@ impl<'a> ServerView<'a> {
                 info!("Client {:?} disconnected", client);
                 vec![]
             }
-            ServerInput::AssignClient { client, segments } => {
-                handle_assign_client_impl(self.universe, self.server, client, segments)
+            ServerInput::AssignClient { client, worlds } => {
+                handle_assign_client_impl(self.universe, self.server, client, worlds)
             }
             ServerInput::ClientMutation { client, request } => {
                 handle_client_mutation_impl(self.universe, self.server, client, request)
             }
             ServerInput::ClientRequestResync {
                 client,
+                world: _,
                 at_tick,
                 local_checksum,
             } => handle_client_request_resync_impl(
@@ -700,7 +706,7 @@ fn handle_assign_client_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
     client: ClientHandle,
-    segments: Vec<SegmentId>,
+    worlds: Vec<WorldId>,
 ) -> Vec<ServerOutput> {
     if client == LISTEN_HOST_LOCAL_CLIENT {
         warn!(
@@ -714,16 +720,31 @@ fn handle_assign_client_impl(
         }];
     }
 
+    // Resolve worlds → segments
+    let segments: Vec<SegmentId> = worlds
+        .iter()
+        .flat_map(|&world_id| {
+            universe
+                .world(world_id)
+                .map(|w| w.segment_ids().iter().copied().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .collect();
+
     let current = universe.current_tick();
 
-    info!("Client {:?} assigned {} segments", client, segments.len());
+    info!(
+        "Client {:?} assigned {} worlds ({} segments)",
+        client,
+        worlds.len(),
+        segments.len()
+    );
 
     server.clients.insert(
         client,
         ClientState {
+            assigned_worlds: worlds.clone(),
             assigned_segments: segments.clone(),
-            // Ready for next tick - they don't need to ack the current tick
-            // since they're joining mid-stream
             acked_tick: current,
             sync_state: ClientSyncState::Healthy,
             resync_sent_at: None,
@@ -923,13 +944,15 @@ fn execute_tick_impl(
     // Build outputs
     let mut outputs = Vec::with_capacity(server.clients.len() + 1);
 
-    // Compute the universe checksum once per cadence tick and share it across
-    // all clients. Off-cadence ticks skip the (O(full-snapshot)) hash.
-    let world_checksum = if current.is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS) {
-        Some(universe.state_hash())
-    } else {
-        None
-    };
+    // Compute per-World checksums once per cadence tick. Off-cadence ticks
+    // send an empty vec (clients skip comparison).
+    let world_checksums: Vec<(WorldId, u64)> =
+        if current.is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS) {
+            // For now, single default world — hash the full universe state
+            vec![(universe.default_world_id(), universe.state_hash())]
+        } else {
+            vec![]
+        };
 
     // SendTick for each client
     for (&client, state) in &server.clients {
@@ -940,7 +963,7 @@ fn execute_tick_impl(
             tick: current,
             incoming_flights,
             mutations_applied: applied.clone(),
-            world_checksum,
+            world_checksums: world_checksums.clone(),
         });
     }
 
@@ -1358,7 +1381,7 @@ mod tests {
         // Assign client 1 to this segment
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![segment_id],
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         (subsystem, segment_id, cfg)
@@ -1383,10 +1406,19 @@ mod tests {
 
     #[test]
     fn assign_client_produces_welcome_and_snapshot() {
-        let mut subsystem = DedicatedServer::empty();
+        let mut universe = Universe::new_sequential();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        universe
+            .add_segment(
+                SegmentBuilder::new()
+                    .storage(100, cfg)
+                    .build_with_world(&universe),
+            )
+            .unwrap();
+        let mut subsystem = DedicatedServer::new(universe);
         let outputs = subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![SegmentId::new(0, 0)],
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         assert_eq!(outputs.len(), 2);
@@ -1422,7 +1454,7 @@ mod tests {
 
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![],
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         let outputs = subsystem.try_tick();
@@ -1445,7 +1477,7 @@ mod tests {
 
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![],
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         subsystem.force_tick();
@@ -1460,7 +1492,7 @@ mod tests {
 
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![],
+            worlds: vec![factory_types::WorldId(0)],
         });
         assert_eq!(subsystem.client_count(), 1);
 
@@ -1476,11 +1508,11 @@ mod tests {
 
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![],
+            worlds: vec![factory_types::WorldId(0)],
         });
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(2),
-            segments: vec![],
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         let outputs = subsystem.try_tick();
@@ -1502,12 +1534,27 @@ mod tests {
 
     #[test]
     fn client_segments_returns_assigned() {
-        let mut subsystem = DedicatedServer::empty();
-
-        let segments = vec![SegmentId::new(0, 0), SegmentId::new(1, 0)];
+        let mut universe = Universe::new_sequential();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg0 = universe
+            .add_segment(
+                SegmentBuilder::new()
+                    .storage(100, cfg)
+                    .build_with_world(&universe),
+            )
+            .unwrap();
+        let seg1 = universe
+            .add_segment(
+                SegmentBuilder::new()
+                    .storage(100, cfg)
+                    .build_with_world(&universe),
+            )
+            .unwrap();
+        let segments = vec![seg0, seg1];
+        let mut subsystem = DedicatedServer::new(universe);
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: segments.clone(),
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         assert_eq!(
@@ -1523,11 +1570,11 @@ mod tests {
 
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![],
+            worlds: vec![factory_types::WorldId(0)],
         });
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(2),
-            segments: vec![],
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         let clients: Vec<_> = subsystem.clients().collect();
@@ -1561,7 +1608,7 @@ mod tests {
         let mut subsystem = DedicatedServer::empty();
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![SegmentId::new(0, 0)],
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         let outputs = subsystem.process(ServerInput::ClientMutation {
@@ -1591,12 +1638,21 @@ mod tests {
 
     #[test]
     fn mutation_on_nonexistent_segment_rejected() {
-        let mut subsystem = DedicatedServer::empty();
-        // Assign a segment that doesn't exist in the universe
+        let mut universe = Universe::new_sequential();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        universe
+            .add_segment(
+                SegmentBuilder::new()
+                    .storage(100, cfg)
+                    .build_with_world(&universe),
+            )
+            .unwrap();
+        let mut subsystem = DedicatedServer::new(universe);
+        // Client is assigned the default world (has seg 0), but mutates seg 42
         let seg = SegmentId::new(42, 0);
         subsystem.process(ServerInput::AssignClient {
             client: ClientHandle(1),
-            segments: vec![seg],
+            worlds: vec![factory_types::WorldId(0)],
         });
 
         let outputs = subsystem.process(ServerInput::ClientMutation {
@@ -1614,7 +1670,7 @@ mod tests {
         assert!(matches!(
             &outputs[0],
             ServerOutput::RejectMutation { rejection, .. }
-            if matches!(rejection.error, MutationErrorKind::NodeNotFound { .. })
+            if matches!(rejection.error, MutationErrorKind::SegmentNotAssigned)
         ));
     }
 

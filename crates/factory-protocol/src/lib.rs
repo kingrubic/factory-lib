@@ -13,7 +13,7 @@ use factory_types::{
     ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DroneNetworkId,
     EnergyBufferId, FactoryRef, FlightId, FluidConsumerRef, FluidNetworkRef, FluidProducerRef,
     FluidTankRef, ItemType, PassiveConsumerId, PassiveFluidSourceRef, PassiveGeneratorId,
-    PowerConsumerRef, PowerNetworkId, RouterRef, SegmentId, StationRef, StorageRef, Ticks,
+    PowerConsumerRef, PowerNetworkId, RouterRef, SegmentId, StationRef, StorageRef, Ticks, WorldId,
 };
 use mutation::{AppliedMutation, MutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
@@ -41,16 +41,12 @@ pub struct ServerTick {
     /// Mutations newly accepted by the server this tick, scheduled for a future `apply_at_tick`.
     /// Broadcast to all clients so they can queue them for deterministic application.
     pub mutations_scheduled: Vec<MutationScheduled>,
-    /// Authoritative `Universe::state_hash` at the end of this tick, emitted
-    /// every `CHECKSUM_INTERVAL_TICKS` ticks (`None` on off-cadence ticks).
-    /// The client compares this against its own post-tick `Universe::state_hash`
+    /// Per-World authoritative checksums, emitted every
+    /// `CHECKSUM_INTERVAL_TICKS` ticks (empty on off-cadence ticks).
+    /// Each entry is `(WorldId, hash)` for the client's subscribed worlds.
+    /// The client compares each against its local `World::state_hash()`
     /// and emits a `ClientRequestResync` on mismatch.
-    ///
-    /// Under Refactor B (segment groups → per-`Universe` replication) this
-    /// becomes a `Vec<(WorldId, u64)>` keyed by the client's subscribed
-    /// worlds. For Refactor A the simulation has a single monolithic
-    /// `Universe` and a single `Option<u64>` is sufficient.
-    pub world_checksum: Option<u64>,
+    pub world_checksums: Vec<(WorldId, u64)>,
 }
 
 /// Schedule for a drone flight crossing segment boundaries.
@@ -465,7 +461,7 @@ mod tests {
             incoming_drone_flights: vec![],
             mutations_applied: vec![],
             mutations_scheduled: vec![],
-            world_checksum: None,
+            world_checksums: vec![],
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&tick).unwrap();

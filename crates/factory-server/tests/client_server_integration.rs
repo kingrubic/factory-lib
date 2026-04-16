@@ -13,6 +13,7 @@ use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput
 use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
 
 /// A test harness that runs a server and multiple clients in-process.
+#[allow(dead_code)]
 struct TestHarness {
     server: DedicatedServer,
     clients: Vec<(ClientHandle, NetworkedClient)>,
@@ -45,7 +46,7 @@ impl TestHarness {
             // Assign client on server side
             server.process(ServerInput::AssignClient {
                 client: handle,
-                segments: vec![segment_id],
+                worlds: vec![factory_types::WorldId(0)],
             });
 
             // Set up client with matching initial state (manually driven,
@@ -115,14 +116,14 @@ impl TestHarness {
                     tick,
                     incoming_flights,
                     mutations_applied,
-                    world_checksum,
+                    world_checksums,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveTick {
                             tick: *tick,
                             incoming_flights: incoming_flights.clone(),
                             mutations_applied: mutations_applied.clone(),
-                            world_checksum: *world_checksum,
+                            world_checksums: world_checksums.clone(),
                         });
                         all_client_outputs.push((*handle, co));
                     }
@@ -393,11 +394,11 @@ fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) 
 fn join_client_via_snapshot(
     server: &mut DedicatedServer,
     client_handle: ClientHandle,
-    segment_id: SegmentId,
+    _segment_id: SegmentId,
 ) -> NetworkedClient {
     let outputs = server.process(ServerInput::AssignClient {
         client: client_handle,
-        segments: vec![segment_id],
+        worlds: vec![factory_types::WorldId(0)],
     });
 
     let mut client = NetworkedClient::new();
@@ -583,7 +584,7 @@ fn snapshot_replaces_load_segment_flow() {
 
     let outputs = server.process(ServerInput::AssignClient {
         client: ClientHandle(1),
-        segments: vec![segment_id],
+        worlds: vec![factory_types::WorldId(0)],
     });
 
     // Process welcome first
@@ -666,7 +667,7 @@ fn multiple_segments_snapshot_sync() {
     let handle = ClientHandle(1);
     let outputs = server.process(ServerInput::AssignClient {
         client: handle,
-        segments: vec![seg_id_1, seg_id_2],
+        worlds: vec![factory_types::WorldId(0)],
     });
 
     let mut client = NetworkedClient::new();
@@ -810,13 +811,13 @@ fn dispatch_to_client_no_ack(
                 tick,
                 incoming_flights,
                 mutations_applied,
-                world_checksum,
+                world_checksums,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
                     mutations_applied: mutations_applied.clone(),
-                    world_checksum: *world_checksum,
+                    world_checksums: world_checksums.clone(),
                 });
             }
             ServerOutput::BroadcastMutationScheduled(scheduled) => {
@@ -851,13 +852,13 @@ fn dispatch_to_client(
                 tick,
                 incoming_flights,
                 mutations_applied,
-                world_checksum,
+                world_checksums,
             } if *c == handle => {
                 let client_outputs = client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
                     mutations_applied: mutations_applied.clone(),
-                    world_checksum: *world_checksum,
+                    world_checksums: world_checksums.clone(),
                 });
                 for co in &client_outputs {
                     if let ClientOutput::SendTickAck { tick } = co {
@@ -940,6 +941,7 @@ fn client_request_resync_emits_snapshot() {
     }
 
     let outputs = server.process(ServerInput::ClientRequestResync {
+        world: factory_types::WorldId(0),
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: 0xDEADBEEF,
@@ -974,6 +976,7 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
 
     // First request ships a snapshot.
     let first = server.process(ServerInput::ClientRequestResync {
+        world: factory_types::WorldId(0),
         client: handle,
         at_tick: 0,
         local_checksum: 0,
@@ -989,6 +992,7 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
 
     // Second request (while still AwaitingResync) must be dropped.
     let second = server.process(ServerInput::ClientRequestResync {
+        world: factory_types::WorldId(0),
         client: handle,
         at_tick: 0,
         local_checksum: 0,
@@ -1019,6 +1023,7 @@ fn resync_recovers_client_to_healthy() {
 
     // Client requests resync, dispatch the snapshot to the client (no ack yet).
     let outputs = server.process(ServerInput::ClientRequestResync {
+        world: factory_types::WorldId(0),
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: 0,
@@ -1051,6 +1056,7 @@ fn resync_timeout_disconnects_client() {
 
     // Trigger resync.
     server.process(ServerInput::ClientRequestResync {
+        world: factory_types::WorldId(0),
         client: handle,
         at_tick: 0,
         local_checksum: 0,
@@ -1103,6 +1109,7 @@ fn resync_state_correctness_after_recovery() {
 
     // Client requests resync, gets snapshot, transitions AwaitingResync.
     let outputs = server.process(ServerInput::ClientRequestResync {
+        world: factory_types::WorldId(0),
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: 0,

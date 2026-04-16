@@ -310,13 +310,16 @@ impl ListenHost {
                 LocalClientRequest::RequestResync {
                     at_tick,
                     local_checksum,
-                } => self
-                    .server_view()
-                    .process(ServerInput::ClientRequestResync {
-                        client: LISTEN_HOST_LOCAL_CLIENT,
-                        at_tick,
-                        local_checksum,
-                    }),
+                } => {
+                    let default_world = self.client.universe().default_world_id();
+                    self.server_view()
+                        .process(ServerInput::ClientRequestResync {
+                            client: LISTEN_HOST_LOCAL_CLIENT,
+                            world: default_world,
+                            at_tick,
+                            local_checksum,
+                        })
+                }
             };
             server_out.extend(input_outputs);
         }
@@ -731,7 +734,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 tick,
                 incoming_flights: _,
                 mutations_applied,
-                world_checksum: _,
+                world_checksums: _,
             } if client == LISTEN_HOST_LOCAL_CLIENT => {
                 events.push(LocalClientEvent::TickCompleted { tick });
                 for applied in mutations_applied {

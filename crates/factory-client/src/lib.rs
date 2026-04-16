@@ -145,7 +145,7 @@ use factory_types::{
     FluidNodeRef, FluidRate, FluidTankId, FluidVolume, ItemType, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId,
     RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
-    TransportCostConfigId, TransportMode,
+    TransportCostConfigId, TransportMode, WorldId,
 };
 use tracing::{info, warn};
 
@@ -193,7 +193,7 @@ pub enum ClientInput {
         /// cadence ticks). Client compares against its own post-tick
         /// `state_hash` and emits `ClientOutput::RequestResync` on
         /// mismatch.
-        world_checksum: Option<u64>,
+        world_checksums: Vec<(WorldId, u64)>,
     },
     /// Received a mutation scheduled broadcast from server.
     ReceiveMutationScheduled(MutationScheduled),
@@ -236,7 +236,7 @@ pub enum ClientOutput {
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
     /// Local `Universe::state_hash` diverged from the authoritative checksum
-    /// broadcast in `ServerTick::world_checksum`. Game layer should forward
+    /// broadcast in `ServerTick::world_checksums`. Game layer should forward
     /// this to the server as `ServerInput::ClientRequestResync { at_tick,
     /// local_checksum }` so the server ships a fresh `UniverseSnapshot`.
     /// The client auto-rate-limits: no further `RequestResync` outputs
@@ -487,8 +487,8 @@ impl NetworkedClient {
                 tick,
                 incoming_flights,
                 mutations_applied,
-                world_checksum,
-            } => self.handle_tick(tick, incoming_flights, mutations_applied, world_checksum),
+                world_checksums,
+            } => self.handle_tick(tick, incoming_flights, mutations_applied, world_checksums),
             ClientInput::ReceiveMutationScheduled(scheduled) => {
                 self.handle_mutation_scheduled(scheduled)
             }
@@ -2121,7 +2121,7 @@ impl NetworkedClient {
         _tick: Ticks, // TODO(netcode): Validate server tick matches expected next tick
         incoming_flights: Vec<DroneFlightSchedule>,
         mutations_applied: Vec<AppliedMutation>,
-        world_checksum: Option<u64>,
+        world_checksums: Vec<(WorldId, u64)>,
     ) -> Vec<ClientOutput> {
         if !matches!(self.client.state, ClientState::Running) {
             return vec![];
@@ -2140,22 +2140,24 @@ impl NetworkedClient {
         // resync requests (via `awaiting_resync`) until a `UniverseSnapshot`
         // arrives and clears the flag, so a persistent mismatch can't spam
         // the server.
-        if let Some(server_hash) = world_checksum
-            && !self.client.awaiting_resync
-        {
+        if !world_checksums.is_empty() && !self.client.awaiting_resync {
+            // For now, single default world — compare the first checksum
             let local_hash = self.host.universe().state_hash();
-            if local_hash != server_hash {
-                let at_tick = self.host.universe().current_tick();
-                warn!(
-                    "Client-side desync detected at tick {}: local={:016x}, \
-                     server={:016x}; requesting resync",
-                    at_tick, local_hash, server_hash
-                );
-                self.client.awaiting_resync = true;
-                outputs.push(ClientOutput::RequestResync {
-                    at_tick,
-                    local_checksum: local_hash,
-                });
+            for &(world_id, server_hash) in &world_checksums {
+                if local_hash != server_hash {
+                    let at_tick = self.host.universe().current_tick();
+                    warn!(
+                        "Client-side desync detected at tick {} (world {:?}): \
+                         local={:016x}, server={:016x}; requesting resync",
+                        at_tick, world_id, local_hash, server_hash
+                    );
+                    self.client.awaiting_resync = true;
+                    outputs.push(ClientOutput::RequestResync {
+                        at_tick,
+                        local_checksum: local_hash,
+                    });
+                    break; // one resync request per tick
+                }
             }
         }
 

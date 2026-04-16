@@ -141,7 +141,7 @@ fn receive_tick_produces_ack_and_completed() {
         tick: 0,
         incoming_flights: vec![],
         mutations_applied: vec![],
-        world_checksum: None,
+        world_checksums: vec![],
     });
 
     assert!(
@@ -1410,7 +1410,7 @@ fn scheduled_mutation_applied_at_correct_tick() {
     let handle = ClientHandle(1);
     client.server_view().process(ServerInput::AssignClient {
         client: handle,
-        segments: vec![segment_id],
+        worlds: vec![factory_types::WorldId(0)],
     });
 
     // Submit a mutation via the server path. With apply_delay = 2 it
@@ -1456,7 +1456,7 @@ fn mutations_applied_output_forwarded_from_server() {
         tick: 0,
         incoming_flights: vec![],
         mutations_applied: vec![applied],
-        world_checksum: None,
+        world_checksums: vec![],
     });
 
     assert!(
