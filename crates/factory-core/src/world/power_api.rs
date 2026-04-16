@@ -39,7 +39,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, RwLock};
 
-use super::Universe;
+use super::World;
 use super::orchestrator::InsertError;
 
 /// Sentinel: charge is pooled in the network (not locally owned).
@@ -488,7 +488,7 @@ fn proportional_charge_wide(network: &PowerNetwork, buffer_capacity: Energy) -> 
     ((network.pool_level() as u128 * buffer_capacity as u128) / pool_capacity as u128) as Energy
 }
 
-impl Universe {
+impl World {
     // =========================================================================
     // Sanity Checks
     // =========================================================================
@@ -519,7 +519,7 @@ impl Universe {
         // Theoretical (registered) counts include ALL networked factories.
         // Online counts only include mid-cycle factories.
         // Also includes station charging demand and active buffer charging demand.
-        for segment_arc in self.all_segment_arcs() {
+        for segment_arc in self.segments.values() {
             let seg = segment_arc.lock().expect("segment lock poisoned");
             let fa = seg.factory_arrays();
             for fid in fa.alive_factory_ids() {
@@ -877,7 +877,7 @@ impl Universe {
         }
 
         // Remap all factories on the heir network (old_network → heir_network)
-        for segment in self.all_segment_arcs() {
+        for segment in self.segments.values() {
             let mut seg = segment.lock().expect("segment lock poisoned");
             seg.factory_arrays
                 .remap_power_network(old_network, heir_network);
@@ -1106,6 +1106,7 @@ impl Universe {
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
+        cyclic_multipliers: &[u32],
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
         let result = self.power_node_graph.connect_nodes(a, b)?;
 
@@ -1120,18 +1121,16 @@ impl Universe {
             // pre-merge cached value (e.g. 0% for an empty consumer network that
             // just gained a fuel generator via merge).
             if let Some(net_arc) = self.power_networks.get(result.resulting_network) {
-                let cyclic_multipliers: Vec<u32> =
-                    self.power_cycles.iter().map(|c| c.multiplier()).collect();
                 net_arc
                     .write()
                     .expect("network lock poisoned")
-                    .flush_satisfaction(&cyclic_multipliers);
+                    .flush_satisfaction(cyclic_multipliers);
             }
 
             // Collect ALL consumers on the merged network (both sides).
             // Consumers from the absorbed side may have been stalled at 0%, and
             // consumers on the surviving side may benefit from new production.
-            for segment in self.all_segment_arcs() {
+            for segment in self.segments.values() {
                 let seg = segment.lock().expect("segment lock poisoned");
                 let segment_id = seg.id();
                 for fid in seg.consumer_factories_on_networks(&[result.resulting_network]) {
@@ -1148,7 +1147,7 @@ impl Universe {
                 .is_some_and(|n| n.read().expect("network lock poisoned").total_production() > 0);
             if merged_has_power {
                 for factory_ref in &affected_factories {
-                    if let Some(segment_arc) = self.segment_arc(factory_ref.segment) {
+                    if let Some(segment_arc) = self.segments.get(&factory_ref.segment) {
                         let mut seg = segment_arc.lock().expect("segment lock poisoned");
                         let next_tick = seg.current_tick() + 1;
                         seg.factory_arrays.wake(factory_ref.local, next_tick);
@@ -1171,6 +1170,7 @@ impl Universe {
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
+        cyclic_multipliers: &[u32],
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
         let mut alloc = crate::power::PowerNetAlloc::new(
             &mut self.power_networks,
@@ -1406,14 +1406,12 @@ impl Universe {
         // Force satisfaction recalculation on affected networks so that
         // client cache reads see post-split values, not stale satisfaction.
         if result.did_split() {
-            let cyclic_multipliers: Vec<u32> =
-                self.power_cycles.iter().map(|c| c.multiplier()).collect();
             for network_id in [result.network_a, result.network_b] {
                 if let Some(net_arc) = self.power_networks.get(network_id) {
                     net_arc
                         .write()
                         .expect("network lock poisoned")
-                        .flush_satisfaction(&cyclic_multipliers);
+                        .flush_satisfaction(cyclic_multipliers);
                 }
             }
         }
@@ -1451,7 +1449,7 @@ impl Universe {
         }
 
         // Snapshot the old network BEFORE attachment (needed for cleanup after success).
-        let old_network = self.segment_arc(factory_ref.segment).and_then(|s| {
+        let old_network = self.segments.get(&factory_ref.segment).and_then(|s| {
             let seg = s.lock().expect("segment lock poisoned");
             seg.factory_arrays()
                 .config(factory_ref.local)
@@ -1782,7 +1780,7 @@ impl Universe {
         );
 
         // Remap factory configs
-        for segment in self.all_segment_arcs() {
+        for segment in self.segments.values() {
             let mut seg = segment.lock().expect("segment lock poisoned");
             seg.factory_arrays
                 .remap_power_network(old_network, new_network);
@@ -1804,7 +1802,7 @@ impl Universe {
         network: Option<PowerNetworkId>,
     ) {
         // Direct O(1) lookup using the segment ID from the FactoryRef
-        if let Some(segment) = self.segment_arc(factory_ref.segment) {
+        if let Some(segment) = self.segments.get(&factory_ref.segment) {
             segment
                 .lock()
                 .expect("segment lock poisoned")
@@ -1816,7 +1814,7 @@ impl Universe {
     /// Returns the power consumption per tick for a factory (consumers only).
     /// Returns None if the segment or factory doesn't exist, or if it's not a consumer.
     pub(super) fn get_factory_consumption(&self, factory_ref: FactoryRef) -> Option<Power> {
-        let segment = self.segment_arc(factory_ref.segment)?;
+        let segment = self.segments.get(&factory_ref.segment)?;
         let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         match config.power_role {
@@ -1828,7 +1826,7 @@ impl Universe {
     /// Returns the power production per tick for a factory (producers only).
     /// Returns None if the segment or factory doesn't exist, or if it's not a producer.
     pub(super) fn get_factory_production(&self, factory_ref: FactoryRef) -> Option<Power> {
-        let segment = self.segment_arc(factory_ref.segment)?;
+        let segment = self.segments.get(&factory_ref.segment)?;
         let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         match config.power_role {
@@ -1840,7 +1838,7 @@ impl Universe {
     /// Returns whether a factory is currently mid-cycle (online).
     /// Returns false if the segment or factory doesn't exist.
     pub(super) fn is_factory_online(&self, factory_ref: FactoryRef) -> bool {
-        self.segment_arc(factory_ref.segment).is_some_and(|s| {
+        self.segments.get(&factory_ref.segment).is_some_and(|s| {
             s.lock()
                 .expect("segment lock poisoned")
                 .factory_arrays()
@@ -1853,7 +1851,7 @@ impl Universe {
     /// Returns `Some(false)` if factory doesn't participate.
     /// Returns `None` if the factory/segment doesn't exist.
     fn factory_participates_in_power(&self, factory_ref: FactoryRef) -> Option<bool> {
-        let segment = self.segment_arc(factory_ref.segment)?;
+        let segment = self.segments.get(&factory_ref.segment)?;
         let segment = segment.lock().expect("segment lock poisoned");
         let config = segment.factory_arrays().config(factory_ref.local)?;
         Some(config.power_role.participates())
@@ -2071,9 +2069,6 @@ impl Universe {
     // =========================================================================
 
     /// Registers a power cycle (solar, wind, etc.) and returns its ID.
-    ///
-    /// Cyclic generators added later reference this ID to associate with
-    /// the cycle's multiplier curve.
     pub fn add_power_cycle(
         &mut self,
         cycle: crate::power::PowerCycle,
@@ -2084,8 +2079,6 @@ impl Universe {
     }
 
     /// Returns the current multiplier for a power cycle (0-1024).
-    ///
-    /// Returns `POWER_SCALE` if the cycle ID doesn't exist.
     pub fn power_cycle_multiplier(&self, id: crate::power::PowerCycleId) -> u32 {
         self.power_cycles
             .get(id.0 as usize)
@@ -2740,7 +2733,7 @@ impl Universe {
         networks_to_wake: &HashSet<PowerNetworkId>,
         networks_changed: &HashSet<PowerNetworkId>,
     ) {
-        for segment_arc in self.all_segment_arcs() {
+        for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             segment.wake_and_collect_power_changed(networks_to_wake, networks_changed);
         }
@@ -2754,6 +2747,8 @@ impl Universe {
         &self,
         cyclic_multipliers: &[u32],
         any_cycle_changed: bool,
+        current_tick: Ticks,
+        pool: &crate::execution::ThreadPool,
     ) {
         if self.power_networks.is_empty() {
             return;
@@ -2769,9 +2764,8 @@ impl Universe {
             }
         }
 
-        let current_tick = self.current_tick;
-        if self.is_parallel() && self.power_networks.len() >= 2 {
-            self.update_power_networks_parallel(current_tick, cyclic_multipliers);
+        if pool.thread_count() > 1 && self.power_networks.len() >= 2 {
+            self.update_power_networks_parallel(current_tick, cyclic_multipliers, pool);
         } else {
             for network_arc in self.power_networks.values() {
                 network_arc
@@ -2785,7 +2779,12 @@ impl Universe {
     /// Parallel power network update using the thread pool.
     ///
     /// Each network is assigned to a worker thread via the pool.
-    fn update_power_networks_parallel(&self, current_tick: Ticks, cyclic_multipliers: &[u32]) {
+    fn update_power_networks_parallel(
+        &self,
+        current_tick: Ticks,
+        cyclic_multipliers: &[u32],
+        pool: &crate::execution::ThreadPool,
+    ) {
         let multipliers: Vec<u32> = cyclic_multipliers.to_vec();
         let jobs: Vec<_> = self
             .power_networks
@@ -2802,7 +2801,7 @@ impl Universe {
             })
             .collect();
 
-        self.pool.execute_batch(jobs);
+        pool.execute_batch(jobs);
     }
 }
 

@@ -120,6 +120,25 @@ pub struct World {
     pub(super) segment_ids_cache: BTreeSet<SegmentId>,
     /// ID generation counter for auto-assigned segment IDs within this world.
     pub(super) next_segment: usize,
+
+    // =========================================================================
+    // Power networks (moved from Universe in Phase 3)
+    // =========================================================================
+    pub(super) power_networks: DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
+    pub(super) power_network_generations: Vec<u16>,
+    pub(super) power_node_graph: PowerNodeGraph,
+    pub(super) energy_buffer_arrays: super::power_api::EnergyBufferArrays,
+    pub(super) node_buffers: DenseMap<PowerNodeId, Vec<EnergyBufferId>>,
+    pub(super) passive_consumer_arrays: super::power_api::PassiveConsumerArrays,
+    pub(super) node_passive_consumers: DenseMap<PowerNodeId, Vec<PassiveConsumerId>>,
+    pub(super) active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays,
+    pub(super) node_active_buffers: DenseMap<PowerNodeId, Vec<ActivePowerBufferId>>,
+    pub(super) passive_generator_arrays: super::power_api::PassiveGeneratorArrays,
+    pub(super) node_passive_generators: DenseMap<PowerNodeId, Vec<PassiveGeneratorId>>,
+    pub(super) cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays,
+    pub(super) node_cyclic_generators: DenseMap<PowerNodeId, Vec<CyclicGeneratorId>>,
+    /// Registered power cycles (solar, wind, etc.) indexed by `PowerCycleId.0`.
+    pub(super) power_cycles: Vec<crate::power::PowerCycle>,
 }
 
 impl World {
@@ -130,6 +149,20 @@ impl World {
             segments: BTreeMap::new(),
             segment_ids_cache: BTreeSet::new(),
             next_segment: 0,
+            power_networks: DenseMap::new(),
+            power_network_generations: Vec::new(),
+            power_node_graph: PowerNodeGraph::new(),
+            energy_buffer_arrays: super::power_api::EnergyBufferArrays::new(),
+            node_buffers: DenseMap::new(),
+            passive_consumer_arrays: super::power_api::PassiveConsumerArrays::new(),
+            node_passive_consumers: DenseMap::new(),
+            active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays::new(),
+            node_active_buffers: DenseMap::new(),
+            passive_generator_arrays: super::power_api::PassiveGeneratorArrays::new(),
+            node_passive_generators: DenseMap::new(),
+            cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays::new(),
+            node_cyclic_generators: DenseMap::new(),
+            power_cycles: Vec::new(),
         }
     }
 
@@ -166,66 +199,9 @@ pub struct Universe {
     pub(super) worlds: DenseMap<WorldId, World>,
     /// The default world created at construction. Convenience methods like
     /// `add_segment(segment)` route here.
-    default_world: WorldId,
+    pub(super) default_world: WorldId,
     /// Reverse index: segment ID → owning world ID. Updated on add/remove.
     pub(super) segment_to_world: HashMap<SegmentId, WorldId>,
-    /// Power networks indexed by `PowerNetworkId`.
-    ///
-    /// **DenseMap with freelist reuse** (post-#83 Part B). Allocation
-    /// goes through `PowerNetAlloc` which wraps `DenseMap::allocate` and
-    /// bumps `power_network_generations[idx]` when a freed slot is
-    /// reused. On `connect_power_nodes` merge, the absorbed network is
-    /// `remove`d from this map so its slot reenters the free list; the
-    /// next allocation reuses it instead of climbing the id counter.
-    /// Before #83 Part B this used `insert(id, ...)` with a monotonic
-    /// counter; absorbed networks leaked until universe teardown.
-    pub(super) power_networks: DenseMap<PowerNetworkId, Arc<RwLock<PowerNetwork>>>,
-    /// Per-slot generation sidecar for `PowerNetworkId`, consulted only
-    /// at wire ingress via `Universe::validate_power_network_ref`. See
-    /// umbrella #72 and issue #83 Part B. Length matches
-    /// `power_networks.capacity()` after every `PowerNetAlloc::allocate`.
-    pub(super) power_network_generations: Vec<u16>,
-    pub(super) power_node_graph: PowerNodeGraph,
-
-    // Energy buffers (batteries) — SoA with tombstoning
-    pub(super) energy_buffer_arrays: super::power_api::EnergyBufferArrays,
-    /// Reverse index: which buffers are attached to each power node.
-    ///
-    /// `DenseMap` is chosen for O(1) `PowerNodeId`-keyed lookup on the
-    /// mutation path (`attach_entity` / `detach_entity` / `remove_power_node`).
-    /// The hot-per-tick power traversal walks `energy_buffer_arrays`
-    /// directly, not this reverse index, so the perf delta vs. BTreeMap
-    /// here is a wash — the choice is O(1) look-up convenience, not a
-    /// hot-loop win. `PowerNodeId` itself stays monotonic (no freelist
-    /// reuse) matching the `FluidNodeId` precedent, so this map does
-    /// not need an ABA sidecar: a stale `PowerNodeId` resolves to `None`
-    /// at lookup time.
-    pub(super) node_buffers: DenseMap<PowerNodeId, Vec<EnergyBufferId>>,
-
-    // Passive consumers (always-on power drains for turrets, lights, etc.) — SoA with tombstoning
-    pub(super) passive_consumer_arrays: super::power_api::PassiveConsumerArrays,
-    /// Reverse index for passive consumers attached to power nodes. See
-    /// `node_buffers` for the DenseMap-vs-BTreeMap rationale — same
-    /// story (mutation-path-only, `PowerNodeId` monotonic, ABA N/A).
-    pub(super) node_passive_consumers: DenseMap<PowerNodeId, Vec<PassiveConsumerId>>,
-
-    // Active power buffers (charge from satisfaction, external drain API) — SoA with tombstoning
-    pub(super) active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays,
-    /// Reverse index for active power buffers attached to power nodes.
-    /// See `node_buffers` for the DenseMap-vs-BTreeMap rationale.
-    pub(super) node_active_buffers: DenseMap<PowerNodeId, Vec<ActivePowerBufferId>>,
-
-    // Passive generators (always-on power supply) — SoA with tombstoning
-    pub(super) passive_generator_arrays: super::power_api::PassiveGeneratorArrays,
-    /// Reverse index for passive generators attached to power nodes.
-    /// See `node_buffers` for the DenseMap-vs-BTreeMap rationale.
-    pub(super) node_passive_generators: DenseMap<PowerNodeId, Vec<PassiveGeneratorId>>,
-
-    // Cyclic generators (solar, wind, etc.) — SoA with tombstoning
-    pub(super) cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays,
-    /// Reverse index for cyclic generators attached to power nodes.
-    /// See `node_buffers` for the DenseMap-vs-BTreeMap rationale.
-    pub(super) node_cyclic_generators: DenseMap<PowerNodeId, Vec<CyclicGeneratorId>>,
 
     // Drone logistics
     /// Drone networks indexed by `DroneNetworkId`. **DenseMap with
@@ -283,9 +259,6 @@ pub struct Universe {
     /// 256 bits covers the full `ResearchTypeId` (u8) range.
     research_blocked_bitmap: PackedBitmap,
 
-    /// Registered power cycles (solar, wind, etc.) indexed by `PowerCycleId.0`.
-    pub(super) power_cycles: Vec<crate::power::PowerCycle>,
-
     /// Thread pool for parallel execution.
     pub(super) pool: ThreadPool,
 }
@@ -311,19 +284,6 @@ impl Universe {
             worlds,
             default_world,
             segment_to_world: HashMap::new(),
-            power_networks: DenseMap::new(),
-            power_network_generations: Vec::new(),
-            power_node_graph: PowerNodeGraph::new(),
-            energy_buffer_arrays: super::power_api::EnergyBufferArrays::new(),
-            node_buffers: DenseMap::new(),
-            passive_consumer_arrays: super::power_api::PassiveConsumerArrays::new(),
-            node_passive_consumers: DenseMap::new(),
-            active_power_buffer_arrays: super::power_api::ActivePowerBufferArrays::new(),
-            node_active_buffers: DenseMap::new(),
-            passive_generator_arrays: super::power_api::PassiveGeneratorArrays::new(),
-            node_passive_generators: DenseMap::new(),
-            cyclic_generator_arrays: super::power_api::CyclicGeneratorArrays::new(),
-            node_cyclic_generators: DenseMap::new(),
             drone_networks: DenseMap::new(),
             drone_network_generations: Vec::new(),
             network_config_ids: DenseMap::new(),
@@ -334,7 +294,6 @@ impl Universe {
             research_accumulator: DenseMap::new(),
             research_caps: DenseMap::new(),
             research_blocked_bitmap: PackedBitmap::new(256),
-            power_cycles: Vec::new(),
             pool: ThreadPool::new(effective_count),
         }
     }
@@ -379,7 +338,7 @@ impl Universe {
     }
 
     /// Returns the default world.
-    fn default_world(&self) -> &World {
+    pub(super) fn default_world(&self) -> &World {
         self.worlds
             .get(self.default_world)
             .expect("default world missing")
@@ -481,28 +440,35 @@ impl Universe {
         // 1. Verify power nodes exist
         // 2. Set network_id directly on segment (before inserting, while we have mutable access)
         // 3. Register theoretical consumption/production in the network for stats reporting
-        for (idx, node_id) in &to_attach {
-            // Verify power node exists
-            let Some(network_id) = self.power_node_graph.network_for_node(*node_id) else {
-                return Err(AddSegmentError::PowerNodeNotFound {
-                    factory_id: FactoryId::new(*idx as u16),
-                    power_node_id: *node_id,
-                });
-            };
+        {
+            let w = self.worlds.get(world_id).expect("world not found");
+            for (idx, node_id) in &to_attach {
+                let Some(_) = w.power_node_graph.network_for_node(*node_id) else {
+                    return Err(AddSegmentError::PowerNodeNotFound {
+                        factory_id: FactoryId::new(*idx as u16),
+                        power_node_id: *node_id,
+                    });
+                };
+            }
+        }
 
-            // Set network_id for power network participation (consumption or production)
-            let factory_id = FactoryId::new(*idx as u16);
-            segment.set_factory_network(factory_id, Some(network_id));
+        // Set network_id and register capacity (mutable access to world)
+        {
+            let w = self.worlds.get(world_id).expect("world not found");
+            for (idx, node_id) in &to_attach {
+                let network_id = w.power_node_graph.network_for_node(*node_id).unwrap();
+                let factory_id = FactoryId::new(*idx as u16);
+                segment.set_factory_network(factory_id, Some(network_id));
 
-            // Register theoretical consumption/production capacity in the network
-            if let Some(config) = segment.factory_arrays().config(factory_id)
-                && let Some(network_arc) = self.power_networks.get(network_id)
-            {
-                let mut net = network_arc.write().expect("network lock poisoned");
-                match config.power_role {
-                    PowerRole::Consumer { power } => net.register_consumer(power),
-                    PowerRole::Producer { power } => net.register_fuel_generator(power),
-                    PowerRole::None => {}
+                if let Some(config) = segment.factory_arrays().config(factory_id)
+                    && let Some(network_arc) = w.power_networks.get(network_id)
+                {
+                    let mut net = network_arc.write().expect("network lock poisoned");
+                    match config.power_role {
+                        PowerRole::Consumer { power } => net.register_consumer(power),
+                        PowerRole::Producer { power } => net.register_fuel_generator(power),
+                        PowerRole::None => {}
+                    }
                 }
             }
         }
@@ -516,11 +482,10 @@ impl Universe {
 
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
+        let w = self.worlds.get_mut(world_id).expect("world not found");
         for (idx, node_id) in to_attach {
             let factory_ref = FactoryRef::new(id, FactoryId::new(idx as u16));
-            // attach_entity just registers the entity-to-node mapping, no sync needed
-            // since we already set network_id above
-            let _ = self
+            let _ = w
                 .power_node_graph
                 .attach_entity(PoweredEntityId::Factory(factory_ref), node_id);
         }
@@ -569,6 +534,50 @@ impl Universe {
     /// Returns true if a segment with this ID exists.
     pub fn has_segment(&self, id: SegmentId) -> bool {
         self.segment_to_world.contains_key(&id)
+    }
+
+    // =========================================================================
+    // Power API forwarding (delegates to default world)
+    // =========================================================================
+
+    /// Registers a power cycle (solar, wind, etc.) and returns its ID.
+    pub fn add_power_cycle(
+        &mut self,
+        cycle: crate::power::PowerCycle,
+    ) -> crate::power::PowerCycleId {
+        self.worlds
+            .get_mut(self.default_world)
+            .unwrap()
+            .add_power_cycle(cycle)
+    }
+
+    /// Returns the current multiplier for a power cycle (0-1024).
+    pub fn power_cycle_multiplier(&self, id: crate::power::PowerCycleId) -> u32 {
+        self.default_world().power_cycle_multiplier(id)
+    }
+
+    /// Computes cyclic multipliers from the default world's power cycles.
+    pub fn cyclic_multipliers(&self) -> Vec<u32> {
+        self.default_world()
+            .power_cycles
+            .iter()
+            .map(|c| c.multiplier())
+            .collect()
+    }
+
+    /// Forwards to default world's `network_stats`.
+    pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
+        self.default_world().network_stats(network_id)
+    }
+
+    /// Forwards to default world's `network_for_node`.
+    pub fn network_for_node(&self, node: PowerNodeId) -> Option<PowerNetworkId> {
+        self.default_world().network_for_node(node)
+    }
+
+    /// Forwards to default world's `collect_network_satisfactions`.
+    pub fn collect_network_satisfactions(&self) -> Vec<u64> {
+        self.default_world().collect_network_satisfactions()
     }
 
     // =========================================================================
@@ -1104,7 +1113,12 @@ impl Universe {
         super::ref_validation::StaleRefError<EnergyBufferId>,
     > {
         use super::ref_validation::{ValidatedEnergyBufferRef, check_tombstoned_generation};
-        check_tombstoned_generation(&self.energy_buffer_arrays, id, id, claimed_generation)?;
+        check_tombstoned_generation(
+            &self.default_world().energy_buffer_arrays,
+            id,
+            id,
+            claimed_generation,
+        )?;
         Ok(ValidatedEnergyBufferRef::new(id))
     }
 
@@ -1125,7 +1139,12 @@ impl Universe {
         super::ref_validation::StaleRefError<PassiveConsumerId>,
     > {
         use super::ref_validation::{ValidatedPassiveConsumerRef, check_tombstoned_generation};
-        check_tombstoned_generation(&self.passive_consumer_arrays, id, id, claimed_generation)?;
+        check_tombstoned_generation(
+            &self.default_world().passive_consumer_arrays,
+            id,
+            id,
+            claimed_generation,
+        )?;
         Ok(ValidatedPassiveConsumerRef::new(id))
     }
 
@@ -1147,7 +1166,12 @@ impl Universe {
         super::ref_validation::StaleRefError<ActivePowerBufferId>,
     > {
         use super::ref_validation::{ValidatedActivePowerBufferRef, check_tombstoned_generation};
-        check_tombstoned_generation(&self.active_power_buffer_arrays, id, id, claimed_generation)?;
+        check_tombstoned_generation(
+            &self.default_world().active_power_buffer_arrays,
+            id,
+            id,
+            claimed_generation,
+        )?;
         Ok(ValidatedActivePowerBufferRef::new(id))
     }
 
@@ -1169,7 +1193,12 @@ impl Universe {
         super::ref_validation::StaleRefError<PassiveGeneratorId>,
     > {
         use super::ref_validation::{ValidatedPassiveGeneratorRef, check_tombstoned_generation};
-        check_tombstoned_generation(&self.passive_generator_arrays, id, id, claimed_generation)?;
+        check_tombstoned_generation(
+            &self.default_world().passive_generator_arrays,
+            id,
+            id,
+            claimed_generation,
+        )?;
         Ok(ValidatedPassiveGeneratorRef::new(id))
     }
 
@@ -1190,7 +1219,12 @@ impl Universe {
         super::ref_validation::StaleRefError<CyclicGeneratorId>,
     > {
         use super::ref_validation::{ValidatedCyclicGeneratorRef, check_tombstoned_generation};
-        check_tombstoned_generation(&self.cyclic_generator_arrays, id, id, claimed_generation)?;
+        check_tombstoned_generation(
+            &self.default_world().cyclic_generator_arrays,
+            id,
+            id,
+            claimed_generation,
+        )?;
         Ok(ValidatedCyclicGeneratorRef::new(id))
     }
 
@@ -1221,8 +1255,8 @@ impl Universe {
     > {
         use super::ref_validation::{ValidatedPowerNetworkRef, check_dense_map_generation};
         check_dense_map_generation(
-            &self.power_networks,
-            &self.power_network_generations,
+            &self.default_world().power_networks,
+            &self.default_world().power_network_generations,
             id,
             id,
             claimed_generation,
@@ -1906,10 +1940,13 @@ impl Universe {
                     }
                 });
                 if let Some((node_id, power_role)) = power_info
-                    && let Some(network_id) = self.power_node_graph.network_for_node(node_id)
+                    && let Some(network_id) = self
+                        .default_world()
+                        .power_node_graph
+                        .network_for_node(node_id)
                 {
                     seg.set_factory_network(factory_id, Some(network_id));
-                    if let Some(network_arc) = self.power_networks.get(network_id) {
+                    if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
                         let mut net = network_arc.write().expect("network lock poisoned");
                         match power_role {
                             PowerRole::Consumer { power } => net.register_consumer(power),
@@ -1919,6 +1956,9 @@ impl Universe {
                     }
                     let factory_ref = FactoryRef::new(segment, factory_id);
                     let _ = self
+                        .worlds
+                        .get_mut(self.default_world)
+                        .unwrap()
                         .power_node_graph
                         .attach_entity(PoweredEntityId::Factory(factory_ref), node_id);
                 }
@@ -1927,7 +1967,7 @@ impl Universe {
 
         // Process power side effects (segment lock is released)
         for &(network_id, power_output) in &commit_result.power_generators_offline {
-            if let Some(network_arc) = self.power_networks.get(network_id) {
+            if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
                 network_arc
                     .read()
                     .expect("network lock poisoned")
@@ -1935,7 +1975,7 @@ impl Universe {
             }
         }
         for &(network_id, power) in &commit_result.power_consumers_offline {
-            if let Some(network_arc) = self.power_networks.get(network_id) {
+            if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
                 network_arc
                     .read()
                     .expect("network lock poisoned")
@@ -1943,7 +1983,7 @@ impl Universe {
             }
         }
         for &(network_id, power) in &commit_result.power_generators_removed {
-            if let Some(network_arc) = self.power_networks.get(network_id) {
+            if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
                 network_arc
                     .write()
                     .expect("network lock poisoned")
@@ -1951,7 +1991,7 @@ impl Universe {
             }
         }
         for &(network_id, power) in &commit_result.power_consumers_removed {
-            if let Some(network_arc) = self.power_networks.get(network_id) {
+            if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
                 network_arc
                     .write()
                     .expect("network lock poisoned")
@@ -2036,7 +2076,7 @@ impl Universe {
                 let factory_id = FactoryId::new(i as u16);
                 if let Some(config) = seg.factory_arrays().config(factory_id)
                     && let Some(network_id) = config.network_id
-                    && let Some(network_arc) = self.power_networks.get(network_id)
+                    && let Some(network_arc) = self.default_world().power_networks.get(network_id)
                 {
                     let is_online = seg.factory_arrays().is_online(factory_id);
                     let mut net = network_arc.write().expect("network lock poisoned");
@@ -2059,7 +2099,7 @@ impl Universe {
             }
 
             for (network_id, charge_rate) in seg.power_buffers().online_charging_demand() {
-                if let Some(network_arc) = self.power_networks.get(network_id) {
+                if let Some(network_arc) = self.default_world().power_networks.get(network_id) {
                     network_arc
                         .read()
                         .unwrap()
@@ -2113,21 +2153,29 @@ impl Universe {
         // Single pass: wake factories on networks with increased satisfaction,
         // and set bits on each segment's satisfaction_changed bitmap for consumers
         // on networks with any change (for cache sync).
+        let current_tick = self.current_tick;
+
         {
             let _span = info_span!("power_phase").entered();
 
             // Update power cycles and collect multipliers
+            let dw = self.worlds.get_mut(self.default_world).unwrap();
             let mut any_cycle_changed = false;
-            for cycle in &mut self.power_cycles {
-                cycle.update(self.current_tick);
+            for cycle in &mut dw.power_cycles {
+                cycle.update(current_tick);
                 any_cycle_changed |= cycle.changed();
             }
             let cyclic_multipliers: Vec<u32> =
-                self.power_cycles.iter().map(|c| c.multiplier()).collect();
+                dw.power_cycles.iter().map(|c| c.multiplier()).collect();
 
-            self.update_power_networks(&cyclic_multipliers, any_cycle_changed);
+            dw.update_power_networks(
+                &cyclic_multipliers,
+                any_cycle_changed,
+                current_tick,
+                &self.pool,
+            );
 
-            let networks_to_wake: HashSet<_> = self
+            let networks_to_wake: HashSet<_> = dw
                 .power_networks
                 .iter()
                 .filter(|(_, n)| {
@@ -2138,7 +2186,7 @@ impl Universe {
                 .map(|(id, _)| id)
                 .collect();
 
-            let networks_changed: HashSet<_> = self
+            let networks_changed: HashSet<_> = dw
                 .power_networks
                 .iter()
                 .filter(|(_, n)| {
@@ -2150,18 +2198,21 @@ impl Universe {
                 .collect();
 
             if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
-                self.wake_and_collect_power_changes(&networks_to_wake, &networks_changed);
+                dw.wake_and_collect_power_changes(&networks_to_wake, &networks_changed);
             }
         }
 
         // =====================================================================
         // PHASE 1a: Fill Active Power Buffers
         // =====================================================================
-        if self.active_power_buffer_arrays.alive_count() > 0 {
-            let _span = info_span!("fill_active_power_buffers").entered();
-            self.fill_active_power_buffers();
+        {
+            let dw = self.worlds.get_mut(self.default_world).unwrap();
+            if dw.active_power_buffer_arrays.alive_count() > 0 {
+                let _span = info_span!("fill_active_power_buffers").entered();
+                dw.fill_active_power_buffers();
+            }
+            dw.sanity_check_power();
         }
-        self.sanity_check_power();
 
         // =====================================================================
         // PHASE 2: Segment + Drone Network Execution
@@ -2217,12 +2268,18 @@ impl Universe {
 
         // Collect data needed for segment execution
         let satisfactions = self.collect_network_satisfactions();
-        let max_network_id = self.power_networks.keys().map(|id| id.0).max().unwrap_or(0);
+        let max_network_id = self
+            .default_world()
+            .power_networks
+            .keys()
+            .map(|id| id.0)
+            .max()
+            .unwrap_or(0);
 
         // Collect cumulative power delivered for exact power accounting
         let current_tick = self.current_tick;
         let mut power_delivered: Vec<u64> = vec![0; max_network_id as usize + 1];
-        for (id, network) in &self.power_networks {
+        for (id, network) in &self.default_world().power_networks {
             power_delivered[id.0 as usize] = network
                 .write()
                 .expect("network lock poisoned")
@@ -2318,6 +2375,9 @@ impl Universe {
             // so arbitrary HashMap iteration order would map to wrong networks.
             let dummy_power = PowerNetwork::new();
             let network_guards: Vec<_> = self
+                .worlds
+                .get(self.default_world)
+                .unwrap()
                 .power_networks
                 .iter()
                 .map(|(id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
@@ -2394,6 +2454,9 @@ impl Universe {
         // Collect network (id, Arc) pairs for index-correct parallel access.
         // Factories use network_id.0 as an index, so HashMap iteration order is wrong.
         let networks: Vec<_> = self
+            .worlds
+            .get(self.default_world)
+            .unwrap()
             .power_networks
             .iter()
             .map(|(id, arc)| (id.0 as usize, arc.clone()))
@@ -2495,7 +2558,9 @@ impl Universe {
             })
             .collect();
 
-        let power_networks: Vec<_> = self
+        let dw = self.default_world();
+
+        let power_networks: Vec<_> = dw
             .power_networks
             .iter()
             .map(|(id, arc)| {
@@ -2516,17 +2581,17 @@ impl Universe {
         super::snapshot::UniverseSnapshot {
             segments,
             power_networks,
-            power_node_graph: self.power_node_graph.clone(),
-            energy_buffer_arrays: self.energy_buffer_arrays.clone(),
-            node_buffers: self.node_buffers.clone(),
-            passive_consumer_arrays: self.passive_consumer_arrays.clone(),
-            node_passive_consumers: self.node_passive_consumers.clone(),
-            active_power_buffer_arrays: self.active_power_buffer_arrays.clone(),
-            node_active_buffers: self.node_active_buffers.clone(),
-            passive_generator_arrays: self.passive_generator_arrays.clone(),
-            node_passive_generators: self.node_passive_generators.clone(),
-            cyclic_generator_arrays: self.cyclic_generator_arrays.clone(),
-            node_cyclic_generators: self.node_cyclic_generators.clone(),
+            power_node_graph: dw.power_node_graph.clone(),
+            energy_buffer_arrays: dw.energy_buffer_arrays.clone(),
+            node_buffers: dw.node_buffers.clone(),
+            passive_consumer_arrays: dw.passive_consumer_arrays.clone(),
+            node_passive_consumers: dw.node_passive_consumers.clone(),
+            active_power_buffer_arrays: dw.active_power_buffer_arrays.clone(),
+            node_active_buffers: dw.node_active_buffers.clone(),
+            passive_generator_arrays: dw.passive_generator_arrays.clone(),
+            node_passive_generators: dw.node_passive_generators.clone(),
+            cyclic_generator_arrays: dw.cyclic_generator_arrays.clone(),
+            node_cyclic_generators: dw.node_cyclic_generators.clone(),
             drone_networks,
             current_tick: self.current_tick,
             stack_size_config: self.stack_size_config.clone(),
@@ -2535,9 +2600,9 @@ impl Universe {
             research_accumulator: self.research_accumulator.clone(),
             research_caps: self.research_caps.clone(),
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
-            power_cycles: self.power_cycles.clone(),
-            next_segment: self.default_world().next_segment,
-            power_network_generations: self.power_network_generations.clone(),
+            power_cycles: dw.power_cycles.clone(),
+            next_segment: dw.next_segment,
+            power_network_generations: dw.power_network_generations.clone(),
             drone_network_generations: self.drone_network_generations.clone(),
         }
     }
@@ -2587,14 +2652,31 @@ impl Universe {
         }
         default_world.next_segment = snapshot.next_segment;
 
-        let mut power_networks = DenseMap::new();
-        let mut power_network_generations = snapshot.power_network_generations;
-        for (id, network) in snapshot.power_networks {
-            power_networks.insert(id, Arc::new(RwLock::new(network)));
-            let idx = id.idx();
-            if power_network_generations.len() <= idx {
-                power_network_generations.resize(idx + 1, 0);
+        // Restore power networks onto the default world
+        {
+            let mut power_network_generations = snapshot.power_network_generations;
+            for (id, network) in snapshot.power_networks {
+                default_world
+                    .power_networks
+                    .insert(id, Arc::new(RwLock::new(network)));
+                let idx = id.idx();
+                if power_network_generations.len() <= idx {
+                    power_network_generations.resize(idx + 1, 0);
+                }
             }
+            default_world.power_network_generations = power_network_generations;
+            default_world.power_node_graph = snapshot.power_node_graph;
+            default_world.energy_buffer_arrays = snapshot.energy_buffer_arrays;
+            default_world.node_buffers = snapshot.node_buffers;
+            default_world.passive_consumer_arrays = snapshot.passive_consumer_arrays;
+            default_world.node_passive_consumers = snapshot.node_passive_consumers;
+            default_world.active_power_buffer_arrays = snapshot.active_power_buffer_arrays;
+            default_world.node_active_buffers = snapshot.node_active_buffers;
+            default_world.passive_generator_arrays = snapshot.passive_generator_arrays;
+            default_world.node_passive_generators = snapshot.node_passive_generators;
+            default_world.cyclic_generator_arrays = snapshot.cyclic_generator_arrays;
+            default_world.node_cyclic_generators = snapshot.node_cyclic_generators;
+            default_world.power_cycles = snapshot.power_cycles;
         }
 
         let mut drone_networks = DenseMap::new();
@@ -2617,19 +2699,6 @@ impl Universe {
             worlds,
             default_world: default_world_id,
             segment_to_world,
-            power_networks,
-            power_network_generations,
-            power_node_graph: snapshot.power_node_graph,
-            energy_buffer_arrays: snapshot.energy_buffer_arrays,
-            node_buffers: snapshot.node_buffers,
-            passive_consumer_arrays: snapshot.passive_consumer_arrays,
-            node_passive_consumers: snapshot.node_passive_consumers,
-            active_power_buffer_arrays: snapshot.active_power_buffer_arrays,
-            node_active_buffers: snapshot.node_active_buffers,
-            passive_generator_arrays: snapshot.passive_generator_arrays,
-            node_passive_generators: snapshot.node_passive_generators,
-            cyclic_generator_arrays: snapshot.cyclic_generator_arrays,
-            node_cyclic_generators: snapshot.node_cyclic_generators,
             drone_networks,
             drone_network_generations,
             network_config_ids,
@@ -2640,7 +2709,6 @@ impl Universe {
             research_accumulator: snapshot.research_accumulator,
             research_caps: snapshot.research_caps,
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
-            power_cycles: snapshot.power_cycles,
             pool: ThreadPool::new(1),
         }
     }
@@ -4092,7 +4160,11 @@ mod world_network_sidecar_tests {
     }
 
     fn current_power_generation(universe: &Universe, id: PowerNetworkId) -> Option<u16> {
-        universe.power_network_generations.get(id.idx()).copied()
+        universe
+            .default_world()
+            .power_network_generations
+            .get(id.idx())
+            .copied()
     }
 
     #[test]
@@ -4100,6 +4172,7 @@ mod world_network_sidecar_tests {
         let mut universe = make_world();
         let node = universe.add_power_node();
         let net = universe
+            .default_world()
             .power_node_graph
             .network_for_node(node)
             .expect("singleton network");
@@ -4115,8 +4188,16 @@ mod world_network_sidecar_tests {
         let mut universe = make_world();
         let a = universe.add_power_node();
         let b = universe.add_power_node();
-        let net_a = universe.power_node_graph.network_for_node(a).unwrap();
-        let net_b = universe.power_node_graph.network_for_node(b).unwrap();
+        let net_a = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(a)
+            .unwrap();
+        let net_b = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(b)
+            .unwrap();
         assert_ne!(net_a, net_b);
         assert_eq!(current_power_generation(&universe, net_a), Some(0));
         assert_eq!(current_power_generation(&universe, net_b), Some(0));
@@ -4130,15 +4211,29 @@ mod world_network_sidecar_tests {
         assert_ne!(survivor, absorbed);
 
         // The absorbed slot is no longer present in power_networks.
-        assert!(!universe.power_networks.contains_key(absorbed));
+        assert!(
+            !universe
+                .default_world()
+                .power_networks
+                .contains_key(absorbed)
+        );
         // The survivor is still alive with its pre-merge generation.
-        assert!(universe.power_networks.contains_key(survivor));
+        assert!(
+            universe
+                .default_world()
+                .power_networks
+                .contains_key(survivor)
+        );
         assert_eq!(current_power_generation(&universe, survivor), Some(0));
 
         // Allocate a new node. PowerNetAlloc pops the freed slot and
         // bumps its generation to 1.
         let c = universe.add_power_node();
-        let net_c = universe.power_node_graph.network_for_node(c).unwrap();
+        let net_c = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(c)
+            .unwrap();
         assert_eq!(
             net_c.idx(),
             absorbed.idx(),
@@ -4162,7 +4257,11 @@ mod world_network_sidecar_tests {
         let result = universe.connect_power_nodes(a, b).unwrap();
         let _ = result.connection.absorbed_network.unwrap();
         let c = universe.add_power_node();
-        let watch = universe.power_node_graph.network_for_node(c).unwrap();
+        let watch = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(c)
+            .unwrap();
         assert_eq!(current_power_generation(&universe, watch), Some(1));
 
         // Each iteration: free `watch` by merging it into another
@@ -4171,9 +4270,14 @@ mod world_network_sidecar_tests {
         for expected in 2u16..=4 {
             // Add a fresh singleton to give us a merge partner.
             let partner = universe.add_power_node();
-            let partner_net = universe.power_node_graph.network_for_node(partner).unwrap();
+            let partner_net = universe
+                .default_world()
+                .power_node_graph
+                .network_for_node(partner)
+                .unwrap();
             // Find a node currently in the `watch` network to merge from.
             let watch_node = *universe
+                .default_world()
                 .power_node_graph
                 .nodes_in_network(watch)
                 .first()
@@ -4195,7 +4299,11 @@ mod world_network_sidecar_tests {
             // Reallocate — should reuse watch.idx() as the smallest
             // freed slot and bump its generation.
             let next = universe.add_power_node();
-            let next_net = universe.power_node_graph.network_for_node(next).unwrap();
+            let next_net = universe
+                .default_world()
+                .power_node_graph
+                .network_for_node(next)
+                .unwrap();
             assert_eq!(
                 next_net.idx(),
                 watch.idx(),
@@ -4213,7 +4321,11 @@ mod world_network_sidecar_tests {
     fn power_validate_accepts_current_generation() {
         let mut universe = make_world();
         let node = universe.add_power_node();
-        let net = universe.power_node_graph.network_for_node(node).unwrap();
+        let net = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(node)
+            .unwrap();
         let validated = universe.validate_power_network_ref(net, 0).unwrap();
         assert_eq!(validated.raw(), net);
     }
@@ -4223,8 +4335,16 @@ mod world_network_sidecar_tests {
         let mut universe = make_world();
         let a = universe.add_power_node();
         let b = universe.add_power_node();
-        let net_a = universe.power_node_graph.network_for_node(a).unwrap();
-        let net_b = universe.power_node_graph.network_for_node(b).unwrap();
+        let net_a = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(a)
+            .unwrap();
+        let net_b = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(b)
+            .unwrap();
         let result = universe.connect_power_nodes(a, b).unwrap();
         let absorbed = result.connection.absorbed_network.unwrap();
 
@@ -4252,7 +4372,11 @@ mod world_network_sidecar_tests {
 
         // Reuse the slot by adding a new singleton.
         let c = universe.add_power_node();
-        let net_c = universe.power_node_graph.network_for_node(c).unwrap();
+        let net_c = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(c)
+            .unwrap();
         assert_eq!(net_c.idx(), absorbed.idx());
 
         let err = universe.validate_power_network_ref(net_c, 0).unwrap_err();
@@ -4284,7 +4408,11 @@ mod world_network_sidecar_tests {
         let b = universe.add_power_node();
         universe.connect_power_nodes(a, b).unwrap();
         let c = universe.add_power_node();
-        let net_c = universe.power_node_graph.network_for_node(c).unwrap();
+        let net_c = universe
+            .default_world()
+            .power_node_graph
+            .network_for_node(c)
+            .unwrap();
         assert_eq!(current_power_generation(&universe, net_c), Some(1));
 
         let bytes = universe.to_save_bytes().unwrap();
@@ -4402,7 +4530,13 @@ mod world_power_sidecar_tests {
     fn energy_buffer_fresh_allocate_starts_at_generation_zero() {
         let mut universe = Universe::new();
         let id = universe.add_energy_buffer(1_000);
-        assert_eq!(universe.energy_buffer_arrays.generation(id.idx()), Some(0));
+        assert_eq!(
+            universe
+                .default_world()
+                .energy_buffer_arrays
+                .generation(id.idx()),
+            Some(0)
+        );
         let validated = universe.validate_energy_buffer_ref(id, 0).unwrap();
         assert_eq!(validated.raw(), id);
     }
@@ -4414,7 +4548,13 @@ mod world_power_sidecar_tests {
         universe.remove_energy_buffer(id0).unwrap();
         let id1 = universe.add_energy_buffer(2_000);
         assert_eq!(id1.idx(), id0.idx(), "free list should reuse the slot");
-        assert_eq!(universe.energy_buffer_arrays.generation(id1.idx()), Some(1));
+        assert_eq!(
+            universe
+                .default_world()
+                .energy_buffer_arrays
+                .generation(id1.idx()),
+            Some(1)
+        );
 
         let err = universe.validate_energy_buffer_ref(id0, 0).unwrap_err();
         match err {
@@ -4461,7 +4601,10 @@ mod world_power_sidecar_tests {
         let id1 = universe.add_passive_consumer(200);
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
-            universe.passive_consumer_arrays.generation(id1.idx()),
+            universe
+                .default_world()
+                .passive_consumer_arrays
+                .generation(id1.idx()),
             Some(1)
         );
         let err = universe.validate_passive_consumer_ref(id0, 0).unwrap_err();
@@ -4492,7 +4635,10 @@ mod world_power_sidecar_tests {
         let id1 = universe.add_passive_generator(200);
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
-            universe.passive_generator_arrays.generation(id1.idx()),
+            universe
+                .default_world()
+                .passive_generator_arrays
+                .generation(id1.idx()),
             Some(1)
         );
         assert!(matches!(
@@ -4527,7 +4673,10 @@ mod world_power_sidecar_tests {
         let id1 = universe.add_cyclic_generator(node, cycle, 200).unwrap();
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
-            universe.cyclic_generator_arrays.generation(id1.idx()),
+            universe
+                .default_world()
+                .cyclic_generator_arrays
+                .generation(id1.idx()),
             Some(1)
         );
         assert!(matches!(
@@ -4560,7 +4709,10 @@ mod world_power_sidecar_tests {
         let id1 = universe.add_active_power_buffer(2_000, 200);
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
-            universe.active_power_buffer_arrays.generation(id1.idx()),
+            universe
+                .default_world()
+                .active_power_buffer_arrays
+                .generation(id1.idx()),
             Some(1)
         );
         assert!(matches!(
