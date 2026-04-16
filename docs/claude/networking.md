@@ -2,21 +2,35 @@
 
 Client-server networking for multiplayer factory simulation. Transport-agnostic — the embedding application handles socket I/O (QUIC, TCP, WebSocket, etc.).
 
+## Replication model: deterministic copy replication
+
+`factory-lib` runs on a **deterministic copy-replication** model:
+
+- The **server** holds an authoritative `World` and ticks it forward.
+- Each **client** holds a local *copy* of the `World` (or, in the near future, of one or more `World`s it is subscribed to) and ticks it forward **independently** using the same deterministic simulation.
+- The only traffic the server streams per-tick is the payload a client **cannot** compute locally: cross-segment drone arrivals, mutation broadcasts (accept / reject), and a periodic `world_checksum` for desync detection.
+- All gameplay changes to the world go through **mutations**. Clients submit `MutationRequest`s; the server validates, schedules, and broadcasts them back for all clients (including the originator) to apply at a known future `apply_at_tick`.
+
+This is the classical lockstep/RTS model: both sides compute the same sequence of world states from the same initial snapshot plus the same ordered mutation stream. The checksum is the backstop — determinism is now a **protocol contract**, not just a design philosophy. The existing `world_state_hash_determinism_*` tests in `crates/factory-core/tests/execution/determinism.rs` enforce it per commit.
+
 ## Crate Roles
 
 | Crate | Role |
 |-------|------|
 | **factory-protocol** | Wire format: message types with rkyv serialization |
-| **factory-server** | `ServerSubsystem` — authoritative simulation, mutation validation, drift detection |
-| **factory-client** | `ClientSubsystem` — local simulation, mutation request/apply flow, render caches |
+| **factory-server** | `ServerSubsystem` / `DedicatedServer` — authoritative simulation, mutation validation, liveness enforcement, client-initiated resync handling |
+| **factory-client** | `ClientSubsystem` / `NetworkedClient` — local simulation, mutation request flow, render caches, checksum-driven desync detection |
+| **factory-host** | `ListenHost` — single-process listen-host deployment hosting an in-process local client via a loopback |
 
 ## Design Principles
 
-1. **Server never waits on clients** — ticks regardless of client state (clients catch up or get resynced/disconnected)
-2. **Construction delays absorb latency** — game layer configures per-mutation delay via `set_apply_delay()`, giving the network time to propagate
-3. **Drone flights mask inter-segment latency** — flights take many ticks, arrival is deterministic
-4. **Unified broadcast** — server broadcasts `MutationScheduled` to all clients (originator matches by `request_id` as ack, others treat as new event)
-5. **Deterministic local simulation** — clients simulate their segments locally, only sync mutations and cross-segment drone flights
+1. **Server never waits on clients** — ticks regardless of client state. A client that can't keep up asks for a resync; a client that goes silent gets disconnected by the liveness timeout.
+2. **Construction delays absorb latency** — game layer configures per-mutation delay via `set_apply_delay_fn()` / `DedicatedServer::set_apply_delay()`. Delay gives the network time to propagate before `apply_at_tick`.
+3. **Drone flights mask inter-segment latency** — flights take many ticks, arrival is deterministic. Drones are the only cross-segment traffic the server has to stream each tick.
+4. **Unified broadcast** — server broadcasts `MutationScheduled` to all clients. Originator matches by `request_id` and treats it as its own ack; other clients treat it as a new scheduled mutation to replay at `apply_at_tick`.
+5. **Deterministic local simulation** — clients simulate their assigned segments locally. The per-tick stream carries drone arrivals, mutation broadcasts, and the periodic checksum — not per-entity state deltas.
+6. **Client-initiated resync** — the server never speculates about drift-based snapshot delivery. Clients notice a checksum mismatch against the server's broadcast, emit `RequestResync`, and the server responds with a fresh `WorldSnapshot`.
+7. **Liveness is a separate concern from resync** — a single hard timeout (`LIVENESS_TIMEOUT_TICKS`) on the last observed ack. No intermediate Drifting/NeedsResync states.
 
 ## Protocol Messages (`factory-protocol`)
 
@@ -25,17 +39,19 @@ Client-server networking for multiplayer factory simulation. Transport-agnostic 
 | Message | Purpose |
 |---------|---------|
 | `ClientHello` | Connection request with `requested_home_segment` and `protocol_version` |
-| `ClientTickAck` | Acknowledges tick completion (`tick`) |
-| `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`, `operation_metadata`) |
+| `ClientTickAck` | Acknowledges tick completion (`tick`). Used by the server as the liveness signal. |
+| `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`, `operation_metadata`, `commit_mode`) |
+| `ClientRequestResync` | Client notices a `world_checksum` mismatch and asks the server to ship a fresh `WorldSnapshot`. Carries `at_tick` and `local_checksum` for diagnostics. |
 
 ### Server → Client
 
 | Message | Purpose |
 |---------|---------|
 | `ServerWelcome` | Assigns segments and initial tick |
-| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled` |
+| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled`, and `world_checksum: Option<u64>` (Some every `CHECKSUM_INTERVAL_TICKS` ticks) |
 | `MutationScheduled` | Broadcast: mutation accepted, apply at `apply_at_tick` |
 | `MutationRejected` | Unicast to originator: mutation failed with `MutationErrorKind` |
+| `WorldSnapshot` (delivered via `SendWorldSnapshot`) | Full-world payload sent in response to `ClientHello` (initial sync) or `ClientRequestResync` (recovery) |
 
 ### MutationOp Variants
 
@@ -72,80 +88,104 @@ Maps 1:1 to `SegmentMutation` API methods:
 
 ### World Snapshots
 
-Initial sync and resync use `factory_core::WorldSnapshot` directly (not a protocol-level type). Contains all segments, power/fluid/drone networks, research state, and config registries. Serialized with rkyv.
+Initial sync and resync use `factory_core::WorldSnapshot` directly (not a protocol-level type). Contains all segments, power/fluid/drone networks, research state, and config registries. Serialized with rkyv. The snapshot is shipped in response to `ClientHello` (join flow) or `ClientRequestResync` (recovery flow) — it is never pushed speculatively.
 
 ## Server (`factory-server`)
 
-### `ServerSubsystem`
+### `ServerSubsystem` + `DedicatedServer`
 
-Synchronous state machine. Processes `ServerInput` events, emits `ServerOutput` events.
+Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsystem }` owns the authoritative `SimHost` and bundles the server sidecar. `ServerSubsystem` on its own does *not* own a `World` — it is a sidecar whose methods act on a `&mut World` borrowed through a transient `ServerView<'a>`. This is what makes the `factory-host::ListenHost` loopback possible: both the client and the server sidecars operate on the same externally-owned `World`.
 
-**Constructor & config:**
-- `new(world)` / `empty()`
-- `set_apply_delay(fn)` — game-configurable mutation delay (default: 1 tick)
+**Constructors:**
+- `DedicatedServer::new(world)` / `empty()` — standard authoritative server
+- `ServerSubsystem::new_bare(apply_delay_fn)` — bare sidecar for `ListenHost` to drive against an externally-owned `World`
+
+**Config:**
+- `DedicatedServer::set_apply_delay(fn)` / `ServerSubsystem::set_apply_delay_fn(fn)` — game-configurable mutation delay (default: 1 tick)
 
 **Tick execution:**
-- `try_tick()` — advance only if all clients acked (lockstep)
-- `force_tick()` — advance regardless (single-player/debug)
+- `try_tick(cache_sink)` — advance only if all clients acked (lockstep)
+- `force_tick(cache_sink)` — advance regardless (single-player/debug)
+
+The `cache_sink: &mut dyn FnMut(SegmentId, &CommitResult)` parameter fires for every successful per-segment `CommitResult` produced during mutation application, before the per-client `AppliedMutation` is extracted. It is the mechanism by which `ListenHost` routes server-side commits into the client sidecar's cache layer. `DedicatedServer` passes a no-op sink internally.
 
 **Client management:**
-- `AssignClient` → emits `SendWelcome` + `SendWorldSnapshot` (with pending mutations)
-- Per-client drift tracking (see below)
+- `AssignClient` → emits `SendWelcome` + `SendWorldSnapshot` (with pending mutations). Inserts the client into the registry with `sync_state = Healthy` and `acked_tick = current`.
+- `ClientRequestResync` → emits `SendWorldSnapshot` (with pending mutations for the client's assigned segments), transitions to `AwaitingResync`.
+- Liveness timeout → emits `DisconnectClient` when `current - acked_tick > LIVENESS_TIMEOUT_TICKS`.
+- Resync timeout → emits `DisconnectClient` when a client has been `AwaitingResync` for more than `RESYNC_TIMEOUT` ticks.
 
 ### Mutation Flow
 
 ```
-Client                    Server                     All Clients
-  |--- MutationRequest --->|                              |
-  |                        | validate against projected   |
-  |                        | state (current + pending)    |
-  |                        |--- BroadcastMutationScheduled -->|
-  |<--- MutationScheduled -------- (via broadcast) -------|
-  |  (matches request_id   |                              |
-  |   = our ack)           |                              |
-  |                        |                              |
-  |              ... ticks pass until apply_at_tick ...    |
-  |                        |                              |
-  |                        | apply mutation to world      |
-  |                        |--- SendTick (mutations_applied) -->|
-  |<--- mutations_applied -|-------- (via tick) ----------|
+Client                    Server                          All Clients
+  |--- MutationRequest --->|                                   |
+  |                        | validate against projected        |
+  |                        | state (current + pending)         |
+  |                        |--- BroadcastMutationScheduled --> all
+  |<-- MutationScheduled ----------- (via broadcast) ----------|
+  |  (matches request_id   |                                   |
+  |   = our ack)           |                                   |
+  |                        |                                   |
+  |              ... ticks pass until apply_at_tick ...         |
+  |                        |                                   |
+  |                        | apply mutation to world           |
+  |                        |--- SendTick(mutations_applied) --> all
+  |<-- mutations_applied ----------- (via tick) ---------------|
   |  apply to local world  |                    apply to local world
 ```
 
-**Projected state validation**: Server clones the segment, replays all pending mutations for that segment in order, then applies the new mutation. This prevents accepting mutations that would fail at apply time.
+**Projected state validation**: Server clones the segment, replays all pending mutations for that segment in order, then applies the new mutation. Prevents accepting mutations that would fail at apply time.
 
-### Drift Detection & Resync
+### Resync & Liveness (client-initiated)
 
-Per-client sync state machine:
+Two orthogonal concerns share the `ClientSyncState` enum for API shape, but are independent fields internally on `ClientState`:
+
+- **`acked_tick: Ticks`** — monotonic liveness counter. The last tick the client has acknowledged. Any `ClientTickAck` advances it.
+- **`awaiting_resync: bool`** (modelled as `ClientSyncState::AwaitingResync`) — transient recovery flag set when the server has shipped a snapshot in response to a `ClientRequestResync`. Cleared on the next ack post-snapshot.
+
+The state enum has exactly two variants:
 
 | State | Condition | Action |
 |-------|-----------|--------|
-| `Healthy` | drift ≤ 30 ticks | Normal operation |
-| `Drifting` | drift > 30 ticks | Warning logged, no intervention |
-| `NeedsResync` | drift > 300 ticks | Send `WorldSnapshot` to client |
-| `AwaitingResync` | snapshot sent | Wait for any tick ack → `Healthy` |
-| *(disconnect)* | 600 ticks since resync sent | Emit `DisconnectClient` |
+| `Healthy` | No resync in flight | Normal operation. Disconnect if `current - acked_tick > LIVENESS_TIMEOUT_TICKS`. |
+| `AwaitingResync` | Server shipped a snapshot in response to `ClientRequestResync` | Wait for any ack → `Healthy`. Disconnect if more than `RESYNC_TIMEOUT` ticks pass with no ack. |
+
+Drift-based intermediate states (`Drifting`, `NeedsResync`) from the pre-Refactor-A server-initiated model are gone. The server no longer speculates about when a client needs resync — the client knows better, because only the client has the actual local state to hash.
+
+### Desync detection via `world_checksum`
+
+On every `CHECKSUM_INTERVAL_TICKS`-th tick (currently `32`, defined in `factory_core::CHECKSUM_INTERVAL_TICKS`), the server computes `World::state_hash()` once and embeds it in every outgoing `ServerTick.world_checksum`. Clients hash their local world after `tick_local` and compare against the broadcast:
+
+- Match → nothing happens; the client is deterministically in sync.
+- Mismatch → the client emits `ClientOutput::RequestResync { at_tick, local_checksum }`. The game layer forwards it to the server as `ClientRequestResync`. The server ships a fresh `WorldSnapshot` + the pending-mutation subset for the client's assigned segments, and marks the client `AwaitingResync`. The next ack after the client applies the snapshot transitions it back to `Healthy`.
+
+Client-side rate-limit: after emitting a `RequestResync`, the client sets an internal `awaiting_resync` flag and suppresses further resync outputs until the snapshot arrives (cleared in `handle_world_snapshot`). This prevents a persistent desync from spamming the server every cadence tick. The fallback if the snapshot never arrives is the server-side `RESYNC_TIMEOUT` hard disconnect.
+
+`World::state_hash()` is implemented via `WorldSnapshot + xxh3` (see `crates/factory-core/src/world/orchestrator.rs`). A Merkle-style incremental hash is tracked as gh #67 follow-up; the naive implementation is cheap enough at the 32-tick cadence for current world sizes.
 
 ### ServerInput / ServerOutput
 
 ```
-ServerInput                          ServerOutput
-├── ClientTickAck { client, tick }    ├── SendTick { client, tick, flights, mutations_applied }
-├── ClientDisconnected { client }     ├── SendWelcome { client, segments, initial_tick }
-├── AssignClient { client, segments } ├── BroadcastMutationScheduled(MutationScheduled)
-└── ClientMutation { client, req }    ├── SendWorldSnapshot { client, snapshot, pending_mutations }
-                                      ├── RejectMutation { client, rejection }
-                                      ├── DisconnectClient { client, reason }
-                                      └── TickCompleted { tick }
+ServerInput                             ServerOutput
+├── ClientTickAck { client, tick }       ├── SendTick { client, tick, flights, mutations_applied, world_checksum }
+├── ClientDisconnected { client }        ├── SendWelcome { client, segments, initial_tick }
+├── AssignClient { client, segments }    ├── BroadcastMutationScheduled(MutationScheduled)
+├── ClientMutation { client, req }       ├── SendWorldSnapshot { client, snapshot, pending_mutations }
+└── ClientRequestResync {                ├── RejectMutation { client, rejection }
+      client, at_tick, local_checksum }  ├── DisconnectClient { client, reason }
+                                         └── TickCompleted { tick }
 ```
 
 ## Client (`factory-client`)
 
-### `ClientSubsystem`
+### `ClientSubsystem` + `NetworkedClient`
 
-Two modes:
-- **Networked**: `new()` → starts in `AwaitingWelcome`, processes `ClientInput` events
-- **Offline**: `ListenHost::new()` → starts in `Running`, direct mutation via `mutate_segment()`
+`NetworkedClient { host: SimHost, client: ClientSubsystem }` owns the client-side `SimHost`. `ClientSubsystem` is the sidecar; `ClientView<'a>` is the transient wrapper bundling `&mut World` with the sidecar for methods that need both.
+
+**Constructors:**
+- `NetworkedClient::new()` → starts in `AwaitingWelcome`, processes `ClientInput` events. The standard networked-mode constructor.
+- `NetworkedClient::new_standalone()` → starts in `Running` directly, no welcome handshake. Test-only shim for exercising client-side behavior without a server. Real single-player should use `factory_host::ListenHost`.
 
 ### State Machine (Networked)
 
@@ -156,12 +196,12 @@ Alternative path via world snapshot:
 
 ### Mutation Request Flow
 
-1. `request_mutation(segment_id, ops, metadata)` → allocates `request_id`, emits `SendMutationRequest`
-2. `ReceiveMutationScheduled` → matches `request_id`, queues for `apply_at_tick`, emits `MutationAccepted`
-3. At tick N: drain `scheduled_mutations`, apply to local world, emit `MutationApplied` with `IdMappings`
+1. `request_mutation(segment_id, ops, metadata)` → allocates `request_id`, emits `SendMutationRequest`.
+2. `ReceiveMutationScheduled` → matches `request_id`, queues for `apply_at_tick`, emits `MutationAccepted`.
+3. At tick N: drain `scheduled_mutations`, apply to local world, emit `MutationApplied` with `IdMappings`.
 
 Or on rejection:
-2. `ReceiveMutationRejected` → matches `request_id`, emits `MutationRejected`
+2. `ReceiveMutationRejected` → matches `request_id`, emits `MutationRejected`.
 
 ### ClientInput / ClientOutput
 
@@ -169,12 +209,13 @@ Or on rejection:
 ClientInput                                    ClientOutput
 ├── ReceiveWelcome { segments, initial_tick }  ├── NeedSegment { segment_id }
 ├── LoadSegment { segment_id, segment }        ├── Ready
-├── ReceiveTick { tick, flights, applied }     ├── SendTickAck { tick }
-├── ReceiveMutationScheduled(MutationScheduled)├── SendMutationRequest(MutationRequest)
-├── ReceiveMutationRejected(MutationRejected)  ├── MutationAccepted { request_id, apply_at_tick }
-├── ReceiveWorldSnapshot { snapshot, pending } ├── MutationRejected { request_id, error }
-└── Disconnected                               ├── MutationApplied(AppliedMutation)
-                                               └── TickCompleted { tick }
+├── ReceiveTick { tick, flights, applied,      ├── SendTickAck { tick }
+│     world_checksum }                         ├── SendMutationRequest(MutationRequest)
+├── ReceiveMutationScheduled(MutationScheduled)├── MutationAccepted { request_id, apply_at_tick }
+├── ReceiveMutationRejected(MutationRejected)  ├── MutationRejected { request_id, error }
+├── ReceiveWorldSnapshot { snapshot, pending } ├── MutationApplied(AppliedMutation)
+└── Disconnected                               ├── TickCompleted { tick }
+                                               └── RequestResync { at_tick, local_checksum }
 ```
 
 ### Opaque Metadata
@@ -196,10 +237,60 @@ IdMappings {
 
 The `pending_index` is the 0-based index within the operations list for add operations of that type. Clients use this to update their local references.
 
+## Listen-host deployment (`factory-host`)
+
+`ListenHost` is a single-process deployment that hosts both the authoritative server and an in-process local client against one shared `World`. It replaces the old `ClientSubsystem::new_offline()` shortcut, which bypassed the server code path and silently diverged from networked play.
+
+### Loopback API
+
+`ListenHost::tick` takes a `Vec<LocalClientRequest>` and returns a `Vec<LocalClientEvent>`:
+
+```rust
+pub enum LocalClientRequest {
+    Mutation(MutationRequest),
+    RequestResync { at_tick: Ticks, local_checksum: u64 },
+}
+
+pub enum LocalClientEvent {
+    TickCompleted { tick: Ticks },
+    MutationAccepted { request_id: u64, apply_at_tick: Ticks },
+    MutationRejected { request_id: u64, error: MutationErrorKind },
+    MutationApplied(Box<AppliedMutation>),
+}
+```
+
+Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle. This is how listen-host exercises the same pipeline a networked client would — there is no "offline fast path" that bypasses the server. The returned events are the translation of server outputs addressed to the local client.
+
+`ClientInput` is **deliberately NOT reused** at the listen-host boundary. `ReceiveTick`, `ReceiveWelcome`, `ReceiveMutationScheduled`, `ReceiveWorldSnapshot`, `LoadSegment`, `Disconnected` — all of these are "the server sent me something", which is meaningless in a single-process loopback where the server's output feeds directly back in. Routing `ClientInput::ReceiveTick` through listen-host would double-tick the world; that was the key Phase 4 review finding that motivated the Phase 5 reshape.
+
+### `ListenHost::tick` sequence
+
+1. **Stamp liveness** for the in-process local client at `world.current_tick()`. The loopback never forgets to ack its own client.
+2. **Forward requests** as `ServerInput` events through `server_view().process(...)`, collecting their outputs.
+3. **Run the authoritative tick** via `ServerView::force_tick` with a capturing `cache_sink` that buffers owned `CommitResult` clones.
+4. **Drain commits** into `ClientView::apply_commit_cache_effects` so the client's render caches reflect the server-side mutations.
+5. **Refresh render caches** via `ClientView::post_tick_sync`. No local `World::run` — the server already ran it in step 3.
+6. **Translate server outputs** into `LocalClientEvent`s via an exhaustive match on `ServerOutput`. Adding a new `ServerOutput` variant upstream forces a compile-time decision about whether it's observable at the local-client boundary.
+
+The in-process local client is registered under `factory_server::LISTEN_HOST_LOCAL_CLIENT = ClientHandle(u64::MAX)` — a reserved constant far from sequential test handles. `ListenHost::add_segment` / `insert_segment` mirror new segments onto the local client's assigned-segment list so gameplay `MutationRequest`s pass the server's ownership check without any explicit `AssignClient` plumbing.
+
+Since listen-host shares memory between the server path and the client sidecar, checksum comparison always matches and `RequestResync` is only exercised by tests. The resync code path still flows through the loopback for parity with networked mode — the shipped `WorldSnapshot` from the server is swallowed by the translator because applying it against identical memory would be a no-op.
+
+### Setup-time vs gameplay mutations
+
+`ListenHost` exposes two families of methods:
+
+- **Setup-time direct forwarders** (`add_segment`, `add_slot_limit_config`, `add_power_node`, `add_passive_generator`, `add_fluid_node`, …). These mutate the shared `World` directly. Appropriate for fixture construction before any gameplay starts. Under the copy-replication model this is where the initial shared state is built.
+- **Gameplay mutations** (`LocalClientRequest::Mutation(...)` via `tick`). These route through the authoritative server pipeline the same way a networked client's `MutationRequest` would. Use this for anything the player does during gameplay — it is the only path that produces `MutationApplied` events and keeps the copy-replication model honest.
+
+Mixing the two is allowed but should be intentional: setup-time mutators are for "build the starting world," not for "the player placed a factory."
+
 ## Test Coverage
 
-- **Protocol**: 20 roundtrip tests (all MutationOp variants, error types, messages)
-- **Server**: 30+ tests (client management, mutation validation, drift detection)
-- **Client**: 20+ tests (networked mode, offline mode, mutation handling)
-- **Integration**: 6 tests (multi-client sync, mutations, snapshots, drift)
-- **Snapshot roundtrip**: 7 tests in factory-core
+- **Protocol**: roundtrip tests for all `MutationOp` variants, error types, messages
+- **Server**: client management, mutation validation, liveness/resync split, `ClientRequestResync` handling, snapshot build, rate limiting
+- **Client**: networked mode (welcome → load → run), standalone mode, mutation request flow, checksum-driven resync emission
+- **Integration** (`crates/factory-server/tests/client_server_integration.rs`): multi-client sync, mutations, snapshots, client-initiated resync recovery, liveness timeout
+- **Listen-host** (`crates/factory-host/tests/listen_mode.rs`): loopback correctness, cache-sink routing, `MutationApplied` event observation, long-run liveness
+- **Snapshot roundtrip**: snapshot serialization in factory-core
+- **Determinism** (`crates/factory-core/tests/execution/determinism.rs`): `world_state_hash` stability + mutation detection + parallel-vs-sequential determinism. This is the per-commit enforcement of the copy-replication model's correctness contract.

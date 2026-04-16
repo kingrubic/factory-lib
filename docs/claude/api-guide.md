@@ -18,7 +18,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
-| Game engine integration | `ClientSubsystem` | `ListenHost::new()`, `tick()`, `belt_cache_mut()` |
+| Single-process / game engine integration | `factory-host` | `ListenHost::new()`, `tick(inputs)`, `belt_cache_mut()` |
 | All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
 | Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
 | Power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()`, `attach_passive_generator()` |
@@ -51,20 +51,52 @@ let progress = segment.factory_arrays.remaining_ticks_in_cycle[factory_id.0 as u
 let stats = world.factory_network_stats(FactoryRef::new(segment_id, factory_id))?;
 ```
 
-## ClientSubsystem Usage (Game Engines)
+## ListenHost Usage (Single-Player / Game Engines)
+
+`ListenHost` is the single-process deployment that hosts both the authoritative server and an in-process local client against a shared `World`. It replaces the old "offline" `ClientSubsystem::new_offline()` shortcut and exercises the same server pipeline that networked play uses, so single-player and multiplayer behave identically.
 
 ```rust
-// Create offline client for single-player
+use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
+
+// Create a listen-host game.
 let mut client = ListenHost::new();
 
-// Add segments and power networks
+// Setup-time: build the initial shared world (segments, power, fluid, …).
+// These are direct forwarders — they mutate the shared `World` before any
+// gameplay starts. For gameplay mutations (the player placing a factory),
+// use `LocalClientRequest::Mutation` via `tick` instead.
 let segment_id = client.add_segment(segment)?;
-client.add_power_network(id, network)?;
+let power_node = client.add_power_node();
+let generator = client.add_passive_generator(10_000);
+client.attach_passive_generator(generator, power_node)?;
 
 // Game loop
 loop {
-    // Run one tick (32 TPS)
-    let outputs = client.tick();
+    // Collect any per-tick requests (mutations the player is submitting
+    // this frame, resync requests, etc.). Empty vec is the common case.
+    let inputs = drain_player_actions_this_frame();
+
+    // Run one tick (32 TPS). Routes the inputs through the authoritative
+    // server pipeline, runs `World::run`, routes commits into the client
+    // cache layer, and returns the events addressed to the local client.
+    let events: Vec<LocalClientEvent> = client.tick(inputs);
+
+    for event in events {
+        match event {
+            LocalClientEvent::MutationAccepted { request_id, apply_at_tick } => {
+                // Optionally show a pending-placement ghost until apply_at_tick.
+            }
+            LocalClientEvent::MutationApplied(applied) => {
+                // Rebind any pending IDs from `applied.id_mappings`.
+            }
+            LocalClientEvent::MutationRejected { request_id, error } => {
+                // Show placement failure feedback.
+            }
+            LocalClientEvent::TickCompleted { tick } => {
+                // Per-tick hook (render, audio, …).
+            }
+        }
+    }
 
     // Render with interpolation
     let render_tick = RenderTick::new(client.current_tick(), frame_fraction);
@@ -74,6 +106,15 @@ loop {
     }
 }
 ```
+
+### Setup-time vs gameplay mutations
+
+`ListenHost` exposes two families of mutators, and the distinction matters:
+
+- **Setup-time direct forwarders** (`add_segment`, `add_slot_limit_config`, `add_power_node`, `add_passive_generator`, `add_fluid_node`, …): mutate the shared `World` directly. Use these when building the initial world before gameplay starts.
+- **Gameplay mutations** via `LocalClientRequest::Mutation(MutationRequest { ... })` through `tick`: route through the authoritative server pipeline under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, produce `MutationScheduled` / `MutationApplied` / `MutationRejected` events, and exercise the exact code path a networked client would. Use this for anything the player does during play.
+
+Mixing the two is allowed but intentional: setup-time mutators are for "build the starting world," not for "the player placed a factory."
 
 ## Rendering Caches
 
@@ -169,10 +210,13 @@ let satisfaction = world.power_satisfaction(network_id)?;  // 0-1024 (1024 = 100
 
 ## Segment Mutation (Runtime Changes)
 
-**Game clients must use `ClientSubsystem::mutate_segment()`** which automatically prunes render caches for removed entities. Using `World::mutate_segment()` directly bypasses cache invalidation.
+**Preferred for gameplay mutations (listen-host):** submit a `LocalClientRequest::Mutation(MutationRequest { ... })` through `ListenHost::tick`. Routes the mutation through the authoritative server pipeline, produces `MutationAccepted`/`MutationApplied`/`MutationRejected` events at the local-client boundary, and exercises the same code path networked clients use. See [networking.md](networking.md) for the full listen-host loopback semantics.
+
+**Preferred for setup-time fixture construction:** `ListenHost::mutate_segment()` / `NetworkedClient::mutate_segment()` closure form. Mutates the shared world directly and prunes render caches for removed entities. Appropriate for building the initial world before gameplay starts or for tests that need a specific starting state. Using `World::mutate_segment()` directly (via a raw `&mut World`) bypasses cache invalidation and should only appear in factory-core internals.
 
 ```rust
-// Preferred: through ClientSubsystem (keeps caches in sync)
+// Setup-time / test fixture: direct closure form (keeps caches in sync).
+// For gameplay, prefer LocalClientRequest::Mutation via ListenHost::tick.
 client.mutate_segment(segment_id, |mutation| {
     // Add factory
     let factory = mutation.add_factory(FactorySpec {
@@ -348,8 +392,8 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.world()
 
 | Operation | Crate | API |
 |-----------|-------|-----|
-| Create offline game | factory-client | `ListenHost::new()` |
-| Run one tick | factory-client | `client.tick()` |
+| Create listen-host game | factory-host | `ListenHost::new()` |
+| Run one tick | factory-host | `client.tick(vec![])` (or with `LocalClientRequest`s) |
 | Run one tick (direct) | factory-core | `world.run()` |
 | Get current tick | both | `client.current_tick()` / `world.current_tick()` |
 | Add segment (auto-ID) | factory-client | `client.add_segment(seg)` |
