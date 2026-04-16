@@ -657,13 +657,23 @@ impl Segment {
 
     /// Returns true if the factory produces a research type that is currently capped.
     pub(crate) fn is_research_blocked(&self, fid: FactoryId) -> bool {
-        if !self.research_blocked.any() {
+        Self::is_research_blocked_disjoint(&self.research_blocked, &self.factory_arrays, fid)
+    }
+
+    /// Disjoint-borrow form of [`is_research_blocked`] for callers that already
+    /// hold borrows on other `Segment` fields and cannot reborrow `&self`.
+    pub(super) fn is_research_blocked_disjoint(
+        research_blocked: &PackedBitmap,
+        factory_arrays: &FactoryArrays,
+        fid: FactoryId,
+    ) -> bool {
+        if !research_blocked.any() {
             return false;
         }
-        self.factory_arrays.config(fid).is_some_and(|c| {
+        factory_arrays.config(fid).is_some_and(|c| {
             c.research_contributions()
                 .iter()
-                .any(|contrib| self.research_blocked.get(contrib.research_type.0 as usize))
+                .any(|contrib| research_blocked.get(contrib.research_type.0 as usize))
         })
     }
 
@@ -1293,15 +1303,16 @@ impl Segment {
             1024 // Full satisfaction if no power network
         };
 
-        // Clone data needed for execution to avoid borrow issues
-        let executed_factories: Vec<FactoryId> = compiled.executed_factories.clone();
-        let external_outputs = compiled.external_outputs.clone();
-
         // Suppress unused variable warnings (networks used for power_delivered in future)
         let _ = networks;
 
+        // Disjoint-borrow handles so the loop body can mutate other Segment fields
+        // while iterating data owned by self.compiled_state.
+        let executed_factories = &compiled.executed_factories;
+        let external_outputs = &compiled.external_outputs;
+
         // 3. Execute each factory using power-scaled progression
-        for &fid in &executed_factories {
+        for &fid in executed_factories {
             // Decrement remaining ticks (power scaling applied via satisfaction)
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
             let ticks_to_advance = if satisfaction >= 1024 {
@@ -1324,7 +1335,11 @@ impl Segment {
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
             if remaining == 0 {
                 // Check research cap before emitting
-                if self.is_research_blocked(fid) {
+                if Self::is_research_blocked_disjoint(
+                    &self.research_blocked,
+                    &self.factory_arrays,
+                    fid,
+                ) {
                     return Err(super::compiled_state::DecompileReason::ResearchCapped {
                         factory: fid,
                     });
@@ -1367,7 +1382,7 @@ impl Segment {
         }
 
         // Set bits on sync bitmap for executed factories
-        for &fid in &executed_factories {
+        for &fid in executed_factories {
             self.sync_executed_factories.set(fid.idx());
         }
 
@@ -1423,12 +1438,29 @@ impl Segment {
     ///
     /// Dispatches to the appropriate SoA arrays based on node type.
     fn wake_graph_node(&mut self, node: GraphNode, tick: Ticks) {
+        Self::wake_graph_node_disjoint(
+            &mut self.factory_arrays,
+            &mut self.router_arrays,
+            node,
+            tick,
+        );
+    }
+
+    /// Disjoint-borrow form of [`wake_graph_node`] so callers iterating other
+    /// `Segment` fields (e.g. `belt_io_topology_cache`) can avoid materialising
+    /// a temporary `Vec` of wake targets just to release the `&self` reborrow.
+    pub(super) fn wake_graph_node_disjoint(
+        factory_arrays: &mut FactoryArrays,
+        router_arrays: &mut RouterArrays,
+        node: GraphNode,
+        tick: Ticks,
+    ) {
         match node {
-            GraphNode::Factory(fid) => self.factory_arrays.wake(fid, tick),
+            GraphNode::Factory(fid) => factory_arrays.wake(fid, tick),
             GraphNode::Storage(_) => {
                 // Storages are passive - no wake state needed
             }
-            GraphNode::Router(rid) => self.router_arrays.wake(rid, tick),
+            GraphNode::Router(rid) => router_arrays.wake(rid, tick),
             GraphNode::StationSlot(_, _) => {
                 // Station slots wake is handled separately
             }

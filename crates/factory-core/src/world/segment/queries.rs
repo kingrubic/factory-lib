@@ -4,6 +4,7 @@
 //! connection buffers. Includes recipe management, buffer push/pull, and
 //! storage slot operations.
 
+use crate::logistics::BeltSleepArrays;
 use crate::logistics::buffer::{BufferRef, BufferSlotInfo};
 use crate::logistics::config::SlotLimitConfig;
 use crate::logistics::{ObservedStorageState, SlotLimitConfigRegistry, Storage, StorageArrays};
@@ -13,7 +14,9 @@ use crate::production::factory::{
     FactoryStatus, FluidBufferResizeResult, Recipe, RecipeChangeError, SetRecipeResult,
 };
 use crate::utils::{TombstonedArrays, WakeableArrays};
+use crate::world::graph::GraphEdge;
 use factory_types::ConnectionBufferId;
+use factory_types::Ticks;
 use factory_types::{CompactFluidVolume, FactoryId, PowerNetworkId, SlotLimitConfigId, StorageId};
 
 use super::Segment;
@@ -289,9 +292,15 @@ impl Segment {
         // Wake upstream belts feeding the factory's input buffers.
         // The recipe change updates buffer filters, so belts that were
         // sleeping due to filter rejection may now be able to drain.
-        let input_ids: Vec<ConnectionBufferId> = self.factory_arrays.input_buffer_ids(id).to_vec();
+        let input_ids = self.factory_arrays.input_buffer_ids(id);
         if !input_ids.is_empty() {
-            self.wake_belts_feeding_buffers(&input_ids);
+            let next_tick = self.current_tick + 1;
+            Self::wake_belts_feeding_buffers_into(
+                &self.graph_edges,
+                &mut self.belt_sleep_arrays,
+                input_ids,
+                next_tick,
+            );
         }
         Ok(result)
     }
@@ -329,9 +338,18 @@ impl Segment {
             }
         }
 
-        // Wake upstream belts so they observe the filter change
+        // Wake upstream belts so they observe the filter change.
+        // The to_vec() above is unavoidable here: the buffer ID slice must
+        // outlive `clear_recipe`'s `&mut self.factory_arrays`. Cold path,
+        // typically a handful of u16s.
         if !input_ids.is_empty() {
-            self.wake_belts_feeding_buffers(&input_ids);
+            let next_tick = self.current_tick + 1;
+            Self::wake_belts_feeding_buffers_into(
+                &self.graph_edges,
+                &mut self.belt_sleep_arrays,
+                &input_ids,
+                next_tick,
+            );
         }
 
         // clear_recipe sets wake_at_tick = TICK_NEVER. Wake the factory once
@@ -346,14 +364,21 @@ impl Segment {
     ///
     /// Used when buffer filters change (via `set_factory_recipe` or `clear_factory_recipe`)
     /// to unblock belts that were sleeping due to filter rejection.
-    fn wake_belts_feeding_buffers(&mut self, buffer_ids: &[ConnectionBufferId]) {
-        let next_tick = self.current_tick + 1;
-        for edge in &self.graph_edges {
+    ///
+    /// Takes disjoint borrows so callers can pass a slice borrowed from
+    /// `self.factory_arrays` without round-tripping through `to_vec()`.
+    fn wake_belts_feeding_buffers_into(
+        graph_edges: &[GraphEdge],
+        belt_sleep_arrays: &mut BeltSleepArrays,
+        buffer_ids: &[ConnectionBufferId],
+        next_tick: Ticks,
+    ) {
+        for edge in graph_edges {
             if let Some(ref to) = edge.to
                 && let BufferRef::Buffer(buf_id) = to.buffer
                 && buffer_ids.contains(&buf_id)
             {
-                self.belt_sleep_arrays.wake(edge.belt, next_tick);
+                belt_sleep_arrays.wake(edge.belt, next_tick);
             }
         }
     }

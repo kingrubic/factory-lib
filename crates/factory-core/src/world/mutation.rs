@@ -2388,46 +2388,26 @@ fn add_factory_to_segment(
     let recipe_outputs = spec.recipe_output_count();
     if spec.num_inputs > recipe_inputs {
         let extra_count = spec.num_inputs - recipe_inputs;
-        let mut extra_ids: Vec<_> = (0..extra_count)
-            .map(|_| {
-                segment.connection_buffers.allocate_input_item(
-                    spec.slot_limit_config_id,
-                    slot_limit_config,
-                    BufferFilter::RejectAll,
-                )
-            })
-            .collect();
-        // Append to existing buffer IDs
-        let mut all_ids = segment
-            .factory_arrays()
-            .input_buffer_ids(factory_id)
-            .to_vec();
-        all_ids.append(&mut extra_ids);
-        segment
-            .factory_arrays
-            .set_input_buffer_ids(factory_id, &all_ids);
+        for _ in 0..extra_count {
+            let bid = segment.connection_buffers.allocate_input_item(
+                spec.slot_limit_config_id,
+                slot_limit_config,
+                BufferFilter::RejectAll,
+            );
+            segment.factory_arrays.add_input_buffer_id(factory_id, bid);
+        }
     }
     if spec.num_outputs > recipe_outputs {
         let extra_count = spec.num_outputs - recipe_outputs;
-        let mut extra_ids: Vec<_> = (0..extra_count)
-            .map(|_| {
-                segment.connection_buffers.allocate_output_item(
-                    spec.slot_limit_config_id,
-                    slot_limit_config,
-                    spec.output_stack_size.map(|s| s as u16),
-                    BufferFilter::RejectAll,
-                )
-            })
-            .collect();
-        // Append to existing buffer IDs
-        let mut all_ids = segment
-            .factory_arrays()
-            .output_buffer_ids(factory_id)
-            .to_vec();
-        all_ids.append(&mut extra_ids);
-        segment
-            .factory_arrays
-            .set_output_buffer_ids(factory_id, &all_ids);
+        for _ in 0..extra_count {
+            let bid = segment.connection_buffers.allocate_output_item(
+                spec.slot_limit_config_id,
+                slot_limit_config,
+                spec.output_stack_size.map(|s| s as u16),
+                BufferFilter::RejectAll,
+            );
+            segment.factory_arrays.add_output_buffer_id(factory_id, bid);
+        }
     }
 
     // Allocate fluid buffers in segment's FluidBuffers
@@ -3010,16 +2990,18 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
             }
 
-            // Extract items from factory connection buffers and deallocate them
+            // Extract items from factory connection buffers and deallocate them.
+            // Direct field access keeps the slice borrow on `segment.factory_arrays`
+            // disjoint from the `&mut segment.connection_buffers` mutation.
             {
-                let input_ids: Vec<_> = segment.factory_arrays().input_buffer_ids(id).to_vec();
-                let output_ids: Vec<_> = segment.factory_arrays().output_buffer_ids(id).to_vec();
+                let input_ids = segment.factory_arrays.input_buffer_ids(id);
+                let output_ids = segment.factory_arrays.output_buffer_ids(id);
                 let mut lost_stacks = Vec::new();
                 let buffers = &mut segment.connection_buffers;
-                for buffer_id in input_ids.iter().chain(output_ids.iter()) {
+                for &buffer_id in input_ids.iter().chain(output_ids.iter()) {
                     // drain_and_remove always removes the slot (if valid),
                     // returning Some(stack) only when the buffer had items.
-                    if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
+                    if let Some(stack) = buffers.drain_and_remove(buffer_id) {
                         lost_stacks.push(stack);
                     }
                 }

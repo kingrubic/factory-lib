@@ -438,41 +438,31 @@ impl Segment {
         self.belt_sleep_arrays
             .apply_advance_results(&advance_results, current_tick);
 
-        // Wake downstream components from advance results (for next tick)
-        // First collect wake targets to avoid borrowing issues
+        // Wake downstream components from advance results (for next tick).
+        // Disjoint borrows on factory_arrays/router_arrays let us walk
+        // belt_io_topology_cache and wake nodes inline without allocating
+        // an intermediate Vec.
         let next_tick = current_tick + 1;
-        let wake_targets: Vec<(Option<GraphNode>, Option<GraphNode>)> = advance_results
-            .iter()
-            .map(|(bid, result)| {
-                let cache = self
-                    .belt_io_topology_cache
-                    .get(bid.idx())
-                    .copied()
-                    .unwrap_or_default();
-                let front_target = if result.item_newly_at_front {
-                    cache.wake_on_front_item
-                } else {
-                    None
-                };
-                let back_target = if result.space_newly_at_back {
-                    cache.wake_on_back_space
-                } else {
-                    None
-                };
-                (front_target, back_target)
-            })
-            .collect();
-
-        for (front_target, back_target) in wake_targets {
-            if let Some(node) = front_target {
-                self.wake_graph_node(node, next_tick);
-                self.batch_metrics.wake_events_emitted += 1;
+        let factory_arrays = &mut self.factory_arrays;
+        let router_arrays = &mut self.router_arrays;
+        let topology_cache = &self.belt_io_topology_cache;
+        let mut wake_events = 0u64;
+        for (bid, result) in &advance_results {
+            let cache = topology_cache.get(bid.idx()).copied().unwrap_or_default();
+            if result.item_newly_at_front
+                && let Some(node) = cache.wake_on_front_item
+            {
+                Self::wake_graph_node_disjoint(factory_arrays, router_arrays, node, next_tick);
+                wake_events += 1;
             }
-            if let Some(node) = back_target {
-                self.wake_graph_node(node, next_tick);
-                self.batch_metrics.wake_events_emitted += 1;
+            if result.space_newly_at_back
+                && let Some(node) = cache.wake_on_back_space
+            {
+                Self::wake_graph_node_disjoint(factory_arrays, router_arrays, node, next_tick);
+                wake_events += 1;
             }
         }
+        self.batch_metrics.wake_events_emitted += wake_events;
 
         // 4-7. Execute belts needing I/O using batched approach
         // Collect all belt IDs that need endpoint runs into a single batch
