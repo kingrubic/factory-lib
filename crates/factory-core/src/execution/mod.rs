@@ -23,4 +23,4 @@ pub(crate) use batch::{LayerStep, partition_into_batches};
 pub use lazy::ExecutionStep;
 
 // Thread pool configuration for parallel execution
-pub use thread_pool::ThreadPool;
+pub use thread_pool::{SimulationPool, ThreadPool};

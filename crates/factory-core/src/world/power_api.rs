@@ -2739,22 +2739,27 @@ impl World {
         }
     }
 
-    /// Updates all power networks for the current tick, optionally in parallel.
+    /// Updates all power networks for the current tick.
     ///
-    /// When the thread pool is enabled and there are 2+ networks,
-    /// uses the thread pool to parallelize updates across networks.
+    /// Networks are bin-partitioned across pool workers by `network_id %
+    /// worker_count` and updated in parallel via
+    /// [`SimulationPool::run_per_worker`]. The partition is deterministic
+    /// and stable: the same network is always updated by the same worker
+    /// as long as the network set and worker count are unchanged, which
+    /// preserves per-network cache affinity. For a single-worker pool
+    /// this collapses to a serial loop on that worker.
     pub(super) fn update_power_networks(
         &self,
         cyclic_multipliers: &[u32],
         any_cycle_changed: bool,
         current_tick: Ticks,
-        pool: &crate::execution::ThreadPool,
+        pool: &dyn crate::execution::SimulationPool,
     ) {
         if self.power_networks.is_empty() {
             return;
         }
 
-        // Mark networks with cyclic supply as dirty when any cycle multiplier changed
+        // Mark networks with cyclic supply as dirty when any cycle multiplier changed.
         if any_cycle_changed {
             for network_arc in self.power_networks.values() {
                 let network = network_arc.read().expect("network lock poisoned");
@@ -2764,44 +2769,21 @@ impl World {
             }
         }
 
-        if pool.thread_count() > 1 && self.power_networks.len() >= 2 {
-            self.update_power_networks_parallel(current_tick, cyclic_multipliers, pool);
-        } else {
-            for network_arc in self.power_networks.values() {
-                network_arc
-                    .write()
+        let worker_count = pool.worker_count();
+        let mut bins: Vec<Vec<&Arc<RwLock<PowerNetwork>>>> =
+            (0..worker_count).map(|_| Vec::new()).collect();
+        for (id, arc) in &self.power_networks {
+            bins[id.idx() % worker_count].push(arc);
+        }
+        let bins_ref = &bins;
+
+        pool.run_per_worker(&|worker_idx| {
+            for arc in &bins_ref[worker_idx] {
+                arc.write()
                     .expect("network lock poisoned")
                     .update(current_tick, cyclic_multipliers);
             }
-        }
-    }
-
-    /// Parallel power network update using the thread pool.
-    ///
-    /// Each network is assigned to a worker thread via the pool.
-    fn update_power_networks_parallel(
-        &self,
-        current_tick: Ticks,
-        cyclic_multipliers: &[u32],
-        pool: &crate::execution::ThreadPool,
-    ) {
-        let multipliers: Vec<u32> = cyclic_multipliers.to_vec();
-        let jobs: Vec<_> = self
-            .power_networks
-            .values()
-            .map(|network_arc| {
-                let network_arc = Arc::clone(network_arc);
-                let multipliers = multipliers.clone();
-                move || {
-                    network_arc
-                        .write()
-                        .expect("network lock poisoned")
-                        .update(current_tick, &multipliers);
-                }
-            })
-            .collect();
-
-        pool.execute_batch(jobs);
+        });
     }
 }
 

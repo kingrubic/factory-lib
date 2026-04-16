@@ -2,6 +2,17 @@
 //!
 //! This crate contains the deterministic simulation logic that both client and server
 //! execute identically: segments, logistics, production, power, and execution primitives.
+//!
+//! # Single-`unsafe` policy
+//!
+//! `factory-core` forbids `unsafe` crate-wide via `#![deny(unsafe_code)]`, with a
+//! single `#[allow(unsafe_code)]` opt-out on
+//! [`execution::ThreadPool::run_per_worker`]. That one `unsafe` block transmutes a
+//! non-`'static` closure reference so it can be handed to persistent worker
+//! threads; the soundness argument is spelled out in the SAFETY comment there.
+//! Any new `unsafe` requires explicit justification in review.
+
+#![deny(unsafe_code)]
 
 /// Drone logistics system for point-to-point item transport between stations.
 pub mod drone;

@@ -5,7 +5,7 @@
 
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::{DroneNetwork, StationInfo};
-use crate::execution::ThreadPool;
+use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
 use crate::logistics::{
     MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
@@ -279,11 +279,21 @@ pub struct Universe {
     research_blocked_bitmap: PackedBitmap,
 
     /// Thread pool for parallel execution.
-    pub(super) pool: ThreadPool,
+    ///
+    /// Stored as a trait object so callers may inject their own pool (see
+    /// [`Universe::new_with_pool`]) — e.g. a rayon-backed adapter that
+    /// reuses the game engine's threads. The default backend is
+    /// [`ThreadPool`], a per-worker-queue pool that preserves
+    /// segment→thread affinity across ticks.
+    pub(super) pool: Arc<dyn SimulationPool>,
 }
 
 impl Universe {
     /// Creates a new universe with the specified number of worker threads.
+    ///
+    /// Uses the default [`ThreadPool`] backend. Callers who want to share
+    /// their own threadpool with the simulation (e.g. a game engine's task
+    /// pool) should use [`Universe::new_with_pool`] instead.
     ///
     /// # Arguments
     /// * `thread_count` - Number of worker threads. 0 = auto-detect.
@@ -296,6 +306,17 @@ impl Universe {
             thread_count
         };
 
+        Self::new_with_pool(Arc::new(ThreadPool::new(effective_count)))
+    }
+
+    /// Creates a new universe backed by a caller-supplied pool.
+    ///
+    /// Any pool that implements [`SimulationPool`] works — the default
+    /// [`ThreadPool`] backend, a rayon-backed adapter, or a custom pool
+    /// from the embedder. The pool's worker count is read exactly once
+    /// at construction; callers are responsible for keeping it stable
+    /// for the lifetime of the `Universe`.
+    pub fn new_with_pool(pool: Arc<dyn SimulationPool>) -> Self {
         let mut worlds = DenseMap::new();
         let default_world = worlds.allocate_with(World::new);
 
@@ -313,7 +334,7 @@ impl Universe {
             research_accumulator: DenseMap::new(),
             research_caps: DenseMap::new(),
             research_blocked_bitmap: PackedBitmap::new(256),
-            pool: ThreadPool::new(effective_count),
+            pool,
         }
     }
 
@@ -327,14 +348,14 @@ impl Universe {
         Self::new_with_threads(1)
     }
 
-    /// Returns whether parallel execution is enabled (more than 1 thread).
+    /// Returns whether parallel execution is enabled (more than 1 worker).
     pub fn is_parallel(&self) -> bool {
-        self.pool.thread_count() > 1
+        self.pool.worker_count() > 1
     }
 
     /// Returns the number of worker threads.
     pub fn thread_count(&self) -> usize {
-        self.pool.thread_count()
+        self.pool.worker_count()
     }
 
     // =========================================================================
@@ -2244,7 +2265,7 @@ impl Universe {
                 &cyclic_multipliers,
                 any_cycle_changed,
                 current_tick,
-                &self.pool,
+                &*self.pool,
             );
 
             let networks_to_wake: HashSet<_> = dw
@@ -2289,13 +2310,22 @@ impl Universe {
         // =====================================================================
         // PHASE 2: Segment + Drone Network Execution
         //
-        // Parallel mode (current): Drone networks run first, then segments.
-        //   - Drone networks process serially within a single job
-        //   - All segments run in parallel via thread pool
-        //   - Station slots are NOT in segment execution_order; drone IPC uses queues
+        // Drone networks and segments run concurrently inside a single
+        // `run_per_worker` pass. Drone networks operate on a snapshot drained
+        // from segment outgoing queues before the pass begins, so they do not
+        // observe in-flight segment writes — the 1-tick pipeline latency is
+        // inherent to that snapshot and unaffected by parallelism.
         //
+        // Segments are partitioned by `segment_id % worker_count`, giving each
+        // segment a fixed worker every tick (cache affinity). Drone work is
+        // assigned to the worker whose segment bin is smallest, tiebreak by
+        // lowest index — deterministic, load-balancing, and preserves drone
+        // network thread affinity when the segment set is stable.
+        //
+        // Station slots are NOT part of segment execution_order; drone IPC
+        // uses queues that are drained/filled in this phase.
         // =====================================================================
-        let outputs = self.run_phase2_parallel();
+        let outputs = self.run_phase2();
 
         // =====================================================================
         // PHASE 3: Sync Barrier
@@ -2318,28 +2348,42 @@ impl Universe {
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
 
-    /// Runs Phase 2 with drone networks first, then segments.
+    /// Runs Phase 2: drone networks and segments, concurrently, via a single
+    /// [`SimulationPool::run_per_worker`] dispatch.
     ///
     /// Execution model:
-    /// - **Drone network phase**: Runs as a single pool job and completes before
-    ///   segments (execute_batch waits for completion). Individual networks process
-    ///   serially within that job.
-    /// - **Segment phase**: All segments execute in parallel via pool.execute_batch.
+    /// - Drone pending messages are drained into a snapshot before the pool
+    ///   is invoked. Drones therefore read a stable input while segments
+    ///   refill the same queues for the *next* tick.
+    /// - Segments are bin-partitioned by `segment_id % worker_count`. Each
+    ///   worker locks its bin's segments and runs them. Bins are stable as
+    ///   long as the segment set and worker count are unchanged, so each
+    ///   segment runs on the same OS thread every tick (cache affinity).
+    /// - The drone phase runs on the worker whose segment bin is smallest
+    ///   (tiebreak: lowest index). Assignment is deterministic and only
+    ///   changes when the segment set itself changes.
+    /// - Power networks are held under read-guards for the full pass. The
+    ///   guards' lifetimes are captured by the closure via the scoped
+    ///   dispatch contract — no `Arc` cloning required.
     ///
-    /// Station slots are NOT part of segment execution_order. Drone logistics are
-    /// handled separately: segments drain incoming queues before running, and
-    /// generate outgoing requests after running. The actual flight processing
-    /// happens in the drone network phase.
-    ///
-    /// Woken entities from segment execution are collected into `results`.
-    fn run_phase2_parallel(&mut self) -> NetworkOutputs {
-        let _span = info_span!("phase2_parallel").entered();
+    /// Station slots are NOT in segment execution order; drone IPC uses the
+    /// queues drained before the pass and the `NetworkOutputs` returned from
+    /// it, which Phase 3 ([`Self::sync_drone_queues`]) writes back to
+    /// segment incoming buffers.
+    fn run_phase2(&mut self) -> NetworkOutputs {
+        let _span = info_span!("phase2").entered();
 
-        // Pre-extract pending messages before parallel execution
+        // ---- &mut self pre-work -----------------------------------------
+
+        // Drain segment outgoing drone queues into a snapshot. From this
+        // point onward, segments can generate new requests freely — they
+        // will not be observed by drone processing this tick.
         let collected = self.collect_pending_from_segments();
 
-        // Collect data needed for segment execution
+        // Collect per-network satisfactions and cumulative power delivered
+        // for exact power accounting inside segments.
         let satisfactions = self.collect_network_satisfactions();
+        let current_tick = self.current_tick;
         let max_network_id = self
             .default_world()
             .power_networks
@@ -2347,9 +2391,6 @@ impl Universe {
             .map(|id| id.0)
             .max()
             .unwrap_or(0);
-
-        // Collect cumulative power delivered for exact power accounting
-        let current_tick = self.current_tick;
         let mut power_delivered: Vec<u64> = vec![0; max_network_id as usize + 1];
         for (id, network) in &self.default_world().power_networks {
             power_delivered[id.0 as usize] = network
@@ -2358,54 +2399,7 @@ impl Universe {
                 .power_delivered(current_tick);
         }
 
-        // Clone Arcs for parallel access. `DenseMap::iter` yields slots in
-        // index (= id) order, which is the deterministic order we need.
-        let drone_networks: Vec<_> = self
-            .drone_networks
-            .iter()
-            .map(|(_, arc)| arc.clone())
-            .collect();
-
-        // Clone transport cost registry for the drone network thread
-        let transport_cost_registry = self.transport_cost_registry.clone();
-
-        // Run drone networks in parallel with segments using thread pool
-        // We submit drone network work as a single batch job
-        let drone_result = Arc::new(Mutex::new(None::<NetworkOutputs>));
-        let drone_result_clone = Arc::clone(&drone_result);
-
-        // Start drone network processing
-        let drone_network_span = info_span!("drone_networks_phase").entered();
-        self.pool.execute_batch(std::iter::once(move || {
-            let result = Self::run_drone_networks_with_pending(
-                &drone_networks,
-                collected,
-                current_tick,
-                &transport_cost_registry,
-            );
-            *drone_result_clone.lock().expect("segment lock poisoned") = Some(result);
-        }));
-        drone_network_span.exit();
-
-        // Run segment phase (uses the pool for parallel execution)
-        self.run_segments_phase_parallel(&satisfactions, &power_delivered);
-
-        // Return the drone network results
-        Arc::try_unwrap(drone_result)
-            .ok()
-            .expect("drone result should be available")
-            .into_inner()
-            .unwrap()
-            .expect("drone result should be set")
-    }
-
-    /// Runs all segments, using the thread pool for parallelism when available.
-    ///
-    /// Per-tick sync bitmaps are populated on each segment during execution.
-    fn run_segments_phase_parallel(&mut self, satisfactions: &[u64], power_delivered: &[u64]) {
-        let _span = tracing::info_span!("segments_phase_parallel").entered();
-
-        // Compute research blocked bitmap once per tick
+        // Research blocked bitmap.
         {
             let _span = info_span!("compute_research_blocked").entered();
             self.research_blocked_bitmap.clear();
@@ -2416,69 +2410,143 @@ impl Universe {
             }
         }
 
-        // Broadcast research blocked bitmap to all segments
+        // Broadcast research-blocked bitmap and drain each segment's
+        // incoming drone messages (populated by the previous tick's
+        // `sync_drone_queues`).
         {
-            let _span = info_span!("broadcast_research_blocked").entered();
+            let _span = info_span!("segment_pre_phase").entered();
             for segment_arc in self.all_segment_arcs() {
-                segment_arc
-                    .lock()
-                    .unwrap()
-                    .set_research_blocked(&self.research_blocked_bitmap);
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                segment.set_research_blocked(&self.research_blocked_bitmap);
+                segment.drain_incoming_dispatches();
+                segment.drain_incoming_pickups();
+                segment.drain_incoming_cargo();
+                segment.drain_drone_returns();
             }
         }
 
-        // 1. Drain incoming messages from drone networks
-        for segment_arc in self.all_segment_arcs() {
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            segment.drain_incoming_dispatches();
-            segment.drain_incoming_pickups();
-            segment.drain_incoming_cargo();
-            segment.drain_drone_returns();
+        // ---- &self parallel dispatch ------------------------------------
+
+        let worker_count = self.pool.worker_count();
+
+        // Partition segment arcs into per-worker bins. Resolving the arcs
+        // up front means the closure does not need to borrow `self` —
+        // only independent field borrows and local stacks, which keeps
+        // the borrow checker happy while `self.pool.run_per_worker` also
+        // borrows `self.pool`.
+        let mut segment_bins: Vec<Vec<Arc<Mutex<Segment>>>> =
+            (0..worker_count).map(|_| Vec::new()).collect();
+        for id in self.segment_ids() {
+            if let Some(arc) = self.segment_arc(id) {
+                segment_bins[id.idx() % worker_count].push(Arc::clone(arc));
+            }
         }
 
-        // 2. Run all segments
-        let all_segments: Vec<SegmentId> = self.segment_ids().collect();
+        // Deterministic drone-worker assignment: smallest segment bin wins,
+        // tiebreak by lowest worker index.
+        let drone_worker: usize = segment_bins
+            .iter()
+            .enumerate()
+            .min_by_key(|(i, b)| (b.len(), *i))
+            .map(|(i, _)| i)
+            .unwrap_or(0);
 
-        if self.is_parallel() && all_segments.len() > 1 {
-            self.run_wave_with_pool(&all_segments, satisfactions, power_delivered);
-        } else {
-            // Lock all networks indexed by PowerNetworkId for correct O(1) lookup.
-            // Factories use network_id.0 as an index into the networks slice,
-            // so arbitrary HashMap iteration order would map to wrong networks.
-            let dummy_power = PowerNetwork::new();
-            let network_guards: Vec<_> = self
-                .worlds
-                .get(self.default_world)
-                .unwrap()
-                .power_networks
-                .iter()
-                .map(|(id, n)| (id.0 as usize, n.read().expect("network lock poisoned")))
-                .collect();
-            let max_idx = satisfactions.len();
-            let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
-            for (id, guard) in &network_guards {
-                if *id < max_idx {
-                    network_refs[*id] = &**guard;
+        // Clone drone network Arcs once. These are shared between the drone
+        // worker and (potentially) other bookkeeping.
+        let drone_networks: Vec<_> = self
+            .drone_networks
+            .iter()
+            .map(|(_, arc)| Arc::clone(arc))
+            .collect();
+
+        // Read-lock every power network and build an index-addressed ref
+        // table. Factories look networks up by `network_id.0` as an index,
+        // so arbitrary iteration order would mis-map them.
+        let network_guards: Vec<_> = self
+            .worlds
+            .get(self.default_world)
+            .unwrap()
+            .power_networks
+            .iter()
+            .map(|(id, arc)| (id.0 as usize, arc.read().expect("network lock poisoned")))
+            .collect();
+        let max_idx = satisfactions.len();
+        let dummy_power = PowerNetwork::new();
+        let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
+        for (id, guard) in &network_guards {
+            if *id < max_idx {
+                network_refs[*id] = &**guard;
+            }
+        }
+
+        // Move `collected` into a slot that the drone worker can `take()`.
+        // The closure is `Fn`, not `FnOnce`, so consuming `CollectedPending`
+        // requires interior mutability.
+        let collected_cell: Mutex<Option<crate::world::drone_coord::CollectedPending>> =
+            Mutex::new(Some(collected));
+        let drone_output_slot: std::sync::OnceLock<NetworkOutputs> = std::sync::OnceLock::new();
+
+        // Pre-bind field references so the closure captures individual
+        // fields of `self` rather than `self` itself. This keeps the
+        // concurrent borrows of `self.pool` (for `run_per_worker`) and
+        // the other fields disjoint.
+        let pool: &dyn SimulationPool = &*self.pool;
+        let transport_cost_registry = &self.transport_cost_registry;
+        let stack_size_config = &self.stack_size_config;
+        let slot_limit_registry = &self.slot_limit_registry;
+        let segment_bins_ref = &segment_bins;
+        let drone_networks_ref = &drone_networks;
+        let satisfactions_ref = satisfactions.as_slice();
+        let power_delivered_ref = power_delivered.as_slice();
+        let network_refs_ref = network_refs.as_slice();
+        let collected_cell_ref = &collected_cell;
+        let drone_output_slot_ref = &drone_output_slot;
+
+        {
+            let _span = info_span!("parallel_wave").entered();
+            pool.run_per_worker(&|worker_idx| {
+                if worker_idx == drone_worker {
+                    let taken = collected_cell_ref
+                        .lock()
+                        .expect("collected snapshot lock poisoned")
+                        .take()
+                        .expect("drone worker runs exactly once per dispatch");
+                    let outputs = Self::run_drone_networks_with_pending(
+                        drone_networks_ref,
+                        taken,
+                        current_tick,
+                        transport_cost_registry,
+                    );
+                    drone_output_slot_ref
+                        .set(outputs)
+                        .ok()
+                        .expect("drone output slot written exactly once");
                 }
-            }
 
-            let slot_limit_registry = &self.slot_limit_registry;
-            for seg_id in &all_segments {
-                if let Some(segment_arc) = self.segment_arc(*seg_id) {
+                for segment_arc in &segment_bins_ref[worker_idx] {
                     let mut segment = segment_arc.lock().expect("segment lock poisoned");
                     Self::prepare_and_run_segment(
                         &mut segment,
-                        satisfactions,
-                        power_delivered,
-                        &network_refs,
-                        &self.stack_size_config,
+                        satisfactions_ref,
+                        power_delivered_ref,
+                        network_refs_ref,
+                        stack_size_config,
                         slot_limit_registry,
                     );
                 }
-            }
+            });
         }
 
-        // 2b. Merge research counters from all segments
+        // Release power network read-guards so subsequent &mut self work
+        // (research merge, outgoing-request generation) can freely touch
+        // other fields. `network_refs` borrows from `network_guards`, so
+        // drop the ref-table first.
+        drop(network_refs);
+        drop(network_guards);
+
+        // ---- &mut self post-work ----------------------------------------
+
+        // Merge research counters produced this tick.
         {
             let _span = info_span!("merge_research_counters").entered();
             let deltas: Vec<(ResearchTypeId, u64)> = self
@@ -2497,83 +2565,17 @@ impl Universe {
             }
         }
 
-        // 3. Generate outgoing messages
+        // Generate outgoing drone messages for the next tick's drone phase.
         for segment_arc in self.all_segment_arcs() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             segment
                 .generate_demand_requests(&self.transport_cost_registry, &self.network_config_ids);
             segment.maybe_broadcast_capacity_updates();
         }
-    }
 
-    /// Runs segments in parallel using the thread pool.
-    ///
-    /// Each job takes read locks on all power networks for atomic fuel capacity
-    /// updates. Since these are read locks, multiple segments can access the
-    /// same network concurrently for atomic operations.
-    ///
-    /// Per-tick sync bitmaps are populated on each segment during execution.
-    fn run_wave_with_pool(
-        &self,
-        wave: &[SegmentId],
-        satisfactions: &[u64],
-        power_delivered: &[u64],
-    ) {
-        // Use Arc<[u64]> for O(1) cloning instead of O(n) Vec clones per job
-        let satisfactions: Arc<[u64]> = satisfactions.into();
-        let power_delivered: Arc<[u64]> = power_delivered.into();
-        let max_idx = satisfactions.len();
-        // Collect network (id, Arc) pairs for index-correct parallel access.
-        // Factories use network_id.0 as an index, so HashMap iteration order is wrong.
-        let networks: Vec<_> = self
-            .worlds
-            .get(self.default_world)
-            .unwrap()
-            .power_networks
-            .iter()
-            .map(|(id, arc)| (id.0 as usize, arc.clone()))
-            .collect();
-
-        let stack_size_config: Arc<StackSizeConfig> = Arc::new(self.stack_size_config.clone());
-        let slot_limit_registry: Arc<SlotLimitConfigRegistry> =
-            Arc::new(self.slot_limit_registry.clone());
-        let jobs: Vec<_> = wave
-            .iter()
-            .filter_map(|seg_id| self.segment_arc(*seg_id).map(|arc| (*seg_id, arc.clone())))
-            .map(|(_, segment_arc)| {
-                let satisfactions = Arc::clone(&satisfactions);
-                let power_delivered = Arc::clone(&power_delivered);
-                let networks = networks.clone();
-                let stack_size_config = Arc::clone(&stack_size_config);
-                let slot_limit_registry = Arc::clone(&slot_limit_registry);
-                move || {
-                    // Lock all power networks indexed by PowerNetworkId for correct lookup
-                    let dummy_power = PowerNetwork::new();
-                    let network_guards: Vec<_> = networks
-                        .iter()
-                        .map(|(id, arc)| (*id, arc.read().expect("network lock poisoned")))
-                        .collect();
-                    let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
-                    for (id, guard) in &network_guards {
-                        if *id < max_idx {
-                            network_refs[*id] = &**guard;
-                        }
-                    }
-
-                    let mut segment = segment_arc.lock().expect("segment lock poisoned");
-                    Self::prepare_and_run_segment(
-                        &mut segment,
-                        &satisfactions,
-                        &power_delivered,
-                        &network_refs,
-                        &stack_size_config,
-                        &slot_limit_registry,
-                    );
-                }
-            })
-            .collect();
-
-        self.pool.execute_batch(jobs);
+        drone_output_slot
+            .into_inner()
+            .expect("drone worker must have produced output")
     }
 
     // sync_drone_queues is in drone_coord.rs
@@ -2788,7 +2790,7 @@ impl Universe {
             research_accumulator: snapshot.research_accumulator,
             research_caps: snapshot.research_caps,
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
-            pool: ThreadPool::new(1),
+            pool: Arc::new(ThreadPool::new(1)),
         }
     }
 

@@ -1,250 +1,343 @@
 //! Thread pool for parallel simulation execution.
 //!
-//! Provides a persistent thread pool that avoids thread creation/deletion
-//! overhead on every tick. Workers stay alive between batches of work.
+//! Exposes the [`SimulationPool`] trait — a narrow contract the orchestrator
+//! uses to dispatch one closure per worker — and [`ThreadPool`], the default
+//! per-worker-queue backend shipped with the library.
+//!
+//! # Why a custom pool
+//!
+//! The simulation is memory-bandwidth-bound: each tick loads and stores large
+//! SoA arrays, and throughput is dominated by L1/L2 residency rather than ALU
+//! work. That makes **sticky segment→thread mapping** (segment X executed by
+//! the same OS thread every tick) a first-class requirement. A shared
+//! MPMC queue — the pattern used by `rayon::spawn` and most general thread
+//! pools — loses affinity because the first idle worker wins. The default
+//! backend here uses per-worker dispatch so worker index `i` always runs on
+//! a fixed OS thread for the pool's lifetime.
+//!
+//! # Caller-provided pools
+//!
+//! Any pool that can broadcast one closure per worker can implement
+//! [`SimulationPool`]. In particular, [`rayon::ThreadPool::broadcast`] is a
+//! direct fit: worker index → OS thread is stable within a rayon pool, so
+//! affinity is preserved. Pools that only expose work-stealing `spawn` cannot
+//! supply affinity and should continue to use [`ThreadPool`].
+//!
+//! # The single `unsafe`
+//!
+//! [`ThreadPool::run_per_worker`] transmutes the non-`'static` closure
+//! reference it accepts to `'static` so it can be handed to persistent worker
+//! threads. This is the **only** `unsafe` in `factory-core`. See the SAFETY
+//! comment on [`ThreadPool::run_per_worker`] for the invariant and
+//! [`CLAUDE.md`] for the single-unsafe policy.
 
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::any::Any;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+#[cfg(feature = "sanity-check")]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 
-/// A job is a boxed closure that can be sent across threads.
-type Job = Box<dyn FnOnce() + Send + 'static>;
-
-/// Barrier for waiting on batch completion.
+/// A closure that can be invoked by each worker of a [`SimulationPool`].
 ///
-/// Tracks how many jobs remain in the current batch and allows
-/// the main thread to block until all jobs complete.
-struct CompletionBarrier {
-    state: Mutex<BarrierState>,
-    condvar: Condvar,
+/// The pool invokes `f(i)` on worker `i`, concurrently across all workers,
+/// and blocks until every invocation returns. This is a narrower contract
+/// than a general "submit N jobs" pool: callers must pre-partition their
+/// work into one task per worker (e.g. segment bins) so that each worker
+/// has an unambiguous, stable set of inputs. In exchange, callers get
+/// affinity (segment X → worker i → fixed OS thread).
+pub trait SimulationPool: Send + Sync {
+    /// Number of worker slots exposed by the pool. Stable for the pool's
+    /// lifetime — must not change between [`run_per_worker`] calls.
+    ///
+    /// [`run_per_worker`]: SimulationPool::run_per_worker
+    fn worker_count(&self) -> usize;
+
+    /// Invokes `f(i)` on worker `i` for each `i` in `0..worker_count()`,
+    /// concurrently. Blocks until every invocation has returned.
+    ///
+    /// # Scoped dispatch
+    ///
+    /// Because this method blocks until all workers finish, `f` may borrow
+    /// non-`'static` data — borrows only need to outlive the call, not the
+    /// pool. Same contract as [`std::thread::scope`] and
+    /// [`rayon::ThreadPool::broadcast`]. This eliminates the need for
+    /// `Arc` / `Arc<Mutex<_>>` plumbing when sharing state with workers.
+    ///
+    /// # Worker–thread mapping
+    ///
+    /// Worker index `i` must map to a fixed OS thread for the pool's
+    /// lifetime. This is the affinity contract — callers rely on it to
+    /// keep per-segment cache state warm across ticks.
+    ///
+    /// # Panics
+    ///
+    /// If `f` panics on any worker, the panic is caught, all other workers
+    /// still complete, and exactly one of the captured panics is propagated
+    /// to the caller after the barrier. Implementations must never leave
+    /// a worker running past the return of this method, even on panic.
+    fn run_per_worker<'a>(&self, f: &'a (dyn Fn(usize) + Sync + 'a));
 }
 
-struct BarrierState {
-    /// Number of jobs remaining in current batch.
-    remaining: usize,
-    /// Generation counter to distinguish between batches.
-    generation: u64,
-}
-
-impl CompletionBarrier {
-    fn new() -> Self {
-        Self {
-            state: Mutex::new(BarrierState {
-                remaining: 0,
-                generation: 0,
-            }),
-            condvar: Condvar::new(),
-        }
-    }
-
-    /// Set the number of jobs to wait for in a new batch.
-    fn set_count(&self, count: usize) {
-        let mut state = self.state.lock().unwrap();
-        state.remaining = count;
-        state.generation = state.generation.wrapping_add(1);
-    }
-
-    /// Signal that one job has completed.
-    fn signal_one(&self) {
-        let mut state = self.state.lock().unwrap();
-        if state.remaining > 0 {
-            state.remaining -= 1;
-            if state.remaining == 0 {
-                self.condvar.notify_all();
-            }
-        }
-    }
-
-    /// Block until all jobs in the current batch complete.
-    fn wait_all(&self) {
-        let mut state = self.state.lock().unwrap();
-        let target_gen = state.generation;
-        while state.remaining > 0 && state.generation == target_gen {
-            state = self.condvar.wait(state).unwrap();
-        }
-    }
-}
-
-/// A worker thread in the pool.
-struct Worker {
-    thread: Option<JoinHandle<()>>,
-}
-
-impl Worker {
-    /// Spawn a new worker that pulls jobs from the shared receiver.
-    fn new(
-        id: usize,
-        receiver: Arc<Mutex<Receiver<Job>>>,
-        completion: Arc<CompletionBarrier>,
-    ) -> Self {
-        let thread = thread::Builder::new()
-            .name(format!("pool-worker-{}", id))
-            .spawn(move || {
-                loop {
-                    // Lock the receiver only long enough to get a job
-                    let job = {
-                        let lock = receiver.lock().unwrap();
-                        lock.recv()
-                    };
-
-                    match job {
-                        Ok(job) => {
-                            job();
-                            completion.signal_one();
-                        }
-                        Err(_) => {
-                            // Channel closed, exit worker
-                            break;
-                        }
-                    }
-                }
-            })
-            .expect("failed to spawn pool worker thread");
-
-        Self {
-            thread: Some(thread),
-        }
-    }
-}
-
-/// Thread pool for parallel task execution.
+/// Default [`SimulationPool`] backend: persistent worker threads, per-worker
+/// dispatch slot, no work-stealing.
 ///
-/// Maintains a fixed set of worker threads that persist between batches.
-/// Jobs are distributed via a channel and completion is tracked via a barrier.
+/// Each call to [`run_per_worker`] bumps a generation counter and wakes all
+/// workers; each worker observes the new generation, runs the closure once
+/// with its own index, and signals completion. Because the closure pointer
+/// is read exactly once per generation and every worker returns before the
+/// call returns, affinity is preserved and the blocking contract is
+/// unambiguous.
+///
+/// [`run_per_worker`]: SimulationPool::run_per_worker
 pub struct ThreadPool {
-    workers: Vec<Worker>,
-    sender: Option<Sender<Job>>,
-    completion: Arc<CompletionBarrier>,
-    thread_count: usize,
+    shared: Arc<Shared>,
+    workers: Vec<JoinHandle<()>>,
+    worker_count: usize,
+}
+
+struct Shared {
+    state: Mutex<State>,
+    workers_cv: Condvar,
+    main_cv: Condvar,
+    panic_slots: Vec<Mutex<Option<Box<dyn Any + Send + 'static>>>>,
+    /// Per-worker last-completed generation. Bumped to the current generation
+    /// after a worker finishes calling `f`. Sanity-check only; unused
+    /// otherwise.
+    #[cfg(feature = "sanity-check")]
+    last_completed: Vec<AtomicU64>,
+}
+
+struct State {
+    /// Bumped on every `run_per_worker` entry. Workers compare against their
+    /// last-seen generation to detect a fresh dispatch.
+    generation: u64,
+    /// The closure for the current generation. `Some` between dispatch and
+    /// the final worker completing. `None` otherwise.
+    ///
+    /// Stored as `&'static` after a lifetime transmute in
+    /// [`ThreadPool::run_per_worker`]; the surrounding barrier keeps the
+    /// reference valid for the actual (non-static) lifetime.
+    closure: Option<&'static (dyn Fn(usize) + Sync)>,
+    /// Number of workers still to complete the current generation. When this
+    /// reaches zero, the main thread is woken via `main_cv`.
+    remaining: usize,
+    shutdown: bool,
 }
 
 impl ThreadPool {
-    /// Creates a new thread pool with the specified number of workers.
+    /// Creates a new pool with `worker_count` persistent worker threads.
     ///
     /// # Panics
-    /// Panics if `thread_count` is 0.
-    pub fn new(thread_count: usize) -> Self {
-        assert!(thread_count > 0, "thread_count must be at least 1");
+    /// Panics if `worker_count` is 0.
+    pub fn new(worker_count: usize) -> Self {
+        assert!(worker_count > 0, "worker_count must be at least 1");
 
-        let (sender, receiver) = mpsc::channel();
-        let receiver = Arc::new(Mutex::new(receiver));
-        let completion = Arc::new(CompletionBarrier::new());
+        let mut panic_slots = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            panic_slots.push(Mutex::new(None));
+        }
 
-        let mut workers = Vec::with_capacity(thread_count);
-        for id in 0..thread_count {
-            workers.push(Worker::new(
-                id,
-                Arc::clone(&receiver),
-                Arc::clone(&completion),
-            ));
+        #[cfg(feature = "sanity-check")]
+        let last_completed = (0..worker_count).map(|_| AtomicU64::new(0)).collect();
+
+        let shared = Arc::new(Shared {
+            state: Mutex::new(State {
+                generation: 0,
+                closure: None,
+                remaining: 0,
+                shutdown: false,
+            }),
+            workers_cv: Condvar::new(),
+            main_cv: Condvar::new(),
+            panic_slots,
+            #[cfg(feature = "sanity-check")]
+            last_completed,
+        });
+
+        let mut workers = Vec::with_capacity(worker_count);
+        for idx in 0..worker_count {
+            let shared = Arc::clone(&shared);
+            let handle = thread::Builder::new()
+                .name(format!("pool-worker-{}", idx))
+                .spawn(move || worker_main(shared, idx))
+                .expect("failed to spawn pool worker thread");
+            workers.push(handle);
         }
 
         Self {
+            shared,
             workers,
-            sender: Some(sender),
-            completion,
-            thread_count,
+            worker_count,
         }
     }
 
     /// Returns the number of worker threads.
     pub fn thread_count(&self) -> usize {
-        self.thread_count
+        self.worker_count
+    }
+}
+
+impl SimulationPool for ThreadPool {
+    fn worker_count(&self) -> usize {
+        self.worker_count
     }
 
-    /// Execute a batch of jobs and wait for all to complete.
-    ///
-    /// Jobs are distributed across workers and this method blocks
-    /// until all jobs have finished executing.
-    ///
-    /// # Panics
-    /// Panics if any job panics (the panic will propagate).
-    pub fn execute_batch<I, F>(&self, jobs: I)
-    where
-        I: IntoIterator<Item = F>,
-        F: FnOnce() + Send + 'static,
-    {
-        let jobs: Vec<F> = jobs.into_iter().collect();
-        let count = jobs.len();
+    fn run_per_worker<'a>(&self, f: &'a (dyn Fn(usize) + Sync + 'a)) {
+        // SAFETY: Transmute the closure's lifetime from `'a` to `'static` so
+        // it can be stored in `State` (which is held by the `'static` worker
+        // threads via `Arc<Shared>`). This is sound because:
+        //
+        //  1. The pointer is only stored in `State::closure` while workers
+        //     may read it.
+        //  2. We do not return from `run_per_worker` until every worker has
+        //     observed the current generation, called `f(i)`, and decremented
+        //     `remaining`. Only then do we overwrite `State::closure = None`.
+        //  3. `catch_unwind` guarantees the decrement happens even if `f`
+        //     panics, so a panicking worker cannot strand the reference.
+        //  4. Dropping the pool blocks on worker join (see `Drop`), so the
+        //     reference is released before the pool itself vanishes, and
+        //     therefore before anything the closure borrowed can drop.
+        //
+        // This is the single `unsafe` site in `factory-core`; see the
+        // module-level doc and the crate-level `#![deny(unsafe_code)]`.
+        #[allow(unsafe_code)]
+        let f_static: &'static (dyn Fn(usize) + Sync) = unsafe {
+            std::mem::transmute::<&'a (dyn Fn(usize) + Sync + 'a), &'static (dyn Fn(usize) + Sync)>(
+                f,
+            )
+        };
 
-        if count == 0 {
-            return;
+        let expected_gen;
+
+        {
+            let mut state = self.shared.state.lock().expect("pool state poisoned");
+            debug_assert_eq!(
+                state.remaining, 0,
+                "previous dispatch did not drain before new one began"
+            );
+            debug_assert!(
+                state.closure.is_none(),
+                "previous closure was not cleared before new dispatch"
+            );
+
+            state.generation = state.generation.wrapping_add(1);
+            state.closure = Some(f_static);
+            state.remaining = self.worker_count;
+            expected_gen = state.generation;
+        }
+        self.shared.workers_cv.notify_all();
+
+        // Wait for all workers to complete.
+        {
+            let mut state = self.shared.state.lock().expect("pool state poisoned");
+            while state.remaining > 0 {
+                state = self
+                    .shared
+                    .main_cv
+                    .wait(state)
+                    .expect("pool state poisoned");
+            }
+            // Clear the closure slot *while holding the lock* so workers
+            // observing a future generation cannot race against a stale
+            // reference. The SAFETY argument above relies on this.
+            state.closure = None;
         }
 
-        // Set up the barrier for this batch
-        self.completion.set_count(count);
-
-        // Send all jobs to workers
-        let sender = self.sender.as_ref().expect("pool is shut down");
-        for job in jobs {
-            sender.send(Box::new(job)).expect("failed to send job");
+        #[cfg(feature = "sanity-check")]
+        {
+            for (i, slot) in self.shared.last_completed.iter().enumerate() {
+                let g = slot.load(Ordering::Acquire);
+                debug_assert_eq!(
+                    g, expected_gen,
+                    "worker {} did not complete generation {} (saw {})",
+                    i, expected_gen, g
+                );
+            }
         }
+        #[cfg(not(feature = "sanity-check"))]
+        let _ = expected_gen;
 
-        // Wait for all jobs to complete
-        self.completion.wait_all();
+        // Propagate any captured panic. If multiple workers panicked we
+        // propagate the lowest-indexed one; the rest are dropped. This
+        // matches `std::thread::scope` behaviour.
+        //
+        // Note: we take() the panic out under the lock and then drop the
+        // guard BEFORE calling resume_unwind — otherwise the panic would
+        // unwind past the live MutexGuard and poison the mutex, breaking
+        // future dispatches on this pool.
+        for slot in &self.shared.panic_slots {
+            let panic_opt = slot.lock().expect("panic slot poisoned").take();
+            if let Some(panic) = panic_opt {
+                std::panic::resume_unwind(panic);
+            }
+        }
     }
+}
 
-    /// Execute a batch of jobs and collect their results.
-    ///
-    /// Results are returned in the same order as the input jobs.
-    /// This method blocks until all jobs have finished executing.
-    pub fn execute_batch_with_results<I, F, T>(&self, jobs: I) -> Vec<T>
-    where
-        I: IntoIterator<Item = F>,
-        F: FnOnce() -> T + Send + 'static,
-        T: Send + 'static,
-    {
-        let jobs: Vec<F> = jobs.into_iter().collect();
-        let count = jobs.len();
+fn worker_main(shared: Arc<Shared>, worker_idx: usize) {
+    let mut last_seen: u64 = 0;
+    loop {
+        // Wait for a new generation or shutdown.
+        let f_static: &'static (dyn Fn(usize) + Sync) = {
+            let mut state = shared.state.lock().expect("pool state poisoned");
+            while !state.shutdown && state.generation == last_seen {
+                state = shared.workers_cv.wait(state).expect("pool state poisoned");
+            }
+            if state.shutdown {
+                return;
+            }
+            last_seen = state.generation;
+            state
+                .closure
+                .expect("closure must be set when generation advances")
+        };
 
-        if count == 0 {
-            return Vec::new();
+        // Run the closure with panic safety. `AssertUnwindSafe` is used
+        // because the trait object may capture state that is not formally
+        // `UnwindSafe`; the panic is caught and stored regardless, and we
+        // do not observe any partially-modified state across the catch
+        // (the caller re-raises after the barrier).
+        let result = catch_unwind(AssertUnwindSafe(|| f_static(worker_idx)));
+
+        if let Err(panic) = result {
+            *shared.panic_slots[worker_idx]
+                .lock()
+                .expect("panic slot poisoned") = Some(panic);
         }
 
-        // Create result slots
-        let results: Arc<Mutex<Vec<Option<T>>>> =
-            Arc::new(Mutex::new((0..count).map(|_| None).collect()));
+        #[cfg(feature = "sanity-check")]
+        shared.last_completed[worker_idx].store(last_seen, Ordering::Release);
 
-        // Set up the barrier for this batch
-        self.completion.set_count(count);
-
-        // Send all jobs to workers
-        let sender = self.sender.as_ref().expect("pool is shut down");
-        for (idx, job) in jobs.into_iter().enumerate() {
-            let results = Arc::clone(&results);
-            let wrapped: Job = Box::new(move || {
-                let result = job();
-                results.lock().unwrap()[idx] = Some(result);
-            });
-            sender.send(wrapped).expect("failed to send job");
+        // Signal completion. Must happen even if `f` panicked, otherwise
+        // `run_per_worker` would hang forever.
+        {
+            let mut state = shared.state.lock().expect("pool state poisoned");
+            state.remaining -= 1;
+            if state.remaining == 0 {
+                shared.main_cv.notify_one();
+            }
         }
-
-        // Wait for all jobs to complete
-        self.completion.wait_all();
-
-        // Extract results - unwrap is safe because we waited for all workers
-        let results = Arc::try_unwrap(results)
-            .ok()
-            .expect("all workers should have finished");
-        results
-            .into_inner()
-            .unwrap()
-            .into_iter()
-            .map(|opt| opt.expect("all results should be set"))
-            .collect()
     }
 }
 
 impl Drop for ThreadPool {
     fn drop(&mut self) {
-        // Drop the sender to close the channel, signaling workers to exit
-        drop(self.sender.take());
+        // Signal shutdown and wake all workers.
+        {
+            let mut state = self.shared.state.lock().expect("pool state poisoned");
+            debug_assert_eq!(
+                state.remaining, 0,
+                "pool dropped while a dispatch is still in flight"
+            );
+            state.shutdown = true;
+        }
+        self.shared.workers_cv.notify_all();
 
-        // Wait for all workers to finish
-        for worker in &mut self.workers {
-            if let Some(thread) = worker.thread.take() {
-                thread.join().expect("worker thread panicked");
-            }
+        for handle in self.workers.drain(..) {
+            handle
+                .join()
+                .expect("worker thread panicked during shutdown");
         }
     }
 }
@@ -252,12 +345,14 @@ impl Drop for ThreadPool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering::SeqCst;
 
     #[test]
     fn pool_creation() {
         let pool = ThreadPool::new(4);
         assert_eq!(pool.thread_count(), 4);
+        assert_eq!(<ThreadPool as SimulationPool>::worker_count(&pool), 4);
     }
 
     #[test]
@@ -267,70 +362,146 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "thread_count must be at least 1")]
+    #[should_panic(expected = "worker_count must be at least 1")]
     fn pool_with_zero_threads_panics() {
         let _ = ThreadPool::new(0);
     }
 
     #[test]
-    fn execute_batch_runs_all_jobs() {
+    fn each_worker_runs_once_per_call() {
         let pool = ThreadPool::new(4);
-        let counter = Arc::new(AtomicUsize::new(0));
+        let counts: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
 
-        let jobs: Vec<_> = (0..100)
-            .map(|_| {
-                let counter = Arc::clone(&counter);
-                move || {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-            })
+        pool.run_per_worker(&|i| {
+            counts[i].fetch_add(1, SeqCst);
+        });
+
+        for c in &counts {
+            assert_eq!(c.load(SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn sticky_worker_affinity() {
+        // Each "task" is uniquely assigned to one worker; over many calls the
+        // assignment must stay constant (bin-based affinity). We simulate the
+        // orchestrator's segment→worker mapping and verify tasks never migrate.
+        let pool = ThreadPool::new(4);
+        let worker_count = 4;
+        let task_count = 32;
+        let bins: Vec<Vec<usize>> = (0..worker_count)
+            .map(|w| (0..task_count).filter(|t| t % worker_count == w).collect())
             .collect();
 
-        pool.execute_batch(jobs);
+        // Record which thread ran which task on each call.
+        let observed: Vec<Mutex<Vec<thread::ThreadId>>> =
+            (0..task_count).map(|_| Mutex::new(Vec::new())).collect();
 
-        assert_eq!(counter.load(Ordering::SeqCst), 100);
-    }
+        for _ in 0..16 {
+            pool.run_per_worker(&|worker_idx| {
+                let tid = thread::current().id();
+                for &task in &bins[worker_idx] {
+                    observed[task].lock().unwrap().push(tid);
+                }
+            });
+        }
 
-    #[test]
-    fn execute_batch_with_empty_jobs() {
-        let pool = ThreadPool::new(4);
-        pool.execute_batch(Vec::<fn()>::new());
-        // Should not hang or panic
-    }
-
-    #[test]
-    fn execute_batch_with_results() {
-        let pool = ThreadPool::new(4);
-
-        let jobs: Vec<_> = (0..10).map(|i| move || i * 2).collect();
-
-        let results = pool.execute_batch_with_results(jobs);
-
-        assert_eq!(results.len(), 10);
-        for (i, &result) in results.iter().enumerate() {
-            assert_eq!(result, i * 2);
+        // Every task must have seen exactly one thread id across all calls.
+        for (task, slot) in observed.iter().enumerate() {
+            let history = slot.lock().unwrap();
+            assert_eq!(history.len(), 16, "task {task}: missing samples");
+            let first = history[0];
+            assert!(
+                history.iter().all(|&t| t == first),
+                "task {task} migrated threads: {:?}",
+                *history
+            );
         }
     }
 
     #[test]
-    fn execute_multiple_batches() {
+    fn scoped_borrow_non_static() {
+        // Prove the scoped-dispatch contract: the closure can borrow a
+        // stack-local `Vec` that does not outlive the call.
         let pool = ThreadPool::new(4);
-        let counter = Arc::new(AtomicUsize::new(0));
+        let data: Vec<u32> = vec![10, 20, 30, 40];
+        let sums: Vec<AtomicUsize> = (0..4).map(|_| AtomicUsize::new(0)).collect();
+
+        pool.run_per_worker(&|i| {
+            sums[i].store(data[i] as usize, SeqCst);
+        });
+
+        for (i, s) in sums.iter().enumerate() {
+            assert_eq!(s.load(SeqCst), data[i] as usize);
+        }
+    }
+
+    #[test]
+    fn multiple_calls_reuse_workers() {
+        let pool = ThreadPool::new(4);
+        let total = AtomicUsize::new(0);
 
         for _ in 0..5 {
-            let jobs: Vec<_> = (0..20)
-                .map(|_| {
-                    let counter = Arc::clone(&counter);
-                    move || {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .collect();
-
-            pool.execute_batch(jobs);
+            pool.run_per_worker(&|_i| {
+                total.fetch_add(1, SeqCst);
+            });
         }
 
-        assert_eq!(counter.load(Ordering::SeqCst), 100);
+        assert_eq!(total.load(SeqCst), 20);
+    }
+
+    #[test]
+    fn single_worker_pool_works() {
+        let pool = ThreadPool::new(1);
+        let touched = AtomicUsize::new(0);
+
+        pool.run_per_worker(&|i| {
+            assert_eq!(i, 0);
+            touched.fetch_add(1, SeqCst);
+        });
+
+        assert_eq!(touched.load(SeqCst), 1);
+    }
+
+    #[test]
+    #[should_panic(expected = "workerboom")]
+    fn panic_in_worker_propagates() {
+        let pool = ThreadPool::new(3);
+
+        pool.run_per_worker(&|i| {
+            if i == 1 {
+                panic!("workerboom");
+            }
+        });
+    }
+
+    #[test]
+    fn panic_in_one_worker_still_completes_others() {
+        let pool = ThreadPool::new(3);
+        let completions: Vec<AtomicUsize> = (0..3).map(|_| AtomicUsize::new(0)).collect();
+
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            pool.run_per_worker(&|i| {
+                completions[i].fetch_add(1, SeqCst);
+                if i == 0 {
+                    panic!("workerboom");
+                }
+            });
+        }));
+
+        assert!(caught.is_err());
+        // All workers must have started and recorded their completion before
+        // the panic was propagated — otherwise the pool would hang.
+        for c in &completions {
+            assert_eq!(c.load(SeqCst), 1);
+        }
+
+        // Pool must still be usable after a panic.
+        let seen = AtomicUsize::new(0);
+        pool.run_per_worker(&|_i| {
+            seen.fetch_add(1, SeqCst);
+        });
+        assert_eq!(seen.load(SeqCst), 3);
     }
 
     #[test]
@@ -339,38 +510,13 @@ mod tests {
 
         {
             let pool = ThreadPool::new(4);
-            let jobs: Vec<_> = (0..10)
-                .map(|_| {
-                    let counter = Arc::clone(&counter);
-                    move || {
-                        counter.fetch_add(1, Ordering::SeqCst);
-                    }
-                })
-                .collect();
-
-            pool.execute_batch(jobs);
+            let c = Arc::clone(&counter);
+            pool.run_per_worker(&|_i| {
+                c.fetch_add(1, SeqCst);
+            });
         }
-        // Pool is dropped here, workers should exit cleanly
+        // Pool is dropped here, workers should exit cleanly.
 
-        assert_eq!(counter.load(Ordering::SeqCst), 10);
-    }
-
-    #[test]
-    fn single_thread_pool_works() {
-        let pool = ThreadPool::new(1);
-        let counter = Arc::new(AtomicUsize::new(0));
-
-        let jobs: Vec<_> = (0..50)
-            .map(|_| {
-                let counter = Arc::clone(&counter);
-                move || {
-                    counter.fetch_add(1, Ordering::SeqCst);
-                }
-            })
-            .collect();
-
-        pool.execute_batch(jobs);
-
-        assert_eq!(counter.load(Ordering::SeqCst), 50);
+        assert_eq!(counter.load(SeqCst), 4);
     }
 }

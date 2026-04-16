@@ -95,7 +95,7 @@ Universe            ← global state: research, registries, power cycles, drone 
 ```
 
 - **`Universe`**: Top-level container holding worlds + global state.
-  - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, `drone_networks`, research state, config registries (slot_limit, transport_cost, stack_size), `current_tick`, `ThreadPool`.
+  - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, `drone_networks`, research state, config registries (slot_limit, transport_cost, stack_size), `current_tick`, `pool: Arc<dyn SimulationPool>` (default `ThreadPool`, caller-injectable via `new_with_pool`).
   - **Key methods**: `run()`, `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment()` (convenience → default world), `add_segment_to(world_id, ...)`, `segment(id)` (transparent lookup via reverse index), `mutate_segment()`, `state_hash()`, `snapshot()`.
   - **Power API forwarding**: `add_power_node()`, `connect_power_nodes()`, `add_passive_generator()`, `power_satisfaction()`, etc. are forwarded to the default world for backward-compatible single-World code (see `world/power_forwarding.rs`).
   - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the owning segment. No Universe-level fluid state exists.
@@ -123,6 +123,26 @@ Universe            ← global state: research, registries, power cycles, drone 
 
 - **`NodeId`**: `Factory(FactoryId)`, `Storage(StorageId)`, `StationSlot(StationRef, StationSlotId)`, or `Router(RouterId)`
 - **`GraphEdge`**: Unified edge type connecting a belt between two `GraphConnectionHandle` endpoints
+
+## Threading and Parallelism
+
+The simulation runs segments in parallel with **sticky segment→thread affinity**: segment X is dispatched to the same OS thread every tick so its cache-hot SoA state stays warm. Because the hot loop is memory-bandwidth-bound (load SoA, trivial math, store SoA, repeated across thousands of entities), affinity is a correctness-of-performance concern, not just a nice-to-have.
+
+- **`SimulationPool` trait** ([`factory_core::execution::SimulationPool`](../../crates/factory-core/src/execution/thread_pool.rs)). Narrow contract: `worker_count()` and `run_per_worker(f)`, where `f(i)` is invoked concurrently on each worker `i` and the call blocks until every invocation returns. Blocking is what makes the scoped-dispatch contract sound: callers can borrow non-`'static` data in `f` without `Arc` plumbing (same pattern as `std::thread::scope` / `rayon::ThreadPool::broadcast`).
+- **Default backend**: `ThreadPool`, a persistent-worker pool with per-worker dispatch slots (no shared MPMC queue, no work-stealing). Worker index → OS thread is stable for the pool's lifetime.
+- **Caller injection**: `Universe::new_with_pool(Arc<dyn SimulationPool>)`. Any pool that can broadcast one closure per worker works — notably `rayon::ThreadPool::broadcast`. Pools that only expose work-stealing `spawn` cannot preserve affinity and should use the default.
+- **Partitioning**: The orchestrator bins segments by `segment_id % worker_count` (deterministic, stable across ticks unless segments are added/removed). Bins are rebuilt per tick; the stable modulo guarantees the same segment→worker mapping.
+- **Drone phase**: Runs inside the same `run_per_worker` pass as segments. Drone work is assigned to the worker with the smallest segment bin (tiebreak: lowest index) — deterministic, load-balancing, and gives drone networks thread affinity too. `collect_pending_from_segments` drains segment outgoing queues into a snapshot *before* the pool dispatch, so drones reading the snapshot and segments refilling the queues do not observe each other; the 1-tick pipeline latency (segment writes tick N → drones pick up tick N+1) is inherent to the snapshot and independent of parallelism.
+- **Power network update (Phase 1)**: Same pattern — networks are binned by `network_id % worker_count` and updated through `run_per_worker`.
+- **Determinism**: Data structure ordering (BTreeMap/BTreeSet) and index-based network lookup preserve determinism. Thread scheduling does not affect simulation state. Bin partitioning and drone-worker selection are both deterministic functions of the current topology.
+
+### The single `unsafe`
+
+`factory-core` has `#![deny(unsafe_code)]` at the crate root with **exactly one** `#[allow(unsafe_code)]` opt-out: the lifetime transmute in [`ThreadPool::run_per_worker`](../../crates/factory-core/src/execution/thread_pool.rs). It hands a non-`'static` closure to persistent worker threads; soundness follows from the blocking contract — the function does not return until every worker has finished calling the closure, so the reference remains live for the whole use. See the SAFETY comment at the call site. Any new `unsafe` needs review-level justification.
+
+Invariant checks backing the `unsafe`:
+- Always-on: `in_flight` counter must be zero on return (`debug_assert!`); `catch_unwind` around every worker's `f` call so the barrier always signals, even on panic; drop-time check that no dispatch is in flight.
+- `sanity-check`-gated: per-worker `last_completed_generation` slot, compared against the expected generation on return. Catches cases where a worker is skipped or runs a stale generation.
 
 ## Buffer Design
 
