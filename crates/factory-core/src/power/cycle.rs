@@ -1,10 +1,10 @@
 //! Cyclic power modulation (day/night, wind, etc.).
 //!
 //! A [`PowerCycle`] defines a repeating piecewise-linear curve that produces
-//! a multiplier in `[0, POWER_SCALE]`. Cyclic generators register their
-//! peak power on a specific cycle; effective output = peak × multiplier / 1024.
+//! an intensity in `[0, POWER_SCALE]`. Cyclic generators register their
+//! peak power on a specific cycle; effective output = peak × intensity / 1024.
 //!
-//! The cycle only recomputes its multiplier every `update_interval` ticks,
+//! The cycle only recomputes its intensity every `update_interval` ticks,
 //! limiting the frequency of satisfaction recalculations and factory wakeups.
 
 use factory_types::Ticks;
@@ -20,11 +20,11 @@ pub struct PowerCycleId(pub u8);
 
 /// A repeating piecewise-linear power modulation curve.
 ///
-/// Keyframes define `(tick_offset, multiplier)` pairs sorted by `tick_offset`.
-/// Between keyframes the multiplier is linearly interpolated. The curve wraps
+/// Keyframes define `(tick_offset, intensity)` pairs sorted by `tick_offset`.
+/// Between keyframes the intensity is linearly interpolated. The curve wraps
 /// at `cycle_length`, interpolating from the last keyframe back to the first.
 ///
-/// The multiplier is only recomputed every `update_interval` ticks to limit
+/// The intensity is only recomputed every `update_interval` ticks to limit
 /// how often network satisfaction recalculates (and thus how often factories
 /// are woken).
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -32,20 +32,20 @@ pub struct PowerCycle {
     /// Length of one full cycle in ticks.
     cycle_length: Ticks,
 
-    /// Sorted keyframes: `(tick_offset, multiplier)`.
-    /// `tick_offset` is in `[0, cycle_length)`. `multiplier` is in `[0, POWER_SCALE]`.
+    /// Sorted keyframes: `(tick_offset, intensity)`.
+    /// `tick_offset` is in `[0, cycle_length)`. `intensity` is in `[0, POWER_SCALE]`.
     keyframes: Vec<(Ticks, u32)>,
 
-    /// Only recompute the multiplier every this many ticks.
+    /// Only recompute the intensity every this many ticks.
     update_interval: Ticks,
 
-    /// Current multiplier (0..=POWER_SCALE).
-    current_multiplier: u32,
+    /// Current intensity (0..=POWER_SCALE).
+    current_intensity: u32,
 
-    /// Multiplier before the most recent `update()` call (for change detection).
-    previous_multiplier: u32,
+    /// Intensity before the most recent `update()` call (for change detection).
+    previous_intensity: u32,
 
-    /// Tick when the multiplier was last recomputed.
+    /// Tick when the intensity was last recomputed.
     last_update_tick: Ticks,
 }
 
@@ -56,7 +56,7 @@ impl PowerCycle {
     ///
     /// Panics if `keyframes` is empty, `cycle_length` is 0, `update_interval`
     /// is 0, or any keyframe has `tick_offset >= cycle_length` or
-    /// `multiplier > POWER_SCALE`.
+    /// `intensity > POWER_SCALE`.
     pub fn new(
         cycle_length: Ticks,
         mut keyframes: Vec<(Ticks, u32)>,
@@ -65,26 +65,26 @@ impl PowerCycle {
         assert!(cycle_length > 0, "cycle_length must be > 0");
         assert!(!keyframes.is_empty(), "keyframes must not be empty");
         assert!(update_interval > 0, "update_interval must be > 0");
-        for &(offset, mult) in &keyframes {
+        for &(offset, intensity) in &keyframes {
             assert!(
                 offset < cycle_length,
                 "keyframe offset {offset} >= cycle_length {cycle_length}"
             );
             assert!(
-                mult as u64 <= POWER_SCALE,
-                "keyframe multiplier {mult} > POWER_SCALE ({POWER_SCALE})"
+                intensity as u64 <= POWER_SCALE,
+                "keyframe intensity {intensity} > POWER_SCALE ({POWER_SCALE})"
             );
         }
         keyframes.sort_by_key(|&(offset, _)| offset);
 
-        let initial_multiplier = Self::interpolate_keyframes(&keyframes, cycle_length, 0);
+        let initial_intensity = Self::interpolate_keyframes(&keyframes, cycle_length, 0);
 
         Self {
             cycle_length,
             keyframes,
             update_interval,
-            current_multiplier: initial_multiplier,
-            previous_multiplier: initial_multiplier,
+            current_intensity: initial_intensity,
+            previous_intensity: initial_intensity,
             last_update_tick: 0,
         }
     }
@@ -119,12 +119,12 @@ impl PowerCycle {
         Self::new(cycle_length, keyframes, update_interval)
     }
 
-    /// Updates the cycle multiplier for the given tick.
+    /// Updates the cycle intensity for the given tick.
     ///
     /// Only recomputes if at least `update_interval` ticks have elapsed since
     /// the last recomputation. On non-update ticks, `changed()` returns false.
     pub fn update(&mut self, current_tick: Ticks) {
-        self.previous_multiplier = self.current_multiplier;
+        self.previous_intensity = self.current_intensity;
 
         if current_tick.wrapping_sub(self.last_update_tick) < self.update_interval {
             return;
@@ -132,18 +132,18 @@ impl PowerCycle {
 
         self.last_update_tick = current_tick;
         let phase = current_tick % self.cycle_length;
-        self.current_multiplier =
+        self.current_intensity =
             Self::interpolate_keyframes(&self.keyframes, self.cycle_length, phase);
     }
 
-    /// Returns the current multiplier (0..=POWER_SCALE).
-    pub fn multiplier(&self) -> u32 {
-        self.current_multiplier
+    /// Returns the current intensity (0..=POWER_SCALE).
+    pub fn intensity(&self) -> u32 {
+        self.current_intensity
     }
 
-    /// Returns true if the multiplier changed on the most recent `update()` call.
+    /// Returns true if the intensity changed on the most recent `update()` call.
     pub fn changed(&self) -> bool {
-        self.current_multiplier != self.previous_multiplier
+        self.current_intensity != self.previous_intensity
     }
 
     /// Returns the cycle length in ticks.
@@ -211,7 +211,7 @@ impl std::fmt::Debug for PowerCycle {
             .field("cycle_length", &self.cycle_length)
             .field("keyframes", &self.keyframes)
             .field("update_interval", &self.update_interval)
-            .field("current_multiplier", &self.current_multiplier)
+            .field("current_intensity", &self.current_intensity)
             .finish()
     }
 }
@@ -224,10 +224,10 @@ mod tests {
     fn constant_cycle_always_returns_same_value() {
         // Single keyframe at tick 0 with full power
         let mut cycle = PowerCycle::new(1000, vec![(0, POWER_SCALE as u32)], 1);
-        assert_eq!(cycle.multiplier(), POWER_SCALE as u32);
+        assert_eq!(cycle.intensity(), POWER_SCALE as u32);
 
         cycle.update(500);
-        assert_eq!(cycle.multiplier(), POWER_SCALE as u32);
+        assert_eq!(cycle.intensity(), POWER_SCALE as u32);
         assert!(!cycle.changed());
     }
 
@@ -238,11 +238,11 @@ mod tests {
 
         // At tick 0: should be 0
         cycle.update(0);
-        assert_eq!(cycle.multiplier(), 0);
+        assert_eq!(cycle.intensity(), 0);
 
         // At midpoint (tick 500): should be ~half
         cycle.update(500);
-        let mid = cycle.multiplier();
+        let mid = cycle.intensity();
         assert!(
             (mid as i64 - POWER_SCALE as i64 / 2).unsigned_abs() <= 1,
             "midpoint was {mid}, expected ~{}",
@@ -257,11 +257,11 @@ mod tests {
 
         // Night (tick 0): should be 0
         cycle.update(0);
-        assert_eq!(cycle.multiplier(), 0);
+        assert_eq!(cycle.intensity(), 0);
 
         // Mid-dawn (tick 150): should be ~half
         cycle.update(150);
-        let dawn_mid = cycle.multiplier();
+        let dawn_mid = cycle.intensity();
         assert!(
             (dawn_mid as i64 - POWER_SCALE as i64 / 2).unsigned_abs() <= 1,
             "dawn mid was {dawn_mid}, expected ~{}",
@@ -270,11 +270,11 @@ mod tests {
 
         // Full day (tick 500): should be POWER_SCALE
         cycle.update(500);
-        assert_eq!(cycle.multiplier(), POWER_SCALE as u32);
+        assert_eq!(cycle.intensity(), POWER_SCALE as u32);
 
         // Mid-dusk (tick 850): should be ~half
         cycle.update(850);
-        let dusk_mid = cycle.multiplier();
+        let dusk_mid = cycle.intensity();
         assert!(
             (dusk_mid as i64 - POWER_SCALE as i64 / 2).unsigned_abs() <= 1,
             "dusk mid was {dusk_mid}, expected ~{}",
@@ -283,7 +283,7 @@ mod tests {
 
         // Night again (tick 950): should be 0
         cycle.update(950);
-        assert_eq!(cycle.multiplier(), 0);
+        assert_eq!(cycle.intensity(), 0);
     }
 
     #[test]
@@ -292,17 +292,17 @@ mod tests {
             PowerCycle::new(1000, vec![(0, 0), (500, POWER_SCALE as u32), (999, 0)], 100);
 
         // Initial state at tick 0
-        assert_eq!(cycle.multiplier(), 0);
+        assert_eq!(cycle.intensity(), 0);
 
         // Tick 50: within update_interval, should not recompute
         cycle.update(50);
         assert!(!cycle.changed());
-        assert_eq!(cycle.multiplier(), 0);
+        assert_eq!(cycle.intensity(), 0);
 
         // Tick 100: at update interval boundary, should recompute
         cycle.update(100);
         assert!(cycle.changed());
-        assert!(cycle.multiplier() > 0);
+        assert!(cycle.intensity() > 0);
     }
 
     #[test]
@@ -313,15 +313,15 @@ mod tests {
 
         // At tick 90: should be POWER_SCALE
         cycle.update(90);
-        assert_eq!(cycle.multiplier(), POWER_SCALE as u32);
+        assert_eq!(cycle.intensity(), POWER_SCALE as u32);
 
         // At tick 10: should be 0
         cycle.update(10);
-        assert_eq!(cycle.multiplier(), 0);
+        assert_eq!(cycle.intensity(), 0);
 
         // At tick 0 (between 90 and 10 wrapping): should be ~half
         cycle.update(100); // tick 100 = phase 0
-        let wrap_mid = cycle.multiplier();
+        let wrap_mid = cycle.intensity();
         assert!(
             (wrap_mid as i64 - POWER_SCALE as i64 / 2).unsigned_abs() <= 1,
             "wrap mid was {wrap_mid}, expected ~{}",
@@ -337,7 +337,7 @@ mod tests {
         cycle.update(0);
         assert!(!cycle.changed()); // 0 → 0, no change
 
-        // Update at tick 1: multiplier changes slightly
+        // Update at tick 1: intensity changes slightly
         cycle.update(1);
         // May or may not change depending on integer math
         // At tick 0→1 with span 500, delta 1024: 1024*1/500 = 2
@@ -373,8 +373,8 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "keyframe multiplier")]
-    fn keyframe_multiplier_out_of_range_panics() {
+    #[should_panic(expected = "keyframe intensity")]
+    fn keyframe_intensity_out_of_range_panics() {
         PowerCycle::new(100, vec![(0, POWER_SCALE as u32 + 1)], 1);
     }
 }

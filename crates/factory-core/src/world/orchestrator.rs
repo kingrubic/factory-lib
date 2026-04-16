@@ -601,17 +601,17 @@ impl Universe {
         self.default_world_mut().add_power_cycle(cycle)
     }
 
-    /// Returns the current multiplier for a power cycle (0-1024).
-    pub fn power_cycle_multiplier(&self, id: crate::power::PowerCycleId) -> u32 {
-        self.default_world().power_cycle_multiplier(id)
+    /// Returns the current intensity for a power cycle (0-1024).
+    pub fn power_cycle_intensity(&self, id: crate::power::PowerCycleId) -> u32 {
+        self.default_world().power_cycle_intensity(id)
     }
 
-    /// Computes cyclic multipliers from the default world's power cycles.
-    pub fn cyclic_multipliers(&self) -> Vec<u32> {
+    /// Computes cyclic intensities from the default world's power cycles.
+    pub fn cyclic_intensities(&self) -> Vec<u32> {
         self.default_world()
             .power_cycles
             .iter()
-            .map(|c| c.multiplier())
+            .map(|c| c.intensity())
             .collect()
     }
 
@@ -2229,7 +2229,7 @@ impl Universe {
         {
             let _span = info_span!("power_phase").entered();
 
-            // Update power cycles and collect multipliers.
+            // Update power cycles and collect intensities.
             // Direct field access (not `default_world_mut()`) so the borrow
             // of `self.worlds` stays disjoint from `&self.pool` below.
             let dw = self
@@ -2241,11 +2241,11 @@ impl Universe {
                 cycle.update(current_tick);
                 any_cycle_changed |= cycle.changed();
             }
-            let cyclic_multipliers: Vec<u32> =
-                dw.power_cycles.iter().map(|c| c.multiplier()).collect();
+            let cyclic_intensities: Vec<u32> =
+                dw.power_cycles.iter().map(|c| c.intensity()).collect();
 
             dw.update_power_networks(
-                &cyclic_multipliers,
+                &cyclic_intensities,
                 any_cycle_changed,
                 current_tick,
                 &*self.pool,

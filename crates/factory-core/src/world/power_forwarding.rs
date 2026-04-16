@@ -276,26 +276,26 @@ impl Universe {
         self.default_world_mut().remove_power_node(node_id)
     }
 
-    /// Connects two power nodes. Computes cyclic multipliers from the default world.
+    /// Connects two power nodes. Computes cyclic intensities from the default world.
     pub fn connect_power_nodes(
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
-        let cyclic_multipliers = self.cyclic_multipliers();
+        let cyclic_intensities = self.cyclic_intensities();
         self.default_world_mut()
-            .connect_power_nodes(a, b, &cyclic_multipliers)
+            .connect_power_nodes(a, b, &cyclic_intensities)
     }
 
-    /// Disconnects two power nodes. Computes cyclic multipliers from the default world.
+    /// Disconnects two power nodes. Computes cyclic intensities from the default world.
     pub fn disconnect_power_nodes(
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
-        let cyclic_multipliers = self.cyclic_multipliers();
+        let cyclic_intensities = self.cyclic_intensities();
         self.default_world_mut()
-            .disconnect_power_nodes(a, b, &cyclic_multipliers)
+            .disconnect_power_nodes(a, b, &cyclic_intensities)
     }
 
     // =========================================================================

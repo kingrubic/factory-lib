@@ -239,7 +239,7 @@ pub struct NetworkStats {
     pub capacity: Power,
     /// Total peak cyclic supply across all cycles.
     pub cyclic_supply: Power,
-    /// Current effective cyclic production (peak × multiplier / POWER_SCALE for each cycle).
+    /// Current effective cyclic production (peak × intensity / POWER_SCALE for each cycle).
     pub cyclic_production: Power,
     /// Current energy pool level from attached buffers (Joules).
     pub pool_level: Energy,

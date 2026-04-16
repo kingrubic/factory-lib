@@ -160,7 +160,7 @@ impl PowerNetwork {
     ///
     /// Cyclic generators produce power modulated by a [`PowerCycle`](super::cycle::PowerCycle).
     /// Their peak output is registered here; effective output each tick is
-    /// `peak_power × cycle_multiplier / POWER_SCALE`.
+    /// `peak_power × cycle_intensity / POWER_SCALE`.
     pub fn add_cyclic_generator(&mut self, cycle_id: PowerCycleId, peak_power: Power) {
         if let Some(entry) = self
             .cyclic_supplies
@@ -281,7 +281,7 @@ impl PowerNetwork {
     /// then recalculates satisfaction if dirty or if the pool crossed a boundary
     /// (empty ↔ non-empty) that changes the satisfaction regime.
     ///
-    /// `cyclic_multipliers` is indexed by `PowerCycleId.0`; pass `&[]` when
+    /// `cyclic_intensities` is indexed by `PowerCycleId.0`; pass `&[]` when
     /// no power cycles are registered.
     ///
     /// Call this once per tick during the power phase.
@@ -291,14 +291,14 @@ impl PowerNetwork {
     /// Use this after topology mutations (merge/split) to ensure
     /// `satisfaction()` reflects transferred production/consumption before
     /// the next tick. Does nothing if the network isn't dirty.
-    pub fn flush_satisfaction(&mut self, cyclic_multipliers: &[u32]) {
+    pub fn flush_satisfaction(&mut self, cyclic_intensities: &[u32]) {
         if self.dirty.load(Ordering::Acquire) {
-            self.recalculate_satisfaction(cyclic_multipliers);
+            self.recalculate_satisfaction(cyclic_intensities);
             self.dirty.store(false, Ordering::Release);
         }
     }
 
-    pub fn update(&mut self, current_tick: Ticks, cyclic_multipliers: &[u32]) {
+    pub fn update(&mut self, current_tick: Ticks, cyclic_intensities: &[u32]) {
         // Clear transition state from previous tick.
         // If recalculate_satisfaction runs, it will set previous to the pre-change value.
         // If not dirty, previous stays equal to current, so no transition detected.
@@ -310,14 +310,14 @@ impl PowerNetwork {
         let pool_was_empty = self.pool_level == 0;
 
         // Advance pool by net surplus/deficit
-        self.update_pool(cyclic_multipliers);
+        self.update_pool(cyclic_intensities);
 
         // Check if pool crossed a boundary that changes satisfaction regime
         let pool_is_empty = self.pool_level == 0;
         let pool_boundary_crossed = pool_was_empty != pool_is_empty;
 
         if self.dirty.load(Ordering::Acquire) || pool_boundary_crossed {
-            self.recalculate_satisfaction(cyclic_multipliers);
+            self.recalculate_satisfaction(cyclic_intensities);
             self.dirty.store(false, Ordering::Release);
         }
     }
@@ -397,7 +397,7 @@ impl PowerNetwork {
 
     /// Returns the total production capacity per tick (passive + online fuel).
     ///
-    /// Does not include cyclic supply (which varies with the cycle multiplier).
+    /// Does not include cyclic supply (which varies with the cycle intensity).
     pub fn total_production(&self) -> Power {
         self.passive_supply + self.online_fuel_capacity.load(Ordering::Acquire)
     }
@@ -405,7 +405,7 @@ impl PowerNetwork {
     /// Marks the network dirty so satisfaction is recalculated on the next `update()`.
     ///
     /// Takes `&self` (not `&mut self`) because the dirty flag is atomic.
-    /// Used by the orchestrator when cyclic multipliers change.
+    /// Used by the orchestrator when cyclic intensities change.
     pub fn mark_dirty(&self) {
         self.dirty.store(true, Ordering::Release);
     }
@@ -549,15 +549,15 @@ impl PowerNetwork {
 
     // === Internal ===
 
-    /// Computes total production including cyclic supply at current multipliers.
-    fn total_production_with_cyclic(&self, cyclic_multipliers: &[u32]) -> Power {
+    /// Computes total production including cyclic supply at current intensities.
+    fn total_production_with_cyclic(&self, cyclic_intensities: &[u32]) -> Power {
         let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
         let cyclic_effective: u64 = self
             .cyclic_supplies
             .iter()
             .map(|(id, peak)| {
-                let mult = cyclic_multipliers.get(id.0 as usize).copied().unwrap_or(0);
-                ((*peak as u128 * mult as u128) >> POWER_SHIFT) as u64
+                let intensity = cyclic_intensities.get(id.0 as usize).copied().unwrap_or(0);
+                ((*peak as u128 * intensity as u128) >> POWER_SHIFT) as u64
             })
             .sum();
         self.passive_supply + online_fuel + cyclic_effective
@@ -567,12 +567,12 @@ impl PowerNetwork {
     ///
     /// Power rates are integer J/tick, so no fractional accumulator is needed
     /// (unlike FluidNetwork which uses scaled rates).
-    fn update_pool(&mut self, cyclic_multipliers: &[u32]) {
+    fn update_pool(&mut self, cyclic_intensities: &[u32]) {
         if self.pool_capacity == 0 {
             return;
         }
 
-        let total_prod = self.total_production_with_cyclic(cyclic_multipliers);
+        let total_prod = self.total_production_with_cyclic(cyclic_intensities);
         let active_consumption =
             self.online_consumption.load(Ordering::Acquire) + self.passive_consumption;
 
@@ -593,9 +593,9 @@ impl PowerNetwork {
     /// This ensures exact power accounting for lazy factory evaluation.
     ///
     /// Total production includes passive generators, online fuel capacity,
-    /// and cyclic generators at their current multipliers.
+    /// and cyclic generators at their current intensities.
     /// Consumption uses only online_consumption (mid-cycle factories), not total_consumption.
-    fn recalculate_satisfaction(&mut self, cyclic_multipliers: &[u32]) {
+    fn recalculate_satisfaction(&mut self, cyclic_intensities: &[u32]) {
         // Flush pending power at OLD rate before changing satisfaction
         let elapsed = self.current_tick.saturating_sub(self.last_delivery_tick);
         if elapsed > 0 {
@@ -605,7 +605,7 @@ impl PowerNetwork {
 
         self.previous_satisfaction = self.current_satisfaction;
 
-        let total_prod = self.total_production_with_cyclic(cyclic_multipliers);
+        let total_prod = self.total_production_with_cyclic(cyclic_intensities);
 
         // Active consumption = mid-cycle factories + always-on passive consumers
         let active_consumption =
@@ -1289,34 +1289,34 @@ mod tests {
     // =========================================================================
 
     #[test]
-    fn cyclic_supply_at_full_multiplier() {
+    fn cyclic_supply_at_full_intensity() {
         let mut network = PowerNetwork::new();
         network.add_cyclic_generator(PowerCycleId(0), 100);
         network.report_consumer_online(100);
 
-        // Full multiplier (1024) → 100 effective supply, 100 consumption → 100%
+        // Full intensity (1024) → 100 effective supply, 100 consumption → 100%
         network.update(1, &[POWER_SCALE as u32]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
     #[test]
-    fn cyclic_supply_at_half_multiplier() {
+    fn cyclic_supply_at_half_intensity() {
         let mut network = PowerNetwork::new();
         network.add_cyclic_generator(PowerCycleId(0), 100);
         network.report_consumer_online(100);
 
-        // Half multiplier (512) → 50 effective supply, 100 consumption → 50%
+        // Half intensity (512) → 50 effective supply, 100 consumption → 50%
         network.update(1, &[POWER_SCALE as u32 / 2]);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
     }
 
     #[test]
-    fn cyclic_supply_at_zero_multiplier() {
+    fn cyclic_supply_at_zero_intensity() {
         let mut network = PowerNetwork::new();
         network.add_cyclic_generator(PowerCycleId(0), 100);
         network.report_consumer_online(100);
 
-        // Zero multiplier → 0 effective supply → 0%
+        // Zero intensity → 0 effective supply → 0%
         network.update(1, &[0]);
         assert_eq!(network.satisfaction(), 0);
     }
@@ -1328,7 +1328,7 @@ mod tests {
         network.add_cyclic_generator(PowerCycleId(0), 100);
         network.report_consumer_online(100);
 
-        // 50 passive + 50 cyclic (half multiplier) = 100 vs 100 consumption → 100%
+        // 50 passive + 50 cyclic (half intensity) = 100 vs 100 consumption → 100%
         network.update(1, &[POWER_SCALE as u32 / 2]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
@@ -1357,7 +1357,7 @@ mod tests {
         network.add_cyclic_generator(PowerCycleId(0), 200);
         network.report_consumer_online(100);
 
-        // 200 cyclic at full multiplier - 100 consumption = 100 surplus per tick
+        // 200 cyclic at full intensity - 100 consumption = 100 surplus per tick
         network.update(1, &[POWER_SCALE as u32]);
         assert_eq!(network.pool_level(), 100);
         assert_eq!(network.satisfaction(), POWER_SCALE);
@@ -1384,7 +1384,7 @@ mod tests {
         network.add_cyclic_generator(PowerCycleId(0), 100);
         network.report_consumer_online(100);
 
-        // Initialize at full multiplier → 100% satisfaction
+        // Initialize at full intensity → 100% satisfaction
         network.update(0, &[POWER_SCALE as u32]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
@@ -1394,7 +1394,7 @@ mod tests {
         }
         assert_eq!(network.power_delivered(5), 5 * POWER_SCALE);
 
-        // Drop to half multiplier → 50% satisfaction
+        // Drop to half intensity → 50% satisfaction
         network.mark_dirty();
         network.update(6, &[POWER_SCALE as u32 / 2]);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);

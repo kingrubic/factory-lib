@@ -1071,7 +1071,7 @@ impl World {
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
-        cyclic_multipliers: &[u32],
+        cyclic_intensities: &[u32],
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
         let result = self.power_node_graph.connect_nodes(a, b)?;
 
@@ -1086,7 +1086,7 @@ impl World {
             // pre-merge cached value (e.g. 0% for an empty consumer network that
             // just gained a fuel generator via merge).
             if let Some(net) = self.power_networks.get_mut(result.resulting_network) {
-                net.flush_satisfaction(cyclic_multipliers);
+                net.flush_satisfaction(cyclic_intensities);
             }
 
             // Collect ALL consumers on the merged network (both sides).
@@ -1132,7 +1132,7 @@ impl World {
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
-        cyclic_multipliers: &[u32],
+        cyclic_intensities: &[u32],
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
         let mut alloc = crate::power::PowerNetAlloc::new(
             &mut self.power_networks,
@@ -1334,7 +1334,7 @@ impl World {
         if result.did_split() {
             for network_id in [result.network_a, result.network_b] {
                 if let Some(net) = self.power_networks.get_mut(network_id) {
-                    net.flush_satisfaction(cyclic_multipliers);
+                    net.flush_satisfaction(cyclic_intensities);
                 }
             }
         }
@@ -1774,7 +1774,7 @@ impl World {
                 let mult = self
                     .power_cycles
                     .get(id.0 as usize)
-                    .map(|c| c.multiplier())
+                    .map(|c| c.intensity())
                     .unwrap_or(0);
                 ((*peak as u128 * mult as u128) >> crate::power::POWER_SHIFT) as u64
             })
@@ -1932,18 +1932,18 @@ impl World {
         id
     }
 
-    /// Returns the current multiplier for a power cycle (0-1024).
-    pub fn power_cycle_multiplier(&self, id: crate::power::PowerCycleId) -> u32 {
+    /// Returns the current intensity for a power cycle (0-1024).
+    pub fn power_cycle_intensity(&self, id: crate::power::PowerCycleId) -> u32 {
         self.power_cycles
             .get(id.0 as usize)
-            .map(|c| c.multiplier())
+            .map(|c| c.intensity())
             .unwrap_or(crate::power::POWER_SCALE as u32)
     }
 
     /// Adds a cyclic generator bound to a power node.
     ///
     /// The generator's effective output each tick is
-    /// `peak_power × cycle_multiplier / POWER_SCALE`.
+    /// `peak_power × cycle_intensity / POWER_SCALE`.
     pub fn add_cyclic_generator(
         &mut self,
         node: PowerNodeId,
@@ -2574,7 +2574,7 @@ impl World {
     /// this collapses to a serial loop on that worker.
     pub(super) fn update_power_networks(
         &mut self,
-        cyclic_multipliers: &[u32],
+        cyclic_intensities: &[u32],
         any_cycle_changed: bool,
         current_tick: Ticks,
         pool: &dyn crate::execution::SimulationPool,
@@ -2583,7 +2583,7 @@ impl World {
             return;
         }
 
-        // Mark networks with cyclic supply as dirty when any cycle multiplier changed.
+        // Mark networks with cyclic supply as dirty when any cycle intensity changed.
         if any_cycle_changed {
             for network in self.power_networks.values() {
                 if network.has_cyclic_supply() {
@@ -2592,14 +2592,25 @@ impl World {
             }
         }
 
+        // Partition networks across workers by `id.idx() % worker_count`,
+        // stable across ticks → same worker updates the same network every
+        // tick (cache affinity). `iter_mut` yields N disjoint `&mut`, so
+        // regrouping them by stride preserves disjointness.
         let worker_count = pool.worker_count();
         let mut bins: Vec<Vec<&mut PowerNetwork>> = (0..worker_count).map(|_| Vec::new()).collect();
         for (id, net) in self.power_networks.iter_mut() {
             bins[id.idx() % worker_count].push(net);
         }
-        // `Mutex<Option<Vec<&mut _>>>` moves the `!Sync` `Vec<&mut _>` into
-        // the `Fn + Sync` closure. Each bin is taken exactly once per tick —
-        // uncontended, ~10ns per worker.
+
+        // Move the `!Sync` `Vec<&mut PowerNetwork>` into the `Fn + Sync`
+        // closure via a `Mutex`. The `Option` lets a worker `take()` its
+        // bin by value — needed because iterating a `Vec<&mut T>` under a
+        // `MutexGuard` would yield `&mut &mut T` rather than `&mut T`, and
+        // `update()` needs the inner mutable borrow. The `Option` also
+        // doubles as a single-use invariant check: the `.expect(...)`
+        // catches any contract violation from `run_per_worker` where a
+        // worker index is invoked twice. Lock overhead is negligible
+        // (uncontended, ~10ns per worker per tick).
         let bin_cells: Vec<Mutex<Option<Vec<&mut PowerNetwork>>>> =
             bins.into_iter().map(|b| Mutex::new(Some(b))).collect();
         let bin_cells_ref = &bin_cells;
@@ -2611,7 +2622,7 @@ impl World {
                 .take()
                 .expect("bin taken exactly once per tick");
             for net in bin {
-                net.update(current_tick, cyclic_multipliers);
+                net.update(current_tick, cyclic_intensities);
             }
         });
     }
