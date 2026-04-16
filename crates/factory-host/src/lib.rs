@@ -429,6 +429,21 @@ impl ListenHost {
         Ok(())
     }
 
+    /// Removes a segment from the shared world and mirrors the removal
+    /// onto the local client's assigned-segment set. Clears render caches
+    /// for the segment.
+    ///
+    /// Returns `true` if the segment existed and was removed, `false` if
+    /// it did not exist.
+    pub fn remove_segment(&mut self, segment_id: SegmentId) -> bool {
+        if !self.client.remove_segment(segment_id) {
+            return false;
+        }
+        self.server
+            .remove_client_segment(LISTEN_HOST_LOCAL_CLIENT, segment_id);
+        true
+    }
+
     /// Mutates a segment via a closure. Direct client-side path; see the
     /// module docs — prefer `server_view().process(ClientMutation { .. })`
     /// for gameplay mutations.
@@ -737,18 +752,25 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     error: rejection.error,
                 });
             }
+            // The in-process local client should never be disconnected:
+            // the loopback stamps liveness every tick. If this fires,
+            // there is a bug in the liveness/resync bookkeeping.
+            ServerOutput::DisconnectClient { client, reason } => {
+                debug_assert_ne!(
+                    client, LISTEN_HOST_LOCAL_CLIENT,
+                    "listen-host local client disconnected by its own server: {reason}"
+                );
+            }
             // Boundary-invisible: listen-host shares memory with the
             // server, so the welcome / snapshot / per-server TickCompleted
-            // signals have no analog on the local client side. A
-            // disconnect on the local client handle would indicate a bug
-            // in liveness bookkeeping (the loopback stamps liveness
-            // every tick), so we deliberately drop it rather than
-            // propagate.
+            // signals have no analog on the local client side. Non-local-
+            // client `SendTick` / `RejectMutation` are outputs addressed
+            // to other registered clients (e.g. synthetic test handles)
+            // and are not observable at the local client boundary.
             ServerOutput::SendTick { .. }
             | ServerOutput::SendWelcome { .. }
             | ServerOutput::SendWorldSnapshot { .. }
             | ServerOutput::RejectMutation { .. }
-            | ServerOutput::DisconnectClient { .. }
             | ServerOutput::TickCompleted { .. } => {}
         }
     }

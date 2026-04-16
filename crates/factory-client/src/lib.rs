@@ -501,6 +501,10 @@ impl NetworkedClient {
             } => self.handle_world_snapshot(*snapshot, pending_mutations),
             ClientInput::Disconnected => {
                 self.client.state = ClientState::Disconnected;
+                // Clear the in-flight resync flag so that a reconnected
+                // client doesn't stay stuck in "awaiting resync" from a
+                // previous session.
+                self.client.awaiting_resync = false;
                 vec![]
             }
         }
@@ -2133,10 +2137,19 @@ impl NetworkedClient {
             }
         }
 
-        // In networked mode, also send ack
-        outputs.push(ClientOutput::SendTickAck {
-            tick: self.current_tick(),
-        });
+        // In networked mode, send ack — BUT suppress while awaiting a
+        // resync snapshot. If the client keeps acking while desynced, a
+        // pre-snapshot ack can fool the server into transitioning back to
+        // Healthy before the snapshot arrives (or even if it's lost in
+        // transit). Suppressing acks lets the server's RESYNC_TIMEOUT fire
+        // cleanly when the snapshot is lost, and the first post-snapshot
+        // ack (after handle_world_snapshot clears the flag) is the genuine
+        // signal that the client is back in sync.
+        if !self.client.awaiting_resync {
+            outputs.push(ClientOutput::SendTickAck {
+                tick: self.current_tick(),
+            });
+        }
 
         outputs
     }

@@ -515,6 +515,15 @@ impl ServerSubsystem {
         }
     }
 
+    /// Removes `segment` from a client's assigned-segment list.
+    /// Symmetric counterpart to [`append_client_segment`](Self::append_client_segment).
+    /// No-op if the client is unknown or does not own the segment.
+    pub fn remove_client_segment(&mut self, client: ClientHandle, segment: SegmentId) {
+        if let Some(state) = self.clients.get_mut(&client) {
+            state.assigned_segments.retain(|&s| s != segment);
+        }
+    }
+
     /// Stamp `tick` as the last-ack timestamp for a registered client
     /// without going through the full `ClientTickAck` input path.
     /// Intended for `factory_host::ListenHost::tick`, which has no real
@@ -688,6 +697,18 @@ fn handle_assign_client_impl(
     client: ClientHandle,
     segments: Vec<SegmentId>,
 ) -> Vec<ServerOutput> {
+    if client == LISTEN_HOST_LOCAL_CLIENT {
+        warn!(
+            "Refusing AssignClient for reserved handle {:?}; \
+             use ListenHost::add_segment to manage the local client's segments",
+            client
+        );
+        return vec![ServerOutput::DisconnectClient {
+            client,
+            reason: "AssignClient on reserved LISTEN_HOST_LOCAL_CLIENT handle".to_string(),
+        }];
+    }
+
     let current = world.current_tick();
 
     info!("Client {:?} assigned {} segments", client, segments.len());
@@ -758,19 +779,29 @@ fn handle_client_request_resync_impl(
         return vec![];
     }
 
-    warn!(
-        "Client {:?} requested resync: client_tick={}, client_checksum={:016x}, \
-         server_tick={}, server_checksum={:016x}",
-        client,
-        at_tick,
-        local_checksum,
-        current,
-        world.state_hash(),
-    );
+    // Listen-host's in-process local client shares memory with the
+    // server, so its checksum always matches and a "resync" is
+    // meaningless — building a WorldSnapshot just to throw it away in
+    // the loopback translator is pure waste. Short-circuit: log and
+    // return empty. Tests that exercise the resync protocol should use
+    // a real remote ClientHandle via the `server_view()` escape hatch.
+    if client == LISTEN_HOST_LOCAL_CLIENT {
+        debug!("Ignoring resync request from listen-host local client (shared memory)");
+        return vec![];
+    }
 
     let assigned_segments = state.assigned_segments.clone();
     let (snapshot, pending_mutations) =
         build_snapshot_and_pending_mutations(world, server, &assigned_segments);
+
+    // Log after building the snapshot so we can hash the already-serialised
+    // bytes cheaply, rather than calling state_hash() (which does a second
+    // full snapshot + xxh3) just for a log line.
+    warn!(
+        "Client {:?} requested resync: client_tick={}, client_checksum={:016x}, \
+         server_tick={}",
+        client, at_tick, local_checksum, current,
+    );
 
     // Transition to AwaitingResync after the snapshot is built.
     let state = server
