@@ -15,7 +15,8 @@ pub use segments::*;
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Storage};
 use factory_core::world::{Segment, Universe};
 use factory_types::{
-    CompactPower, ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId,
+    CompactPower, ItemType, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef,
+    SegmentId, SlotLimitConfigId, WorldId,
 };
 
 // =============================================================================
@@ -112,6 +113,27 @@ pub fn add_power_network(universe: &mut Universe, power: Power) -> (PowerNodeId,
         .attach_passive_generator(_gen, power_node)
         .expect("node should exist");
     (power_node, network)
+}
+
+/// Adds a power node + passive generator to a specific world.
+///
+/// Returns universe-scoped `PowerNodeRef` and `PowerNetworkRef`. Counterpart to
+/// [`add_power_network`] for non-default worlds.
+pub fn add_power_network_in(
+    universe: &mut Universe,
+    world_id: WorldId,
+    power: Power,
+) -> (PowerNodeRef, PowerNetworkRef) {
+    let node_ref = universe.add_power_node_in(world_id);
+    let net_ref = universe
+        .network_for_node_ref(node_ref)
+        .expect("power node should have network");
+    let world = universe.world_mut(world_id).expect("world should exist");
+    let generator = world.add_passive_generator(power as CompactPower);
+    world
+        .attach_passive_generator(generator, node_ref.local)
+        .expect("node should exist");
+    (node_ref, net_ref)
 }
 
 // =============================================================================

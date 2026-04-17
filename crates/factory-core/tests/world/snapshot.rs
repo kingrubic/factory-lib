@@ -1231,3 +1231,14 @@ fn save_bytes_rejects_truncated_gzip() {
         other => panic!("expected Io for truncated gzip, got {:?}", other),
     }
 }
+
+/// Multi-world `UniverseSnapshot` is not implemented (gh #93). Calling
+/// `snapshot()` on a multi-world `Universe` must panic loudly so callers
+/// don't silently lose non-default world state.
+#[test]
+#[should_panic(expected = "gh #93")]
+fn snapshot_panics_on_multi_world() {
+    let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.snapshot();
+}

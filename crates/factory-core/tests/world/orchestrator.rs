@@ -767,3 +767,223 @@ fn segment_local_capacity_broadcasting() {
 // Buffer filter tests (removed: set_buffer_filters and
 // set_factory_buffer_filters APIs were removed from Universe)
 // =========================================================================
+
+// =========================================================================
+// Multi-world tests
+//
+// These cover the runtime that multi-world `Universe::run()` enables:
+// - per-world segment-id allocation (regression for the pre-fix collision)
+// - independent power phase per world
+// - cross-world isolation under starvation
+// - cross-world connection rejection
+// =========================================================================
+
+use factory_core::power::PowerNodeError;
+use factory_types::{PowerNetworkRef, PowerNodeRef, WorldCoords};
+
+use super::super::common::add_power_network_in;
+
+/// Helper: build a powered source factory for a specific world. The factory
+/// produces 2 of `item_type` per cycle and consumes `consumer_power` per tick.
+fn powered_source_segment(
+    universe: &mut Universe,
+    world_id: factory_types::WorldId,
+    item_type: factory_types::ItemType,
+    power_node: PowerNodeRef,
+    consumer_power: u64,
+) -> SegmentId {
+    assert_eq!(
+        power_node.world, world_id,
+        "node must belong to target world"
+    );
+    let segment = SegmentBuilder::new()
+        .factory(
+            FactoryBuilder::source(item_type, 2, 1)
+                .with_power_consumer(power_node.local, consumer_power),
+        )
+        .build();
+    universe
+        .add_segment_to(world_id, segment)
+        .expect("add_segment_to should succeed")
+}
+
+fn factory_output_count(universe: &Universe, segment_id: SegmentId) -> u16 {
+    let seg = universe.segment(segment_id).unwrap();
+    let guard = seg.lock().unwrap();
+    let buf = guard.factory_arrays().output_buffer_ids(FactoryId::new(0))[0];
+    guard.connection_buffers().buffered_item_count(buf)
+}
+
+/// Step 1 regression: segments minted via `add_segment_to` get
+/// universe-unique IDs, even when added to different worlds. Pre-fix, two
+/// worlds' first calls both minted `SegmentId(0, 0)`, silently corrupting
+/// `segment_to_world`.
+#[test]
+fn segment_ids_are_universe_unique_across_worlds() {
+    let mut universe = Universe::new_sequential();
+    let world_a = universe.default_world_id();
+    let world_b = universe.add_world(WorldCoords::default());
+
+    let seg_a = universe
+        .add_segment_to(world_a, SegmentBuilder::new().build())
+        .expect("add to world A");
+    let seg_b = universe
+        .add_segment_to(world_b, SegmentBuilder::new().build())
+        .expect("add to world B");
+
+    assert_ne!(
+        seg_a, seg_b,
+        "segments in different worlds must get distinct IDs"
+    );
+    assert!(universe.has_segment(seg_a));
+    assert!(universe.has_segment(seg_b));
+    assert_eq!(universe.world_for_segment(seg_a), Some(world_a));
+    assert_eq!(universe.world_for_segment(seg_b), Some(world_b));
+}
+
+/// Two worlds, each with its own power node + generator + powered source
+/// factory. After 5 ticks each factory should have produced output
+/// independently.
+#[test]
+fn two_worlds_run_basic() {
+    let mut universe = Universe::new_sequential();
+    let world_a = universe.default_world_id();
+    let world_b = universe.add_world(WorldCoords::default());
+
+    let (node_a, _net_a) = add_power_network_in(&mut universe, world_a, 1000);
+    let (node_b, _net_b) = add_power_network_in(&mut universe, world_b, 1000);
+
+    let seg_a = powered_source_segment(&mut universe, world_a, 1, node_a, 100);
+    let seg_b = powered_source_segment(&mut universe, world_b, 2, node_b, 100);
+
+    for _ in 0..5 {
+        universe.run();
+    }
+
+    assert!(
+        factory_output_count(&universe, seg_a) > 0,
+        "world A factory should produce output"
+    );
+    assert!(
+        factory_output_count(&universe, seg_b) > 0,
+        "world B factory should produce output"
+    );
+}
+
+/// Cross-world isolation: starving world A's network must not affect
+/// world B's network. This catches per-world `PowerNetworkId` collisions —
+/// pre-Phase 2 fix, world B's factory would see world A's starved
+/// satisfaction because both worlds allocate network id 0.
+#[test]
+fn two_worlds_isolation_under_starvation() {
+    let mut universe = Universe::new_sequential();
+    let world_a = universe.default_world_id();
+    let world_b = universe.add_world(WorldCoords::default());
+
+    // World A: power node, NO generator → 0% satisfaction.
+    let node_a = universe.add_power_node_in(world_a);
+    let net_a = universe.network_for_node_ref(node_a).unwrap();
+
+    // World B: power node + generator → 100% satisfaction.
+    let (node_b, net_b) = add_power_network_in(&mut universe, world_b, 1000);
+
+    let seg_a = powered_source_segment(&mut universe, world_a, 1, node_a, 100);
+    let seg_b = powered_source_segment(&mut universe, world_b, 2, node_b, 100);
+
+    for _ in 0..5 {
+        universe.run();
+    }
+
+    assert_eq!(
+        universe.power_satisfaction_ref(net_a),
+        0,
+        "world A network should be fully starved"
+    );
+    assert_eq!(
+        universe.power_satisfaction_ref(net_b),
+        factory_core::power::POWER_SCALE,
+        "world B network should be 100% satisfied"
+    );
+
+    assert_eq!(
+        factory_output_count(&universe, seg_a),
+        0,
+        "world A factory must stall (no power)"
+    );
+    assert!(
+        factory_output_count(&universe, seg_b) > 0,
+        "world B factory must produce despite world A starvation"
+    );
+}
+
+/// Multi-world determinism across thread counts. Builds the same two-world
+/// layout twice (1 worker vs 4 workers) and compares per-world per-segment
+/// output every tick. `state_hash()` is single-world only (gh #93), so we
+/// compare segment outputs directly instead.
+#[test]
+fn two_worlds_determinism_threads() {
+    fn build(thread_count: usize) -> (Universe, SegmentId, SegmentId) {
+        let mut universe = Universe::new_with_threads(thread_count);
+        let world_a = universe.default_world_id();
+        let world_b = universe.add_world(WorldCoords::default());
+        let (node_a, _) = add_power_network_in(&mut universe, world_a, 1000);
+        let (node_b, _) = add_power_network_in(&mut universe, world_b, 1000);
+        let seg_a = powered_source_segment(&mut universe, world_a, 1, node_a, 100);
+        let seg_b = powered_source_segment(&mut universe, world_b, 2, node_b, 100);
+        (universe, seg_a, seg_b)
+    }
+
+    let (mut seq, seq_a, seq_b) = build(1);
+    let (mut par, par_a, par_b) = build(4);
+    assert_eq!(seq_a, par_a);
+    assert_eq!(seq_b, par_b);
+
+    for tick in 0..20 {
+        seq.run();
+        par.run();
+        let so_a = factory_output_count(&seq, seq_a);
+        let po_a = factory_output_count(&par, par_a);
+        let so_b = factory_output_count(&seq, seq_b);
+        let po_b = factory_output_count(&par, par_b);
+        assert_eq!(so_a, po_a, "world A diverged at tick {tick}");
+        assert_eq!(so_b, po_b, "world B diverged at tick {tick}");
+    }
+}
+
+/// `add_world` plus `add_segment_to` should set up `segment_to_world` and
+/// `segment(...)` resolution correctly.
+#[test]
+fn add_world_then_segment_lookup() {
+    let mut universe = Universe::new_sequential();
+    let new_world = universe.add_world(WorldCoords::default());
+    let seg = universe
+        .add_segment_to(new_world, SegmentBuilder::new().build())
+        .expect("add_segment_to should succeed");
+    assert_eq!(universe.world_for_segment(seg), Some(new_world));
+    assert!(universe.segment(seg).is_some(), "segment lookup must work");
+}
+
+/// Connecting two power nodes that belong to different worlds is rejected
+/// with `CrossWorldConnection`. The world-local power-network invariant is
+/// "Cross-World power connections are a type error" — we encode it at
+/// runtime via `PowerNodeRef`.
+#[test]
+fn cross_world_power_connect_errors() {
+    let mut universe = Universe::new_sequential();
+    let world_a = universe.default_world_id();
+    let world_b = universe.add_world(WorldCoords::default());
+    let node_a = universe.add_power_node_in(world_a);
+    let node_b = universe.add_power_node_in(world_b);
+
+    let err = universe
+        .connect_power_nodes_ref(node_a, node_b)
+        .expect_err("cross-world connection must be rejected");
+    let _ref = PowerNetworkRef::new(world_a, factory_types::PowerNetworkId(0));
+    match err {
+        PowerNodeError::CrossWorldConnection { a, b } => {
+            assert_eq!(a, world_a);
+            assert_eq!(b, world_b);
+        }
+        other => panic!("expected CrossWorldConnection, got {other:?}"),
+    }
+}

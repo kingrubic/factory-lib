@@ -122,8 +122,6 @@ pub struct World {
     /// Cached sorted set of segment IDs (updated on add/remove).
     /// BTreeSet provides deterministic iteration order without per-tick sorting.
     pub(super) segment_ids_cache: BTreeSet<SegmentId>,
-    /// ID generation counter for auto-assigned segment IDs within this world.
-    pub(super) next_segment: usize,
 
     // =========================================================================
     // Power networks (moved from Universe in Phase 3)
@@ -158,7 +156,6 @@ impl World {
             coords,
             segments: BTreeMap::new(),
             segment_ids_cache: BTreeSet::new(),
-            next_segment: 0,
             power_networks: DenseMap::new(),
             power_network_generations: Vec::new(),
             power_node_graph: PowerNodeGraph::new(),
@@ -221,6 +218,10 @@ pub struct Universe {
     /// the rest of the Universe/World-level maps. Iteration only happens on
     /// cold paths (debug dumps, validation); hot-path lookups are O(log n).
     pub(super) segment_to_world: BTreeMap<SegmentId, WorldId>,
+    /// Universe-wide ID generation counter for auto-assigned segment IDs.
+    /// Lives on `Universe` (not `World`) so that segments minted in different
+    /// worlds get distinct IDs — `segment_to_world` keys must be globally unique.
+    pub(super) next_segment: usize,
 
     // Drone logistics
     /// Drone networks indexed by `DroneNetworkId`. **DenseMap with
@@ -324,6 +325,7 @@ impl Universe {
             worlds,
             default_world,
             segment_to_world: BTreeMap::new(),
+            next_segment: 0,
             drone_networks: DenseMap::new(),
             drone_network_generations: Vec::new(),
             network_config_ids: DenseMap::new(),
@@ -420,9 +422,8 @@ impl Universe {
         world_id: WorldId,
         segment: Segment,
     ) -> Result<SegmentId, AddSegmentError> {
-        let w = self.worlds.get_mut(world_id).expect("world not found");
-        let id = SegmentId::new(w.next_segment as u16, 0);
-        w.next_segment += 1;
+        let id = SegmentId::new(self.next_segment as u16, 0);
+        self.next_segment += 1;
         self.insert_segment_internal(world_id, id, segment)?;
         Ok(id)
     }
@@ -449,9 +450,8 @@ impl Universe {
         if self.segment_to_world.contains_key(&id) {
             return Err(AddSegmentError::DuplicateId(id));
         }
-        let w = self.worlds.get_mut(world_id).expect("world not found");
         // Update next_segment to avoid future collisions
-        w.next_segment = w.next_segment.max(id.idx() + 1);
+        self.next_segment = self.next_segment.max(id.idx() + 1);
         self.insert_segment_internal(world_id, id, segment)
     }
 
@@ -2199,15 +2199,10 @@ impl Universe {
     /// - `executed_factories_bitmap()` / `executed_belts_bitmap()` / `executed_routers_bitmap()`
     /// - `satisfaction_changed_bitmap()` — factories with power or fluid satisfaction changes
     pub fn run(&mut self) {
-        // Multi-world execution is scaffolding only — the power phase, segment
-        // phase, and drone coordination all assume a single world today.
-        // See gh #93.
-        debug_assert_eq!(
-            self.worlds.len(),
-            1,
-            "Universe::run() only supports a single World today; see gh #93"
-        );
-
+        // Multi-world is supported. Power networks are world-local
+        // (`Cross-World power connections are a type error` — see World docs);
+        // drone networks span worlds and live on `Universe`. Phase 1 / 1a iterate
+        // worlds; Phase 2 routes per-segment power lookups via `segment_to_world`.
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
@@ -2219,67 +2214,66 @@ impl Universe {
         }
 
         // =====================================================================
-        // PHASE 1: Power Generation & Satisfaction Calculation
+        // PHASE 1: Power Generation & Satisfaction Calculation (per world)
         // =====================================================================
-        // Single pass: wake factories on networks with increased satisfaction,
-        // and set bits on each segment's satisfaction_changed bitmap for consumers
-        // on networks with any change (for cache sync).
+        // Single pass per world: wake factories on networks with increased
+        // satisfaction, and set bits on each segment's satisfaction_changed
+        // bitmap for consumers on networks with any change (for cache sync).
         let current_tick = self.current_tick;
 
         {
             let _span = info_span!("power_phase").entered();
 
-            // Update power cycles and collect intensities.
-            // Direct field access (not `default_world_mut()`) so the borrow
-            // of `self.worlds` stays disjoint from `&self.pool` below.
-            let dw = self
-                .worlds
-                .get_mut(self.default_world)
-                .expect("default world missing");
-            let mut any_cycle_changed = false;
-            for cycle in &mut dw.power_cycles {
-                cycle.update(current_tick);
-                any_cycle_changed |= cycle.changed();
-            }
-            let cyclic_intensities: Vec<u32> =
-                dw.power_cycles.iter().map(|c| c.intensity()).collect();
+            // Bind `pool` outside the loop so the per-world `&mut World`
+            // borrow stays disjoint from `&self.pool`.
+            let pool: &dyn SimulationPool = &*self.pool;
+            for (_, dw) in self.worlds.iter_mut() {
+                let mut any_cycle_changed = false;
+                for cycle in &mut dw.power_cycles {
+                    cycle.update(current_tick);
+                    any_cycle_changed |= cycle.changed();
+                }
+                let cyclic_intensities: Vec<u32> =
+                    dw.power_cycles.iter().map(|c| c.intensity()).collect();
 
-            dw.update_power_networks(
-                &cyclic_intensities,
-                any_cycle_changed,
-                current_tick,
-                &*self.pool,
-            );
+                dw.update_power_networks(
+                    &cyclic_intensities,
+                    any_cycle_changed,
+                    current_tick,
+                    pool,
+                );
 
-            let networks_to_wake: HashSet<_> = dw
-                .power_networks
-                .iter()
-                .filter(|(_, n)| n.satisfaction_increased())
-                .map(|(id, _)| id)
-                .collect();
+                let networks_to_wake: HashSet<_> = dw
+                    .power_networks
+                    .iter()
+                    .filter(|(_, n)| n.satisfaction_increased())
+                    .map(|(id, _)| id)
+                    .collect();
 
-            let networks_changed: HashSet<_> = dw
-                .power_networks
-                .iter()
-                .filter(|(_, n)| n.satisfaction_changed())
-                .map(|(id, _)| id)
-                .collect();
+                let networks_changed: HashSet<_> = dw
+                    .power_networks
+                    .iter()
+                    .filter(|(_, n)| n.satisfaction_changed())
+                    .map(|(id, _)| id)
+                    .collect();
 
-            if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
-                dw.wake_and_collect_power_changes(&networks_to_wake, &networks_changed);
+                if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
+                    dw.wake_and_collect_power_changes(&networks_to_wake, &networks_changed);
+                }
             }
         }
 
         // =====================================================================
-        // PHASE 1a: Fill Active Power Buffers
+        // PHASE 1a: Fill Active Power Buffers (per world)
         // =====================================================================
         {
-            let dw = self.default_world_mut();
-            if dw.active_power_buffer_arrays.alive_count() > 0 {
-                let _span = info_span!("fill_active_power_buffers").entered();
-                dw.fill_active_power_buffers();
+            for (_, dw) in self.worlds.iter_mut() {
+                if dw.active_power_buffer_arrays.alive_count() > 0 {
+                    let _span = info_span!("fill_active_power_buffers").entered();
+                    dw.fill_active_power_buffers();
+                }
+                dw.sanity_check_power();
             }
-            dw.sanity_check_power();
         }
 
         // =====================================================================
@@ -2356,19 +2350,24 @@ impl Universe {
         let collected = self.collect_pending_from_segments();
 
         // Collect per-network satisfactions and cumulative power delivered
-        // for exact power accounting inside segments.
-        let satisfactions = self.collect_network_satisfactions();
+        // for exact power accounting inside segments. Indexed by
+        // `WorldId.idx()` because `PowerNetworkId` is allocated per-world,
+        // so two worlds independently produce networks with id `0`. Per-segment
+        // lookups dispatch through `segment_to_world` to pick the right world's
+        // slice — see the closure below.
         let current_tick = self.current_tick;
-        let max_network_id = self
-            .default_world()
-            .power_networks
-            .keys()
-            .map(|id| id.0)
-            .max()
-            .unwrap_or(0);
-        let mut power_delivered: Vec<u64> = vec![0; max_network_id as usize + 1];
-        for (id, network) in &self.default_world().power_networks {
-            power_delivered[id.0 as usize] = network.power_delivered(current_tick);
+        let world_count = self.worlds.capacity();
+        let mut satisfactions_by_world: Vec<Vec<u64>> = vec![Vec::new(); world_count];
+        let mut delivered_by_world: Vec<Vec<u64>> = vec![Vec::new(); world_count];
+        for (wid, w) in self.worlds.iter() {
+            let sats = w.collect_network_satisfactions();
+            let n = sats.len();
+            let mut delivered = vec![0u64; n];
+            for (id, network) in &w.power_networks {
+                delivered[id.0 as usize] = network.power_delivered(current_tick);
+            }
+            satisfactions_by_world[wid.idx()] = sats;
+            delivered_by_world[wid.idx()] = delivered;
         }
 
         // Research blocked bitmap.
@@ -2406,12 +2405,18 @@ impl Universe {
         // only independent field borrows and local stacks, which keeps
         // the borrow checker happy while `self.pool.run_per_worker` also
         // borrows `self.pool`.
-        let mut segment_bins: Vec<Vec<Arc<Mutex<Segment>>>> =
+        //
+        // Each bin entry carries the segment's owning `WorldId` so the
+        // closure can dispatch power lookups through the right per-world
+        // table (see `satisfactions_by_world` etc. above).
+        let mut segment_bins: Vec<Vec<(WorldId, Arc<Mutex<Segment>>)>> =
             (0..worker_count).map(|_| Vec::new()).collect();
-        for id in self.segment_ids() {
-            if let Some(arc) = self.segment_arc(id) {
-                segment_bins[id.idx() % worker_count].push(Arc::clone(arc));
-            }
+        for (id, arc) in self.all_segments_with_ids() {
+            let world = *self
+                .segment_to_world
+                .get(&id)
+                .expect("segment_to_world out of sync with worlds");
+            segment_bins[id.idx() % worker_count].push((world, Arc::clone(arc)));
         }
 
         // Deterministic drone-worker assignment: smallest segment bin wins,
@@ -2431,20 +2436,24 @@ impl Universe {
             .map(|(_, arc)| Arc::clone(arc))
             .collect();
 
-        // Build an index-addressed ref table pointing directly into the
-        // world's `power_networks`. Factories look networks up by
+        // Build per-world index-addressed ref tables pointing directly into
+        // each world's `power_networks`. Factories look networks up by
         // `network_id.0` as an index, so arbitrary iteration order would
-        // mis-map them. Mutation of the map is a compile error through
-        // the `&World` borrow for the lifetime of this table.
-        let default_world = self.worlds.get(self.default_world).unwrap();
-        let max_idx = satisfactions.len();
+        // mis-map them. Mutation of any map is a compile error through the
+        // `&World` borrow for the lifetime of these tables.
         let dummy_power = PowerNetwork::new();
-        let mut network_refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
-        for (id, net) in default_world.power_networks.iter() {
-            let i = id.0 as usize;
-            if i < max_idx {
-                network_refs[i] = net;
+        let mut net_refs_by_world: Vec<Vec<&PowerNetwork>> =
+            (0..world_count).map(|_| Vec::new()).collect();
+        for (wid, w) in self.worlds.iter() {
+            let max_idx = satisfactions_by_world[wid.idx()].len();
+            let mut refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
+            for (id, net) in w.power_networks.iter() {
+                let i = id.0 as usize;
+                if i < max_idx {
+                    refs[i] = net;
+                }
             }
+            net_refs_by_world[wid.idx()] = refs;
         }
 
         // Move `collected` into a slot that the drone worker can `take()`.
@@ -2464,9 +2473,9 @@ impl Universe {
         let slot_limit_registry = &self.slot_limit_registry;
         let segment_bins_ref = &segment_bins;
         let drone_networks_ref = &drone_networks;
-        let satisfactions_ref = satisfactions.as_slice();
-        let power_delivered_ref = power_delivered.as_slice();
-        let network_refs_ref = network_refs.as_slice();
+        let satisfactions_by_world_ref: &[Vec<u64>] = &satisfactions_by_world;
+        let delivered_by_world_ref: &[Vec<u64>] = &delivered_by_world;
+        let net_refs_by_world_ref: &[Vec<&PowerNetwork>] = &net_refs_by_world;
         let collected_cell_ref = &collected_cell;
         let drone_output_slot_ref = &drone_output_slot;
 
@@ -2491,13 +2500,13 @@ impl Universe {
                         .expect("drone output slot written exactly once");
                 }
 
-                for segment_arc in &segment_bins_ref[worker_idx] {
+                for (wid, segment_arc) in &segment_bins_ref[worker_idx] {
                     let mut segment = segment_arc.lock().expect("segment lock poisoned");
                     Self::prepare_and_run_segment(
                         &mut segment,
-                        satisfactions_ref,
-                        power_delivered_ref,
-                        network_refs_ref,
+                        &satisfactions_by_world_ref[wid.idx()],
+                        &delivered_by_world_ref[wid.idx()],
+                        &net_refs_by_world_ref[wid.idx()],
                         stack_size_config,
                         slot_limit_registry,
                     );
@@ -2505,10 +2514,10 @@ impl Universe {
             });
         }
 
-        // Release the ref-table's borrow on `default_world.power_networks`
+        // Release the per-world ref tables' borrow on `power_networks`
         // so subsequent &mut self work (research merge, outgoing-request
         // generation) can freely touch other fields.
-        drop(network_refs);
+        drop(net_refs_by_world);
 
         // ---- &mut self post-work ----------------------------------------
 
@@ -2591,11 +2600,14 @@ impl Universe {
     /// concurrent segment execution) for consistent state.
     pub fn snapshot(&self) -> super::snapshot::UniverseSnapshot {
         // UniverseSnapshot is single-world today. Multi-world serialization is
-        // pending; see gh #93.
-        debug_assert_eq!(
-            self.worlds.len(),
-            1,
-            "Universe::snapshot() silently drops non-default worlds; see gh #93"
+        // pending; see gh #93. Hard assert (not `debug_assert!`) so release
+        // builds also fail loudly rather than silently dropping non-default
+        // world state.
+        assert!(
+            self.worlds.len() == 1,
+            "Universe::snapshot() is single-world today; see gh #93. \
+             Universe contains {} worlds.",
+            self.worlds.len()
         );
 
         let segments: Vec<_> = self
@@ -2646,7 +2658,7 @@ impl Universe {
             research_caps: self.research_caps.clone(),
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
             power_cycles: dw.power_cycles.clone(),
-            next_segment: dw.next_segment,
+            next_segment: self.next_segment,
             default_world_coords: dw.coords,
             power_network_generations: dw.power_network_generations.clone(),
             drone_network_generations: self.drone_network_generations.clone(),
@@ -2696,7 +2708,6 @@ impl Universe {
             default_world.segment_ids_cache.insert(id);
             segment_to_world.insert(id, WorldId(0));
         }
-        default_world.next_segment = snapshot.next_segment;
         default_world.coords = snapshot.default_world_coords;
 
         // Restore power networks onto the default world
@@ -2741,6 +2752,7 @@ impl Universe {
             worlds,
             default_world: default_world_id,
             segment_to_world,
+            next_segment: snapshot.next_segment,
             drone_networks,
             drone_network_generations,
             network_config_ids,

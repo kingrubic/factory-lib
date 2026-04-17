@@ -513,8 +513,16 @@ define_simple_id!(SlotLimitConfigId, u32);
 
 define_simple_id!(WorldId, u16);
 
+impl WorldId {
+    /// Returns the slot index as `usize` for array indexing.
+    #[inline]
+    pub const fn idx(&self) -> usize {
+        self.0 as usize
+    }
+}
+
 // =============================================================================
-// Power IDs (Globally Unique - no segment qualifier needed)
+// Power IDs (World-Local - use PowerNodeRef/PowerNetworkRef for cross-world references)
 // =============================================================================
 
 define_simple_id!(PowerNetworkId, u32);
@@ -546,6 +554,66 @@ impl PowerNodeId {
     #[inline]
     pub const fn idx(&self) -> usize {
         self.0 as usize
+    }
+}
+
+/// Universe-scoped reference to a power node. The `world` field disambiguates
+/// the world-local `PowerNodeId` (which is allocated per-`World`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
+pub struct PowerNodeRef {
+    pub world: WorldId,
+    pub local: PowerNodeId,
+}
+
+impl PowerNodeRef {
+    #[inline]
+    pub const fn new(world: WorldId, local: PowerNodeId) -> Self {
+        Self { world, local }
+    }
+}
+
+/// Universe-scoped reference to a power network. The `world` field
+/// disambiguates the world-local `PowerNetworkId` (which is allocated per-`World`).
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
+pub struct PowerNetworkRef {
+    pub world: WorldId,
+    pub local: PowerNetworkId,
+}
+
+impl PowerNetworkRef {
+    #[inline]
+    pub const fn new(world: WorldId, local: PowerNetworkId) -> Self {
+        Self { world, local }
     }
 }
 

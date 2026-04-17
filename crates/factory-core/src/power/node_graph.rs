@@ -97,6 +97,12 @@ pub enum PowerNodeError {
     /// Entity doesn't require power (energy_per_tick = 0).
     /// Factories with no power requirements should not be attached to power nodes.
     PowerNotRequired,
+    /// The two power node references belong to different worlds. Power
+    /// networks are world-local; cross-world connections are not allowed.
+    CrossWorldConnection {
+        a: factory_types::WorldId,
+        b: factory_types::WorldId,
+    },
 }
 
 impl std::fmt::Display for PowerNodeError {
@@ -111,6 +117,11 @@ impl std::fmt::Display for PowerNodeError {
                 write!(f, "entity is already attached to a power node")
             }
             Self::PowerNotRequired => write!(f, "entity does not require power"),
+            Self::CrossWorldConnection { a, b } => write!(
+                f,
+                "cannot connect power nodes across worlds: {} vs {}",
+                a.0, b.0
+            ),
         }
     }
 }

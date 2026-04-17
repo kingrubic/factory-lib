@@ -18,7 +18,8 @@ use crate::power::{
 };
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId,
-    PassiveConsumerId, PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
+    PassiveConsumerId, PassiveGeneratorId, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId,
+    PowerNodeRef, PoweredEntityId, WorldId,
 };
 
 impl Universe {
@@ -359,5 +360,84 @@ impl Universe {
         network: PowerNetwork,
     ) -> Result<(), InsertError<PowerNetworkId>> {
         self.default_world_mut().insert_power_network(id, network)
+    }
+
+    // =========================================================================
+    // Multi-world helpers
+    //
+    // These accept an explicit `WorldId` (or `PowerNodeRef` / `PowerNetworkRef`)
+    // and route to the named world, unlike the default-world forwarders above.
+    // =========================================================================
+
+    /// Adds a new power node to the specified world. Returns a universe-scoped
+    /// `PowerNodeRef`.
+    pub fn add_power_node_in(&mut self, world: WorldId) -> PowerNodeRef {
+        let local = self
+            .worlds
+            .get_mut(world)
+            .expect("world not found")
+            .add_power_node();
+        PowerNodeRef::new(world, local)
+    }
+
+    /// Connects two power nodes in the same world. Errors with
+    /// [`PowerNodeError::CrossWorldConnection`] if `a.world != b.world`.
+    pub fn connect_power_nodes_ref(
+        &mut self,
+        a: PowerNodeRef,
+        b: PowerNodeRef,
+    ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
+        if a.world != b.world {
+            return Err(PowerNodeError::CrossWorldConnection {
+                a: a.world,
+                b: b.world,
+            });
+        }
+        let cyclic_intensities: Vec<u32> = self
+            .worlds
+            .get(a.world)
+            .expect("world not found")
+            .power_cycles
+            .iter()
+            .map(|c| c.intensity())
+            .collect();
+        self.worlds
+            .get_mut(a.world)
+            .expect("world not found")
+            .connect_power_nodes(a.local, b.local, &cyclic_intensities)
+    }
+
+    /// Returns the network for a node in a given world, as a universe-scoped
+    /// `PowerNetworkRef` preserving the world.
+    pub fn network_for_node_ref(&self, node: PowerNodeRef) -> Option<PowerNetworkRef> {
+        let world = self.worlds.get(node.world)?;
+        world
+            .power_node_graph
+            .network_for_node(node.local)
+            .map(|local| PowerNetworkRef::new(node.world, local))
+    }
+
+    /// Returns the satisfaction ratio (0-1024) for a power network in any world.
+    pub fn power_satisfaction_ref(&self, network: PowerNetworkRef) -> u64 {
+        self.worlds
+            .get(network.world)
+            .expect("world not found")
+            .power_satisfaction(network.local)
+    }
+
+    /// Returns the current power production for a network in any world.
+    pub fn production_ref(&self, network: PowerNetworkRef) -> Option<Power> {
+        self.worlds
+            .get(network.world)
+            .expect("world not found")
+            .production(network.local)
+    }
+
+    /// Returns the total power consumption for a network in any world.
+    pub fn consumption_ref(&self, network: PowerNetworkRef) -> Option<Power> {
+        self.worlds
+            .get(network.world)
+            .expect("world not found")
+            .consumption(network.local)
     }
 }
