@@ -388,16 +388,9 @@ impl Universe {
                 b: b.world,
             });
         }
-        let cyclic_intensities: Vec<u32> = self
-            .world(a.world)
-            .expect("world not found")
-            .power_cycles
-            .iter()
-            .map(|c| c.intensity())
-            .collect();
         self.world_mut(a.world)
             .expect("world not found")
-            .connect_power_nodes(a.local, b.local, &cyclic_intensities)
+            .connect_power_nodes(a.local, b.local)
     }
 
     /// Disconnects two power nodes in the same world.
@@ -412,16 +405,9 @@ impl Universe {
                 b: b.world,
             });
         }
-        let cyclic_intensities: Vec<u32> = self
-            .world(a.world)
-            .expect("world not found")
-            .power_cycles
-            .iter()
-            .map(|c| c.intensity())
-            .collect();
         self.world_mut(a.world)
             .expect("world not found")
-            .disconnect_power_nodes(a.local, b.local, &cyclic_intensities)
+            .disconnect_power_nodes(a.local, b.local)
     }
 
     // =========================================================================

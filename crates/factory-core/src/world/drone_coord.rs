@@ -87,7 +87,7 @@ impl Universe {
     /// This variant does not access segments, enabling parallel execution
     /// with the segment phase.
     pub(super) fn run_drone_networks_with_pending(
-        drone_networks: &[Arc<Mutex<DroneNetwork>>],
+        drone_networks: &[&Arc<Mutex<DroneNetwork>>],
         collected: CollectedPending,
         current_tick: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,

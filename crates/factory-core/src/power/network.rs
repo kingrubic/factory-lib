@@ -19,7 +19,7 @@ use rkyv::with::{AtomicLoad, Relaxed};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use super::cycle::PowerCycleId;
+use super::cycle::{PowerCycle, PowerCycleId};
 
 /// Scale factor for satisfaction ratio (1024 = 100%).
 pub const POWER_SCALE: u64 = 1024;
@@ -129,6 +129,17 @@ impl PowerNetwork {
             pool_level: 0,
             pool_capacity: 0,
         }
+    }
+
+    /// Sentinel placeholder used to fill gaps in index-addressed reference
+    /// tables (see `Universe::run_phase2`). Reads `satisfaction()` as 100%
+    /// so consumers attached to non-existent networks behave as fully
+    /// powered — preserves the prior `collect_network_satisfactions`
+    /// `POWER_SCALE` default when no `Vec<u64>` snapshot is built.
+    pub fn placeholder_full_satisfaction() -> Self {
+        let mut net = Self::new();
+        net.current_satisfaction = POWER_SCALE;
+        net
     }
 
     // === Passive Generator Management ===
@@ -291,14 +302,14 @@ impl PowerNetwork {
     /// Use this after topology mutations (merge/split) to ensure
     /// `satisfaction()` reflects transferred production/consumption before
     /// the next tick. Does nothing if the network isn't dirty.
-    pub fn flush_satisfaction(&mut self, cyclic_intensities: &[u32]) {
+    pub fn flush_satisfaction(&mut self, cycles: &[PowerCycle]) {
         if self.dirty.load(Ordering::Acquire) {
-            self.recalculate_satisfaction(cyclic_intensities);
+            self.recalculate_satisfaction(cycles);
             self.dirty.store(false, Ordering::Release);
         }
     }
 
-    pub fn update(&mut self, current_tick: Ticks, cyclic_intensities: &[u32]) {
+    pub fn update(&mut self, current_tick: Ticks, cycles: &[PowerCycle]) {
         // Clear transition state from previous tick.
         // If recalculate_satisfaction runs, it will set previous to the pre-change value.
         // If not dirty, previous stays equal to current, so no transition detected.
@@ -310,14 +321,14 @@ impl PowerNetwork {
         let pool_was_empty = self.pool_level == 0;
 
         // Advance pool by net surplus/deficit
-        self.update_pool(cyclic_intensities);
+        self.update_pool(cycles);
 
         // Check if pool crossed a boundary that changes satisfaction regime
         let pool_is_empty = self.pool_level == 0;
         let pool_boundary_crossed = pool_was_empty != pool_is_empty;
 
         if self.dirty.load(Ordering::Acquire) || pool_boundary_crossed {
-            self.recalculate_satisfaction(cyclic_intensities);
+            self.recalculate_satisfaction(cycles);
             self.dirty.store(false, Ordering::Release);
         }
     }
@@ -550,13 +561,16 @@ impl PowerNetwork {
     // === Internal ===
 
     /// Computes total production including cyclic supply at current intensities.
-    fn total_production_with_cyclic(&self, cyclic_intensities: &[u32]) -> Power {
+    fn total_production_with_cyclic(&self, cycles: &[PowerCycle]) -> Power {
         let online_fuel = self.online_fuel_capacity.load(Ordering::Acquire);
         let cyclic_effective: u64 = self
             .cyclic_supplies
             .iter()
             .map(|(id, peak)| {
-                let intensity = cyclic_intensities.get(id.0 as usize).copied().unwrap_or(0);
+                let intensity = cycles
+                    .get(id.0 as usize)
+                    .map(|c| c.intensity())
+                    .unwrap_or(0);
                 ((*peak as u128 * intensity as u128) >> POWER_SHIFT) as u64
             })
             .sum();
@@ -567,12 +581,12 @@ impl PowerNetwork {
     ///
     /// Power rates are integer J/tick, so no fractional accumulator is needed
     /// (unlike FluidNetwork which uses scaled rates).
-    fn update_pool(&mut self, cyclic_intensities: &[u32]) {
+    fn update_pool(&mut self, cycles: &[PowerCycle]) {
         if self.pool_capacity == 0 {
             return;
         }
 
-        let total_prod = self.total_production_with_cyclic(cyclic_intensities);
+        let total_prod = self.total_production_with_cyclic(cycles);
         let active_consumption =
             self.online_consumption.load(Ordering::Acquire) + self.passive_consumption;
 
@@ -595,7 +609,7 @@ impl PowerNetwork {
     /// Total production includes passive generators, online fuel capacity,
     /// and cyclic generators at their current intensities.
     /// Consumption uses only online_consumption (mid-cycle factories), not total_consumption.
-    fn recalculate_satisfaction(&mut self, cyclic_intensities: &[u32]) {
+    fn recalculate_satisfaction(&mut self, cycles: &[PowerCycle]) {
         // Flush pending power at OLD rate before changing satisfaction
         let elapsed = self.current_tick.saturating_sub(self.last_delivery_tick);
         if elapsed > 0 {
@@ -605,7 +619,7 @@ impl PowerNetwork {
 
         self.previous_satisfaction = self.current_satisfaction;
 
-        let total_prod = self.total_production_with_cyclic(cyclic_intensities);
+        let total_prod = self.total_production_with_cyclic(cycles);
 
         // Active consumption = mid-cycle factories + always-on passive consumers
         let active_consumption =
@@ -1295,7 +1309,7 @@ mod tests {
         network.report_consumer_online(100);
 
         // Full intensity (1024) → 100 effective supply, 100 consumption → 100%
-        network.update(1, &[POWER_SCALE as u32]);
+        network.update(1, &[PowerCycle::fixed_intensity(POWER_SCALE as u32)]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
@@ -1306,7 +1320,7 @@ mod tests {
         network.report_consumer_online(100);
 
         // Half intensity (512) → 50 effective supply, 100 consumption → 50%
-        network.update(1, &[POWER_SCALE as u32 / 2]);
+        network.update(1, &[PowerCycle::fixed_intensity(POWER_SCALE as u32 / 2)]);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
     }
 
@@ -1317,7 +1331,7 @@ mod tests {
         network.report_consumer_online(100);
 
         // Zero intensity → 0 effective supply → 0%
-        network.update(1, &[0]);
+        network.update(1, &[PowerCycle::fixed_intensity(0)]);
         assert_eq!(network.satisfaction(), 0);
     }
 
@@ -1329,7 +1343,7 @@ mod tests {
         network.report_consumer_online(100);
 
         // 50 passive + 50 cyclic (half intensity) = 100 vs 100 consumption → 100%
-        network.update(1, &[POWER_SCALE as u32 / 2]);
+        network.update(1, &[PowerCycle::fixed_intensity(POWER_SCALE as u32 / 2)]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
 
@@ -1341,12 +1355,24 @@ mod tests {
         network.report_consumer_online(200);
 
         // Solar at full (1024), wind at full (1024) → 200 supply, 200 consumption → 100%
-        network.update(1, &[POWER_SCALE as u32, POWER_SCALE as u32]);
+        network.update(
+            1,
+            &[
+                PowerCycle::fixed_intensity(POWER_SCALE as u32),
+                PowerCycle::fixed_intensity(POWER_SCALE as u32),
+            ],
+        );
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Solar at full, wind at zero → 100 supply, 200 consumption → 50%
         network.mark_dirty();
-        network.update(2, &[POWER_SCALE as u32, 0]);
+        network.update(
+            2,
+            &[
+                PowerCycle::fixed_intensity(POWER_SCALE as u32),
+                PowerCycle::fixed_intensity(0),
+            ],
+        );
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
     }
 
@@ -1358,7 +1384,7 @@ mod tests {
         network.report_consumer_online(100);
 
         // 200 cyclic at full intensity - 100 consumption = 100 surplus per tick
-        network.update(1, &[POWER_SCALE as u32]);
+        network.update(1, &[PowerCycle::fixed_intensity(POWER_SCALE as u32)]);
         assert_eq!(network.pool_level(), 100);
         assert_eq!(network.satisfaction(), POWER_SCALE);
     }
@@ -1385,23 +1411,23 @@ mod tests {
         network.report_consumer_online(100);
 
         // Initialize at full intensity → 100% satisfaction
-        network.update(0, &[POWER_SCALE as u32]);
+        network.update(0, &[PowerCycle::fixed_intensity(POWER_SCALE as u32)]);
         assert_eq!(network.satisfaction(), POWER_SCALE);
 
         // Run 5 ticks at full
         for tick in 1..=5 {
-            network.update(tick, &[POWER_SCALE as u32]);
+            network.update(tick, &[PowerCycle::fixed_intensity(POWER_SCALE as u32)]);
         }
         assert_eq!(network.power_delivered(5), 5 * POWER_SCALE);
 
         // Drop to half intensity → 50% satisfaction
         network.mark_dirty();
-        network.update(6, &[POWER_SCALE as u32 / 2]);
+        network.update(6, &[PowerCycle::fixed_intensity(POWER_SCALE as u32 / 2)]);
         assert_eq!(network.satisfaction(), POWER_SCALE / 2);
 
         // Run 4 more ticks at half
         for tick in 7..=10 {
-            network.update(tick, &[POWER_SCALE as u32 / 2]);
+            network.update(tick, &[PowerCycle::fixed_intensity(POWER_SCALE as u32 / 2)]);
         }
 
         // 6 ticks at 1024 + 4 ticks at 512 = 6144 + 2048 = 8192

@@ -1241,6 +1241,16 @@ impl FactoryArrays {
             .map(move |idx| FactoryId::new(idx as u16))
     }
 
+    /// Disjoint borrows for the per-tick power wake pass.
+    ///
+    /// Returns `(&is_alive, &configs, &mut wake_at_tick)` so callers can iterate
+    /// alive factories, read each one's `network_id`/`power_role`, and reschedule
+    /// wakes — all without holding a `&mut FactoryArrays` borrow that would
+    /// conflict with the `is_alive` iterator. Used by `wake_and_collect_power_changed`.
+    pub fn power_wake_parts(&mut self) -> (&PackedBitmap, &[FactoryConfig], &mut [Ticks]) {
+        (&self.is_alive, &self.configs, &mut self.wake_at_tick)
+    }
+
     // === Observation API (for rendering) ===
 
     /// Observe factory state for rendering.

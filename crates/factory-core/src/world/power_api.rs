@@ -45,6 +45,15 @@ use super::orchestrator::InsertError;
 /// Sentinel: charge is pooled in the network (not locally owned).
 pub(crate) const CHARGE_POOLED: CompactEnergy = CompactEnergy::MAX;
 
+/// Bit set in the per-network flags slice when a network's satisfaction
+/// *increased* this tick — consumer factories on it should be woken so they
+/// can reschedule earlier completion. See [`World::wake_and_collect_power_changes`].
+pub(crate) const POWER_WAKE_BIT: u8 = 0b01;
+/// Bit set in the per-network flags slice when a network's satisfaction
+/// *changed at all* this tick — consumer factories on it must mark their
+/// `sync_satisfaction_changed` bit so cache layers refresh.
+pub(crate) const POWER_CHANGED_BIT: u8 = 0b10;
+
 // =============================================================================
 // Energy Buffer SoA
 // =============================================================================
@@ -1071,7 +1080,6 @@ impl World {
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
-        cyclic_intensities: &[u32],
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
         let result = self.power_node_graph.connect_nodes(a, b)?;
 
@@ -1085,8 +1093,13 @@ impl World {
             // Without this, `collect_network_satisfactions()` would return the
             // pre-merge cached value (e.g. 0% for an empty consumer network that
             // just gained a fuel generator via merge).
+            //
+            // Disjoint field borrow: `power_cycles` and `power_networks` are
+            // separate fields, so reading cycles while holding `&mut` into the
+            // network map is fine.
+            let cycles: &[crate::power::PowerCycle] = &self.power_cycles;
             if let Some(net) = self.power_networks.get_mut(result.resulting_network) {
-                net.flush_satisfaction(cyclic_intensities);
+                net.flush_satisfaction(cycles);
             }
 
             // Collect ALL consumers on the merged network (both sides).
@@ -1132,7 +1145,6 @@ impl World {
         &mut self,
         a: PowerNodeId,
         b: PowerNodeId,
-        cyclic_intensities: &[u32],
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
         let mut alloc = crate::power::PowerNetAlloc::new(
             &mut self.power_networks,
@@ -1331,10 +1343,12 @@ impl World {
 
         // Force satisfaction recalculation on affected networks so that
         // client cache reads see post-split values, not stale satisfaction.
+        // Disjoint field borrow on `power_cycles` (separate from `power_networks`).
         if result.did_split() {
+            let cycles: &[crate::power::PowerCycle] = &self.power_cycles;
             for network_id in [result.network_a, result.network_b] {
                 if let Some(net) = self.power_networks.get_mut(network_id) {
-                    net.flush_satisfaction(cyclic_intensities);
+                    net.flush_satisfaction(cycles);
                 }
             }
         }
@@ -2551,15 +2565,38 @@ impl World {
     /// on each segment's `sync_satisfaction_changed` bitmap for consumer factories
     /// on networks with any satisfaction change.
     ///
+    /// Computes a single `Vec<u8>` of per-network flags (indexed by
+    /// `network_id.0`, bit layout: [`POWER_WAKE_BIT`] | [`POWER_CHANGED_BIT`])
+    /// and broadcasts it to segments. Replaces the prior pair of `HashSet`s
+    /// (allocated per tick per world) with one tightly packed allocation,
+    /// and turns segment-side membership tests into O(1) array indexing.
+    ///
     /// Single pass over all segments — replaces separate wake + collect passes.
-    pub(super) fn wake_and_collect_power_changes(
-        &self,
-        networks_to_wake: &HashSet<PowerNetworkId>,
-        networks_changed: &HashSet<PowerNetworkId>,
-    ) {
+    pub(super) fn wake_and_collect_power_changes(&self) {
+        let Some(max_id) = self.power_networks.keys().map(|id| id.0).max() else {
+            return;
+        };
+        let mut flags: Vec<u8> = vec![0; max_id as usize + 1];
+        let mut any = false;
+        for (id, net) in &self.power_networks {
+            let mut f = 0u8;
+            if net.satisfaction_increased() {
+                f |= POWER_WAKE_BIT;
+            }
+            if net.satisfaction_changed() {
+                f |= POWER_CHANGED_BIT;
+            }
+            if f != 0 {
+                flags[id.0 as usize] = f;
+                any = true;
+            }
+        }
+        if !any {
+            return;
+        }
         for segment_arc in self.segments.values() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            segment.wake_and_collect_power_changed(networks_to_wake, networks_changed);
+            segment.wake_and_collect_power_changed(&flags);
         }
     }
 
@@ -2574,7 +2611,6 @@ impl World {
     /// this collapses to a serial loop on that worker.
     pub(super) fn update_power_networks(
         &mut self,
-        cyclic_intensities: &[u32],
         any_cycle_changed: bool,
         current_tick: Ticks,
         pool: &dyn crate::execution::SimulationPool,
@@ -2614,6 +2650,10 @@ impl World {
         let bin_cells: Vec<Mutex<Option<Vec<&mut PowerNetwork>>>> =
             bins.into_iter().map(|b| Mutex::new(Some(b))).collect();
         let bin_cells_ref = &bin_cells;
+        // Disjoint borrow: `power_cycles` is a separate field from
+        // `power_networks`, so the closure can read it while the bins hold
+        // `&mut` into the network map.
+        let cycles_ref: &[crate::power::PowerCycle] = &self.power_cycles;
 
         pool.run_per_worker(&|worker_idx| {
             let bin = bin_cells_ref[worker_idx]
@@ -2622,7 +2662,7 @@ impl World {
                 .take()
                 .expect("bin taken exactly once per tick");
             for net in bin {
-                net.update(current_tick, cyclic_intensities);
+                net.update(current_tick, cycles_ref);
             }
         });
     }

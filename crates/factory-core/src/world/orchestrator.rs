@@ -25,7 +25,7 @@ use factory_types::{
     ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
     Ticks, TransportCostConfigId, TransportMode, WorldCoords, WorldId,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
 
@@ -2249,33 +2249,12 @@ impl Universe {
                     cycle.update(current_tick);
                     any_cycle_changed |= cycle.changed();
                 }
-                let cyclic_intensities: Vec<u32> =
-                    dw.power_cycles.iter().map(|c| c.intensity()).collect();
 
-                dw.update_power_networks(
-                    &cyclic_intensities,
-                    any_cycle_changed,
-                    current_tick,
-                    pool,
-                );
+                // `update_power_networks` reads cycles from `&self.power_cycles`
+                // internally — no separate `cyclic_intensities` Vec needed.
+                dw.update_power_networks(any_cycle_changed, current_tick, pool);
 
-                let networks_to_wake: HashSet<_> = dw
-                    .power_networks
-                    .iter()
-                    .filter(|(_, n)| n.satisfaction_increased())
-                    .map(|(id, _)| id)
-                    .collect();
-
-                let networks_changed: HashSet<_> = dw
-                    .power_networks
-                    .iter()
-                    .filter(|(_, n)| n.satisfaction_changed())
-                    .map(|(id, _)| id)
-                    .collect();
-
-                if !networks_to_wake.is_empty() || !networks_changed.is_empty() {
-                    dw.wake_and_collect_power_changes(&networks_to_wake, &networks_changed);
-                }
+                dw.wake_and_collect_power_changes();
             }
         }
 
@@ -2365,26 +2344,13 @@ impl Universe {
         // will not be observed by drone processing this tick.
         let collected = self.collect_pending_from_segments();
 
-        // Collect per-network satisfactions and cumulative power delivered
-        // for exact power accounting inside segments. Indexed by
-        // `WorldId.idx()` because `PowerNetworkId` is allocated per-world,
-        // so two worlds independently produce networks with id `0`. Per-segment
-        // lookups dispatch through `segment_to_world` to pick the right world's
-        // slice — see the closure below.
+        // Per-segment power lookups read directly off the `&PowerNetwork`
+        // ref tables built below — no precomputed `Vec<u64>` snapshots.
+        // `PowerNetworkId` is world-local, so each world gets its own
+        // `Vec<&PowerNetwork>` indexed by `network_id.0`; per-segment
+        // dispatch through `segment_to_world` picks the right one.
         let current_tick = self.current_tick;
         let world_count = self.worlds.capacity();
-        let mut satisfactions_by_world: Vec<Vec<u64>> = vec![Vec::new(); world_count];
-        let mut delivered_by_world: Vec<Vec<u64>> = vec![Vec::new(); world_count];
-        for (wid, w) in self.worlds.iter() {
-            let sats = w.collect_network_satisfactions();
-            let n = sats.len();
-            let mut delivered = vec![0u64; n];
-            for (id, network) in &w.power_networks {
-                delivered[id.0 as usize] = network.power_delivered(current_tick);
-            }
-            satisfactions_by_world[wid.idx()] = sats;
-            delivered_by_world[wid.idx()] = delivered;
-        }
 
         // Research blocked bitmap.
         {
@@ -2416,23 +2382,23 @@ impl Universe {
 
         let worker_count = self.pool.worker_count();
 
-        // Partition segment arcs into per-worker bins. Resolving the arcs
-        // up front means the closure does not need to borrow `self` —
-        // only independent field borrows and local stacks, which keeps
-        // the borrow checker happy while `self.pool.run_per_worker` also
-        // borrows `self.pool`.
+        // Partition segment arcs into per-worker bins. Bin entries hold
+        // `&Arc<Mutex<Segment>>` (not cloned `Arc`s): the originals live
+        // on `self.worlds[wid].segments` and outlive the pool dispatch,
+        // so there's no reason to bump refcounts N times per tick.
         //
         // Each bin entry carries the segment's owning `WorldId` so the
         // closure can dispatch power lookups through the right per-world
-        // table (see `satisfactions_by_world` etc. above).
-        let mut segment_bins: Vec<Vec<(WorldId, Arc<Mutex<Segment>>)>> =
+        // `net_refs_by_world` slice.
+        type SegmentBinEntry<'a> = (WorldId, &'a Arc<Mutex<Segment>>);
+        let mut segment_bins: Vec<Vec<SegmentBinEntry<'_>>> =
             (0..worker_count).map(|_| Vec::new()).collect();
         for (id, arc) in self.all_segments_with_ids() {
             let world = *self
                 .segment_to_world
                 .get(&id)
                 .expect("segment_to_world out of sync with worlds");
-            segment_bins[id.idx() % worker_count].push((world, Arc::clone(arc)));
+            segment_bins[id.idx() % worker_count].push((world, arc));
         }
 
         // Deterministic drone-worker assignment: smallest segment bin wins,
@@ -2444,24 +2410,33 @@ impl Universe {
             .map(|(i, _)| i)
             .unwrap_or(0);
 
-        // Clone drone network Arcs once. These are shared between the drone
-        // worker and (potentially) other bookkeeping.
-        let drone_networks: Vec<_> = self
-            .drone_networks
-            .iter()
-            .map(|(_, arc)| Arc::clone(arc))
-            .collect();
+        // Reference the drone network Arcs in place — same reasoning as the
+        // segment bins: the originals live on `self.drone_networks` for the
+        // duration of the dispatch, no refcount bumps needed.
+        let drone_networks: Vec<&Arc<Mutex<DroneNetwork>>> =
+            self.drone_networks.iter().map(|(_, arc)| arc).collect();
 
         // Build per-world index-addressed ref tables pointing directly into
         // each world's `power_networks`. Factories look networks up by
         // `network_id.0` as an index, so arbitrary iteration order would
         // mis-map them. Mutation of any map is a compile error through the
         // `&World` borrow for the lifetime of these tables.
-        let dummy_power = PowerNetwork::new();
+        //
+        // `dummy_power` fills slots with no live network. It uses
+        // `placeholder_full_satisfaction()` (not `new()`) so consumers attached
+        // to non-existent networks are treated as fully satisfied — preserves
+        // the prior `collect_network_satisfactions` `POWER_SCALE` default now
+        // that segments read satisfaction directly off these refs.
+        let dummy_power = PowerNetwork::placeholder_full_satisfaction();
         let mut net_refs_by_world: Vec<Vec<&PowerNetwork>> =
             (0..world_count).map(|_| Vec::new()).collect();
         for (wid, w) in self.worlds.iter() {
-            let max_idx = satisfactions_by_world[wid.idx()].len();
+            let max_idx = w
+                .power_networks
+                .keys()
+                .map(|id| id.0 as usize + 1)
+                .max()
+                .unwrap_or(0);
             let mut refs: Vec<&PowerNetwork> = vec![&dummy_power; max_idx];
             for (id, net) in w.power_networks.iter() {
                 let i = id.0 as usize;
@@ -2489,8 +2464,6 @@ impl Universe {
         let slot_limit_registry = &self.slot_limit_registry;
         let segment_bins_ref = &segment_bins;
         let drone_networks_ref = &drone_networks;
-        let satisfactions_by_world_ref: &[Vec<u64>] = &satisfactions_by_world;
-        let delivered_by_world_ref: &[Vec<u64>] = &delivered_by_world;
         let net_refs_by_world_ref: &[Vec<&PowerNetwork>] = &net_refs_by_world;
         let collected_cell_ref = &collected_cell;
         let drone_output_slot_ref = &drone_output_slot;
@@ -2520,9 +2493,8 @@ impl Universe {
                     let mut segment = segment_arc.lock().expect("segment lock poisoned");
                     Self::prepare_and_run_segment(
                         &mut segment,
-                        &satisfactions_by_world_ref[wid.idx()],
-                        &delivered_by_world_ref[wid.idx()],
                         &net_refs_by_world_ref[wid.idx()],
+                        current_tick,
                         stack_size_config,
                         slot_limit_registry,
                     );
@@ -2537,22 +2509,18 @@ impl Universe {
 
         // ---- &mut self post-work ----------------------------------------
 
-        // Merge research counters produced this tick.
+        // Merge research counters produced this tick. Direct field access on
+        // `self.worlds` keeps the segment-iteration borrow disjoint from
+        // `&mut self.research_accumulator`, so no Vec scratch is needed.
         {
             let _span = info_span!("merge_research_counters").entered();
-            let deltas: Vec<(ResearchTypeId, u64)> = self
-                .all_segment_arcs()
-                .flat_map(|arc| {
+            for (_, w) in self.worlds.iter() {
+                for arc in w.segments.values() {
                     let segment = arc.lock().expect("segment lock poisoned");
-                    segment
-                        .research_counters()
-                        .iter()
-                        .map(|(rt, &amount)| (rt, amount))
-                        .collect::<Vec<_>>()
-                })
-                .collect();
-            for (rt, amount) in deltas {
-                *self.research_accumulator.entry(rt).or_insert(0) += amount;
+                    for (rt, &amount) in segment.research_counters() {
+                        *self.research_accumulator.entry(rt).or_insert(0) += amount;
+                    }
+                }
             }
         }
 
@@ -2573,25 +2541,26 @@ impl Universe {
 
     /// Prepares and runs a single segment.
     ///
-    /// Sets network satisfactions, fills station power buffers, emits wake events,
-    /// and runs the segment's execution step.
-    ///
-    /// The `networks` slice contains shared references to power networks for
-    /// atomic fuel capacity updates during factory execution.
+    /// Caches per-network satisfaction and `power_delivered` from the
+    /// shared `&PowerNetwork` refs (no orchestrator-side `Vec<u64>`
+    /// scratch), fills station power buffers, emits wake events, and runs
+    /// the segment's execution step.
     pub fn prepare_and_run_segment(
         segment: &mut Segment,
-        satisfactions: &[u64],
-        power_delivered: &[u64],
         networks: &[&PowerNetwork],
+        current_tick: Ticks,
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
-        // Power setup
-        segment.set_network_satisfactions(satisfactions);
-        segment.set_network_power_delivered(power_delivered);
+        // Power setup — populates segment.network_satisfactions and
+        // segment.network_power_delivered from `networks`.
+        segment.cache_network_state_from_refs(networks, current_tick);
 
+        // Disjoint borrows so `fill_station_buffers` can read the freshly
+        // cached satisfactions while also writing to `power_buffers`.
+        let satisfactions = &segment.network_satisfactions;
         let woken = segment
-            .power_buffers_mut()
+            .power_buffers
             .fill_station_buffers(satisfactions, networks);
         for consumer in woken {
             let crate::power::PowerConsumerType::Station(station_id) = consumer;

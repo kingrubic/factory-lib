@@ -3,9 +3,9 @@
 //! Contains methods for getting/setting power network satisfaction ratios,
 //! power delivery tracking, and factory power queries.
 
-use crate::power::StationPowerBuffers;
-use crate::utils::WakeableArrays;
-use factory_types::{FactoryId, PowerNetworkId};
+use crate::power::{PowerNetwork, StationPowerBuffers};
+use crate::world::power_api::{POWER_CHANGED_BIT, POWER_WAKE_BIT};
+use factory_types::{FactoryId, PowerNetworkId, Ticks};
 use std::collections::HashSet;
 
 use super::Segment;
@@ -28,6 +28,33 @@ impl Segment {
     pub fn set_network_satisfactions(&mut self, satisfactions: &[u64]) {
         self.network_satisfactions.clear();
         self.network_satisfactions.extend_from_slice(satisfactions);
+    }
+
+    /// Caches per-network satisfaction and `power_delivered` directly from
+    /// shared `&PowerNetwork` references — same job as
+    /// [`Self::set_network_satisfactions`] + [`Self::set_network_power_delivered`]
+    /// on a precomputed `Vec<u64>` snapshot, but eliminates the orchestrator-side
+    /// intermediate Vecs by reading the values straight off the network refs.
+    ///
+    /// Index corresponds to `PowerNetworkId.0`. Callers must construct
+    /// `networks` so that gaps (network-id slots without a real network) are
+    /// filled with `PowerNetwork::placeholder_full_satisfaction()` to preserve
+    /// the legacy `POWER_SCALE` default for orphaned consumer factories.
+    pub fn cache_network_state_from_refs(
+        &mut self,
+        networks: &[&PowerNetwork],
+        current_tick: Ticks,
+    ) {
+        self.network_satisfactions.clear();
+        self.network_satisfactions.reserve(networks.len());
+        self.network_power_delivered.clear();
+        self.network_power_delivered.reserve(networks.len());
+        for net in networks {
+            self.network_satisfactions.push(net.satisfaction());
+            self.network_power_delivered
+                .push(net.power_delivered(current_tick));
+        }
+        self.network_power_delivered_set_by_world = true;
     }
 
     /// Returns the satisfaction ratio for a factory's power network.
@@ -120,29 +147,35 @@ impl Segment {
     }
 
     /// Called by Universe during the power phase before segment execution.
-    pub fn wake_and_collect_power_changed(
-        &mut self,
-        networks_to_wake: &HashSet<PowerNetworkId>,
-        networks_changed: &HashSet<PowerNetworkId>,
-    ) {
+    ///
+    /// `flags` is a per-network bit slice indexed by `network_id.0`:
+    /// - [`POWER_WAKE_BIT`] — satisfaction increased; wake (consumer or producer)
+    /// - [`POWER_CHANGED_BIT`] — satisfaction changed; mark consumers dirty
+    pub fn wake_and_collect_power_changed(&mut self, flags: &[u8]) {
         let next_tick = self.current_tick + 1;
 
-        for fid in self.factory_arrays.alive_factory_ids().collect::<Vec<_>>() {
-            let Some(config) = self.factory_arrays.config(fid) else {
-                continue;
-            };
+        // Disjoint borrows on FactoryArrays so we can iterate the alive bitmap
+        // and reschedule wakes in a single pass — no scratch Vec of FactoryIds.
+        let (alive, configs, wake_at_tick) = self.factory_arrays.power_wake_parts();
+        let satisfaction_changed = &mut self.sync_satisfaction_changed;
+
+        for idx in alive.iter_set_bits() {
+            let config = &configs[idx];
             let Some(network_id) = config.network_id else {
                 continue;
             };
-            let is_consumer = config.power_role.is_consumer();
-            let should_wake = networks_to_wake.contains(&network_id);
-            let changed = is_consumer && networks_changed.contains(&network_id);
-            // Drop config borrow before mutable wake call
-            if should_wake {
-                self.factory_arrays.wake(fid, next_tick);
+            let f = flags.get(network_id.0 as usize).copied().unwrap_or(0);
+            if f == 0 {
+                continue;
             }
-            if changed {
-                self.sync_satisfaction_changed.set(fid.idx());
+            if (f & POWER_WAKE_BIT) != 0
+                && let Some(slot) = wake_at_tick.get_mut(idx)
+                && *slot > next_tick
+            {
+                *slot = next_tick;
+            }
+            if (f & POWER_CHANGED_BIT) != 0 && config.power_role.is_consumer() {
+                satisfaction_changed.set(idx);
             }
         }
     }

@@ -141,6 +141,25 @@ impl PowerCycle {
         self.current_intensity
     }
 
+    /// Test/utility constructor for a degenerate cycle pinned at a fixed
+    /// intensity. `update()` is a no-op (the keyframes always interpolate
+    /// to `intensity`); useful when exercising network logic that just
+    /// needs `cycles[id].intensity()` to return a known value.
+    pub fn fixed_intensity(intensity: u32) -> Self {
+        assert!(
+            intensity as u64 <= POWER_SCALE,
+            "intensity {intensity} > POWER_SCALE ({POWER_SCALE})"
+        );
+        Self {
+            cycle_length: 1,
+            keyframes: vec![(0, intensity)],
+            update_interval: 1,
+            current_intensity: intensity,
+            previous_intensity: intensity,
+            last_update_tick: 0,
+        }
+    }
+
     /// Returns true if the intensity changed on the most recent `update()` call.
     pub fn changed(&self) -> bool {
         self.current_intensity != self.previous_intensity
