@@ -10,12 +10,12 @@ use factory_core::world::Universe;
 #[test]
 fn passive_consumer_drains_satisfaction() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
+    let node = universe.add_power_node(universe.default_world_id());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let consumer = universe.add_passive_consumer(100);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 100);
     universe.attach_passive_consumer(consumer, node).unwrap();
 
     universe.run();
@@ -23,7 +23,7 @@ fn passive_consumer_drains_satisfaction() {
     assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
 
     // Add another 100W consumer
-    let consumer2 = universe.add_passive_consumer(100);
+    let consumer2 = universe.add_passive_consumer(universe.default_world_id(), 100);
     universe.attach_passive_consumer(consumer2, node).unwrap();
     universe.run();
     // 100 prod / 200 cons = 50%
@@ -37,19 +37,21 @@ fn passive_consumer_drains_satisfaction() {
 #[test]
 fn passive_consumer_attach_detach() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
+    let node = universe.add_power_node(universe.default_world_id());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let consumer = universe.add_passive_consumer(200);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 200);
     universe.attach_passive_consumer(consumer, node).unwrap();
     universe.run();
     // 100 / 200 = 50%
     assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
 
     // Detach
-    universe.detach_passive_consumer(consumer).unwrap();
+    universe
+        .detach_passive_consumer(universe.default_world_id(), consumer)
+        .unwrap();
     universe.run();
     // No consumers → 100%
     assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
@@ -58,18 +60,18 @@ fn passive_consumer_attach_detach() {
 #[test]
 fn passive_consumer_remove_while_attached() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
+    let node = universe.add_power_node(universe.default_world_id());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let consumer = universe.add_passive_consumer(200);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 200);
     universe.attach_passive_consumer(consumer, node).unwrap();
     universe.run();
     assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
 
     // Remove (should detach automatically)
-    let power = universe.remove_passive_consumer(consumer);
+    let power = universe.remove_passive_consumer(universe.default_world_id(), consumer);
     assert_eq!(power, Ok(200));
     universe.run();
     assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
@@ -82,23 +84,27 @@ fn passive_consumer_remove_while_attached() {
 #[test]
 fn update_power_while_attached() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
+    let node = universe.add_power_node(universe.default_world_id());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let consumer = universe.add_passive_consumer(100);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 100);
     universe.attach_passive_consumer(consumer, node).unwrap();
     universe.run();
     assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
 
     // Double the drain
-    universe.set_passive_consumer_power(consumer, 200).unwrap();
+    universe
+        .set_passive_consumer_power(universe.default_world_id(), consumer, 200)
+        .unwrap();
     universe.run();
     assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
 
     // Reduce back
-    universe.set_passive_consumer_power(consumer, 50).unwrap();
+    universe
+        .set_passive_consumer_power(universe.default_world_id(), consumer, 50)
+        .unwrap();
     universe.run();
     assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
 }
@@ -106,14 +112,16 @@ fn update_power_while_attached() {
 #[test]
 fn update_power_while_detached() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
+    let node = universe.add_power_node(universe.default_world_id());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let consumer = universe.add_passive_consumer(50);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 50);
     // Update power before attaching
-    universe.set_passive_consumer_power(consumer, 200).unwrap();
+    universe
+        .set_passive_consumer_power(universe.default_world_id(), consumer, 200)
+        .unwrap();
 
     universe.attach_passive_consumer(consumer, node).unwrap();
     universe.run();
@@ -128,18 +136,22 @@ fn update_power_while_detached() {
 #[test]
 fn passive_consumer_info() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
+    let node = universe.add_power_node(universe.default_world_id());
 
-    let consumer = universe.add_passive_consumer(42);
-    let info = universe.passive_consumer_info(consumer).unwrap();
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 42);
+    let info = universe
+        .passive_consumer_info(universe.default_world_id(), consumer)
+        .unwrap();
     assert_eq!(info.power, 42);
     assert_eq!(info.node, None);
     assert_eq!(info.network, None);
 
     universe.attach_passive_consumer(consumer, node).unwrap();
-    let info = universe.passive_consumer_info(consumer).unwrap();
+    let info = universe
+        .passive_consumer_info(universe.default_world_id(), consumer)
+        .unwrap();
     assert_eq!(info.power, 42);
-    assert_eq!(info.node, Some(node));
+    assert_eq!(info.node, Some(node.local));
     assert!(info.network.is_some());
 }
 
@@ -150,17 +162,17 @@ fn passive_consumer_info() {
 #[test]
 fn passive_consumption_drains_battery_pool() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
+    let node = universe.add_power_node(universe.default_world_id());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(50);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 50);
     universe.attach_passive_generator(_gen, node).unwrap();
 
     // Add energy buffer (battery) with some charge
-    let buf = universe.add_energy_buffer(10000);
+    let buf = universe.add_energy_buffer(universe.default_world_id(), 10000);
     universe.attach_energy_buffer(buf, node).unwrap();
 
     // Passive consumer exceeds production
-    let consumer = universe.add_passive_consumer(100);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 100);
     universe.attach_passive_consumer(consumer, node).unwrap();
 
     // Pool starts at 0, deficit = 50/tick, pool empty → brownout
@@ -175,12 +187,12 @@ fn passive_consumption_drains_battery_pool() {
 #[test]
 fn network_stats_includes_passive_consumption() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
+    let node = universe.add_power_node(universe.default_world_id());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let consumer = universe.add_passive_consumer(42);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 42);
     universe.attach_passive_consumer(consumer, node).unwrap();
 
     let stats = universe.network_stats(network).unwrap();
@@ -195,17 +207,17 @@ fn network_stats_includes_passive_consumption() {
 #[test]
 fn passive_consumer_on_network_split() {
     let mut universe = Universe::new_sequential();
-    let node_a = universe.add_power_node();
-    let node_b = universe.add_power_node();
+    let node_a = universe.add_power_node(universe.default_world_id());
+    let node_b = universe.add_power_node(universe.default_world_id());
 
     // Connect nodes into one network
     universe.connect_power_nodes(node_a, node_b).unwrap();
     let network = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, node_a).unwrap();
 
     // Passive consumer on node_b
-    let consumer = universe.add_passive_consumer(100);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 100);
     universe.attach_passive_consumer(consumer, node_b).unwrap();
 
     universe.run();
@@ -228,18 +240,20 @@ fn passive_consumer_on_network_split() {
 #[test]
 fn passive_consumer_on_node_removal() {
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node();
-    let _gen = universe.add_passive_generator(100);
+    let node = universe.add_power_node(universe.default_world_id());
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let consumer = universe.add_passive_consumer(50);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 50);
     universe.attach_passive_consumer(consumer, node).unwrap();
 
     // Remove the node — consumer should be auto-detached
     universe.remove_power_node(node).unwrap();
 
     // Consumer still exists but is detached
-    let info = universe.passive_consumer_info(consumer).unwrap();
+    let info = universe
+        .passive_consumer_info(universe.default_world_id(), consumer)
+        .unwrap();
     assert_eq!(info.node, None);
     assert_eq!(info.power, 50);
 }

@@ -45,9 +45,11 @@ fn factory_does_not_consume_when_output_blocked() {
         // Source → Processor → Storage
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run for enough ticks for the source to produce many items
     run_checked(&mut universe, segment_id, 300);
@@ -110,9 +112,11 @@ fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
         // Source → Processor → Storage
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     run_checked(&mut universe, segment_id, 200);
 

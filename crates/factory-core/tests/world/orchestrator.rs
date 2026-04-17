@@ -31,7 +31,9 @@ fn world_runs_segment_without_power() {
         .factory(FactoryBuilder::source(1, 2, 1))
         .build();
 
-    let segment = universe.add_segment(segment).unwrap();
+    let segment = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     // With atomic emit+start, a 1-tick cycle needs 2 ticks:
     // Tick 0: Start cycle, remaining = 1
     // Tick 1: Complete cycle, emit output
@@ -56,16 +58,18 @@ fn world_runs_segment_with_power() {
     let mut universe = Universe::new();
 
     // Create power via node-based API
-    let power_node = universe.add_power_node();
-    let _gen = universe.add_passive_generator(200);
+    let power_node = universe.add_power_node(universe.default_world_id());
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
     universe.attach_passive_generator(_gen, power_node).unwrap(); // 200 J per tick
 
     // Create a factory that requires power
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment = universe.add_segment(segment).unwrap();
+    let segment = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // With atomic emit+start, a 1-tick cycle needs 2 ticks:
     // Tick 0: Generate power, start cycle, remaining = 1
@@ -105,14 +109,16 @@ fn factory_stalls_without_power() {
     let mut universe = Universe::new();
 
     // Create power node with NO generators
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
 
     // Create a factory that requires power
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment = universe.add_segment(segment).unwrap();
+    let segment = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run for 1 tick - no power, factory should stall
     universe.run();
@@ -138,15 +144,17 @@ fn factory_wakes_when_power_becomes_available() {
     let mut universe = Universe::new();
 
     // Create power node with NO generators initially
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
 
     // Create a factory that requires power
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
     let fid = FactoryId::new(0);
-    let segment = universe.add_segment(segment).unwrap();
+    let segment = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run for 1 tick - no power, factory should stall (satisfaction = 0)
     universe.run();
@@ -188,7 +196,7 @@ fn factory_wakes_when_power_becomes_available() {
     );
 
     // Now add a generator to the power node
-    let _gen = universe.add_passive_generator(200);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // With atomic emit+start, a 1-tick cycle needs 2 ticks after power arrives:
@@ -221,7 +229,9 @@ fn mutate_segment_adds_factory() {
     let mut universe = Universe::new();
 
     let segment = SegmentBuilder::new().build();
-    let segment = universe.add_segment(segment).unwrap();
+    let segment = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Initially empty
     assert_eq!(
@@ -287,7 +297,9 @@ fn remove_segment_removes_from_world() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1))
         .build();
-    let segment = universe.add_segment(segment).unwrap();
+    let segment = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Verify factory exists
     assert_eq!(
@@ -321,15 +333,17 @@ fn remove_segment_unregisters_power_consumers() {
     let mut universe = Universe::new();
 
     // Create power via node-based API
-    let power_node = universe.add_power_node();
-    let _gen = universe.add_passive_generator(200);
+    let power_node = universe.add_power_node(universe.default_world_id());
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Create segment with powered factory
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
-        .build_with_world(&universe);
-    let segment = universe.add_segment(segment).unwrap();
+        .build_for_world(&universe, universe.default_world_id());
+    let segment = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // With atomic emit+start, a 1-tick cycle needs 2 ticks:
     // Tick 0: Start cycle, remaining = 1
@@ -368,11 +382,11 @@ fn world_power_network_query_methods() {
     let mut universe = Universe::new();
 
     // Create power via node-based API
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let network_id = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, power_node).unwrap();
-    let _gen = universe.add_passive_generator(200);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Run one tick to update satisfaction
@@ -393,32 +407,37 @@ fn world_add_remove_passive_generator() {
     let mut universe = Universe::new();
 
     // Create a power node (automatically creates a singleton network)
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let network_id = universe.network_for_node(power_node).unwrap();
 
     assert_eq!(universe.production(network_id), Some(0));
 
     // Add a generator via Universe method
-    let gen1 = universe.add_passive_generator(500);
+    let gen1 = universe.add_passive_generator(universe.default_world_id(), 500);
     universe.attach_passive_generator(gen1, power_node).unwrap();
     assert_eq!(universe.production(network_id), Some(500));
 
     // Add another
-    let gen2 = universe.add_passive_generator(500);
+    let gen2 = universe.add_passive_generator(universe.default_world_id(), 500);
     universe.attach_passive_generator(gen2, power_node).unwrap();
     assert_eq!(universe.production(network_id), Some(1000));
 
     // Remove one
-    universe.remove_passive_generator(gen1).unwrap();
+    universe
+        .remove_passive_generator(universe.default_world_id(), gen1)
+        .unwrap();
     assert_eq!(universe.production(network_id), Some(500));
 
     // Remove the other
-    universe.remove_passive_generator(gen2).unwrap();
+    universe
+        .remove_passive_generator(universe.default_world_id(), gen2)
+        .unwrap();
     assert_eq!(universe.production(network_id), Some(0));
 
     // Try on non-existent node
-    let fake_node = PowerNodeId(9999);
-    let _gen = universe.add_passive_generator(100);
+    let fake_node =
+        factory_types::PowerNodeRef::new(universe.default_world_id(), PowerNodeId(9999));
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     assert!(universe.attach_passive_generator(_gen, fake_node).is_err());
 }
 
@@ -429,13 +448,13 @@ fn network_stats_returns_bundled_statistics() {
     let mut universe = Universe::new();
 
     // Create power via node-based API
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let network_id = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(100);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
     universe.attach_passive_generator(_gen, power_node).unwrap();
-    let _gen = universe.add_passive_generator(200);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
     universe.attach_passive_generator(_gen, power_node).unwrap();
-    let consumer = universe.add_passive_consumer(50);
+    let consumer = universe.add_passive_consumer(universe.default_world_id(), 50);
     universe
         .attach_passive_consumer(consumer, power_node)
         .unwrap();
@@ -459,7 +478,8 @@ fn network_stats_returns_bundled_statistics() {
 #[test]
 fn network_stats_returns_none_for_missing_network() {
     let universe = Universe::new();
-    let fake_network = PowerNetworkId(9999);
+    let fake_network =
+        factory_types::PowerNetworkRef::new(universe.default_world_id(), PowerNetworkId(9999));
 
     assert!(universe.network_stats(fake_network).is_none());
 }
@@ -471,7 +491,7 @@ fn power_node_stats_looks_up_network() {
     let mut universe = Universe::new();
 
     // Add a power node (this creates a singleton network)
-    let node_id = universe.add_power_node();
+    let node_id = universe.add_power_node(universe.default_world_id());
 
     // The singleton network starts with 0 production/consumption = 0% satisfaction
     // (empty networks return 0% to distinguish "has power" from "just infrastructure")
@@ -483,7 +503,7 @@ fn power_node_stats_looks_up_network() {
     assert!(!stats.is_full_power());
 
     // Add a generator to the node's network
-    let _gen = universe.add_passive_generator(500);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 500);
     universe.attach_passive_generator(_gen, node_id).unwrap();
     // Run one tick to update satisfaction
     universe.run();
@@ -497,7 +517,8 @@ fn power_node_stats_looks_up_network() {
 #[test]
 fn power_node_stats_returns_none_for_missing_node() {
     let universe = Universe::new();
-    let fake_node = PowerNodeId(9999);
+    let fake_node =
+        factory_types::PowerNodeRef::new(universe.default_world_id(), PowerNodeId(9999));
 
     assert!(universe.power_node_stats(fake_node).is_none());
 }
@@ -506,17 +527,18 @@ fn power_node_stats_returns_none_for_missing_node() {
 fn factory_builder_with_power_consumer() {
     use factory_types::PowerRole;
 
-    let node_id = PowerNodeId(42);
+    let universe = Universe::new();
+    let node_ref = factory_types::PowerNodeRef::new(universe.default_world_id(), PowerNodeId(42));
     let builder =
-        FactoryBuilder::processor(vec![(1, 2)], vec![(2, 1)], 10).with_power_consumer(node_id, 50);
+        FactoryBuilder::processor(vec![(1, 2)], vec![(2, 1)], 10).with_power_consumer(node_ref, 50);
 
     // Check builder fields
-    assert_eq!(builder.power_node_id, Some(node_id));
+    assert_eq!(builder.power_node_id, Some(node_ref.local));
     assert_eq!(builder.power_role, PowerRole::consumer(50));
 
     // Check that to_mutation_spec includes power_node_id
     let spec = builder.to_mutation_spec();
-    assert_eq!(spec.power_node_id, Some(node_id));
+    assert_eq!(spec.power_node_id, Some(node_ref.local));
     assert_eq!(spec.power_role, PowerRole::consumer(50));
 }
 
@@ -529,9 +551,9 @@ fn drone_logistics_end_to_end() {
     let mut universe = Universe::new();
 
     // Create power via node-based API
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let power_network_id = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(1000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 1000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Create drone network
@@ -539,7 +561,9 @@ fn drone_logistics_end_to_end() {
 
     // Create segment with ID 0
     let segment = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
-    let segment = universe.add_segment(segment).unwrap();
+    let segment = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Create supplier station at origin with items (using segment-local API)
     let supplier_config = StationConfig::new(
@@ -556,7 +580,7 @@ fn drone_logistics_end_to_end() {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
-            power_network_id: Some(power_network_id),
+            power_network_id: Some(power_network_id.local),
         });
         let result = mutation.commit_default().unwrap();
         let local = result.station(pending).unwrap();
@@ -590,7 +614,7 @@ fn drone_logistics_end_to_end() {
             config: demander_config,
             coordinates: GlobalPosition::at_origin(30, 40),
             network_id: DroneNetworkId(0),
-            power_network_id: Some(power_network_id),
+            power_network_id: Some(power_network_id.local),
         });
         let result = mutation.commit_default().unwrap();
         let local = result.station(pending).unwrap();
@@ -659,9 +683,9 @@ fn segment_local_capacity_broadcasting() {
     let mut universe = Universe::new();
 
     // Create power via node-based API
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let power_network_id = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(1000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 1000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Create drone network
@@ -669,10 +693,14 @@ fn segment_local_capacity_broadcasting() {
 
     // Create two segments (simulating parallel segments)
     let segment_0 = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
-    let segment_0_id = universe.add_segment(segment_0).unwrap();
+    let segment_0_id = universe
+        .add_segment(universe.default_world_id(), segment_0)
+        .unwrap();
 
     let segment_1 = SegmentBuilder::new().with_id(SegmentId::new(1, 0)).build();
-    let segment_1_id = universe.add_segment(segment_1).unwrap();
+    let segment_1_id = universe
+        .add_segment(universe.default_world_id(), segment_1)
+        .unwrap();
 
     // Add a supplier station to segment 0 using segment-local API
     let item_type = 42;
@@ -692,7 +720,7 @@ fn segment_local_capacity_broadcasting() {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(10, 20),
             network_id: DroneNetworkId(0),
-            power_network_id: Some(power_network_id),
+            power_network_id: Some(power_network_id.local),
         });
         let result = mutation.commit_default().unwrap();
         let local = result.station(pending).unwrap();
@@ -798,13 +826,12 @@ fn powered_source_segment(
     );
     let segment = SegmentBuilder::new()
         .factory(
-            FactoryBuilder::source(item_type, 2, 1)
-                .with_power_consumer(power_node.local, consumer_power),
+            FactoryBuilder::source(item_type, 2, 1).with_power_consumer(power_node, consumer_power),
         )
         .build();
     universe
-        .add_segment_to(world_id, segment)
-        .expect("add_segment_to should succeed")
+        .add_segment(world_id, segment)
+        .expect("add_segment should succeed")
 }
 
 fn factory_output_count(universe: &Universe, segment_id: SegmentId) -> u16 {
@@ -814,7 +841,7 @@ fn factory_output_count(universe: &Universe, segment_id: SegmentId) -> u16 {
     guard.connection_buffers().buffered_item_count(buf)
 }
 
-/// Step 1 regression: segments minted via `add_segment_to` get
+/// Step 1 regression: segments minted via `add_segment` get
 /// universe-unique IDs, even when added to different worlds. Pre-fix, two
 /// worlds' first calls both minted `SegmentId(0, 0)`, silently corrupting
 /// `segment_to_world`.
@@ -825,10 +852,10 @@ fn segment_ids_are_universe_unique_across_worlds() {
     let world_b = universe.add_world(WorldCoords::default());
 
     let seg_a = universe
-        .add_segment_to(world_a, SegmentBuilder::new().build())
+        .add_segment(world_a, SegmentBuilder::new().build())
         .expect("add to world A");
     let seg_b = universe
-        .add_segment_to(world_b, SegmentBuilder::new().build())
+        .add_segment(world_b, SegmentBuilder::new().build())
         .expect("add to world B");
 
     assert_ne!(
@@ -881,8 +908,8 @@ fn two_worlds_isolation_under_starvation() {
     let world_b = universe.add_world(WorldCoords::default());
 
     // World A: power node, NO generator → 0% satisfaction.
-    let node_a = universe.add_power_node_in(world_a);
-    let net_a = universe.network_for_node_ref(node_a).unwrap();
+    let node_a = universe.add_power_node(world_a);
+    let net_a = universe.network_for_node(node_a).unwrap();
 
     // World B: power node + generator → 100% satisfaction.
     let (node_b, net_b) = add_power_network_in(&mut universe, world_b, 1000);
@@ -895,12 +922,12 @@ fn two_worlds_isolation_under_starvation() {
     }
 
     assert_eq!(
-        universe.power_satisfaction_ref(net_a),
+        universe.power_satisfaction(net_a),
         0,
         "world A network should be fully starved"
     );
     assert_eq!(
-        universe.power_satisfaction_ref(net_b),
+        universe.power_satisfaction(net_b),
         factory_core::power::POWER_SCALE,
         "world B network should be 100% satisfied"
     );
@@ -950,15 +977,15 @@ fn two_worlds_determinism_threads() {
     }
 }
 
-/// `add_world` plus `add_segment_to` should set up `segment_to_world` and
+/// `add_world` plus `add_segment` should set up `segment_to_world` and
 /// `segment(...)` resolution correctly.
 #[test]
 fn add_world_then_segment_lookup() {
     let mut universe = Universe::new_sequential();
     let new_world = universe.add_world(WorldCoords::default());
     let seg = universe
-        .add_segment_to(new_world, SegmentBuilder::new().build())
-        .expect("add_segment_to should succeed");
+        .add_segment(new_world, SegmentBuilder::new().build())
+        .expect("add_segment should succeed");
     assert_eq!(universe.world_for_segment(seg), Some(new_world));
     assert!(universe.segment(seg).is_some(), "segment lookup must work");
 }
@@ -972,11 +999,11 @@ fn cross_world_power_connect_errors() {
     let mut universe = Universe::new_sequential();
     let world_a = universe.default_world_id();
     let world_b = universe.add_world(WorldCoords::default());
-    let node_a = universe.add_power_node_in(world_a);
-    let node_b = universe.add_power_node_in(world_b);
+    let node_a = universe.add_power_node(world_a);
+    let node_b = universe.add_power_node(world_b);
 
     let err = universe
-        .connect_power_nodes_ref(node_a, node_b)
+        .connect_power_nodes(node_a, node_b)
         .expect_err("cross-world connection must be rejected");
     let _ref = PowerNetworkRef::new(world_a, factory_types::PowerNetworkId(0));
     match err {

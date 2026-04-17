@@ -13,11 +13,11 @@ use factory_types::{
 
 const ITEM_A: ItemType = 1;
 
-fn setup_world_with_drone_network() -> (Universe, factory_types::PowerNetworkId) {
+fn setup_world_with_drone_network() -> (Universe, factory_types::PowerNetworkRef) {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(100_000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 100_000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     universe.add_drone_network();
     universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -27,7 +27,7 @@ fn setup_world_with_drone_network() -> (Universe, factory_types::PowerNetworkId)
 fn supply_station(
     item: ItemType,
     coords: GlobalPosition,
-    power: Option<factory_types::PowerNetworkId>,
+    power: Option<factory_types::PowerNetworkRef>,
 ) -> StationSpec {
     StationSpec {
         config: StationConfig::new(
@@ -38,14 +38,14 @@ fn supply_station(
         .with_energy_buffer_capacity(10_000),
         coordinates: coords,
         network_id: DroneNetworkId(0),
-        power_network_id: power,
+        power_network_id: power.map(|r| r.local),
     }
 }
 
 fn demand_station(
     item: ItemType,
     coords: GlobalPosition,
-    power: Option<factory_types::PowerNetworkId>,
+    power: Option<factory_types::PowerNetworkRef>,
 ) -> StationSpec {
     StationSpec {
         config: StationConfig::new(
@@ -56,7 +56,7 @@ fn demand_station(
         .with_energy_buffer_capacity(10_000),
         coordinates: coords,
         network_id: DroneNetworkId(0),
-        power_network_id: power,
+        power_network_id: power.map(|r| r.local),
     }
 }
 
@@ -78,7 +78,9 @@ fn set_and_get_station_coords() {
         factory_core::logistics::ConnectionBufferArrays::new(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Add station at (10, 20)
     let result = universe
@@ -126,7 +128,9 @@ fn coord_change_persists_through_simulation() {
         factory_core::logistics::ConnectionBufferArrays::new(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Add supplier and demander stations
     let result = universe

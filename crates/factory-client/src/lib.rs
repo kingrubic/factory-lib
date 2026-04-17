@@ -49,7 +49,7 @@
 //! let mut client = ListenHost::new();
 //!
 //! // Add segments and power networks directly
-//! client.insert_segment(segment_id, segment);
+//! client.insert_segment(client.default_world_id(), segment_id, segment);
 //! client.add_power_network(network_id, network);
 //!
 //! // Game loop
@@ -143,9 +143,9 @@ use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, DroneNetworkId, EnergyBufferId,
     FactoryFluidPort, FactoryId, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId,
     FluidNodeRef, FluidRate, FluidTankId, FluidVolume, GlobalPosition, ItemType, PassiveConsumerId,
-    PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId,
-    RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks,
-    TransportCostConfigId, TransportMode, WorldId,
+    PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNetworkRef, PowerNodeRef,
+    PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId,
+    StorageRef, Ticks, TransportCostConfigId, TransportMode, WorldId,
 };
 use tracing::{info, warn};
 
@@ -429,6 +429,12 @@ impl NetworkedClient {
         self.host.universe()
     }
 
+    /// Returns the default world's ID. Convenience for offline-mode
+    /// segment construction.
+    pub fn default_world_id(&self) -> WorldId {
+        self.host.universe().default_world_id()
+    }
+
     /// Returns a copy of the stack size configuration.
     pub fn stack_size_config(&self) -> StackSizeConfig {
         self.host.universe().stack_size_config().clone()
@@ -574,23 +580,31 @@ impl NetworkedClient {
 
     // === Direct Segment/Network Management (Offline Mode) ===
 
-    /// Adds a segment with an auto-generated ID.
+    /// Adds a segment to the specified world with an auto-generated ID.
     ///
     /// Use this in offline mode for setup. In networked mode, use the
     /// `ReceiveWelcome` + `LoadSegment` protocol instead.
-    pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
-        self.host.universe_mut().add_segment(segment)
+    pub fn add_segment(
+        &mut self,
+        world_id: WorldId,
+        segment: Segment,
+    ) -> Result<SegmentId, AddSegmentError> {
+        self.host.universe_mut().add_segment(world_id, segment)
     }
 
-    /// Inserts a segment with a specific ID (for client sync with server-assigned IDs).
+    /// Inserts a segment with a specific ID into the specified world (for
+    /// client sync with server-assigned IDs).
     ///
     /// Prefer [`add_segment()`](Self::add_segment) for offline/single-player mode.
     pub fn insert_segment(
         &mut self,
+        world_id: WorldId,
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        self.host.universe_mut().insert_segment(id, segment)
+        self.host
+            .universe_mut()
+            .insert_segment(world_id, id, segment)
     }
 
     /// Directly adds a power network to the client's universe.
@@ -598,10 +612,13 @@ impl NetworkedClient {
     /// Use this in offline mode for setup.
     pub fn add_power_network(
         &mut self,
+        world: WorldId,
         id: PowerNetworkId,
         network: PowerNetwork,
     ) -> Result<(), InsertError<PowerNetworkId>> {
-        self.host.universe_mut().insert_power_network(id, network)
+        self.host
+            .universe_mut()
+            .insert_power_network(world, id, network)
     }
 
     /// Mutates a segment and automatically prunes caches for removed entities.
@@ -648,7 +665,7 @@ impl NetworkedClient {
     }
 
     /// Returns which power network a factory is connected to.
-    pub fn factory_power_network(&self, factory: FactoryRef) -> Option<PowerNetworkId> {
+    pub fn factory_power_network(&self, factory: FactoryRef) -> Option<PowerNetworkRef> {
         self.host.universe().factory_power_network(factory)
     }
 
@@ -689,37 +706,41 @@ impl NetworkedClient {
     // === Power Network Queries ===
 
     /// Returns the power satisfaction ratio for a network (0-1024, where 1024 = 100%).
-    pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
-        self.host.universe().power_satisfaction(network_id)
+    pub fn power_satisfaction(&self, network: PowerNetworkRef) -> u64 {
+        self.host.universe().power_satisfaction(network)
     }
 
     /// Returns full stats for a power network (production, consumption, satisfaction, capacity).
-    pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
-        self.host.universe().network_stats(network_id)
+    pub fn network_stats(&self, network: PowerNetworkRef) -> Option<NetworkStats> {
+        self.host.universe().network_stats(network)
     }
 
     /// Returns network stats for the network containing a specific power node.
-    pub fn power_node_stats(&self, node_id: PowerNodeId) -> Option<NetworkStats> {
-        self.host.universe().power_node_stats(node_id)
+    pub fn power_node_stats(&self, node: PowerNodeRef) -> Option<NetworkStats> {
+        self.host.universe().power_node_stats(node)
     }
 
-    /// Returns the network ID that contains a specific power node.
-    pub fn network_for_node(&self, node: PowerNodeId) -> Option<PowerNetworkId> {
+    /// Returns the network ref that contains a specific power node.
+    pub fn network_for_node(&self, node: PowerNodeRef) -> Option<PowerNetworkRef> {
         self.host.universe().network_for_node(node)
     }
 
-    /// Returns the network ID that a powered entity is attached to.
-    pub fn network_for_entity(&self, entity: PoweredEntityId) -> Option<PowerNetworkId> {
-        self.host.universe().network_for_entity(entity)
+    /// Returns the network ref that a powered entity in a specific world is attached to.
+    pub fn network_for_entity(
+        &self,
+        world: WorldId,
+        entity: PoweredEntityId,
+    ) -> Option<PowerNetworkRef> {
+        self.host.universe().network_for_entity(world, entity)
     }
 
     /// Returns all power nodes in a network.
-    pub fn nodes_in_network(&self, network: PowerNetworkId) -> Vec<PowerNodeId> {
+    pub fn nodes_in_network(&self, network: PowerNetworkRef) -> Vec<PowerNodeRef> {
         self.host.universe().nodes_in_network(network)
     }
 
     /// Returns all powered entities attached to a specific power node.
-    pub fn entities_on_node(&self, node: PowerNodeId) -> Vec<PoweredEntityId> {
+    pub fn entities_on_node(&self, node: PowerNodeRef) -> Vec<PoweredEntityId> {
         self.host.universe().entities_on_node(node)
     }
 
@@ -1280,7 +1301,7 @@ impl NetworkedClient {
     pub fn attach_to_power_node(
         &mut self,
         entity: PoweredEntityId,
-        node: PowerNodeId,
+        node: PowerNodeRef,
     ) -> Result<PowerAttachResult, PowerNodeError> {
         let result = self
             .host
@@ -1294,9 +1315,10 @@ impl NetworkedClient {
     /// Detach entity from power, syncing the factory cache immediately.
     pub fn detach_from_power(
         &mut self,
+        world: WorldId,
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
-        let result = self.host.universe_mut().detach_from_power(entity)?;
+        let result = self.host.universe_mut().detach_from_power(world, entity)?;
         let PoweredEntityId::Factory(factory_ref) = entity;
         self.sync_factory_cache_for_ref(factory_ref);
         Ok(result)
@@ -1305,8 +1327,8 @@ impl NetworkedClient {
     /// Connect two power nodes (may merge networks), syncing affected factory caches.
     pub fn connect_power_nodes(
         &mut self,
-        a: PowerNodeId,
-        b: PowerNodeId,
+        a: PowerNodeRef,
+        b: PowerNodeRef,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
         let result = self.host.universe_mut().connect_power_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
@@ -1316,52 +1338,49 @@ impl NetworkedClient {
     /// Disconnect two power nodes (may split networks), syncing affected factory caches.
     pub fn disconnect_power_nodes(
         &mut self,
-        a: PowerNodeId,
-        b: PowerNodeId,
+        a: PowerNodeRef,
+        b: PowerNodeRef,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
         let result = self.host.universe_mut().disconnect_power_nodes(a, b)?;
         self.sync_factory_caches_batch(&result.affected_factories);
         Ok(result)
     }
 
-    /// Adds a new power node. Returns the node ID.
-    ///
-    /// The node is created in its own singleton network.
-    pub fn add_power_node(&mut self) -> PowerNodeId {
-        self.host.universe_mut().add_power_node()
+    /// Adds a new power node in the specified world.
+    pub fn add_power_node(&mut self, world: WorldId) -> PowerNodeRef {
+        self.host.universe_mut().add_power_node(world)
     }
 
     /// Removes a power node and all its connections.
-    ///
-    /// Attached entities become unpowered. May cause network splits.
-    pub fn remove_power_node(&mut self, node_id: PowerNodeId) -> Result<(), PowerNodeError> {
-        self.host.universe_mut().remove_power_node(node_id)
+    pub fn remove_power_node(&mut self, node: PowerNodeRef) -> Result<(), PowerNodeError> {
+        self.host.universe_mut().remove_power_node(node)
     }
 
-    /// Creates a new passive generator with the given output rate.
-    ///
-    /// Starts unattached. Attach to a power node via [`attach_passive_generator`].
-    pub fn add_passive_generator(&mut self, output_per_tick: CompactPower) -> PassiveGeneratorId {
+    /// Creates a new passive generator with the given output rate in the specified world.
+    pub fn add_passive_generator(
+        &mut self,
+        world: WorldId,
+        output_per_tick: CompactPower,
+    ) -> PassiveGeneratorId {
         self.host
             .universe_mut()
-            .add_passive_generator(output_per_tick)
+            .add_passive_generator(world, output_per_tick)
     }
 
     /// Removes a passive generator. If attached, detaches from its network first.
     pub fn remove_passive_generator(
         &mut self,
+        world: WorldId,
         id: PassiveGeneratorId,
     ) -> Result<CompactPower, PassiveGeneratorError> {
-        self.host.universe_mut().remove_passive_generator(id)
+        self.host.universe_mut().remove_passive_generator(world, id)
     }
 
     /// Attaches a passive generator to a power node.
-    ///
-    /// The generator's output is immediately applied to the node's network.
     pub fn attach_passive_generator(
         &mut self,
         id: PassiveGeneratorId,
-        node: PowerNodeId,
+        node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
         self.host.universe_mut().attach_passive_generator(id, node)
     }
@@ -1369,54 +1388,62 @@ impl NetworkedClient {
     /// Detaches a passive generator from its power node.
     pub fn detach_passive_generator(
         &mut self,
+        world: WorldId,
         id: PassiveGeneratorId,
     ) -> Result<(), PassiveGeneratorError> {
-        self.host.universe_mut().detach_passive_generator(id)
+        self.host.universe_mut().detach_passive_generator(world, id)
     }
 
     // === Energy Buffer Management ===
 
     /// Creates a new energy buffer with the given capacity (Joules).
-    /// Starts empty and unattached.
-    pub fn add_energy_buffer(&mut self, capacity: CompactEnergy) -> EnergyBufferId {
-        self.host.universe_mut().add_energy_buffer(capacity)
+    pub fn add_energy_buffer(&mut self, world: WorldId, capacity: CompactEnergy) -> EnergyBufferId {
+        self.host.universe_mut().add_energy_buffer(world, capacity)
     }
 
     /// Removes an energy buffer. If attached, detaches first.
     pub fn remove_energy_buffer(
         &mut self,
+        world: WorldId,
         id: EnergyBufferId,
     ) -> Result<EnergyBufferInfo, EnergyBufferError> {
-        self.host.universe_mut().remove_energy_buffer(id)
+        self.host.universe_mut().remove_energy_buffer(world, id)
     }
 
     /// Attaches an energy buffer to a power node.
     pub fn attach_energy_buffer(
         &mut self,
         id: EnergyBufferId,
-        node: PowerNodeId,
+        node: PowerNodeRef,
     ) -> Result<(), EnergyBufferError> {
         self.host.universe_mut().attach_energy_buffer(id, node)
     }
 
     /// Detaches an energy buffer from its power node.
-    ///
-    /// The buffer retains a proportional share of the network's pool charge.
     pub fn detach_energy_buffer(
         &mut self,
+        world: WorldId,
         id: EnergyBufferId,
     ) -> Result<CompactEnergy, EnergyBufferError> {
-        self.host.universe_mut().detach_energy_buffer(id)
+        self.host.universe_mut().detach_energy_buffer(world, id)
     }
 
     /// Returns info about an energy buffer.
-    pub fn energy_buffer_info(&self, id: EnergyBufferId) -> Option<EnergyBufferInfo> {
-        self.host.universe().energy_buffer_info(id)
+    pub fn energy_buffer_info(
+        &self,
+        world: WorldId,
+        id: EnergyBufferId,
+    ) -> Option<EnergyBufferInfo> {
+        self.host.universe().energy_buffer_info(world, id)
     }
 
     /// Returns the current charge of an energy buffer.
-    pub fn energy_buffer_charge(&self, id: EnergyBufferId) -> Option<CompactEnergy> {
-        self.host.universe().energy_buffer_charge(id)
+    pub fn energy_buffer_charge(
+        &self,
+        world: WorldId,
+        id: EnergyBufferId,
+    ) -> Option<CompactEnergy> {
+        self.host.universe().energy_buffer_charge(world, id)
     }
 
     // =========================================================================
@@ -1424,25 +1451,28 @@ impl NetworkedClient {
     // =========================================================================
 
     /// Creates a new passive consumer with the given drain rate.
-    ///
-    /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
-    pub fn add_passive_consumer(&mut self, power: CompactPower) -> PassiveConsumerId {
-        self.host.universe_mut().add_passive_consumer(power)
+    pub fn add_passive_consumer(
+        &mut self,
+        world: WorldId,
+        power: CompactPower,
+    ) -> PassiveConsumerId {
+        self.host.universe_mut().add_passive_consumer(world, power)
     }
 
-    /// Removes a passive consumer. If attached, detaches from its network first.
+    /// Removes a passive consumer.
     pub fn remove_passive_consumer(
         &mut self,
+        world: WorldId,
         id: PassiveConsumerId,
     ) -> Result<CompactPower, PassiveConsumerError> {
-        self.host.universe_mut().remove_passive_consumer(id)
+        self.host.universe_mut().remove_passive_consumer(world, id)
     }
 
     /// Attaches a passive consumer to a power node.
     pub fn attach_passive_consumer(
         &mut self,
         id: PassiveConsumerId,
-        node: PowerNodeId,
+        node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
         self.host.universe_mut().attach_passive_consumer(id, node)
     }
@@ -1450,52 +1480,59 @@ impl NetworkedClient {
     /// Detaches a passive consumer from its power node.
     pub fn detach_passive_consumer(
         &mut self,
+        world: WorldId,
         id: PassiveConsumerId,
     ) -> Result<(), PassiveConsumerError> {
-        self.host.universe_mut().detach_passive_consumer(id)
+        self.host.universe_mut().detach_passive_consumer(world, id)
     }
 
     /// Updates the drain rate of a passive consumer.
     pub fn set_passive_consumer_power(
         &mut self,
+        world: WorldId,
         id: PassiveConsumerId,
         power: CompactPower,
     ) -> Result<(), PassiveConsumerError> {
         self.host
             .universe_mut()
-            .set_passive_consumer_power(id, power)
+            .set_passive_consumer_power(world, id, power)
     }
 
     /// Returns info about a passive consumer.
-    pub fn passive_consumer_info(&self, id: PassiveConsumerId) -> Option<PassiveConsumerInfo> {
-        self.host.universe().passive_consumer_info(id)
+    pub fn passive_consumer_info(
+        &self,
+        world: WorldId,
+        id: PassiveConsumerId,
+    ) -> Option<PassiveConsumerInfo> {
+        self.host.universe().passive_consumer_info(world, id)
     }
 
     // =========================================================================
     // Active Power Buffer Management
     // =========================================================================
 
-    /// Creates a new active power buffer.
-    ///
-    /// Starts empty and unattached. Attach to a power node to begin charging.
+    /// Creates a new active power buffer in the specified world.
     pub fn add_active_power_buffer(
         &mut self,
+        world: WorldId,
         capacity: CompactEnergy,
         charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
         self.host
             .universe_mut()
-            .add_active_power_buffer(capacity, charge_rate)
+            .add_active_power_buffer(world, capacity, charge_rate)
     }
 
     /// Removes an active power buffer. If attached, reports offline first.
-    ///
-    /// Also removes the buffer from the observation cache.
     pub fn remove_active_power_buffer(
         &mut self,
+        world: WorldId,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        let result = self.host.universe_mut().remove_active_power_buffer(id);
+        let result = self
+            .host
+            .universe_mut()
+            .remove_active_power_buffer(world, id);
         if result.is_ok() {
             self.client.services.unobserve_active_power_buffer(id);
             self.client
@@ -1510,7 +1547,7 @@ impl NetworkedClient {
     pub fn attach_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
-        node: PowerNodeId,
+        node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
         self.host
             .universe_mut()
@@ -1518,13 +1555,14 @@ impl NetworkedClient {
     }
 
     /// Detaches an active power buffer from its power node.
-    ///
-    /// The buffer retains its current local charge.
     pub fn detach_active_power_buffer(
         &mut self,
+        world: WorldId,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.host.universe_mut().detach_active_power_buffer(id)
+        self.host
+            .universe_mut()
+            .detach_active_power_buffer(world, id)
     }
 
     /// Drains energy from an active power buffer.
@@ -1533,13 +1571,14 @@ impl NetworkedClient {
     /// observation cache so interpolation starts from the new charge level.
     pub fn drain_active_power_buffer(
         &mut self,
+        world: WorldId,
         id: ActivePowerBufferId,
         amount: CompactEnergy,
     ) -> Result<(), ActivePowerBufferError> {
         let result = self
             .host
             .universe_mut()
-            .drain_active_power_buffer(id, amount);
+            .drain_active_power_buffer(world, id, amount);
         if result.is_ok() {
             {
                 let tick = self.host.universe().current_tick();
@@ -1555,14 +1594,19 @@ impl NetworkedClient {
     /// Returns info about an active power buffer.
     pub fn active_power_buffer_info(
         &self,
+        world: WorldId,
         id: ActivePowerBufferId,
     ) -> Option<ActivePowerBufferInfo> {
-        self.host.universe().active_power_buffer_info(id)
+        self.host.universe().active_power_buffer_info(world, id)
     }
 
     /// Returns the current charge of an active power buffer.
-    pub fn active_power_buffer_charge(&self, id: ActivePowerBufferId) -> Option<CompactEnergy> {
-        self.host.universe().active_power_buffer_charge(id)
+    pub fn active_power_buffer_charge(
+        &self,
+        world: WorldId,
+        id: ActivePowerBufferId,
+    ) -> Option<CompactEnergy> {
+        self.host.universe().active_power_buffer_charge(world, id)
     }
 
     // === Active Power Buffer Cache ===
@@ -1624,8 +1668,12 @@ impl NetworkedClient {
             return;
         }
 
-        // Collect satisfactions once for the entire batch
-        let power_satisfactions = self.host.universe_mut().collect_network_satisfactions();
+        // Collect satisfactions once for the entire batch — group factories
+        // by their owning world so we use the right per-world satisfaction slice.
+        // For the common single-world case this collapses to one call.
+        let universe = self.host.universe_mut();
+        let world_id = universe.default_world_id();
+        let power_satisfactions = universe.collect_network_satisfactions(world_id);
 
         // Group factory IDs by segment to minimize segment locks
         let mut by_segment: HashMap<SegmentId, Vec<FactoryId>> = HashMap::new();
@@ -2091,7 +2139,12 @@ impl NetworkedClient {
         segment: Segment,
     ) -> Vec<ClientOutput> {
         // Add segment to universe
-        if let Err(e) = self.host.universe_mut().insert_segment(segment_id, segment) {
+        let world_id = self.host.universe().default_world_id();
+        if let Err(e) = self
+            .host
+            .universe_mut()
+            .insert_segment(world_id, segment_id, segment)
+        {
             tracing::error!("Failed to load segment {:?}: {:?}", segment_id, e);
             return vec![];
         }

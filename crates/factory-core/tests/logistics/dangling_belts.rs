@@ -44,7 +44,9 @@ fn dangling_belt_fills_from_storage() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;
@@ -151,7 +153,9 @@ fn dangling_belt_fills_from_factory() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     let belt_slots: usize = 8;
     let cycle_ticks = 4;
@@ -255,7 +259,9 @@ fn dangling_belt_stalls_when_full() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 5;
@@ -344,7 +350,9 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 10;
@@ -514,7 +522,9 @@ fn full_dangling_belt_wake_is_tick_never() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 5;
@@ -579,7 +589,9 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;
@@ -670,7 +682,9 @@ fn slow_belt_pull_rate_matches_speed() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;

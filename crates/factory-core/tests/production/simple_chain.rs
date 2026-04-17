@@ -39,7 +39,9 @@ fn production_chain_produces_items() {
         cfg,
         &universe,
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run for 100 ticks
     run_checked(&mut universe, segment_id, 100);

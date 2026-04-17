@@ -263,19 +263,28 @@ impl ClientServices {
     /// active power buffers always charge every tick, so all observed
     /// buffers are synced unconditionally.
     pub fn sync_active_power_buffers(&mut self, universe: &Universe, tick: Ticks) {
+        // Active power buffers are world-local; sync each observed id against
+        // every world that still claims it. Caches will eventually want to be
+        // qualified by `WorldId`; until then, scanning all worlds preserves
+        // single-cache semantics for multi-world universes.
         let observed: Vec<ActivePowerBufferId> = self.active_power_buffer_cache.observed().to_vec();
         for id in observed {
-            if let Some(info) = universe.active_power_buffer_info(id) {
-                let entry = self.active_power_buffer_cache.get_or_create(id);
-                entry.sync(
-                    info.capacity,
-                    info.charge,
-                    info.charge_rate,
-                    info.satisfaction,
-                    tick,
-                );
-            } else {
-                // Buffer was removed — clean up stale entry
+            let mut found = false;
+            for (world_id, _) in universe.worlds_iter() {
+                if let Some(info) = universe.active_power_buffer_info(world_id, id) {
+                    let entry = self.active_power_buffer_cache.get_or_create(id);
+                    entry.sync(
+                        info.capacity,
+                        info.charge,
+                        info.charge_rate,
+                        info.satisfaction,
+                        tick,
+                    );
+                    found = true;
+                    break;
+                }
+            }
+            if !found {
                 self.active_power_buffer_cache.remove(id);
             }
         }
@@ -293,7 +302,11 @@ impl ClientServices {
         if !self.active_power_buffer_cache.is_observed(id) {
             return;
         }
-        if let Some(info) = universe.active_power_buffer_info(id) {
+        // Same scan-all-worlds caveat as `sync_active_power_buffers`.
+        let info_opt = universe
+            .worlds_iter()
+            .find_map(|(world_id, _)| universe.active_power_buffer_info(world_id, id));
+        if let Some(info) = info_opt {
             let entry = self.active_power_buffer_cache.get_or_create(id);
             entry.sync(
                 info.capacity,

@@ -23,7 +23,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind};
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, Universe};
-use factory_types::{ItemType, PowerNodeId, SegmentId, SlotLimitConfigId};
+use factory_types::{ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId};
 
 // === Item Types ===
 
@@ -143,33 +143,33 @@ fn print_help() {
 
 // === Factory Specifications ===
 
-fn miner_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
+fn miner_spec(power_node_id: PowerNodeRef) -> FactoryBuilder {
     FactoryBuilder::source(IRON_ORE, 1, CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
 }
 
-fn smelter_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
+fn smelter_spec(power_node_id: PowerNodeRef) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_ORE, 1)], vec![(IRON_INGOT, 1)], CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
 }
 
-fn plate_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
+fn plate_constructor_spec(power_node_id: PowerNodeRef) -> FactoryBuilder {
     // 3 ingots → 2 plates
     FactoryBuilder::processor(vec![(IRON_INGOT, 3)], vec![(IRON_PLATE, 2)], CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
 }
 
-fn rod_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
+fn rod_constructor_spec(power_node_id: PowerNodeRef) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_INGOT, 1)], vec![(IRON_ROD, 1)], CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
 }
 
-fn screw_constructor_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
+fn screw_constructor_spec(power_node_id: PowerNodeRef) -> FactoryBuilder {
     FactoryBuilder::processor(vec![(IRON_ROD, 1)], vec![(SCREW, 4)], CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
 }
 
-fn rip_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
+fn rip_assembler_spec(power_node_id: PowerNodeRef) -> FactoryBuilder {
     // 6 plates + 12 screws → 1 RIP
     FactoryBuilder::processor(
         vec![(IRON_PLATE, 6), (SCREW, 12)],
@@ -179,7 +179,7 @@ fn rip_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
     .with_power_consumer(power_node_id, ENERGY_PER_TICK * 2)
 }
 
-fn mf_assembler_spec(power_node_id: PowerNodeId) -> FactoryBuilder {
+fn mf_assembler_spec(power_node_id: PowerNodeRef) -> FactoryBuilder {
     // 3 RIP + 12 rods → 2 MF
     FactoryBuilder::processor(
         vec![(REINFORCED_IRON_PLATE, 3), (IRON_ROD, 12)],
@@ -208,7 +208,7 @@ fn scaled(base: usize, divisor: usize) -> usize {
 /// - Router 6: RIP Assemblers → MF Assemblers (RIP distribution)
 fn build_segment(
     segment_id: SegmentId,
-    power_node_id: PowerNodeId,
+    power_node_id: PowerNodeRef,
     scale_divisor: usize,
     cfg: SlotLimitConfigId,
     universe: &Universe,
@@ -420,7 +420,7 @@ fn build_segment(
         builder = builder.connect_factory_to_storage(mf_idx, storage_idx);
     }
 
-    builder.build_with_world(universe)
+    builder.build_for_world(universe, universe.default_world_id())
 }
 
 // === Statistics ===
@@ -519,7 +519,7 @@ fn main() {
     let mut universe = Universe::new_with_threads(config.thread_count);
 
     // Create power node and generator
-    let power_node_id = universe.add_power_node();
+    let power_node_id = universe.add_power_node(universe.default_world_id());
     let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -527,7 +527,7 @@ fn main() {
     // Assume average 1.5x energy per factory (some are 2x for assemblers)
     let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
     let with_headroom = (required_power as f64 * 1.2) as u64;
-    let pg = universe.add_passive_generator(with_headroom as u32);
+    let pg = universe.add_passive_generator(universe.default_world_id(), with_headroom as u32);
     universe
         .attach_passive_generator(pg, power_node_id)
         .expect("node should exist");
@@ -546,7 +546,9 @@ fn main() {
             cfg,
             &universe,
         );
-        let seg_id = universe.add_segment(segment).unwrap();
+        let seg_id = universe
+            .add_segment(universe.default_world_id(), segment)
+            .unwrap();
         segment_ids.push(seg_id);
     }
 

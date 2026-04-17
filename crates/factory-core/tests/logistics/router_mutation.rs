@@ -46,7 +46,9 @@ fn world_router_info_via_builder() {
         )
         .build();
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0));
     let info = universe.router_info(router_ref).unwrap();
@@ -385,7 +387,9 @@ fn world_mutate_segment_creates_router() {
     let mut universe = Universe::new_sequential();
 
     let segment = SegmentBuilder::new().build();
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Add a router via Universe::mutate_segment
     universe.mutate_segment(segment_id, |mutation| {

@@ -21,9 +21,9 @@ use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
     DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef,
     GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
-    PowerNetworkId, PowerNodeId, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportCostConfigId,
-    TransportMode, WorldCoords, WorldId,
+    PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
+    Ticks, TransportCostConfigId, TransportMode, WorldCoords, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::sync::{Arc, Mutex};
@@ -386,6 +386,11 @@ impl Universe {
         self.worlds.get_mut(id)
     }
 
+    /// Iterates `(WorldId, &World)` over every world in insertion order.
+    pub fn worlds_iter(&self) -> impl Iterator<Item = (WorldId, &World)> {
+        self.worlds.iter()
+    }
+
     /// Returns the default world.
     pub(super) fn default_world(&self) -> &World {
         self.worlds
@@ -409,15 +414,8 @@ impl Universe {
         self.segment_to_world.get(&id).copied()
     }
 
-    /// Adds a segment to the default world with an auto-generated ID.
-    ///
-    /// Convenience method — equivalent to `add_segment_to(default_world_id(), segment)`.
-    pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
-        self.add_segment_to(self.default_world, segment)
-    }
-
     /// Adds a segment to the specified world with an auto-generated ID.
-    pub fn add_segment_to(
+    pub fn add_segment(
         &mut self,
         world_id: WorldId,
         segment: Segment,
@@ -428,19 +426,8 @@ impl Universe {
         Ok(id)
     }
 
-    /// Inserts a segment with a specific ID into the default world.
-    ///
-    /// Convenience method — equivalent to `insert_segment_to(default_world_id(), id, segment)`.
-    pub fn insert_segment(
-        &mut self,
-        id: SegmentId,
-        segment: Segment,
-    ) -> Result<(), AddSegmentError> {
-        self.insert_segment_to(self.default_world, id, segment)
-    }
-
     /// Inserts a segment with a specific ID into the specified world.
-    pub fn insert_segment_to(
+    pub fn insert_segment(
         &mut self,
         world_id: WorldId,
         id: SegmentId,
@@ -615,19 +602,23 @@ impl Universe {
             .collect()
     }
 
-    /// Forwards to default world's `network_stats`.
-    pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
-        self.default_world().network_stats(network_id)
+    /// Returns network statistics for a power network.
+    pub fn network_stats(&self, network: PowerNetworkRef) -> Option<NetworkStats> {
+        self.world(network.world)?.network_stats(network.local)
     }
 
-    /// Forwards to default world's `network_for_node`.
-    pub fn network_for_node(&self, node: PowerNodeId) -> Option<PowerNetworkId> {
-        self.default_world().network_for_node(node)
+    /// Returns the network containing the given power node, preserving the world.
+    pub fn network_for_node(&self, node: PowerNodeRef) -> Option<PowerNetworkRef> {
+        self.world(node.world)?
+            .network_for_node(node.local)
+            .map(|local| PowerNetworkRef::new(node.world, local))
     }
 
-    /// Forwards to default world's `collect_network_satisfactions`.
-    pub fn collect_network_satisfactions(&self) -> Vec<u64> {
-        self.default_world().collect_network_satisfactions()
+    /// Returns per-network satisfaction values for the specified world.
+    pub fn collect_network_satisfactions(&self, world: WorldId) -> Vec<u64> {
+        self.world(world)
+            .expect("world not found")
+            .collect_network_satisfactions()
     }
 
     // =========================================================================
@@ -660,11 +651,14 @@ impl Universe {
     /// Returns the power network ID for a factory.
     ///
     /// Returns `None` if the segment/factory doesn't exist or factory is unpowered.
-    pub fn factory_power_network(&self, factory: FactoryRef) -> Option<PowerNetworkId> {
-        self.segment(factory.segment)?
+    pub fn factory_power_network(&self, factory: FactoryRef) -> Option<PowerNetworkRef> {
+        let world = self.world_for_segment(factory.segment)?;
+        let local = self
+            .segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_power_network(factory.local)
+            .factory_power_network(factory.local)?;
+        Some(PowerNetworkRef::new(world, local))
     }
 
     /// Returns the power satisfaction for a factory.
@@ -1156,6 +1150,7 @@ impl Universe {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_energy_buffer_ref(
         &self,
+        world: WorldId,
         id: EnergyBufferId,
         claimed_generation: u16,
     ) -> Result<
@@ -1164,7 +1159,10 @@ impl Universe {
     > {
         use super::ref_validation::{ValidatedEnergyBufferRef, check_tombstoned_generation};
         check_tombstoned_generation(
-            &self.default_world().energy_buffer_arrays,
+            &self
+                .world(world)
+                .expect("world not found")
+                .energy_buffer_arrays,
             id,
             id,
             claimed_generation,
@@ -1182,6 +1180,7 @@ impl Universe {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_passive_consumer_ref(
         &self,
+        world: WorldId,
         id: PassiveConsumerId,
         claimed_generation: u16,
     ) -> Result<
@@ -1190,7 +1189,10 @@ impl Universe {
     > {
         use super::ref_validation::{ValidatedPassiveConsumerRef, check_tombstoned_generation};
         check_tombstoned_generation(
-            &self.default_world().passive_consumer_arrays,
+            &self
+                .world(world)
+                .expect("world not found")
+                .passive_consumer_arrays,
             id,
             id,
             claimed_generation,
@@ -1209,6 +1211,7 @@ impl Universe {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_active_power_buffer_ref(
         &self,
+        world: WorldId,
         id: ActivePowerBufferId,
         claimed_generation: u16,
     ) -> Result<
@@ -1217,7 +1220,10 @@ impl Universe {
     > {
         use super::ref_validation::{ValidatedActivePowerBufferRef, check_tombstoned_generation};
         check_tombstoned_generation(
-            &self.default_world().active_power_buffer_arrays,
+            &self
+                .world(world)
+                .expect("world not found")
+                .active_power_buffer_arrays,
             id,
             id,
             claimed_generation,
@@ -1236,6 +1242,7 @@ impl Universe {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_passive_generator_ref(
         &self,
+        world: WorldId,
         id: PassiveGeneratorId,
         claimed_generation: u16,
     ) -> Result<
@@ -1244,7 +1251,10 @@ impl Universe {
     > {
         use super::ref_validation::{ValidatedPassiveGeneratorRef, check_tombstoned_generation};
         check_tombstoned_generation(
-            &self.default_world().passive_generator_arrays,
+            &self
+                .world(world)
+                .expect("world not found")
+                .passive_generator_arrays,
             id,
             id,
             claimed_generation,
@@ -1262,6 +1272,7 @@ impl Universe {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_cyclic_generator_ref(
         &self,
+        world: WorldId,
         id: CyclicGeneratorId,
         claimed_generation: u16,
     ) -> Result<
@@ -1270,7 +1281,10 @@ impl Universe {
     > {
         use super::ref_validation::{ValidatedCyclicGeneratorRef, check_tombstoned_generation};
         check_tombstoned_generation(
-            &self.default_world().cyclic_generator_arrays,
+            &self
+                .world(world)
+                .expect("world not found")
+                .cyclic_generator_arrays,
             id,
             id,
             claimed_generation,
@@ -1297,6 +1311,7 @@ impl Universe {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_power_network_ref(
         &self,
+        world: WorldId,
         id: PowerNetworkId,
         claimed_generation: u16,
     ) -> Result<
@@ -1304,9 +1319,10 @@ impl Universe {
         super::ref_validation::StaleRefError<PowerNetworkId>,
     > {
         use super::ref_validation::{ValidatedPowerNetworkRef, check_dense_map_generation};
+        let w = self.world(world).expect("world not found");
         check_dense_map_generation(
-            &self.default_world().power_networks,
-            &self.default_world().power_network_generations,
+            &w.power_networks,
+            &w.power_network_generations,
             id,
             id,
             claimed_generation,
@@ -2873,7 +2889,10 @@ mod storage_sidecar_tests {
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
         let seg_id = universe
-            .add_segment(SegmentBuilder::new().build_with_world(&universe))
+            .add_segment(
+                universe.default_world_id(),
+                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            )
             .unwrap();
         (universe, seg_id)
     }
@@ -3028,7 +3047,10 @@ mod connection_buffer_sidecar_tests {
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
         let seg_id = universe
-            .add_segment(SegmentBuilder::new().build_with_world(&universe))
+            .add_segment(
+                universe.default_world_id(),
+                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            )
             .unwrap();
         (universe, seg_id)
     }
@@ -3192,7 +3214,10 @@ mod router_sidecar_tests {
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
         let seg_id = universe
-            .add_segment(SegmentBuilder::new().build_with_world(&universe))
+            .add_segment(
+                universe.default_world_id(),
+                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            )
             .unwrap();
         (universe, seg_id)
     }
@@ -3351,7 +3376,10 @@ mod belt_sidecar_tests {
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
         let seg_id = universe
-            .add_segment(SegmentBuilder::new().build_with_world(&universe))
+            .add_segment(
+                universe.default_world_id(),
+                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            )
             .unwrap();
         (universe, seg_id)
     }
@@ -3558,7 +3586,10 @@ mod factory_sidecar_tests {
         let mut universe = Universe::new();
         let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         let seg_id = universe
-            .add_segment(SegmentBuilder::new().build_with_world(&universe))
+            .add_segment(
+                universe.default_world_id(),
+                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            )
             .unwrap();
         (universe, seg_id, cfg)
     }
@@ -3817,7 +3848,10 @@ mod power_consumer_sidecar_tests {
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
         let seg_id = universe
-            .add_segment(SegmentBuilder::new().build_with_world(&universe))
+            .add_segment(
+                universe.default_world_id(),
+                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            )
             .unwrap();
         (universe, seg_id)
     }
@@ -3984,7 +4018,10 @@ mod station_sidecar_tests {
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
         let seg_id = universe
-            .add_segment(SegmentBuilder::new().build_with_world(&universe))
+            .add_segment(
+                universe.default_world_id(),
+                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            )
             .unwrap();
         (universe, seg_id)
     }
@@ -4219,7 +4256,10 @@ mod world_network_sidecar_tests {
         // Most power-network tests also need a segment (for factories
         // that might later attach to nodes). Add one.
         let _: SegmentId = universe
-            .add_segment(SegmentBuilder::new().build_with_world(&universe))
+            .add_segment(
+                universe.default_world_id(),
+                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            )
             .unwrap();
         universe
     }
@@ -4235,11 +4275,11 @@ mod world_network_sidecar_tests {
     #[test]
     fn power_fresh_allocate_starts_at_generation_zero() {
         let mut universe = make_world();
-        let node = universe.add_power_node();
+        let node = universe.add_power_node(universe.default_world_id());
         let net = universe
             .default_world()
             .power_node_graph
-            .network_for_node(node)
+            .network_for_node(node.local)
             .expect("singleton network");
         assert_eq!(current_power_generation(&universe, net), Some(0));
     }
@@ -4251,17 +4291,17 @@ mod world_network_sidecar_tests {
         // to the free list. The next `add_power_node` reuses that slot
         // and the sidecar bumps to generation 1.
         let mut universe = make_world();
-        let a = universe.add_power_node();
-        let b = universe.add_power_node();
+        let a = universe.add_power_node(universe.default_world_id());
+        let b = universe.add_power_node(universe.default_world_id());
         let net_a = universe
             .default_world()
             .power_node_graph
-            .network_for_node(a)
+            .network_for_node(a.local)
             .unwrap();
         let net_b = universe
             .default_world()
             .power_node_graph
-            .network_for_node(b)
+            .network_for_node(b.local)
             .unwrap();
         assert_ne!(net_a, net_b);
         assert_eq!(current_power_generation(&universe, net_a), Some(0));
@@ -4293,11 +4333,11 @@ mod world_network_sidecar_tests {
 
         // Allocate a new node. PowerNetAlloc pops the freed slot and
         // bumps its generation to 1.
-        let c = universe.add_power_node();
+        let c = universe.add_power_node(universe.default_world_id());
         let net_c = universe
             .default_world()
             .power_node_graph
-            .network_for_node(c)
+            .network_for_node(c.local)
             .unwrap();
         assert_eq!(
             net_c.idx(),
@@ -4317,15 +4357,15 @@ mod world_network_sidecar_tests {
 
         // Prime: create a slot we can watch. After this merge, `watch`
         // is the reused slot index for the rest of the test.
-        let a = universe.add_power_node();
-        let b = universe.add_power_node();
+        let a = universe.add_power_node(universe.default_world_id());
+        let b = universe.add_power_node(universe.default_world_id());
         let result = universe.connect_power_nodes(a, b).unwrap();
         let _ = result.connection.absorbed_network.unwrap();
-        let c = universe.add_power_node();
+        let c = universe.add_power_node(universe.default_world_id());
         let watch = universe
             .default_world()
             .power_node_graph
-            .network_for_node(c)
+            .network_for_node(c.local)
             .unwrap();
         assert_eq!(current_power_generation(&universe, watch), Some(1));
 
@@ -4334,19 +4374,20 @@ mod world_network_sidecar_tests {
         // (it's the lowest freed slot). Generation climbs 1 per iter.
         for expected in 2u16..=4 {
             // Add a fresh singleton to give us a merge partner.
-            let partner = universe.add_power_node();
+            let partner = universe.add_power_node(universe.default_world_id());
             let partner_net = universe
                 .default_world()
                 .power_node_graph
-                .network_for_node(partner)
+                .network_for_node(partner.local)
                 .unwrap();
             // Find a node currently in the `watch` network to merge from.
-            let watch_node = *universe
+            let watch_node_local = *universe
                 .default_world()
                 .power_node_graph
                 .nodes_in_network(watch)
                 .first()
                 .expect("watch network should have at least one node");
+            let watch_node = PowerNodeRef::new(universe.default_world_id(), watch_node_local);
             // Merge watch → partner. Tiebreaker keeps larger network; if
             // equal, keeps lower id. We need `watch` to lose.
             let result = universe.connect_power_nodes(watch_node, partner).unwrap();
@@ -4363,11 +4404,11 @@ mod world_network_sidecar_tests {
             }
             // Reallocate — should reuse watch.idx() as the smallest
             // freed slot and bump its generation.
-            let next = universe.add_power_node();
+            let next = universe.add_power_node(universe.default_world_id());
             let next_net = universe
                 .default_world()
                 .power_node_graph
-                .network_for_node(next)
+                .network_for_node(next.local)
                 .unwrap();
             assert_eq!(
                 next_net.idx(),
@@ -4385,30 +4426,32 @@ mod world_network_sidecar_tests {
     #[test]
     fn power_validate_accepts_current_generation() {
         let mut universe = make_world();
-        let node = universe.add_power_node();
+        let node = universe.add_power_node(universe.default_world_id());
         let net = universe
             .default_world()
             .power_node_graph
-            .network_for_node(node)
+            .network_for_node(node.local)
             .unwrap();
-        let validated = universe.validate_power_network_ref(net, 0).unwrap();
+        let validated = universe
+            .validate_power_network_ref(universe.default_world_id(), net, 0)
+            .unwrap();
         assert_eq!(validated.raw(), net);
     }
 
     #[test]
     fn power_validate_rejects_merged_slot_with_not_found() {
         let mut universe = make_world();
-        let a = universe.add_power_node();
-        let b = universe.add_power_node();
+        let a = universe.add_power_node(universe.default_world_id());
+        let b = universe.add_power_node(universe.default_world_id());
         let net_a = universe
             .default_world()
             .power_node_graph
-            .network_for_node(a)
+            .network_for_node(a.local)
             .unwrap();
         let net_b = universe
             .default_world()
             .power_node_graph
-            .network_for_node(b)
+            .network_for_node(b.local)
             .unwrap();
         let result = universe.connect_power_nodes(a, b).unwrap();
         let absorbed = result.connection.absorbed_network.unwrap();
@@ -4416,12 +4459,16 @@ mod world_network_sidecar_tests {
         // The absorbed network is no longer in power_networks, so its
         // old stale ref resolves to NotFound.
         let err = universe
-            .validate_power_network_ref(absorbed, 0)
+            .validate_power_network_ref(universe.default_world_id(), absorbed, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
         // The survivor is still valid.
         let survivor = if absorbed == net_a { net_b } else { net_a };
-        assert!(universe.validate_power_network_ref(survivor, 0).is_ok());
+        assert!(
+            universe
+                .validate_power_network_ref(universe.default_world_id(), survivor, 0)
+                .is_ok()
+        );
     }
 
     #[test]
@@ -4430,21 +4477,23 @@ mod world_network_sidecar_tests {
         // old (now stale) generation must return Mismatch, because the
         // slot is alive but the sidecar has advanced.
         let mut universe = make_world();
-        let a = universe.add_power_node();
-        let b = universe.add_power_node();
+        let a = universe.add_power_node(universe.default_world_id());
+        let b = universe.add_power_node(universe.default_world_id());
         let result = universe.connect_power_nodes(a, b).unwrap();
         let absorbed = result.connection.absorbed_network.unwrap();
 
         // Reuse the slot by adding a new singleton.
-        let c = universe.add_power_node();
+        let c = universe.add_power_node(universe.default_world_id());
         let net_c = universe
             .default_world()
             .power_node_graph
-            .network_for_node(c)
+            .network_for_node(c.local)
             .unwrap();
         assert_eq!(net_c.idx(), absorbed.idx());
 
-        let err = universe.validate_power_network_ref(net_c, 0).unwrap_err();
+        let err = universe
+            .validate_power_network_ref(universe.default_world_id(), net_c, 0)
+            .unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 claimed_generation,
@@ -4462,21 +4511,23 @@ mod world_network_sidecar_tests {
     fn power_validate_rejects_out_of_range_with_not_found() {
         let universe = make_world();
         let bogus = PowerNetworkId::new(99);
-        let err = universe.validate_power_network_ref(bogus, 0).unwrap_err();
+        let err = universe
+            .validate_power_network_ref(universe.default_world_id(), bogus, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
     #[test]
     fn power_rkyv_roundtrip_preserves_sidecar() {
         let mut universe = make_world();
-        let a = universe.add_power_node();
-        let b = universe.add_power_node();
+        let a = universe.add_power_node(universe.default_world_id());
+        let b = universe.add_power_node(universe.default_world_id());
         universe.connect_power_nodes(a, b).unwrap();
-        let c = universe.add_power_node();
+        let c = universe.add_power_node(universe.default_world_id());
         let net_c = universe
             .default_world()
             .power_node_graph
-            .network_for_node(c)
+            .network_for_node(c.local)
             .unwrap();
         assert_eq!(current_power_generation(&universe, net_c), Some(1));
 
@@ -4487,9 +4538,15 @@ mod world_network_sidecar_tests {
             Some(1),
             "power network sidecar must survive rkyv round-trip",
         );
-        assert!(restored.validate_power_network_ref(net_c, 1).is_ok());
+        assert!(
+            restored
+                .validate_power_network_ref(restored.default_world_id(), net_c, 1)
+                .is_ok()
+        );
         assert!(matches!(
-            restored.validate_power_network_ref(net_c, 0).unwrap_err(),
+            restored
+                .validate_power_network_ref(restored.default_world_id(), net_c, 0)
+                .unwrap_err(),
             StaleRefError::Mismatch { .. },
         ));
     }
@@ -4594,7 +4651,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_fresh_allocate_starts_at_generation_zero() {
         let mut universe = Universe::new();
-        let id = universe.add_energy_buffer(1_000);
+        let id = universe.add_energy_buffer(universe.default_world_id(), 1_000);
         assert_eq!(
             universe
                 .default_world()
@@ -4602,16 +4659,20 @@ mod world_power_sidecar_tests {
                 .generation(id.idx()),
             Some(0)
         );
-        let validated = universe.validate_energy_buffer_ref(id, 0).unwrap();
+        let validated = universe
+            .validate_energy_buffer_ref(universe.default_world_id(), id, 0)
+            .unwrap();
         assert_eq!(validated.raw(), id);
     }
 
     #[test]
     fn energy_buffer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let id0 = universe.add_energy_buffer(1_000);
-        universe.remove_energy_buffer(id0).unwrap();
-        let id1 = universe.add_energy_buffer(2_000);
+        let id0 = universe.add_energy_buffer(universe.default_world_id(), 1_000);
+        universe
+            .remove_energy_buffer(universe.default_world_id(), id0)
+            .unwrap();
+        let id1 = universe.add_energy_buffer(universe.default_world_id(), 2_000);
         assert_eq!(id1.idx(), id0.idx(), "free list should reuse the slot");
         assert_eq!(
             universe
@@ -4621,7 +4682,9 @@ mod world_power_sidecar_tests {
             Some(1)
         );
 
-        let err = universe.validate_energy_buffer_ref(id0, 0).unwrap_err();
+        let err = universe
+            .validate_energy_buffer_ref(universe.default_world_id(), id0, 0)
+            .unwrap_err();
         match err {
             StaleRefError::Mismatch {
                 r,
@@ -4634,15 +4697,23 @@ mod world_power_sidecar_tests {
             }
             StaleRefError::NotFound { .. } => panic!("expected Mismatch"),
         }
-        assert!(universe.validate_energy_buffer_ref(id1, 1).is_ok());
+        assert!(
+            universe
+                .validate_energy_buffer_ref(universe.default_world_id(), id1, 1)
+                .is_ok()
+        );
     }
 
     #[test]
     fn energy_buffer_validate_rejects_tombstoned_slot() {
         let mut universe = Universe::new();
-        let id = universe.add_energy_buffer(1_000);
-        universe.remove_energy_buffer(id).unwrap();
-        let err = universe.validate_energy_buffer_ref(id, 0).unwrap_err();
+        let id = universe.add_energy_buffer(universe.default_world_id(), 1_000);
+        universe
+            .remove_energy_buffer(universe.default_world_id(), id)
+            .unwrap();
+        let err = universe
+            .validate_energy_buffer_ref(universe.default_world_id(), id, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -4650,7 +4721,9 @@ mod world_power_sidecar_tests {
     fn energy_buffer_validate_rejects_out_of_range_slot() {
         let universe = Universe::new();
         let bogus = EnergyBufferId::new(42);
-        let err = universe.validate_energy_buffer_ref(bogus, 0).unwrap_err();
+        let err = universe
+            .validate_energy_buffer_ref(universe.default_world_id(), bogus, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 
@@ -4661,9 +4734,11 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_consumer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let id0 = universe.add_passive_consumer(100);
-        universe.remove_passive_consumer(id0).unwrap();
-        let id1 = universe.add_passive_consumer(200);
+        let id0 = universe.add_passive_consumer(universe.default_world_id(), 100);
+        universe
+            .remove_passive_consumer(universe.default_world_id(), id0)
+            .unwrap();
+        let id1 = universe.add_passive_consumer(universe.default_world_id(), 200);
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
             universe
@@ -4672,9 +4747,13 @@ mod world_power_sidecar_tests {
                 .generation(id1.idx()),
             Some(1)
         );
-        let err = universe.validate_passive_consumer_ref(id0, 0).unwrap_err();
+        let err = universe
+            .validate_passive_consumer_ref(universe.default_world_id(), id0, 0)
+            .unwrap_err();
         assert!(matches!(err, StaleRefError::Mismatch { .. }));
-        let validated = universe.validate_passive_consumer_ref(id1, 1).unwrap();
+        let validated = universe
+            .validate_passive_consumer_ref(universe.default_world_id(), id1, 1)
+            .unwrap();
         assert_eq!(validated.raw(), id1);
     }
 
@@ -4683,7 +4762,7 @@ mod world_power_sidecar_tests {
         let universe = Universe::new();
         let bogus = PassiveConsumerId::new(99);
         let err = universe
-            .validate_passive_consumer_ref(bogus, 0)
+            .validate_passive_consumer_ref(universe.default_world_id(), bogus, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
@@ -4695,9 +4774,11 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_generator_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let id0 = universe.add_passive_generator(100);
-        universe.remove_passive_generator(id0).unwrap();
-        let id1 = universe.add_passive_generator(200);
+        let id0 = universe.add_passive_generator(universe.default_world_id(), 100);
+        universe
+            .remove_passive_generator(universe.default_world_id(), id0)
+            .unwrap();
+        let id1 = universe.add_passive_generator(universe.default_world_id(), 200);
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
             universe
@@ -4707,10 +4788,14 @@ mod world_power_sidecar_tests {
             Some(1)
         );
         assert!(matches!(
-            universe.validate_passive_generator_ref(id0, 0).unwrap_err(),
+            universe
+                .validate_passive_generator_ref(universe.default_world_id(), id0, 0)
+                .unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = universe.validate_passive_generator_ref(id1, 1).unwrap();
+        let validated = universe
+            .validate_passive_generator_ref(universe.default_world_id(), id1, 1)
+            .unwrap();
         assert_eq!(validated.raw(), id1);
     }
 
@@ -4719,7 +4804,7 @@ mod world_power_sidecar_tests {
         let universe = Universe::new();
         let bogus = PassiveGeneratorId::new(7);
         let err = universe
-            .validate_passive_generator_ref(bogus, 0)
+            .validate_passive_generator_ref(universe.default_world_id(), bogus, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
@@ -4731,10 +4816,12 @@ mod world_power_sidecar_tests {
     #[test]
     fn cyclic_generator_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let node = universe.add_power_node();
+        let node = universe.add_power_node(universe.default_world_id());
         let cycle = universe.add_power_cycle(PowerCycle::solar(1_000, 100, 200, 800, 900, 1));
         let id0 = universe.add_cyclic_generator(node, cycle, 100).unwrap();
-        universe.remove_cyclic_generator(id0).unwrap();
+        universe
+            .remove_cyclic_generator(universe.default_world_id(), id0)
+            .unwrap();
         let id1 = universe.add_cyclic_generator(node, cycle, 200).unwrap();
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
@@ -4745,10 +4832,14 @@ mod world_power_sidecar_tests {
             Some(1)
         );
         assert!(matches!(
-            universe.validate_cyclic_generator_ref(id0, 0).unwrap_err(),
+            universe
+                .validate_cyclic_generator_ref(universe.default_world_id(), id0, 0)
+                .unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = universe.validate_cyclic_generator_ref(id1, 1).unwrap();
+        let validated = universe
+            .validate_cyclic_generator_ref(universe.default_world_id(), id1, 1)
+            .unwrap();
         assert_eq!(validated.raw(), id1);
     }
 
@@ -4757,7 +4848,7 @@ mod world_power_sidecar_tests {
         let universe = Universe::new();
         let bogus = CyclicGeneratorId::new(3);
         let err = universe
-            .validate_cyclic_generator_ref(bogus, 0)
+            .validate_cyclic_generator_ref(universe.default_world_id(), bogus, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
@@ -4769,9 +4860,11 @@ mod world_power_sidecar_tests {
     #[test]
     fn active_power_buffer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let id0 = universe.add_active_power_buffer(1_000, 100);
-        universe.remove_active_power_buffer(id0).unwrap();
-        let id1 = universe.add_active_power_buffer(2_000, 200);
+        let id0 = universe.add_active_power_buffer(universe.default_world_id(), 1_000, 100);
+        universe
+            .remove_active_power_buffer(universe.default_world_id(), id0)
+            .unwrap();
+        let id1 = universe.add_active_power_buffer(universe.default_world_id(), 2_000, 200);
         assert_eq!(id1.idx(), id0.idx());
         assert_eq!(
             universe
@@ -4782,11 +4875,13 @@ mod world_power_sidecar_tests {
         );
         assert!(matches!(
             universe
-                .validate_active_power_buffer_ref(id0, 0)
+                .validate_active_power_buffer_ref(universe.default_world_id(), id0, 0)
                 .unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = universe.validate_active_power_buffer_ref(id1, 1).unwrap();
+        let validated = universe
+            .validate_active_power_buffer_ref(universe.default_world_id(), id1, 1)
+            .unwrap();
         assert_eq!(validated.raw(), id1);
     }
 
@@ -4795,7 +4890,7 @@ mod world_power_sidecar_tests {
         let universe = Universe::new();
         let bogus = ActivePowerBufferId::new(5);
         let err = universe
-            .validate_active_power_buffer_ref(bogus, 0)
+            .validate_active_power_buffer_ref(universe.default_world_id(), bogus, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }

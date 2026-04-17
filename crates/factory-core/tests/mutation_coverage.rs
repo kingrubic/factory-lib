@@ -1118,7 +1118,9 @@ fn dangling_belt_from_factory_receives_items() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = empty_segment();
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Add a source factory with an output belt that has no sink
     let commit = universe
@@ -1170,7 +1172,9 @@ fn dangling_belt_to_factory_delivers_items() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = empty_segment();
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Add a consumer factory with an input belt that has no source
     let commit = universe
@@ -1487,9 +1491,9 @@ fn remove_factory_cascade_then_continue_execution() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(1000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 1000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Two sources feeding the same storage
@@ -1499,9 +1503,11 @@ fn remove_factory_cascade_then_continue_execution() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Run to establish steady state
@@ -1545,9 +1551,9 @@ fn remove_storage_cascade_then_continue_execution() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(1000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 1000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Two sources, each feeding a separate storage
@@ -1558,9 +1564,11 @@ fn remove_storage_cascade_then_continue_execution() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
     // Run to establish flow
@@ -1604,9 +1612,9 @@ fn remove_router_cascade_then_continue_execution() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(1000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 1000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Source → Router (splitter) → [Storage A, Storage B]
@@ -1619,9 +1627,11 @@ fn remove_router_cascade_then_continue_execution() {
             0,
             [Endpoint::storage(0), Endpoint::storage(1)],
         )
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let storage_a = StorageRef::new(segment_id, StorageId::new(0));
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
@@ -1678,14 +1688,16 @@ fn add_factory_to_running_segment_integrates_into_execution() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(2000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 2000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Start with an empty segment, add one source → storage via mutation
     let segment = empty_segment();
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     let commit = universe
         .mutate_segment(segment_id, |mutation| {
@@ -1778,13 +1790,15 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(1000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 1000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let segment = empty_segment();
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Source → Belt → Storage A; Storage B exists unconnected
     let commit = universe
@@ -1888,9 +1902,9 @@ fn remove_one_router_output_branch_other_continues() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(1000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 1000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Source → Router (splitter) → [Storage A (belt 1), Storage B (belt 2)]
@@ -1904,9 +1918,11 @@ fn remove_one_router_output_branch_other_continues() {
             0,
             [Endpoint::storage(0), Endpoint::storage(1)],
         )
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let storage_a = StorageRef::new(segment_id, StorageId::new(0));
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
@@ -1965,13 +1981,15 @@ fn lifecycle_add_run_remove_run() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(2000);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 2000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let segment = empty_segment();
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Phase 1: Add source → storage
     let commit = universe

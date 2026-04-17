@@ -81,7 +81,9 @@ fn main() {
         .build();
 
     let mut client = ListenHost::new();
-    let segment_id = client.add_segment(segment).unwrap();
+    let segment_id = client
+        .add_segment(client.default_world_id(), segment)
+        .unwrap();
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / TICK_RATE as f64);

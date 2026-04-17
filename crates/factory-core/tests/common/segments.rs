@@ -16,8 +16,8 @@ use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
-    ItemType, Power, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId, StationSlotId,
-    StorageId,
+    ItemType, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, SegmentId,
+    SlotLimitConfigId, StationSlotId, StorageId,
 };
 
 /// Builds a production chain segment with two sources feeding two processors.
@@ -35,7 +35,7 @@ pub fn build_dual_source_dual_processor_segment(
     item_c: ItemType,
     cycle_ticks: u16,
     power: Power,
-    power_node_id: PowerNodeId,
+    power_node_id: PowerNodeRef,
     cfg: SlotLimitConfigId,
     universe: &Universe,
 ) -> Segment {
@@ -81,7 +81,7 @@ pub fn build_dual_source_dual_processor_segment(
         // Connections: Processors -> Storage
         .connect_factory_to_storage(2, 0)
         .connect_factory_to_storage(3, 0)
-        .build_with_world(universe)
+        .build_for_world(universe, universe.default_world_id())
 }
 
 /// Test-local registry helper that populates entries up to `max_id`.
@@ -108,8 +108,8 @@ pub const DRONE_HELPER_ENERGY_PER_TICK: u64 = 100;
 #[allow(clippy::too_many_arguments)]
 pub fn build_drone_supplier_segment(
     segment_id: SegmentId,
-    power_node: PowerNodeId,
-    power_net: PowerNetworkId,
+    power_node: PowerNodeRef,
+    power_net: PowerNetworkRef,
     drone_network: DroneNetworkId,
     item_type: ItemType,
     coords: GlobalPosition,
@@ -181,7 +181,7 @@ pub fn build_drone_supplier_segment(
         config: supplier_config,
         coordinates: coords,
         network_id: drone_network,
-        power_network_id: Some(power_net),
+        power_network_id: Some(power_net.local),
     });
     let registry = build_test_slot_limit_registry(cfg);
     let result = mutation.commit(&registry).unwrap();
@@ -200,7 +200,7 @@ pub fn build_drone_supplier_segment(
 /// [`build_drone_supplier_segment`].
 pub fn build_drone_demander_segment(
     segment_id: SegmentId,
-    power_net: PowerNetworkId,
+    power_net: PowerNetworkRef,
     drone_network: DroneNetworkId,
     item_type: ItemType,
     coords: GlobalPosition,
@@ -227,7 +227,7 @@ pub fn build_drone_demander_segment(
         config: demander_config,
         coordinates: coords,
         network_id: drone_network,
-        power_network_id: Some(power_net),
+        power_network_id: Some(power_net.local),
     });
     let registry = build_test_slot_limit_registry(cfg);
     mutation.commit(&registry).unwrap();

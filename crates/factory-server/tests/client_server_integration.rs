@@ -26,16 +26,18 @@ impl TestHarness {
     /// Creates a harness with one server segment and N clients assigned to it.
     fn new(num_clients: usize) -> Self {
         let mut universe = Universe::new();
-        let power_node = universe.add_power_node();
+        let power_node = universe.add_power_node(universe.default_world_id());
         let _network = universe.network_for_node(power_node).unwrap();
-        let pg = universe.add_passive_generator(10000);
+        let pg = universe.add_passive_generator(universe.default_world_id(), 10000);
         universe.attach_passive_generator(pg, power_node).unwrap();
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
             .storage(100, cfg)
-            .build_with_world(&universe);
-        let segment_id = universe.add_segment(segment).unwrap();
+            .build_for_world(&universe, universe.default_world_id());
+        let segment_id = universe
+            .add_segment(universe.default_world_id(), segment)
+            .unwrap();
 
         let mut server = DedicatedServer::new(universe);
 
@@ -56,8 +58,10 @@ impl TestHarness {
             client.add_slot_limit_config(SlotLimitConfig::unlimited());
             let client_segment = SegmentBuilder::new()
                 .storage(100, cfg)
-                .build_with_world(client.universe());
-            client.insert_segment(segment_id, client_segment).unwrap();
+                .build_for_world(client.universe(), client.universe().default_world_id());
+            client
+                .insert_segment(client.default_world_id(), segment_id, client_segment)
+                .unwrap();
 
             clients.push((handle, client));
         }
@@ -372,9 +376,9 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 /// Helper to create a server with a production chain that produces items.
 fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let pg = universe.add_passive_generator(100_000);
+    let pg = universe.add_passive_generator(universe.default_world_id(), 100_000);
     universe.attach_passive_generator(pg, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -383,8 +387,10 @@ fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) 
         .factory(FactoryBuilder::source(item_a, 2, 30).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
-    let segment_id = universe.add_segment(segment).unwrap();
+        .build_for_world(&universe, universe.default_world_id());
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     let server = DedicatedServer::new(universe);
     (server, segment_id, cfg)
@@ -632,9 +638,9 @@ fn snapshot_replaces_load_segment_flow() {
 #[test]
 fn multiple_segments_snapshot_sync() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let pg = universe.add_passive_generator(100_000);
+    let pg = universe.add_passive_generator(universe.default_world_id(), 100_000);
     universe.attach_passive_generator(pg, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -646,15 +652,19 @@ fn multiple_segments_snapshot_sync() {
         .factory(FactoryBuilder::source(item_a, 2, 30).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
-    let seg_id_1 = universe.add_segment(segment1).unwrap();
+        .build_for_world(&universe, universe.default_world_id());
+    let seg_id_1 = universe
+        .add_segment(universe.default_world_id(), segment1)
+        .unwrap();
 
     let segment2 = SegmentBuilder::new()
         .factory(FactoryBuilder::source(item_b, 3, 20).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
-    let seg_id_2 = universe.add_segment(segment2).unwrap();
+        .build_for_world(&universe, universe.default_world_id());
+    let seg_id_2 = universe
+        .add_segment(universe.default_world_id(), segment2)
+        .unwrap();
 
     let mut server = DedicatedServer::new(universe);
 

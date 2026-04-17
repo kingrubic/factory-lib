@@ -45,7 +45,9 @@ fn dense_connection_50_inputs() {
 
     // Build segment (no power network needed - factories run freely)
     let segment = build_dense_segment(cfg);
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run for many ticks to exercise belt scheduling under high fan-in
     run_checked(&mut universe, segment_id, SIMULATION_TICKS);
@@ -77,7 +79,9 @@ fn dense_connection_various_belt_speeds() {
 
     // Build segment with various belt speeds (no power network)
     let segment = build_dense_segment_with_speeds(cfg);
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run for many ticks
     run_checked(&mut universe, segment_id, SIMULATION_TICKS);

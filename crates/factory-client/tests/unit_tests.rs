@@ -123,7 +123,11 @@ fn load_segment_updates_state() {
 fn receive_tick_produces_ack_and_completed() {
     let mut client = ListenHost::new();
     client
-        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .insert_segment(
+            client.default_world_id(),
+            SegmentId::new(0, 0),
+            empty_segment(),
+        )
         .unwrap();
 
     // Switch to networked-style tick handling
@@ -160,7 +164,11 @@ fn receive_tick_produces_ack_and_completed() {
 fn listen_host_tick_emits_tick_completed() {
     let mut client = ListenHost::new();
     client
-        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .insert_segment(
+            client.default_world_id(),
+            SegmentId::new(0, 0),
+            empty_segment(),
+        )
         .unwrap();
 
     let events = client.tick(vec![]);
@@ -205,7 +213,11 @@ fn insert_segment_adds_to_world() {
     let mut client = ListenHost::new();
 
     client
-        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .insert_segment(
+            client.default_world_id(),
+            SegmentId::new(0, 0),
+            empty_segment(),
+        )
         .unwrap();
 
     assert_eq!(client.universe().segment_count(), 1);
@@ -223,16 +235,18 @@ fn detach_from_power_syncs_cache_immediately() {
     client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with a generator
-    let power_node = client.add_power_node();
-    let pg = client.add_passive_generator(1000);
+    let power_node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 1000);
     client.attach_passive_generator(pg, power_node).unwrap();
 
     // Create segment with a consumer factory on the power node
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 10, 1).with_power_consumer(power_node, 100))
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -250,7 +264,10 @@ fn detach_from_power_syncs_cache_immediately() {
 
     // Detach from power — should immediately sync cache
     client
-        .detach_from_power(PoweredEntityId::Factory(factory_ref))
+        .detach_from_power(
+            client.default_world_id(),
+            PoweredEntityId::Factory(factory_ref),
+        )
         .unwrap();
 
     // Without calling tick(), the cache should reflect no power (satisfaction = 0)
@@ -267,8 +284,8 @@ fn attach_to_power_syncs_cache_immediately() {
     client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with a generator
-    let power_node = client.add_power_node();
-    let pg = client.add_passive_generator(1000);
+    let power_node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 1000);
     client.attach_passive_generator(pg, power_node).unwrap();
 
     // Create segment with an unpowered consumer factory
@@ -276,7 +293,9 @@ fn attach_to_power_syncs_cache_immediately() {
     fb.power_role = factory_client::factory_types::PowerRole::consumer(100);
     let segment = SegmentBuilder::new().factory(fb).build();
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -312,8 +331,8 @@ fn network_stats_consumption_reflects_attached_consumers() {
     client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with a generator
-    let power_node = client.add_power_node();
-    let pg = client.add_passive_generator(1000);
+    let power_node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 1000);
     client.attach_passive_generator(pg, power_node).unwrap();
 
     // Verify initial stats: no consumption
@@ -325,7 +344,9 @@ fn network_stats_consumption_reflects_attached_consumers() {
     fb.power_role = factory_client::factory_types::PowerRole::consumer(100);
     let segment = SegmentBuilder::new().factory(fb).build();
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -343,7 +364,10 @@ fn network_stats_consumption_reflects_attached_consumers() {
 
     // Detach consumer — stats should return to 0
     client
-        .detach_from_power(PoweredEntityId::Factory(factory_ref))
+        .detach_from_power(
+            client.default_world_id(),
+            PoweredEntityId::Factory(factory_ref),
+        )
         .unwrap();
 
     let stats = client.power_node_stats(power_node).unwrap();
@@ -361,16 +385,18 @@ fn network_stats_consumption_via_add_segment() {
     client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with a generator
-    let power_node = client.add_power_node();
-    let pg = client.add_passive_generator(1000);
+    let power_node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 1000);
     client.attach_passive_generator(pg, power_node).unwrap();
 
     // Add segment with a consumer factory attached to the power node
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 200))
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     // Stats should show consumption from the factory added via add_segment
     let stats = client.power_node_stats(power_node).unwrap();
@@ -388,17 +414,17 @@ fn network_stats_consumption_transfers_on_merge() {
     client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: generator + no consumers
-    let node_a = client.add_power_node();
-    let pg = client.add_passive_generator(1000);
+    let node_a = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 1000);
     client.attach_passive_generator(pg, node_a).unwrap();
 
     // Network B: consumer factory
-    let node_b = client.add_power_node();
+    let node_b = client.add_power_node(client.default_world_id());
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(node_b, 300))
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
     client
-        .insert_segment(SegmentId::new(0, 0), segment)
+        .insert_segment(client.default_world_id(), SegmentId::new(0, 0), segment)
         .unwrap();
 
     // Before merge: network A has 0 consumption, network B has 300
@@ -426,19 +452,21 @@ fn connect_power_nodes_syncs_cache_immediately() {
     client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: has a generator (powered)
-    let node_a = client.add_power_node();
-    let pg = client.add_passive_generator(1000);
+    let node_a = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 1000);
     client.attach_passive_generator(pg, node_a).unwrap();
 
     // Network B: no generator (unpowered)
-    let node_b = client.add_power_node();
+    let node_b = client.add_power_node(client.default_world_id());
 
     // Create segment with a consumer factory on network B (no power)
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 1).with_power_consumer(node_b, 100))
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
 
@@ -469,12 +497,12 @@ fn disconnect_power_nodes_syncs_cache_immediately() {
     client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two connected nodes forming one network
-    let node_a = client.add_power_node();
-    let node_b = client.add_power_node();
+    let node_a = client.add_power_node(client.default_world_id());
+    let node_b = client.add_power_node(client.default_world_id());
     client.connect_power_nodes(node_a, node_b).unwrap();
 
     // Generator only on node A's side
-    let pg = client.add_passive_generator(1000);
+    let pg = client.add_passive_generator(client.default_world_id(), 1000);
     client.attach_passive_generator(pg, node_a).unwrap();
 
     // Factory as a consumer — no power_node_id yet (will attach to node B)
@@ -482,7 +510,9 @@ fn disconnect_power_nodes_syncs_cache_immediately() {
     fb.power_role = factory_client::factory_types::PowerRole::consumer(100);
     let segment = SegmentBuilder::new().factory(fb).build();
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
@@ -525,11 +555,11 @@ fn split_cache_reports_correct_satisfaction_after_execution() {
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two connected nodes, generator only on A
-    let node_a = client.add_power_node();
-    let node_b = client.add_power_node();
+    let node_a = client.add_power_node(client.default_world_id());
+    let node_b = client.add_power_node(client.default_world_id());
     client.connect_power_nodes(node_a, node_b).unwrap();
 
-    let pg = client.add_passive_generator(200);
+    let pg = client.add_passive_generator(client.default_world_id(), 200);
     client.attach_passive_generator(pg, node_a).unwrap();
 
     // Consumer factory on node_b
@@ -537,10 +567,12 @@ fn split_cache_reports_correct_satisfaction_after_execution() {
         .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_b, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
 
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
 
@@ -597,23 +629,25 @@ fn merge_cache_reports_improved_satisfaction_after_execution() {
 
     // Create node_b FIRST so it gets the lower PowerNetworkId.
     // Its network will survive the merge, preserving its 100W generator.
-    let node_b = client.add_power_node();
-    let pg = client.add_passive_generator(100);
+    let node_b = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 100);
     client.attach_passive_generator(pg, node_b).unwrap();
 
     // Node A: weak generator (50W), consumer needs 100W → 50%
-    let node_a = client.add_power_node();
-    let pg = client.add_passive_generator(50);
+    let node_a = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 50);
     client.attach_passive_generator(pg, node_a).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 10).with_power_consumer(node_a, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
 
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
 
@@ -677,20 +711,22 @@ fn cache_updates_within_one_tick_on_satisfaction_increase() {
     let mut client = ListenHost::new();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = client.add_power_node();
+    let power_node = client.add_power_node(client.default_world_id());
 
     // Start with 50% satisfaction
-    let pg = client.add_passive_generator(50);
+    let pg = client.add_passive_generator(client.default_world_id(), 50);
     client.attach_passive_generator(pg, power_node).unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
 
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
 
@@ -710,7 +746,7 @@ fn cache_updates_within_one_tick_on_satisfaction_increase() {
     );
 
     // Add generator → satisfaction should jump to 100%
-    let pg = client.add_passive_generator(50);
+    let pg = client.add_passive_generator(client.default_world_id(), 50);
     client.attach_passive_generator(pg, power_node).unwrap();
 
     // ONE tick should be enough to update the cache
@@ -734,12 +770,12 @@ fn cache_updates_within_one_tick_on_satisfaction_decrease() {
     let mut client = ListenHost::new();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = client.add_power_node();
+    let power_node = client.add_power_node(client.default_world_id());
 
     // Start with 100% satisfaction (two 50W generators = 100W total)
-    let pg = client.add_passive_generator(50);
+    let pg = client.add_passive_generator(client.default_world_id(), 50);
     client.attach_passive_generator(pg, power_node).unwrap();
-    let gen_to_remove = client.add_passive_generator(50);
+    let gen_to_remove = client.add_passive_generator(client.default_world_id(), 50);
     client
         .attach_passive_generator(gen_to_remove, power_node)
         .unwrap();
@@ -748,10 +784,12 @@ fn cache_updates_within_one_tick_on_satisfaction_decrease() {
         .factory(FactoryBuilder::source(1, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
 
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_id = FactoryId::new(0);
 
@@ -771,7 +809,9 @@ fn cache_updates_within_one_tick_on_satisfaction_decrease() {
     );
 
     // Remove one 50W generator → satisfaction drops to 50%
-    client.remove_passive_generator(gen_to_remove).unwrap();
+    client
+        .remove_passive_generator(client.default_world_id(), gen_to_remove)
+        .unwrap();
 
     // ONE tick should be enough to update the cache
     client.tick(vec![]);
@@ -799,12 +839,12 @@ fn split_cache_reports_correct_satisfaction_both_sides() {
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two nodes, connected into one network
-    let node_a = client.add_power_node();
-    let node_b = client.add_power_node();
+    let node_a = client.add_power_node(client.default_world_id());
+    let node_b = client.add_power_node(client.default_world_id());
     client.connect_power_nodes(node_a, node_b).unwrap();
 
     // Generator on node_a (stays on node_a's side after split)
-    let pg = client.add_passive_generator(200);
+    let pg = client.add_passive_generator(client.default_world_id(), 200);
     client.attach_passive_generator(pg, node_a).unwrap();
 
     // Two consumers, one on each node
@@ -815,10 +855,12 @@ fn split_cache_reports_correct_satisfaction_both_sides() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
 
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let factory_a = FactoryId::new(0);
     let factory_b = FactoryId::new(1);
@@ -884,9 +926,9 @@ fn fuel_generator_merge_cache_syncs_when_consumer_network_survives() {
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Consumer's node created FIRST → lower PowerNetworkId → survives merge
-    let consumer_node = client.add_power_node();
+    let consumer_node = client.add_power_node(client.default_world_id());
     // Generator's node created second → higher PowerNetworkId → absorbed
-    let generator_node = client.add_power_node();
+    let generator_node = client.add_power_node(client.default_world_id());
 
     // Segment: fuel storage → generator (on generator_node)
     //          consumer (on consumer_node) → output storage
@@ -897,10 +939,12 @@ fn fuel_generator_merge_cache_syncs_when_consumer_network_survives() {
         .storage(1000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
 
     let segment_id = SegmentId::new(0, 0);
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     let consumer_factory_id = FactoryId::new(1);
 
@@ -952,8 +996,8 @@ fn fluid_merge_cache_syncs_when_consumer_network_survives() {
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment_id = SegmentId::new(0, 0);
 
-    let power_node = client.add_power_node();
-    let pg = client.add_passive_generator(10_000);
+    let power_node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 10_000);
     client.attach_passive_generator(pg, power_node).unwrap();
 
     // Segment: source factory with fluid input on consumer_node → output storage
@@ -967,9 +1011,11 @@ fn fluid_merge_cache_syncs_when_consumer_network_survives() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
 
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     // Consumer's node created FIRST → lower FluidNetworkId → survives merge
     let (consumer_node, _consumer_net) = client.add_fluid_node(segment_id).unwrap();
@@ -1031,8 +1077,8 @@ fn mixed_input_factory_no_progress_without_fluid_client() {
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment_id = SegmentId::new(0, 0);
 
-    let power_node = client.add_power_node();
-    let pg = client.add_passive_generator(10_000);
+    let power_node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 10_000);
     client.attach_passive_generator(pg, power_node).unwrap();
 
     // Segment: item storage → processor (needs items + fluid) → output storage
@@ -1048,9 +1094,11 @@ fn mixed_input_factory_no_progress_without_fluid_client() {
         .storage(1000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(0, 1)
-        .build_with_world(client.universe());
+        .build_for_world(client.universe(), client.universe().default_world_id());
 
-    client.insert_segment(segment_id, segment).unwrap();
+    client
+        .insert_segment(client.default_world_id(), segment_id, segment)
+        .unwrap();
 
     // Fluid network with tank but NO source and NO pool
     let (fluid_node, _fluid_net) = client.add_fluid_node(segment_id).unwrap();
@@ -1097,11 +1145,11 @@ fn mixed_input_factory_no_progress_without_fluid_client() {
 fn observe_active_buffer_populates_cache() {
     let mut client = ListenHost::new();
 
-    let node = client.add_power_node();
-    let pg = client.add_passive_generator(1000);
+    let node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 1000);
     client.attach_passive_generator(pg, node).unwrap();
 
-    let buf = client.add_active_power_buffer(10240, 100);
+    let buf = client.add_active_power_buffer(client.default_world_id(), 10240, 100);
     client.attach_active_power_buffer(buf, node).unwrap();
 
     // Observe — should immediately sync
@@ -1118,11 +1166,11 @@ fn observe_active_buffer_populates_cache() {
 fn active_buffer_cache_syncs_on_tick() {
     let mut client = ListenHost::new();
 
-    let node = client.add_power_node();
-    let pg = client.add_passive_generator(10000);
+    let node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 10000);
     client.attach_passive_generator(pg, node).unwrap();
 
-    let buf = client.add_active_power_buffer(10240, 100);
+    let buf = client.add_active_power_buffer(client.default_world_id(), 10240, 100);
     client.attach_active_power_buffer(buf, node).unwrap();
     client.observe_active_power_buffer(buf);
 
@@ -1139,11 +1187,11 @@ fn active_buffer_cache_syncs_on_tick() {
 fn active_buffer_cache_interpolates_between_ticks() {
     let mut client = ListenHost::new();
 
-    let node = client.add_power_node();
-    let pg = client.add_passive_generator(10000);
+    let node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 10000);
     client.attach_passive_generator(pg, node).unwrap();
 
-    let buf = client.add_active_power_buffer(10240, 100);
+    let buf = client.add_active_power_buffer(client.default_world_id(), 10240, 100);
     client.attach_active_power_buffer(buf, node).unwrap();
     client.observe_active_power_buffer(buf);
 
@@ -1167,11 +1215,11 @@ fn active_buffer_cache_interpolates_between_ticks() {
 fn drain_resyncs_active_buffer_cache() {
     let mut client = ListenHost::new();
 
-    let node = client.add_power_node();
-    let pg = client.add_passive_generator(10000);
+    let node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 10000);
     client.attach_passive_generator(pg, node).unwrap();
 
-    let buf = client.add_active_power_buffer(10240, 100);
+    let buf = client.add_active_power_buffer(client.default_world_id(), 10240, 100);
     client.attach_active_power_buffer(buf, node).unwrap();
     client.observe_active_power_buffer(buf);
 
@@ -1192,7 +1240,9 @@ fn drain_resyncs_active_buffer_cache() {
     );
 
     // Drain some energy
-    client.drain_active_power_buffer(buf, 500).unwrap();
+    client
+        .drain_active_power_buffer(client.default_world_id(), buf, 500)
+        .unwrap();
 
     // Cache should immediately reflect the lower charge
     let charge_after = client
@@ -1210,12 +1260,14 @@ fn drain_resyncs_active_buffer_cache() {
 fn remove_active_buffer_cleans_up_cache() {
     let mut client = ListenHost::new();
 
-    let buf = client.add_active_power_buffer(10240, 100);
+    let buf = client.add_active_power_buffer(client.default_world_id(), 10240, 100);
     client.observe_active_power_buffer(buf);
 
     assert!(client.active_power_buffer_cache().get(buf).is_some());
 
-    client.remove_active_power_buffer(buf).unwrap();
+    client
+        .remove_active_power_buffer(client.default_world_id(), buf)
+        .unwrap();
 
     assert!(client.active_power_buffer_cache().get(buf).is_none());
     assert!(!client.active_power_buffer_cache().is_observed(buf));
@@ -1225,11 +1277,11 @@ fn remove_active_buffer_cleans_up_cache() {
 fn unobserved_buffer_not_in_cache() {
     let mut client = ListenHost::new();
 
-    let node = client.add_power_node();
-    let pg = client.add_passive_generator(10000);
+    let node = client.add_power_node(client.default_world_id());
+    let pg = client.add_passive_generator(client.default_world_id(), 10000);
     client.attach_passive_generator(pg, node).unwrap();
 
-    let buf = client.add_active_power_buffer(10240, 100);
+    let buf = client.add_active_power_buffer(client.default_world_id(), 10240, 100);
     client.attach_active_power_buffer(buf, node).unwrap();
 
     // Don't observe — run ticks
@@ -1244,8 +1296,8 @@ fn unobserved_buffer_not_in_cache() {
 fn set_observed_replaces_observation_set() {
     let mut client = ListenHost::new();
 
-    let buf_a = client.add_active_power_buffer(1000, 10);
-    let buf_b = client.add_active_power_buffer(2000, 20);
+    let buf_a = client.add_active_power_buffer(client.default_world_id(), 1000, 10);
+    let buf_b = client.add_active_power_buffer(client.default_world_id(), 2000, 20);
 
     client.set_observed_active_power_buffers(&[buf_a, buf_b]);
     assert!(client.active_power_buffer_cache().is_observed(buf_a));
@@ -1400,8 +1452,10 @@ fn scheduled_mutation_applied_at_correct_tick() {
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_with_world(client.universe());
-    let segment_id = client.add_segment(segment).unwrap();
+        .build_for_world(client.universe(), client.universe().default_world_id());
+    let segment_id = client
+        .add_segment(client.default_world_id(), segment)
+        .unwrap();
 
     assert_eq!(client.storage_count(segment_id), Some(1));
 

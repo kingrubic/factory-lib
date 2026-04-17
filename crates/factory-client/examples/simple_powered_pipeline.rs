@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 // Game clients only depend on factory-client. Access factory-core and factory-types
 // through its re-exports.
 use factory_client::factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
-use factory_client::factory_types::{FactoryId, FactoryRef, PowerNetworkId, SegmentId};
+use factory_client::factory_types::{FactoryId, FactoryRef, PowerNetworkRef, SegmentId};
 use factory_client::{FactoryStatus, NetworkedClient};
 use factory_host::ListenHost;
 
@@ -60,13 +60,13 @@ fn main() {
     let mut client = ListenHost::new();
 
     // Create a power node and get its network
-    let power_node_id = client.add_power_node();
+    let power_node_id = client.add_power_node(client.default_world_id());
     let power_network_id = client
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Add a passive generator to the network (200 J/tick = 4 transformers)
-    let pg = client.add_passive_generator(GENERATOR_OUTPUT as u32);
+    let pg = client.add_passive_generator(client.default_world_id(), GENERATOR_OUTPUT as u32);
     client
         .attach_passive_generator(pg, power_node_id)
         .expect("node should exist");
@@ -100,7 +100,9 @@ fn main() {
         .merger((1..=4).map(Endpoint::factory), 1, Endpoint::factory(5))
         .build();
 
-    let segment_id = client.add_segment(segment).unwrap();
+    let segment_id = client
+        .add_segment(client.default_world_id(), segment)
+        .unwrap();
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / f64::from(TICK_RATE));
@@ -160,7 +162,7 @@ fn main() {
 fn print_stats(
     client: &NetworkedClient,
     segment_id: SegmentId,
-    power_network_id: PowerNetworkId,
+    power_network_id: PowerNetworkRef,
     tick: u64,
 ) {
     // Power satisfaction via client API (0-1024, where 1024 = 100%)

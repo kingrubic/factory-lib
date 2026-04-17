@@ -23,10 +23,18 @@ fn empty_segment() -> Segment {
 fn test_world() -> Universe {
     let mut universe = Universe::new();
     universe
-        .insert_segment(SegmentId::new(0, 0), empty_segment())
+        .insert_segment(
+            universe.default_world_id(),
+            SegmentId::new(0, 0),
+            empty_segment(),
+        )
         .unwrap();
     universe
-        .insert_segment(SegmentId::new(1, 0), empty_segment())
+        .insert_segment(
+            universe.default_world_id(),
+            SegmentId::new(1, 0),
+            empty_segment(),
+        )
         .unwrap();
     universe
 }

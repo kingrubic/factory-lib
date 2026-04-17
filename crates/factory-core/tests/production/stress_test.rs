@@ -42,7 +42,7 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemType, PowerNodeId, SegmentId,
+    BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemType, PowerNodeRef, SegmentId,
     SlotLimitConfigId, StorageId,
 };
 
@@ -70,7 +70,7 @@ const BELT_LENGTH: BeltDistance = ITEM_SIZE as BeltDistance * 30;
 fn add_producer(
     arrays: &mut FactoryArrays,
     output_type: ItemType,
-    power_node_id: PowerNodeId,
+    power_node_id: PowerNodeRef,
 ) -> FactoryId {
     let config = FactoryBuilder::source(output_type, 1, PRODUCER_CYCLE_TICKS)
         .with_power_consumer(power_node_id, ENERGY_PER_TICK)
@@ -84,7 +84,7 @@ fn add_linear_processor(
     input_type: ItemType,
     output_type: ItemType,
     cycle_ticks: u16,
-    power_node_id: PowerNodeId,
+    power_node_id: PowerNodeRef,
 ) -> FactoryId {
     let config =
         FactoryBuilder::processor(vec![(input_type, 1)], vec![(output_type, 1)], cycle_ticks)
@@ -101,7 +101,7 @@ fn add_multi_input_processor(
     output_type: ItemType,
     output_quantity: u16,
     cycle_ticks: u16,
-    power_node_id: PowerNodeId,
+    power_node_id: PowerNodeRef,
 ) -> FactoryId {
     let inputs: Vec<(ItemType, u16)> = input_types
         .iter()
@@ -123,7 +123,7 @@ fn add_multi_input_processor(
 fn build_linear_pipeline_segment(
     segment_id: SegmentId,
     item_type_offset: ItemType,
-    power_node_id: PowerNodeId,
+    power_node_id: PowerNodeRef,
     slot_limit_config: SlotLimitConfigId,
 ) -> Segment {
     let unlimited = SlotLimitConfig::unlimited();
@@ -280,7 +280,7 @@ fn build_linear_pipeline_segment(
 /// Builds segment 3 which merges outputs from segments 1 and 2.
 fn build_merging_segment(
     segment_id: SegmentId,
-    power_node_id: PowerNodeId,
+    power_node_id: PowerNodeRef,
     slot_limit_config: SlotLimitConfigId,
 ) -> Segment {
     let unlimited = SlotLimitConfig::unlimited();
@@ -537,37 +537,40 @@ fn stress_test_dense_world() {
     let seg3_factories = NUM_PRODUCERS + NUM_REDUCTION_FACTORIES + 1; // mergers + reduction + final
 
     // Power node for segment 1
-    let power_node_1 = universe.add_power_node();
+    let power_node_1 = universe.add_power_node(universe.default_world_id());
     let _network_id_1 = universe
         .network_for_node(power_node_1)
         .expect("power node should have network");
     let seg1_power_requirement = (seg1_factories as u64) * ENERGY_PER_TICK;
     let seg1_power_with_headroom = (seg1_power_requirement as f64 * 1.2) as u64;
-    let _gen = universe.add_passive_generator(seg1_power_with_headroom as u32);
+    let _gen = universe
+        .add_passive_generator(universe.default_world_id(), seg1_power_with_headroom as u32);
     universe
         .attach_passive_generator(_gen, power_node_1)
         .expect("power node should exist");
 
     // Power node for segment 2
-    let power_node_2 = universe.add_power_node();
+    let power_node_2 = universe.add_power_node(universe.default_world_id());
     let _network_id_2 = universe
         .network_for_node(power_node_2)
         .expect("power node should have network");
     let seg2_power_requirement = (seg2_factories as u64) * ENERGY_PER_TICK;
     let seg2_power_with_headroom = (seg2_power_requirement as f64 * 1.2) as u64;
-    let _gen = universe.add_passive_generator(seg2_power_with_headroom as u32);
+    let _gen = universe
+        .add_passive_generator(universe.default_world_id(), seg2_power_with_headroom as u32);
     universe
         .attach_passive_generator(_gen, power_node_2)
         .expect("power node should exist");
 
     // Power node for segment 3 (uses 2x power per factory for multi-input processors)
-    let power_node_3 = universe.add_power_node();
+    let power_node_3 = universe.add_power_node(universe.default_world_id());
     let _network_id_3 = universe
         .network_for_node(power_node_3)
         .expect("power node should have network");
     let seg3_power_requirement = (seg3_factories as u64) * (ENERGY_PER_TICK * 2);
     let seg3_power_with_headroom = (seg3_power_requirement as f64 * 1.2) as u64;
-    let _gen = universe.add_passive_generator(seg3_power_with_headroom as u32);
+    let _gen = universe
+        .add_passive_generator(universe.default_world_id(), seg3_power_with_headroom as u32);
     universe
         .attach_passive_generator(_gen, power_node_3)
         .expect("power node should exist");
@@ -577,13 +580,19 @@ fn stress_test_dense_world() {
 
     // Build segments
     let segment_1 = build_linear_pipeline_segment(SegmentId::new(0, 0), 10000, power_node_1, cfg);
-    let seg_1_id = universe.add_segment(segment_1).unwrap();
+    let seg_1_id = universe
+        .add_segment(universe.default_world_id(), segment_1)
+        .unwrap();
 
     let segment_2 = build_linear_pipeline_segment(SegmentId::new(1, 0), 20000, power_node_2, cfg);
-    let seg_2_id = universe.add_segment(segment_2).unwrap();
+    let seg_2_id = universe
+        .add_segment(universe.default_world_id(), segment_2)
+        .unwrap();
 
     let segment_3 = build_merging_segment(SegmentId::new(2, 0), power_node_3, cfg);
-    let seg_3_id = universe.add_segment(segment_3).unwrap();
+    let seg_3_id = universe
+        .add_segment(universe.default_world_id(), segment_3)
+        .unwrap();
 
     // Run simulation
     // With belt travel times properly accounted (items enter at back, travel to front):
@@ -685,14 +694,14 @@ fn stress_test_large_factory_count() {
     let mut universe = Universe::new();
 
     // Create power node and network
-    let power_node_id = universe.add_power_node();
+    let power_node_id = universe.add_power_node(universe.default_world_id());
     let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Plenty of power for all factories
     let total_energy = (TOTAL_FACTORIES as u64) * ENERGY_PER_TICK * 2;
-    let _gen = universe.add_passive_generator(total_energy as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), total_energy as u32);
     universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("power node should exist");
@@ -745,8 +754,10 @@ fn stress_test_large_factory_count() {
         builder = builder.connect_factory_to_storage(pipeline_end - 1, pipeline);
     }
 
-    let segment = builder.build_with_world(&universe);
-    let seg_id = universe.add_segment(segment).unwrap();
+    let segment = builder.build_for_world(&universe, universe.default_world_id());
+    let seg_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run simulation for enough ticks to produce output
     // Pipeline latency: 11 stages × 10 ticks + belt transit ≈ 200 ticks minimum

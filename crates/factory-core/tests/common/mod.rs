@@ -74,23 +74,23 @@ pub const DEFAULT_GENERATOR_WATTS: Power = 10_000;
 /// ```ignore
 /// let (mut universe, power_node, network) = setup_powered_world(1000);
 /// // Build segment using power_node...
-/// let segment_id = universe.add_segment(segment).unwrap();
+/// let segment_id = universe.add_segment(universe.default_world_id(), segment).unwrap();
 /// ```
-pub fn setup_powered_world(power: Power) -> (Universe, PowerNodeId, PowerNetworkId) {
+pub fn setup_powered_world(power: Power) -> (Universe, PowerNodeRef, PowerNetworkRef) {
     setup_powered_world_with(power, false)
 }
 
 /// Creates a Universe with a single power node and passive generator (sequential mode).
 ///
 /// Same as [`setup_powered_world`] but uses `Universe::new_sequential()`.
-pub fn setup_powered_world_sequential(power: Power) -> (Universe, PowerNodeId, PowerNetworkId) {
+pub fn setup_powered_world_sequential(power: Power) -> (Universe, PowerNodeRef, PowerNetworkRef) {
     setup_powered_world_with(power, true)
 }
 
 fn setup_powered_world_with(
     power: Power,
     sequential: bool,
-) -> (Universe, PowerNodeId, PowerNetworkId) {
+) -> (Universe, PowerNodeRef, PowerNetworkRef) {
     let mut universe = if sequential {
         Universe::new_sequential()
     } else {
@@ -100,19 +100,12 @@ fn setup_powered_world_with(
     (universe, power_node, network)
 }
 
-/// Adds a power network to an existing universe.
+/// Adds a power network to an existing universe (default world).
 ///
-/// Returns the power node ID and network ID.
-pub fn add_power_network(universe: &mut Universe, power: Power) -> (PowerNodeId, PowerNetworkId) {
-    let power_node = universe.add_power_node();
-    let network = universe
-        .network_for_node(power_node)
-        .expect("power node should have network");
-    let _gen = universe.add_passive_generator(power as CompactPower);
-    universe
-        .attach_passive_generator(_gen, power_node)
-        .expect("node should exist");
-    (power_node, network)
+/// Returns the power node ref and network ref.
+pub fn add_power_network(universe: &mut Universe, power: Power) -> (PowerNodeRef, PowerNetworkRef) {
+    let world_id = universe.default_world_id();
+    add_power_network_in(universe, world_id, power)
 }
 
 /// Adds a power node + passive generator to a specific world.
@@ -124,9 +117,9 @@ pub fn add_power_network_in(
     world_id: WorldId,
     power: Power,
 ) -> (PowerNodeRef, PowerNetworkRef) {
-    let node_ref = universe.add_power_node_in(world_id);
+    let node_ref = universe.add_power_node(world_id);
     let net_ref = universe
-        .network_for_node_ref(node_ref)
+        .network_for_node(node_ref)
         .expect("power node should have network");
     let world = universe.world_mut(world_id).expect("world should exist");
     let generator = world.add_passive_generator(power as CompactPower);

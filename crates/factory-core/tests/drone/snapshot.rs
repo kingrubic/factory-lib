@@ -17,7 +17,8 @@ use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
-    ItemType, PowerNetworkId, PowerNodeId, SegmentId, SlotLimitConfigId, StationSlotId, StorageId,
+    ItemType, PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationSlotId,
+    StorageId,
 };
 
 const ITEM_C: ItemType = 3;
@@ -45,12 +46,12 @@ fn build_test_registry(max_id: SlotLimitConfigId) -> SlotLimitConfigRegistry {
     registry
 }
 
-fn create_segment_power_network(universe: &mut Universe) -> (PowerNodeId, PowerNetworkId) {
-    let power_node_id = universe.add_power_node();
+fn create_segment_power_network(universe: &mut Universe) -> (PowerNodeRef, PowerNetworkRef) {
+    let power_node_id = universe.add_power_node(universe.default_world_id());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(500);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 500);
     universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("power node should exist");
@@ -60,8 +61,8 @@ fn create_segment_power_network(universe: &mut Universe) -> (PowerNodeId, PowerN
 /// Builds a source segment with a supplier drone station.
 fn build_supplier_segment(
     segment_id: SegmentId,
-    power_node: PowerNodeId,
-    power_net: PowerNetworkId,
+    power_node: PowerNodeRef,
+    power_net: PowerNetworkRef,
     output: ItemType,
     coords: GlobalPosition,
     initial_items: u16,
@@ -132,7 +133,7 @@ fn build_supplier_segment(
         config: supplier_config,
         coordinates: coords,
         network_id: DroneNetworkId(0),
-        power_network_id: Some(power_net),
+        power_network_id: Some(power_net.local),
     });
     let registry = build_test_registry(cfg);
     let result = mutation.commit(&registry).unwrap();
@@ -148,7 +149,7 @@ fn build_supplier_segment(
 
 fn build_demander_segment(
     segment_id: SegmentId,
-    power_net: PowerNetworkId,
+    power_net: PowerNetworkRef,
     demand_items: &[(ItemType, GlobalPosition)],
     cfg: SlotLimitConfigId,
 ) -> Segment {
@@ -174,7 +175,7 @@ fn build_demander_segment(
             config: demander_config,
             coordinates: *coords,
             network_id: DroneNetworkId(0),
-            power_network_id: Some(power_net),
+            power_network_id: Some(power_net.local),
         });
         let registry = build_test_registry(cfg);
         mutation.commit(&registry).unwrap();
@@ -212,7 +213,9 @@ fn drone_mid_flight_roundtrip() {
         20,
         cfg,
     );
-    let seg_0_id = universe.add_segment(segment_0).unwrap();
+    let seg_0_id = universe
+        .add_segment(universe.default_world_id(), segment_0)
+        .unwrap();
 
     // Demander at distance 50.
     let segment_1 = build_demander_segment(
@@ -221,7 +224,9 @@ fn drone_mid_flight_roundtrip() {
         &[(ITEM_C, GlobalPosition::at_origin(50, 0))],
         cfg,
     );
-    let seg_1_id = universe.add_segment(segment_1).unwrap();
+    let seg_1_id = universe
+        .add_segment(universe.default_world_id(), segment_1)
+        .unwrap();
 
     // Run enough ticks for drones to start flying (capacity broadcast ~10 ticks
     // + scheduling + flight start).

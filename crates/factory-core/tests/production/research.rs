@@ -24,9 +24,9 @@ const RESEARCH_BLUE: ResearchTypeId = ResearchTypeId(1);
 #[test]
 fn source_factory_accumulates_research() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -38,9 +38,11 @@ fn source_factory_accumulates_research() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run enough ticks for multiple cycle completions
     // Cycle takes 5 ticks + pipeline startup
@@ -63,9 +65,9 @@ fn source_factory_accumulates_research() {
 #[test]
 fn multiple_research_types_accumulate_independently() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator((WATTS * 2) as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), (WATTS * 2) as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -84,9 +86,11 @@ fn multiple_research_types_accumulate_independently() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -106,9 +110,9 @@ fn multiple_research_types_accumulate_independently() {
 #[test]
 fn drain_returns_points_and_resets() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -120,9 +124,11 @@ fn drain_returns_points_and_resets() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -154,9 +160,9 @@ fn drain_returns_points_and_resets() {
 #[test]
 fn factory_without_research_does_not_contribute() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -166,9 +172,11 @@ fn factory_without_research_does_not_contribute() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -183,7 +191,7 @@ fn factory_without_research_does_not_contribute() {
 #[test]
 fn no_power_means_no_research() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     // No generator — 0% satisfaction
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -195,9 +203,11 @@ fn no_power_means_no_research() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -213,9 +223,9 @@ fn no_power_means_no_research() {
 #[test]
 fn sink_factory_with_research_accumulates() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator((WATTS * 2) as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), (WATTS * 2) as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     // Source → Sink(research)
@@ -229,9 +239,11 @@ fn sink_factory_with_research_accumulates() {
                 .with_research(RESEARCH_RED, 5),
         )
         .connect_factories(0, 0, 1, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     for _ in 0..60 {
         universe.run();
@@ -251,9 +263,9 @@ fn sink_factory_with_research_accumulates() {
 #[test]
 fn multi_segment_research_merges() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator((WATTS * 2) as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), (WATTS * 2) as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -266,7 +278,7 @@ fn multi_segment_research_merges() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
     // Segment 2: also contributes RESEARCH_RED
     let seg2 = SegmentBuilder::new()
@@ -277,10 +289,14 @@ fn multi_segment_research_merges() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(seg1).unwrap();
-    universe.add_segment(seg2).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), seg1)
+        .unwrap();
+    universe
+        .add_segment(universe.default_world_id(), seg2)
+        .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -302,9 +318,9 @@ fn multi_segment_research_merges() {
 #[test]
 fn research_cap_blocks_production() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -316,9 +332,11 @@ fn research_cap_blocks_production() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Set cap at 20 points (2 completions)
     universe.set_research_cap(RESEARCH_RED, 20);
@@ -352,9 +370,9 @@ fn research_cap_blocks_production() {
 #[test]
 fn research_cap_raise_resumes_production() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -366,9 +384,11 @@ fn research_cap_raise_resumes_production() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Set tight cap
     universe.set_research_cap(RESEARCH_RED, 10);
@@ -402,9 +422,9 @@ fn research_cap_raise_resumes_production() {
 #[test]
 fn drain_unblocks_capped_research() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -416,9 +436,11 @@ fn drain_unblocks_capped_research() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Cap at 10
     universe.set_research_cap(RESEARCH_RED, 10);
@@ -450,9 +472,9 @@ fn drain_unblocks_capped_research() {
 #[test]
 fn research_cap_zero_blocks_immediately() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -464,9 +486,11 @@ fn research_cap_zero_blocks_immediately() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Cap at 0 — should block from the start
     universe.set_research_cap(RESEARCH_RED, 0);
@@ -489,9 +513,9 @@ fn research_cap_zero_blocks_immediately() {
 #[test]
 fn uncapped_types_unaffected() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator((WATTS * 3) as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), (WATTS * 3) as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -518,9 +542,11 @@ fn uncapped_types_unaffected() {
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
         .connect_factory_to_storage(2, 2)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Cap only RED at 0
     universe.set_research_cap(RESEARCH_RED, 0);
@@ -551,9 +577,9 @@ fn uncapped_types_unaffected() {
 #[test]
 fn remove_cap_unblocks() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -565,9 +591,11 @@ fn remove_cap_unblocks() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Set cap at 0
     universe.set_research_cap(RESEARCH_RED, 0);
@@ -595,9 +623,9 @@ fn remove_cap_unblocks() {
 #[test]
 fn multi_segment_research_cap() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator((WATTS * 2) as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), (WATTS * 2) as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -610,7 +638,7 @@ fn multi_segment_research_cap() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
     let seg2 = SegmentBuilder::new()
         .factory(
@@ -620,10 +648,14 @@ fn multi_segment_research_cap() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(seg1).unwrap();
-    universe.add_segment(seg2).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), seg1)
+        .unwrap();
+    universe
+        .add_segment(universe.default_world_id(), seg2)
+        .unwrap();
 
     // Cap across segments
     universe.set_research_cap(RESEARCH_RED, 20);
@@ -646,9 +678,9 @@ fn research_slightly_overshoots_cap() {
     // Within a single tick, research can slightly exceed the cap.
     // The blocked set is computed BEFORE segment execution.
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -660,9 +692,11 @@ fn research_slightly_overshoots_cap() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Set cap at 15 (not a multiple of contribution=10)
     universe.set_research_cap(RESEARCH_RED, 15);
@@ -689,9 +723,9 @@ fn research_slightly_overshoots_cap() {
 /// return (universe, segment_id, factory_id).
 fn setup_no_recipe_factory() -> (Universe, factory_types::SegmentId, factory_types::FactoryId) {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -702,9 +736,11 @@ fn setup_no_recipe_factory() -> (Universe, factory_types::SegmentId, factory_typ
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Get the factory ID (first factory in the segment)
     let factory_id = {
@@ -879,9 +915,9 @@ fn clear_recipe_stops_research() {
 #[test]
 fn multiple_research_contributions_per_recipe() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -895,9 +931,11 @@ fn multiple_research_contributions_per_recipe() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -916,9 +954,9 @@ fn multiple_research_contributions_per_recipe() {
 #[test]
 fn research_blocked_any_type_blocks_factory() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(WATTS as u32);
+    let _gen = universe.add_passive_generator(universe.default_world_id(), WATTS as u32);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -932,9 +970,11 @@ fn research_blocked_any_type_blocks_factory() {
         )
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    universe.add_segment(segment).unwrap();
+    universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Cap only RED at a very low value
     universe.set_research_cap(RESEARCH_RED, 10);

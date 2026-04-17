@@ -13,7 +13,7 @@ use super::super::common::{
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::world::Universe;
-use factory_types::{PowerNodeId, SlotLimitConfigId, StorageId, StorageRef};
+use factory_types::{PowerNodeRef, SlotLimitConfigId, StorageId, StorageRef};
 
 // Factory timing
 const CYCLE_TICKS: u16 = 5;
@@ -21,7 +21,7 @@ const ENERGY_PER_TICK: u64 = 100;
 
 /// Helper to build the production segment with shared constants.
 fn build_production_segment(
-    power_node_id: PowerNodeId,
+    power_node_id: PowerNodeRef,
     cfg: SlotLimitConfigId,
     universe: &Universe,
 ) -> factory_core::world::segment::Segment {
@@ -49,8 +49,12 @@ fn parallel_segments_produce_identical_results_per_tick() {
     let segment_0 = build_production_segment(power_node_id, cfg, &universe);
     let segment_1 = build_production_segment(power_node_id, cfg, &universe);
 
-    let seg_0_id = universe.add_segment(segment_0).unwrap();
-    let seg_1_id = universe.add_segment(segment_1).unwrap();
+    let seg_0_id = universe
+        .add_segment(universe.default_world_id(), segment_0)
+        .unwrap();
+    let seg_1_id = universe
+        .add_segment(universe.default_world_id(), segment_1)
+        .unwrap();
 
     // Run 100 ticks, verifying per-tick equivalence
     let mut checker = BeltOrderChecker::from_world(&universe, &[seg_0_id, seg_1_id]);
@@ -100,18 +104,16 @@ fn parallel_execution_matches_sequential() {
     let (power_node_seq, _network_id_seq) = add_power_network(&mut world_seq, ENERGY_PER_TICK * 8);
     let cfg_seq = world_seq.add_slot_limit_config(SlotLimitConfig::unlimited());
     let seg_0_id_seq = world_seq
-        .add_segment(build_production_segment(
-            power_node_seq,
-            cfg_seq,
-            &world_seq,
-        ))
+        .add_segment(
+            world_seq.default_world_id(),
+            build_production_segment(power_node_seq, cfg_seq, &world_seq),
+        )
         .unwrap();
     let seg_1_id_seq = world_seq
-        .add_segment(build_production_segment(
-            power_node_seq,
-            cfg_seq,
-            &world_seq,
-        ))
+        .add_segment(
+            world_seq.default_world_id(),
+            build_production_segment(power_node_seq, cfg_seq, &world_seq),
+        )
         .unwrap();
 
     run_checked_multi(&mut world_seq, &[seg_0_id_seq, seg_1_id_seq], 100);
@@ -128,18 +130,16 @@ fn parallel_execution_matches_sequential() {
     let (power_node_par, _network_id_par) = add_power_network(&mut world_par, ENERGY_PER_TICK * 8);
     let cfg_par = world_par.add_slot_limit_config(SlotLimitConfig::unlimited());
     let seg_0_id_par = world_par
-        .add_segment(build_production_segment(
-            power_node_par,
-            cfg_par,
-            &world_par,
-        ))
+        .add_segment(
+            world_par.default_world_id(),
+            build_production_segment(power_node_par, cfg_par, &world_par),
+        )
         .unwrap();
     let seg_1_id_par = world_par
-        .add_segment(build_production_segment(
-            power_node_par,
-            cfg_par,
-            &world_par,
-        ))
+        .add_segment(
+            world_par.default_world_id(),
+            build_production_segment(power_node_par, cfg_par, &world_par),
+        )
         .unwrap();
 
     run_checked_multi(&mut world_par, &[seg_0_id_par, seg_1_id_par], 100);

@@ -41,7 +41,7 @@ fn fuel_generator_enables_powered_factories() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
-    let power_node_id = universe.add_power_node();
+    let power_node_id = universe.add_power_node(universe.default_world_id());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -67,9 +67,11 @@ fn fuel_generator_enables_powered_factories() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Track intermediate states
     let mut saw_zero_satisfaction = false;
@@ -136,7 +138,7 @@ fn no_power_without_fuel() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
-    let power_node_id = universe.add_power_node();
+    let power_node_id = universe.add_power_node(universe.default_world_id());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -161,9 +163,11 @@ fn no_power_without_fuel() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run simulation
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
@@ -201,7 +205,7 @@ fn consumer_on_empty_network_remains_idle() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node - network has zero generation capacity
-    let power_node_id = universe.add_power_node();
+    let power_node_id = universe.add_power_node(universe.default_world_id());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -217,9 +221,11 @@ fn consumer_on_empty_network_remains_idle() {
         .storage(1000, cfg)
         // Connect: Consumer → Storage
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run simulation
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
@@ -260,7 +266,7 @@ fn fuel_depletion_stops_consumer_production() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node_id = universe.add_power_node();
+    let power_node_id = universe.add_power_node(universe.default_world_id());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -285,9 +291,11 @@ fn fuel_depletion_stops_consumer_production() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     let mut saw_full_satisfaction = false;

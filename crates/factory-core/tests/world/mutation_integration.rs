@@ -27,8 +27,8 @@ fn extend_belt_mid_simulation_preserves_flow() {
     use factory_core::world::mutation::ConnectionTarget;
 
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node();
-    let _gen = universe.add_passive_generator(10_000);
+    let power_node = universe.add_power_node(universe.default_world_id());
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 10_000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -36,9 +36,11 @@ fn extend_belt_mid_simulation_preserves_flow() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node, 100))
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0));
     let belt_id = BeltId::new(0);
 
@@ -99,8 +101,8 @@ fn extend_belt_mid_simulation_preserves_flow() {
 #[test]
 fn shrink_belt_mid_simulation_resumes_flow() {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node();
-    let _gen = universe.add_passive_generator(10_000);
+    let power_node = universe.add_power_node(universe.default_world_id());
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 10_000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -112,9 +114,11 @@ fn shrink_belt_mid_simulation_resumes_flow() {
             factory_core::utils::builders::EdgeSpec::factory_to_storage(0, 0)
                 .with_belt(ITEM_SIZE as BeltDistance * 6, ITEM_SIZE as BeltSpeed),
         )
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0));
     let belt_id = BeltId::new(0);
 
@@ -165,8 +169,8 @@ fn shrink_belt_mid_simulation_resumes_flow() {
 fn remove_factory_cleans_up_power_and_fluid() {
     let mut universe = Universe::new_sequential();
 
-    let power_node = universe.add_power_node();
-    let _gen = universe.add_passive_generator(10_000);
+    let power_node = universe.add_power_node(universe.default_world_id());
+    let _gen = universe.add_passive_generator(universe.default_world_id(), 10_000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -190,9 +194,11 @@ fn remove_factory_cleans_up_power_and_fluid() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -282,7 +288,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
 fn remove_fuel_generator_reports_offline() {
     let mut universe = Universe::new_sequential();
 
-    let power_node = universe.add_power_node();
+    let power_node = universe.add_power_node(universe.default_world_id());
     let power_network = universe.network_for_node(power_node).unwrap();
     // No passive generator — only the fuel generator supplies power
 
@@ -299,9 +305,11 @@ fn remove_fuel_generator_reports_offline() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_with_world(&universe);
+        .build_for_world(&universe, universe.default_world_id());
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Run until the generator is online
     for _ in 0..30 {

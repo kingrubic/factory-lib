@@ -109,8 +109,8 @@ impl FactoryBuilder {
     /// This is the preferred method for spatial power grids. The factory will
     /// attach to the specified power node and consume energy from whatever
     /// network the node belongs to.
-    pub fn with_power_consumer(mut self, node_id: PowerNodeId, power: Power) -> Self {
-        self.power_node_id = Some(node_id);
+    pub fn with_power_consumer(mut self, node: factory_types::PowerNodeRef, power: Power) -> Self {
+        self.power_node_id = Some(node.local);
         self.power_role = PowerRole::consumer(power);
         self
     }
@@ -121,8 +121,8 @@ impl FactoryBuilder {
     /// - Produces power for the network while mid-cycle
     /// - Typically has input requirements (fuel items)
     /// - Must be attached to a power node
-    pub fn with_power_producer(mut self, node_id: PowerNodeId, power: Power) -> Self {
-        self.power_node_id = Some(node_id);
+    pub fn with_power_producer(mut self, node: factory_types::PowerNodeRef, power: Power) -> Self {
+        self.power_node_id = Some(node.local);
         self.power_role = PowerRole::producer(power);
         self
     }
@@ -1085,36 +1085,38 @@ impl SegmentBuilder {
         segment
     }
 
-    /// Builds the Segment and auto-resolves `network_id` for factories based on their `power_node_id`.
+    /// Builds the Segment and auto-resolves `network_id` for factories based
+    /// on their `power_node_id`, looking up power nodes against the named
+    /// world's `power_node_graph`.
     ///
-    /// This is a convenience method for tests that run segments directly without using
-    /// `Universe::add_segment()`. It performs the same network_id resolution that Universe does
-    /// when inserting segments.
+    /// This is a convenience for tests that run segments directly without
+    /// using `Universe::add_segment()`. It performs the same network_id
+    /// resolution that `Universe::add_segment` does when inserting segments.
     ///
     /// # Example
     ///
     /// ```ignore
     /// let mut universe = Universe::new();
-    /// let power_node = universe.add_power_node();
+    /// let world = universe.default_world_id();
+    /// let power_node = universe.add_power_node(world);
     ///
-    /// // build_with_world resolves network_id from power_node_id automatically
     /// let segment = SegmentBuilder::new()
     ///     .factory(FactoryBuilder::source(1, 1, 5)
-    ///         .with_power_consumer(power_node, 100))
+    ///         .with_power_consumer(power_node.local, 100))
     ///     .storage(1000)
     ///     .connect_factory_to_storage(0, 0)
-    ///     .build_with_world(&universe);
+    ///     .build_for_world(&universe, world);
     /// ```
-    pub fn build_with_world(self, universe: &Universe) -> Segment {
+    pub fn build_for_world(self, universe: &Universe, world: factory_types::WorldId) -> Segment {
         let mut segment = self.build_with_registry(universe.slot_limit_registry());
 
-        // Resolve network_id for factories with power_node_id set
+        let world_ref = universe.world(world).expect("world not found");
         for idx in 0..segment.factory_count() {
             let factory_id = FactoryId::new(idx as u16);
             if let Some(config) = segment.factory_arrays().config(factory_id)
                 && let Some(power_node_id) = config.power_node_id
                 && config.network_id.is_none()
-                && let Some(network_id) = universe.network_for_node(power_node_id)
+                && let Some(network_id) = world_ref.network_for_node(power_node_id)
             {
                 segment.set_factory_network(factory_id, Some(network_id));
             }

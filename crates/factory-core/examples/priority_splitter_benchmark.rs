@@ -171,7 +171,7 @@ fn build_chain_segment(
         }
     }
 
-    builder.build_with_world(universe)
+    builder.build_for_world(universe, universe.default_world_id())
 }
 
 fn main() {
@@ -192,7 +192,9 @@ fn main() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = build_chain_segment(config.num_chains, config.chain_length, cfg, &universe);
-    let seg_id = universe.add_segment(segment).unwrap();
+    let seg_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
 
     // Warmup: 100 ticks to fill pipeline
     for _ in 0..100 {

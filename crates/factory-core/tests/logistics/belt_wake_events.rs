@@ -46,7 +46,9 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let commit = universe
@@ -191,7 +193,9 @@ fn storage_empty_to_non_empty_wakes_downstream() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let commit = universe
@@ -303,7 +307,9 @@ fn storage_full_to_non_full_wakes_upstream() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let commit = universe
@@ -687,7 +693,9 @@ fn factory_consumes_wakes_upstream_belt() {
         .storage(1000, cfg)
         .build();
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     // Add source storage with items and connect via belt to factory input
@@ -763,7 +771,9 @@ fn router_consumes_wakes_upstream_belt() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let commit = universe
@@ -855,7 +865,9 @@ fn belt_sleeps_on_full_factory_buffer() {
         .storage(1000, cfg)
         .build();
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe
+        .add_segment(universe.default_world_id(), segment)
+        .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     // Add source storage and connect to factory input

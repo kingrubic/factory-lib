@@ -57,7 +57,7 @@
 //! use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 //!
 //! let mut listen = ListenHost::new();
-//! let segment_id = listen.add_segment(my_segment)?;
+//! let segment_id = listen.add_segment(listen.default_world_id(), my_segment)?;
 //!
 //! // Submit a mutation and advance one tick.
 //! let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
@@ -91,8 +91,8 @@ use factory_server::{
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId,
-    PassiveGeneratorId, PowerNetworkId, PowerNodeId, PoweredEntityId, SegmentId, SlotLimitConfigId,
-    StorageRef, Ticks,
+    PassiveGeneratorId, PowerNetworkRef, PowerNodeRef, PoweredEntityId, SegmentId,
+    SlotLimitConfigId, StorageRef, Ticks, WorldId,
 };
 
 use std::sync::{Arc, Mutex};
@@ -231,6 +231,12 @@ impl ListenHost {
     /// Returns a reference to the underlying `Universe`.
     pub fn universe(&self) -> &Universe {
         self.client.universe()
+    }
+
+    /// Returns the default world's ID. Convenience for setup-time segment
+    /// construction.
+    pub fn default_world_id(&self) -> WorldId {
+        self.client.universe().default_world_id()
     }
 
     /// Returns a transient `ClientView` bundling `&mut Universe` with the client
@@ -408,25 +414,31 @@ impl ListenHost {
     // ownership to gate gameplay mutations on). Gameplay mutations should
     // go through `server_view().process(ClientMutation { ... })` instead.
 
-    /// Adds a segment with an auto-generated id. Mirrors the new segment
-    /// onto the in-process local client's assigned-segment set so that
-    /// `LocalClientRequest::Mutation` submissions are accepted by the
-    /// server's segment-ownership check.
-    pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
-        let id = self.client.add_segment(segment)?;
+    /// Adds a segment to the specified world with an auto-generated id.
+    /// Mirrors the new segment onto the in-process local client's
+    /// assigned-segment set so that `LocalClientRequest::Mutation`
+    /// submissions are accepted by the server's segment-ownership check.
+    pub fn add_segment(
+        &mut self,
+        world_id: WorldId,
+        segment: Segment,
+    ) -> Result<SegmentId, AddSegmentError> {
+        let id = self.client.add_segment(world_id, segment)?;
         self.server
             .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
         Ok(id)
     }
 
-    /// Inserts a segment with a caller-chosen id. Mirrors the segment
-    /// onto the local client's ownership list (see [`add_segment`](Self::add_segment)).
+    /// Inserts a segment with a caller-chosen id into the specified world.
+    /// Mirrors the segment onto the local client's ownership list (see
+    /// [`add_segment`](Self::add_segment)).
     pub fn insert_segment(
         &mut self,
+        world_id: WorldId,
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        self.client.insert_segment(id, segment)?;
+        self.client.insert_segment(world_id, id, segment)?;
         self.server
             .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
         Ok(())
@@ -473,29 +485,34 @@ impl ListenHost {
 
     // --- Power -------------------------------------------------------------
 
-    /// Creates a new (empty) power node.
-    pub fn add_power_node(&mut self) -> PowerNodeId {
-        self.client.add_power_node()
+    /// Creates a new (empty) power node in the specified world.
+    pub fn add_power_node(&mut self, world: WorldId) -> PowerNodeRef {
+        self.client.add_power_node(world)
     }
 
-    /// Creates a new passive generator with the given output rate.
-    pub fn add_passive_generator(&mut self, output_per_tick: CompactPower) -> PassiveGeneratorId {
-        self.client.add_passive_generator(output_per_tick)
+    /// Creates a new passive generator in the specified world.
+    pub fn add_passive_generator(
+        &mut self,
+        world: WorldId,
+        output_per_tick: CompactPower,
+    ) -> PassiveGeneratorId {
+        self.client.add_passive_generator(world, output_per_tick)
     }
 
     /// Removes a passive generator, returning its previous output.
     pub fn remove_passive_generator(
         &mut self,
+        world: WorldId,
         id: PassiveGeneratorId,
     ) -> Result<CompactPower, PassiveGeneratorError> {
-        self.client.remove_passive_generator(id)
+        self.client.remove_passive_generator(world, id)
     }
 
     /// Attaches a passive generator to a power node.
     pub fn attach_passive_generator(
         &mut self,
         id: PassiveGeneratorId,
-        node: PowerNodeId,
+        node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
         self.client.attach_passive_generator(id, node)
     }
@@ -504,7 +521,7 @@ impl ListenHost {
     pub fn attach_to_power_node(
         &mut self,
         entity: PoweredEntityId,
-        node: PowerNodeId,
+        node: PowerNodeRef,
     ) -> Result<PowerAttachResult, PowerNodeError> {
         self.client.attach_to_power_node(entity, node)
     }
@@ -512,16 +529,17 @@ impl ListenHost {
     /// Detaches a powered entity from its power node.
     pub fn detach_from_power(
         &mut self,
+        world: WorldId,
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
-        self.client.detach_from_power(entity)
+        self.client.detach_from_power(world, entity)
     }
 
     /// Connects two power nodes into the same network.
     pub fn connect_power_nodes(
         &mut self,
-        a: PowerNodeId,
-        b: PowerNodeId,
+        a: PowerNodeRef,
+        b: PowerNodeRef,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
         self.client.connect_power_nodes(a, b)
     }
@@ -529,34 +547,37 @@ impl ListenHost {
     /// Disconnects two power nodes.
     pub fn disconnect_power_nodes(
         &mut self,
-        a: PowerNodeId,
-        b: PowerNodeId,
+        a: PowerNodeRef,
+        b: PowerNodeRef,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
         self.client.disconnect_power_nodes(a, b)
     }
 
-    /// Creates a new active power buffer.
+    /// Creates a new active power buffer in the specified world.
     pub fn add_active_power_buffer(
         &mut self,
+        world: WorldId,
         capacity: CompactEnergy,
         charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
-        self.client.add_active_power_buffer(capacity, charge_rate)
+        self.client
+            .add_active_power_buffer(world, capacity, charge_rate)
     }
 
     /// Removes an active power buffer.
     pub fn remove_active_power_buffer(
         &mut self,
+        world: WorldId,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.client.remove_active_power_buffer(id)
+        self.client.remove_active_power_buffer(world, id)
     }
 
     /// Attaches an active power buffer to a power node.
     pub fn attach_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
-        node: PowerNodeId,
+        node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
         self.client.attach_active_power_buffer(id, node)
     }
@@ -564,10 +585,11 @@ impl ListenHost {
     /// Drains energy from an active power buffer.
     pub fn drain_active_power_buffer(
         &mut self,
+        world: WorldId,
         id: ActivePowerBufferId,
         amount: CompactEnergy,
     ) -> Result<(), ActivePowerBufferError> {
-        self.client.drain_active_power_buffer(id, amount)
+        self.client.drain_active_power_buffer(world, id, amount)
     }
 
     /// Observation set for active power buffers.
@@ -588,17 +610,17 @@ impl ListenHost {
     }
 
     /// Returns the current satisfaction ratio for a power network.
-    pub fn power_satisfaction(&self, network_id: PowerNetworkId) -> u64 {
-        self.client.power_satisfaction(network_id)
+    pub fn power_satisfaction(&self, network: PowerNetworkRef) -> u64 {
+        self.client.power_satisfaction(network)
     }
 
-    /// Returns network stats for the network containing `node_id`.
-    pub fn power_node_stats(&self, node_id: PowerNodeId) -> Option<NetworkStats> {
-        self.client.power_node_stats(node_id)
+    /// Returns network stats for the network containing `node`.
+    pub fn power_node_stats(&self, node: PowerNodeRef) -> Option<NetworkStats> {
+        self.client.power_node_stats(node)
     }
 
-    /// Returns the network id a power node is part of.
-    pub fn network_for_node(&self, node: PowerNodeId) -> Option<PowerNetworkId> {
+    /// Returns the network ref a power node is part of.
+    pub fn network_for_node(&self, node: PowerNodeRef) -> Option<PowerNetworkRef> {
         self.client.network_for_node(node)
     }
 
@@ -713,8 +735,8 @@ impl ListenHost {
     }
 
     /// Returns full stats for a power network.
-    pub fn network_stats(&self, network_id: PowerNetworkId) -> Option<NetworkStats> {
-        self.client.network_stats(network_id)
+    pub fn network_stats(&self, network: PowerNetworkRef) -> Option<NetworkStats> {
+        self.client.network_stats(network)
     }
 }
 
