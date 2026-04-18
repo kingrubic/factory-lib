@@ -48,14 +48,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use factory_core::world::{
-    CommitResult, ItemLossReport, MutationError, Universe, UniverseSnapshot,
-};
+use factory_core::world::{CommitResult, MutationError, Universe, UniverseSnapshot};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
     MutationRequest, MutationScheduled, OperationFailureInfo, WireStaleRefDetail,
-    WireValidationError, apply_ops_to_mutation, validate_wire_ops,
+    WireValidationError, apply_ops_to_mutation, collect_wire_validation_failures,
+    validate_wire_ops,
 };
 use factory_types::{SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -203,6 +202,10 @@ struct ScheduledMutation {
     accepted_at_tick: Ticks,
     apply_at_tick: Ticks,
     commit_mode: CommitMode,
+    /// Originating client. Carried through scheduling so that apply-time
+    /// stale-ref failures can be routed back to the submitter as a
+    /// `MutationRejected`, mirroring schedule-time rejection.
+    originator: ClientHandle,
 }
 
 /// Default apply delay: apply on the very next tick.
@@ -879,18 +882,39 @@ fn handle_client_mutation_impl(
     }
 
     // Validate wire-ingress generation claims against the current server
-    // state. This is a schedule-time ABA fast-fail: if a ref's generation is
-    // already stale, there is no point scheduling the mutation. It also
-    // runs inside `apply_single_mutation_*` at apply time to cover state
-    // changes from other pending mutations between schedule and apply.
-    if let Err(wire_err) = validate_wire_ops(universe, request.segment_id, &request.operations) {
-        return vec![ServerOutput::RejectMutation {
-            client,
-            rejection: MutationRejected {
-                request_id: request.request_id,
-                error: wire_validation_error_to_kind(wire_err, request.segment_id),
-            },
-        }];
+    // state. Atomic mode short-circuits on the first stale ref — the batch
+    // is all-or-nothing, so one bad ref rejects the whole thing at
+    // schedule time. BestEffort mode defers to apply-time per-op
+    // validation so partial success is preserved; only a hard failure
+    // (missing segment) rejects at schedule time.
+    match request.commit_mode {
+        CommitMode::Atomic => {
+            if let Err(wire_err) =
+                validate_wire_ops(universe, request.segment_id, &request.operations)
+            {
+                return vec![ServerOutput::RejectMutation {
+                    client,
+                    rejection: MutationRejected {
+                        request_id: request.request_id,
+                        error: wire_validation_error_to_kind(wire_err, request.segment_id),
+                    },
+                }];
+            }
+        }
+        CommitMode::BestEffort => {
+            if universe.segment(request.segment_id).is_none() {
+                return vec![ServerOutput::RejectMutation {
+                    client,
+                    rejection: MutationRejected {
+                        request_id: request.request_id,
+                        error: wire_validation_error_to_kind(
+                            WireValidationError::SegmentMissing,
+                            request.segment_id,
+                        ),
+                    },
+                }];
+            }
+        }
     }
 
     // Validate against the projected segment state (current + in-flight mutations).
@@ -935,6 +959,7 @@ fn handle_client_mutation_impl(
             accepted_at_tick: current,
             apply_at_tick,
             commit_mode: request.commit_mode,
+            originator: client,
         });
 
     debug!(
@@ -955,7 +980,10 @@ fn execute_tick_impl(
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Vec<ServerOutput> {
     // Apply pending mutations before running the simulation
-    let applied = apply_pending_mutations_impl(universe, server, cache_sink);
+    let AppliedMutationsOutcome {
+        applied,
+        rejections: apply_rejections,
+    } = apply_pending_mutations_impl(universe, server, cache_sink);
 
     // Run the simulation
     universe.run();
@@ -989,6 +1017,9 @@ fn execute_tick_impl(
         });
     }
 
+    // Apply-time mutation rejections (one per originating client).
+    outputs.extend(apply_rejections);
+
     // Drift detection — check after building tick outputs
     let drift_outputs = check_client_drift_impl(universe, server, current);
     outputs.extend(drift_outputs);
@@ -1000,12 +1031,26 @@ fn execute_tick_impl(
     outputs
 }
 
+/// Outcome of the apply-pending-mutations pass: every successfully applied
+/// mutation is broadcast in `SendTick.mutations_applied`; every apply-time
+/// failure is routed back to its submitter as a `RejectMutation`.
+///
+/// Apply-time failures happen when two clients' requests race: both pass
+/// schedule-time `validate_wire_ops`, but one's apply mutates state that
+/// invalidates the other's generation claims. The double-validation pass
+/// inside `apply_single_mutation_*` catches this — it is expected
+/// behaviour, not a bug.
+struct AppliedMutationsOutcome {
+    applied: Vec<AppliedMutation>,
+    rejections: Vec<ServerOutput>,
+}
+
 /// Apply all mutations scheduled for the current tick (before universe.run()).
 fn apply_pending_mutations_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
-) -> Vec<AppliedMutation> {
+) -> AppliedMutationsOutcome {
     // Mutations are keyed by apply_at_tick = accepted_at_tick + delay.
     // current_tick() is the tick *about* to run (universe.run() increments it afterward).
     // A mutation with apply_at_tick = N is applied here before universe.run() completes
@@ -1014,10 +1059,16 @@ fn apply_pending_mutations_impl(
 
     let mutations = match server.pending_mutations.remove(&apply_tick) {
         Some(m) => m,
-        None => return vec![],
+        None => {
+            return AppliedMutationsOutcome {
+                applied: vec![],
+                rejections: vec![],
+            };
+        }
     };
 
     let mut applied = Vec::with_capacity(mutations.len());
+    let mut rejections: Vec<ServerOutput> = Vec::new();
 
     for mutation in mutations {
         let result = apply_single_mutation(universe, &mutation, cache_sink);
@@ -1031,29 +1082,30 @@ fn apply_pending_mutations_impl(
                 applied.push(applied_mutation);
             }
             Err(error_kind) => {
-                // Should not occur after pre-scheduling validation, but handled
-                // defensively for edge cases (e.g. segment removed between schedule
-                // and apply). If hit, server and clients will diverge until resync.
-                warn!(
-                    "BUG: Scheduled mutation request_id={} failed at apply time: {:?}",
+                // Expected path: apply-time validation caught a race between
+                // two in-flight mutations, or the target segment was removed
+                // after scheduling. Route back to the originating client as
+                // a structured `MutationRejected` (mirrors schedule-time
+                // rejection); non-originators receive nothing.
+                debug!(
+                    "Scheduled mutation request_id={} rejected at apply time: {:?}",
                     mutation.request_id, error_kind
                 );
-                // Include a failed AppliedMutation with empty mappings so clients
-                // know the mutation didn't go through.
-                applied.push(AppliedMutation {
-                    request_id: mutation.request_id,
-                    segment_id: mutation.segment_id,
-                    operations: vec![],
-                    operation_metadata: vec![],
-                    id_mappings: IdMappings::default(),
-                    item_loss: ItemLossReport::default(),
-                    operation_failures: vec![],
+                rejections.push(ServerOutput::RejectMutation {
+                    client: mutation.originator,
+                    rejection: MutationRejected {
+                        request_id: mutation.request_id,
+                        error: error_kind,
+                    },
                 });
             }
         }
     }
 
-    applied
+    AppliedMutationsOutcome {
+        applied,
+        rejections,
+    }
 }
 
 fn apply_single_mutation(
@@ -1107,11 +1159,49 @@ fn apply_single_mutation_best_effort(
     mutation: &ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
-    if let Err(err) = validate_wire_ops(universe, mutation.segment_id, &mutation.operations) {
-        return Err(wire_validation_error_to_kind(err, mutation.segment_id));
+    // Collect per-op wire-validation failures instead of short-circuiting:
+    // BestEffort's contract is to apply what succeeds and report per-op
+    // failures. A single stale ref must not abort the whole batch.
+    let wire_failures =
+        collect_wire_validation_failures(universe, mutation.segment_id, &mutation.operations);
+
+    // `SegmentMissing` is not a per-op failure; it aborts regardless.
+    if wire_failures
+        .iter()
+        .any(|e| matches!(e, WireValidationError::SegmentMissing))
+    {
+        return Err(wire_validation_error_to_kind(
+            WireValidationError::SegmentMissing,
+            mutation.segment_id,
+        ));
     }
+
+    // Build the set of op indices that failed wire validation — they
+    // must not reach the builder (passing them through would drop the
+    // generation claim and potentially apply the op to a reused slot).
+    let stale_op_indices: std::collections::HashSet<usize> = wire_failures
+        .iter()
+        .filter_map(|e| match e {
+            WireValidationError::StaleRef { op_index, .. } => Some(op_index),
+            WireValidationError::SegmentMissing => None,
+        })
+        .copied()
+        .collect();
+
+    // Filter ops to just the non-stale ones. The wire IR's pending
+    // numbering is by kind (`PendingFactoryId(N)` = N-th `AddFactory`), and
+    // stale refs can only hit non-add ops (`Existing*` never appears on
+    // adds), so filtering doesn't shift pending IDs.
+    let effective_ops: Vec<MutationOp> = mutation
+        .operations
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !stale_op_indices.contains(i))
+        .map(|(_, op)| op.clone())
+        .collect();
+
     let result = universe.mutate_segment_best_effort(mutation.segment_id, |m| {
-        apply_ops_to_mutation(m, &mutation.operations);
+        apply_ops_to_mutation(m, &effective_ops);
     });
 
     match result {
@@ -1119,20 +1209,36 @@ fn apply_single_mutation_best_effort(
             // Fire the sink before extracting id_mappings/item_loss.
             cache_sink(mutation.segment_id, &best_effort.result);
             let id_mappings = build_id_mappings(&best_effort.result);
-            let operation_failures = best_effort
-                .failures
+            // Collect per-op failures from both sources: wire-validation
+            // stale refs (pre-pass) and builder-time commit failures
+            // (direct errors + dependency cascades).
+            let mut operation_failures: Vec<(u32, OperationFailureInfo)> = wire_failures
                 .iter()
-                .map(|(idx, failure)| {
-                    (
-                        *idx as u32,
+                .filter_map(|e| match e {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind,
+                        error,
+                    } => Some((
+                        *op_index as u32,
                         OperationFailureInfo {
-                            reason: failure.error.to_string(),
-                            is_dependency_failure: failure.kind
-                                == factory_core::world::FailureKind::DependencyFailed,
+                            reason: format!("stale {kind:?} ref: {error:?}"),
+                            is_dependency_failure: false,
                         },
-                    )
+                    )),
+                    WireValidationError::SegmentMissing => None,
                 })
                 .collect();
+            operation_failures.extend(best_effort.failures.iter().map(|(idx, failure)| {
+                (
+                    *idx as u32,
+                    OperationFailureInfo {
+                        reason: failure.error.to_string(),
+                        is_dependency_failure: failure.kind
+                            == factory_core::world::FailureKind::DependencyFailed,
+                    },
+                )
+            }));
             Ok(AppliedMutation {
                 request_id: mutation.request_id,
                 segment_id: mutation.segment_id,
@@ -1266,16 +1372,20 @@ fn validate_against_projected_state(
 /// Missing generations (shouldn't happen post-Phase 3 but defensive) fall
 /// back to 0 so a client that never reused the slot still validates.
 fn build_id_mappings(result: &CommitResult) -> IdMappings {
+    // Every pending id in a `{kind}_id_map` must have a matching entry in
+    // `{kind}_generations`, populated in the same `add_*_to_segment`
+    // helper. A missing entry is a bug — it produces wire `IdMappings` with
+    // `generation = 0` that clients would then cite in subsequent wire
+    // ops, defeating ABA validation the moment the slot is reused. Loud
+    // panic so the test suite catches drift; defensive `unwrap_or(0)` was
+    // the silent failure mode.
+    const MISSING_GEN: &str = "pending id in id_map has no matching generations entry";
     IdMappings {
         factories: result
             .factory_id_map
             .iter()
             .map(|(pending, actual)| {
-                let generation = result
-                    .factory_generations
-                    .get(pending)
-                    .copied()
-                    .unwrap_or(0);
+                let generation = *result.factory_generations.get(pending).expect(MISSING_GEN);
                 (pending.0, *actual, generation)
             })
             .collect(),
@@ -1283,11 +1393,7 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
             .storage_id_map
             .iter()
             .map(|(pending, actual)| {
-                let generation = result
-                    .storage_generations
-                    .get(pending)
-                    .copied()
-                    .unwrap_or(0);
+                let generation = *result.storage_generations.get(pending).expect(MISSING_GEN);
                 (pending.0, *actual, generation)
             })
             .collect(),
@@ -1295,7 +1401,7 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
             .router_id_map
             .iter()
             .map(|(pending, actual)| {
-                let generation = result.router_generations.get(pending).copied().unwrap_or(0);
+                let generation = *result.router_generations.get(pending).expect(MISSING_GEN);
                 (pending.0, *actual, generation)
             })
             .collect(),
@@ -1303,7 +1409,7 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
             .belt_id_map
             .iter()
             .map(|(pending, actual)| {
-                let generation = result.belt_generations.get(pending).copied().unwrap_or(0);
+                let generation = *result.belt_generations.get(pending).expect(MISSING_GEN);
                 (pending.0, *actual, generation)
             })
             .collect(),
@@ -1311,11 +1417,7 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
             .station_id_map
             .iter()
             .map(|(pending, actual)| {
-                let generation = result
-                    .station_generations
-                    .get(pending)
-                    .copied()
-                    .unwrap_or(0);
+                let generation = *result.station_generations.get(pending).expect(MISSING_GEN);
                 (pending.0, *actual, generation)
             })
             .collect(),
@@ -1349,18 +1451,18 @@ fn wire_validation_error_to_kind(
         } => MutationErrorKind::StaleReference {
             op_index: op_index as u32,
             kind,
-            expected_gen: claimed_generation,
-            actual_gen: current_generation,
+            claimed_gen: claimed_generation,
+            actual_gen: Some(current_generation),
         },
         WireValidationError::StaleRef {
             op_index,
             kind,
             error: WireStaleRefDetail::NotFound { claimed_generation },
-        } => MutationErrorKind::NodeNotFound {
-            description: format!(
-                "op {}: {:?} ref not found (claimed generation {})",
-                op_index, kind, claimed_generation
-            ),
+        } => MutationErrorKind::StaleReference {
+            op_index: op_index as u32,
+            kind,
+            claimed_gen: claimed_generation,
+            actual_gen: None,
         },
     }
 }

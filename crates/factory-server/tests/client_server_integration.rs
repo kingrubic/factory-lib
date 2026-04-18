@@ -1284,14 +1284,210 @@ fn wire_validation_rejects_stale_generation_claim() {
     match reject.error {
         MutationErrorKind::StaleReference {
             kind,
-            expected_gen,
+            claimed_gen,
             actual_gen,
             ..
         } => {
             assert_eq!(kind, WireRefKind::Factory);
-            assert_eq!(expected_gen, 999);
-            assert_eq!(actual_gen, 0);
+            assert_eq!(claimed_gen, 999);
+            assert_eq!(actual_gen, Some(0));
         }
         other => panic!("expected StaleReference, got {:?}", other),
+    }
+}
+
+/// BestEffort apply: a mid-batch stale ref surfaces as a per-op
+/// `operation_failures` entry while the other ops still apply. Prior to
+/// Phase 3 follow-up, a single stale ref aborted the whole batch — this
+/// test locks in the new per-op contract.
+#[test]
+fn wire_validation_best_effort_reports_per_op_stale_ref() {
+    use factory_core::world::FactoryIdRef;
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_protocol::mutation::MutationRequest;
+
+    let mut h = TestHarness::new(1);
+
+    // Add two factories so we have two real ids with known generation 0.
+    h.submit_mutation(
+        0,
+        vec![
+            CoreMutationOp::AddFactory {
+                spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, h.cfg),
+            },
+            CoreMutationOp::AddFactory {
+                spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, h.cfg),
+            },
+        ],
+    );
+    h.tick();
+
+    let live_ids: Vec<factory_types::FactoryId> = {
+        let seg = h.server.universe().segment(h.segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        (0u16..u16::MAX)
+            .map(factory_types::FactoryId::new)
+            .filter(|id| seg.factory_arrays().is_valid(*id))
+            .take(2)
+            .collect()
+    };
+    assert_eq!(live_ids.len(), 2);
+
+    // BestEffort batch: op 0 removes factory[0] with valid gen, op 1
+    // attempts to remove factory[1] with STALE gen (99), op 2 removes...
+    // there's no factory[2], so instead op 2 is a no-op `ClearFactoryRecipe`
+    // on factory[0] which now won't apply (the remove went first). Simpler:
+    // use a single valid op and a single stale op.
+    let client_handle = h.clients[0].0;
+    let request_id = 1234u64;
+    let _submit = h.server.process(ServerInput::ClientMutation {
+        client: client_handle,
+        request: MutationRequest {
+            request_id,
+            segment_id: h.segment_id,
+            operations: vec![
+                CoreMutationOp::RemoveFactory {
+                    factory: FactoryIdRef::existing(live_ids[0], 0),
+                    cascade: true,
+                },
+                CoreMutationOp::RemoveFactory {
+                    factory: FactoryIdRef::existing(live_ids[1], 99),
+                    cascade: true,
+                },
+            ],
+            operation_metadata: vec![],
+            commit_mode: CommitMode::BestEffort,
+        },
+    });
+    let tick_outputs = h.server.force_tick();
+
+    // Assertion: factory[0] IS removed (valid op applied), factory[1] is
+    // still alive (stale op did not apply), AppliedMutation carries the
+    // per-op failure for op 1.
+    let seg = h.server.universe().segment(h.segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    assert!(
+        !seg.factory_arrays().is_valid(live_ids[0]),
+        "valid-gen remove should have applied (BestEffort partial success)"
+    );
+    assert!(
+        seg.factory_arrays().is_valid(live_ids[1]),
+        "stale-gen remove must not have applied"
+    );
+    drop(seg);
+
+    // Locate the AppliedMutation carrying our request_id and verify
+    // op_index = 1 is reported as a direct failure (not dependency).
+    let applied = tick_outputs.into_iter().find_map(|o| match o {
+        ServerOutput::SendTick {
+            mutations_applied, ..
+        } => mutations_applied
+            .iter()
+            .find(|m| m.request_id == request_id)
+            .cloned(),
+        _ => None,
+    });
+    let applied = applied.expect("AppliedMutation for request_id");
+    assert_eq!(applied.operation_failures.len(), 1);
+    let (failed_idx, info) = &applied.operation_failures[0];
+    assert_eq!(*failed_idx, 1, "only op 1 should fail");
+    assert!(
+        !info.is_dependency_failure,
+        "stale ref is a Direct failure, not DependencyFailed"
+    );
+    assert!(
+        info.reason.contains("stale") || info.reason.to_lowercase().contains("factory"),
+        "failure reason should mention stale/factory: {}",
+        info.reason
+    );
+}
+
+/// `AddEdge` with a stale router generation in an endpoint must be
+/// rejected at wire ingress — before Phase 3 follow-up, `validate_wire_ops`
+/// silently skipped `AddEdge` so generation claims on its endpoints were
+/// dropped.
+#[test]
+fn wire_validation_rejects_stale_router_generation_in_add_edge() {
+    use factory_core::logistics::RouterPortSlot;
+    use factory_core::logistics::router::RouterPortKind;
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::RouterIdRef;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec,
+    };
+    use factory_protocol::mutation::{MutationErrorKind, MutationRequest, WireRefKind};
+
+    let mut h = TestHarness::new(1);
+
+    // Add a router so it has a real generation.
+    h.submit_mutation(
+        0,
+        vec![CoreMutationOp::AddRouter {
+            spec: RouterSpec {
+                priority_input_count: 1,
+                rr_input_count: 0,
+                priority_output_count: 1,
+                rr_output_count: 0,
+            },
+        }],
+    );
+    h.tick();
+
+    let router_id = {
+        let seg = h.server.universe().segment(h.segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        (0u16..u16::MAX)
+            .map(factory_types::RouterId::new)
+            .find(|id| seg.router_arrays().is_valid(*id))
+            .expect("router present after add")
+    };
+
+    // Submit an AddEdge whose `to` endpoint references the router with a
+    // STALE generation (77).
+    let bad_request_id = 7777u64;
+    let client_handle = h.clients[0].0;
+    let submit_outputs = h.server.process(ServerInput::ClientMutation {
+        client: client_handle,
+        request: MutationRequest {
+            request_id: bad_request_id,
+            segment_id: h.segment_id,
+            operations: vec![CoreMutationOp::AddEdge {
+                spec: PendingEdgeSpec {
+                    from: BeltEndpointRef::Dangling,
+                    to: BeltEndpointRef::Connected(ConnectionTarget::Router {
+                        router: RouterIdRef::Existing {
+                            id: router_id,
+                            generation: 77,
+                        },
+                        slot: RouterPortSlot::append(RouterPortKind::Priority),
+                    }),
+                    belt_length: 128,
+                    belt_speed: 1,
+                },
+            }],
+            operation_metadata: vec![],
+            commit_mode: CommitMode::Atomic,
+        },
+    });
+
+    // Server should emit RejectMutation with WireRefKind::Router.
+    let reject = submit_outputs.into_iter().find_map(|o| match o {
+        ServerOutput::RejectMutation { rejection, .. }
+            if rejection.request_id == bad_request_id =>
+        {
+            Some(rejection)
+        }
+        _ => None,
+    });
+    let reject = reject.expect("server should reject AddEdge with stale router gen");
+    match reject.error {
+        MutationErrorKind::StaleReference {
+            kind, claimed_gen, ..
+        } => {
+            assert_eq!(kind, WireRefKind::Router);
+            assert_eq!(claimed_gen, 77);
+        }
+        other => panic!("expected StaleReference (Router), got {:?}", other),
     }
 }

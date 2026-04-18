@@ -23,7 +23,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 // boundary hop for consumers that already import from this module.
 pub use factory_core::world::{
     MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError, apply_ops_to_mutation,
-    validate_wire_ops,
+    collect_wire_validation_failures, validate_wire_ops,
 };
 
 // =============================================================================
@@ -181,15 +181,20 @@ pub enum MutationErrorKind {
     InvalidOperation { reason: String },
     /// Client is not authorized to mutate this segment.
     SegmentNotAssigned,
-    /// An `Existing` wire ref's claimed generation did not match the server's
-    /// current sidecar. `op_index` is the position within the request's
-    /// `operations` vec; `kind` identifies which entity kind the failing ref
-    /// pointed at.
+    /// An `Existing` wire ref did not resolve to a live slot matching the
+    /// caller's generation claim. `op_index` is the position within the
+    /// request's `operations` vec; `kind` identifies which entity kind the
+    /// failing ref pointed at.
+    ///
+    /// `actual_gen = Some(n)` means the slot is alive but the caller's
+    /// claimed generation differed (`Mismatch`). `actual_gen = None` means
+    /// the slot is empty or freed without reuse (`NotFound`) — the caller
+    /// was probably holding a stale id from before a removal.
     StaleReference {
         op_index: u32,
         kind: WireRefKind,
-        expected_gen: u16,
-        actual_gen: u16,
+        claimed_gen: u16,
+        actual_gen: Option<u16>,
     },
     /// Another mutation is pending on overlapping entities.
     ConcurrentModification,
@@ -249,7 +254,7 @@ mod tests {
                     spec: StorageSpec::new(1000, SlotLimitConfigId::NONE),
                 },
                 MutationOp::RemoveBelt {
-                    belt: BeltIdRef::from(BeltId::new(5)),
+                    belt: BeltIdRef::existing(BeltId::new(5), 0),
                 },
             ],
             operation_metadata: vec![None, Some(vec![1, 2, 3])],
@@ -359,7 +364,7 @@ mod tests {
     #[test]
     fn mutation_op_set_recipe_roundtrip() {
         let op = MutationOp::SetFactoryRecipe {
-            factory: FactoryIdRef::from(FactoryId::new(0)),
+            factory: FactoryIdRef::existing(FactoryId::new(0), 0),
             recipe: Recipe {
                 input_requirements: vec![ItemBatch {
                     item_type: 1,
@@ -438,7 +443,7 @@ mod tests {
             request_id: 99,
             segment_id: SegmentId::new(0, 0),
             operations: vec![MutationOp::ClearFactoryRecipe {
-                factory: FactoryIdRef::from(FactoryId::new(0)),
+                factory: FactoryIdRef::existing(FactoryId::new(0), 0),
             }],
             operation_metadata: vec![None],
             accepted_at_tick: 100,
@@ -511,8 +516,8 @@ mod tests {
             error: MutationErrorKind::StaleReference {
                 op_index: 2,
                 kind: WireRefKind::Factory,
-                expected_gen: 1,
-                actual_gen: 3,
+                claimed_gen: 1,
+                actual_gen: Some(3),
             },
         };
         let rt = roundtrip!(msg, MutationRejected);
@@ -521,13 +526,38 @@ mod tests {
             MutationErrorKind::StaleReference {
                 op_index,
                 kind,
-                expected_gen,
+                claimed_gen,
                 actual_gen,
             } => {
                 assert_eq!(op_index, 2);
                 assert_eq!(kind, WireRefKind::Factory);
-                assert_eq!(expected_gen, 1);
-                assert_eq!(actual_gen, 3);
+                assert_eq!(claimed_gen, 1);
+                assert_eq!(actual_gen, Some(3));
+            }
+            _ => panic!("expected StaleReference"),
+        }
+    }
+
+    #[test]
+    fn stale_reference_not_found_roundtrip() {
+        // `NotFound` path: slot is tombstoned or never existed; `actual_gen`
+        // is `None`.
+        let msg = MutationRejected {
+            request_id: 21,
+            error: MutationErrorKind::StaleReference {
+                op_index: 0,
+                kind: WireRefKind::Belt,
+                claimed_gen: 5,
+                actual_gen: None,
+            },
+        };
+        let rt = roundtrip!(msg, MutationRejected);
+        match rt.error {
+            MutationErrorKind::StaleReference {
+                kind, actual_gen, ..
+            } => {
+                assert_eq!(kind, WireRefKind::Belt);
+                assert!(actual_gen.is_none());
             }
             _ => panic!("expected StaleReference"),
         }

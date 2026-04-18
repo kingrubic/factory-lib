@@ -15,8 +15,8 @@ use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Stack, StackSizeConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::mutation::{
-    BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, FailureKind, MutationError,
-    PendingEdgeSpec, RouterSpec, StorageSpec,
+    BuilderBeltEndpointRef, BuilderBufferedNodeRef, BuilderConnectionTarget,
+    BuilderPendingEdgeSpec, FactorySpec, FailureKind, MutationError, RouterSpec, StorageSpec,
 };
 use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, SlotLimitConfigId, StorageId};
 
@@ -130,17 +130,21 @@ fn test_add_router_via_mutation() {
     });
 
     // Belt from storage1 to router (priority input)
-    mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
-        to: BeltEndpointRef::pending_router_priority(router),
+    mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+            storage1, 0,
+        )),
+        to: BuilderBeltEndpointRef::pending_router_priority(router),
         belt_length: 1000,
         belt_speed: 100,
     });
 
     // Belt from router (priority output) to storage2
-    mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::pending_router_priority(router),
-        to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage2, 0)),
+    mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::pending_router_priority(router),
+        to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+            storage2, 0,
+        )),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -169,9 +173,11 @@ fn test_remove_router_cascade() {
             rr_output_count: 0,
         });
 
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
-            to: BeltEndpointRef::pending_router_priority(router),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+                storage1, 0,
+            )),
+            to: BuilderBeltEndpointRef::pending_router_priority(router),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -211,9 +217,11 @@ fn test_remove_router_only() {
             rr_output_count: 0,
         });
 
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
-            to: BeltEndpointRef::pending_router_priority(router),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+                storage1, 0,
+            )),
+            to: BuilderBeltEndpointRef::pending_router_priority(router),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -251,9 +259,9 @@ fn test_invalid_edge_endpoint_pending_factory() {
     let invalid_factory = factory_core::world::mutation::PendingFactoryId(999);
     let storage = mutation.add_storage(StorageSpec::new(100, cfg));
 
-    mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::pending_factory(invalid_factory, 0),
-        to: BeltEndpointRef::pending_storage(storage),
+    mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::pending_factory(invalid_factory, 0),
+        to: BuilderBeltEndpointRef::pending_storage(storage),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -264,7 +272,7 @@ fn test_invalid_edge_endpoint_pending_factory() {
     if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
         assert_eq!(
             endpoint,
-            ConnectionTarget::pending_factory(invalid_factory, 0)
+            BuilderConnectionTarget::pending_factory(invalid_factory, 0)
         );
     } else {
         panic!("Expected InvalidEdgeEndpoint error");
@@ -281,9 +289,9 @@ fn test_invalid_edge_endpoint_pending_storage() {
     let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
     let invalid_storage = factory_core::world::mutation::PendingStorageId(999);
 
-    mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::pending_factory(factory, 0),
-        to: BeltEndpointRef::pending_storage(invalid_storage),
+    mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+        to: BuilderBeltEndpointRef::pending_storage(invalid_storage),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -294,7 +302,7 @@ fn test_invalid_edge_endpoint_pending_storage() {
     if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
         assert_eq!(
             endpoint,
-            ConnectionTarget::pending_storage(invalid_storage, 0)
+            BuilderConnectionTarget::pending_storage(invalid_storage, 0)
         );
     } else {
         panic!("Expected InvalidEdgeEndpoint error");
@@ -311,9 +319,9 @@ fn test_storage_not_found_error() {
     let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
     let nonexistent_storage = StorageId::new(999);
 
-    mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::pending_factory(factory, 0),
-        to: BeltEndpointRef::storage(nonexistent_storage),
+    mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+        to: BuilderBeltEndpointRef::storage(nonexistent_storage),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -338,9 +346,9 @@ fn test_factory_not_found_error() {
     let storage = mutation.add_storage(StorageSpec::new(100, cfg));
     let nonexistent_factory = FactoryId::new(999);
 
-    mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::factory(nonexistent_factory, 0),
-        to: BeltEndpointRef::pending_storage(storage),
+    mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::factory(nonexistent_factory, 0),
+        to: BuilderBeltEndpointRef::pending_storage(storage),
         belt_length: 1000,
         belt_speed: 100,
     });
@@ -376,7 +384,7 @@ fn test_error_display_router_not_found() {
 #[test]
 fn test_error_display_invalid_edge_endpoint() {
     let error = MutationError::InvalidEdgeEndpoint {
-        endpoint: ConnectionTarget::pending_factory(
+        endpoint: BuilderConnectionTarget::pending_factory(
             factory_core::world::mutation::PendingFactoryId(5),
             0,
         ),
@@ -397,7 +405,7 @@ fn test_error_display_dangling_edge() {
 #[test]
 fn test_error_display_node_has_connections() {
     let error = MutationError::NodeHasConnections {
-        node: BufferedNodeRef::ExistingFactory(FactoryId::new(1)),
+        node: BuilderBufferedNodeRef::ExistingFactory(FactoryId::new(1)),
     };
     let display = format!("{}", error);
     assert!(display.contains("connections"));
@@ -451,9 +459,9 @@ fn test_remove_storage_only() {
         let storage = mutation.add_storage(StorageSpec::new(100, cfg));
         let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 0, cfg));
 
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_storage(storage),
-            to: BeltEndpointRef::pending_factory(factory, 0),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_storage(storage),
+            to: BuilderBeltEndpointRef::pending_factory(factory, 0),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -490,9 +498,9 @@ fn test_remove_factory_only() {
         let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
         let storage = mutation.add_storage(StorageSpec::new(100, cfg));
 
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_factory(factory, 0),
-            to: BeltEndpointRef::pending_storage(storage),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+            to: BuilderBeltEndpointRef::pending_storage(storage),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -529,9 +537,9 @@ fn test_remove_belt() {
         let storage1 = mutation.add_storage(StorageSpec::new(100, cfg));
         let storage2 = mutation.add_storage(StorageSpec::new(100, cfg));
 
-        let belt = mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_storage(storage1),
-            to: BeltEndpointRef::pending_storage(storage2),
+        let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_storage(storage1),
+            to: BuilderBeltEndpointRef::pending_storage(storage2),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -881,9 +889,9 @@ fn add_dangling_belt_fully_disconnected() {
     let mut segment = empty_segment();
 
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -905,9 +913,11 @@ fn add_dangling_belt_from_factory() {
     // First add a factory
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1, cfg));
-    let belt = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
-        to: BeltEndpointRef::Dangling,
+    let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
+            factory, 0,
+        )),
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -931,9 +941,9 @@ fn add_dangling_belt_to_factory() {
 
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 1, 0, cfg));
-    let belt = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
+    let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(factory, 0)),
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -950,9 +960,9 @@ fn extend_dangling_belt_back() {
 
     // Create a disconnected belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -986,9 +996,11 @@ fn extend_connected_end_errors() {
     // Create a belt connected to a factory on the source side
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(FactorySpec::without_recipe(PowerRole::None, 0, 1, cfg));
-    let belt = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
-        to: BeltEndpointRef::Dangling,
+    let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
+            factory, 0,
+        )),
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -1017,9 +1029,9 @@ fn shrink_belt_displaces_items() {
 
     // Create a disconnected belt and add items to it
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -1055,9 +1067,9 @@ fn shrink_exceeds_length_errors() {
     let mut segment = empty_segment();
 
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 2,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -1083,9 +1095,9 @@ fn dangling_belt_ticks_without_panic() {
 
     // Create a fully disconnected belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -1136,9 +1148,11 @@ fn dangling_belt_from_factory_receives_items() {
                 1,
                 cfg,
             ));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
-                to: BeltEndpointRef::Dangling,
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
+                    factory, 0,
+                )),
+                to: BuilderBeltEndpointRef::Dangling,
                 belt_length: ITEM_SIZE as BeltDistance * 8,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });
@@ -1193,9 +1207,11 @@ fn dangling_belt_to_factory_delivers_items() {
                 1,
                 cfg,
             ));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Dangling,
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Dangling,
+                to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
+                    factory, 0,
+                )),
                 belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });
@@ -1239,9 +1255,9 @@ fn extend_belt_then_tick() {
 
     // Create a disconnected belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 4,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -1280,9 +1296,9 @@ fn shrink_belt_then_tick() {
 
     // Create a disconnected belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 6,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -1326,9 +1342,9 @@ fn shrink_displaces_multiple_items() {
 
     // Create a long belt (8 item slots)
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 8,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -1415,9 +1431,9 @@ fn shrink_from_front_displaces_items() {
 
     // Create a belt
     let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_edge(PendingEdgeSpec {
-        from: BeltEndpointRef::Dangling,
-        to: BeltEndpointRef::Dangling,
+    let pending = mutation.add_edge(BuilderPendingEdgeSpec {
+        from: BuilderBeltEndpointRef::Dangling,
+        to: BuilderBeltEndpointRef::Dangling,
         belt_length: ITEM_SIZE as BeltDistance * 6,
         belt_speed: ITEM_SIZE as BeltSpeed,
     });
@@ -1682,7 +1698,7 @@ fn remove_router_cascade_then_continue_execution() {
 fn add_factory_to_running_segment_integrates_into_execution() {
     use factory_core::world::Universe;
     use factory_core::world::mutation::{
-        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec,
+        BuilderBeltEndpointRef, BuilderConnectionTarget, BuilderPendingEdgeSpec, FactorySpec,
     };
     use factory_types::{ItemBatch, StorageRef};
 
@@ -1713,9 +1729,9 @@ fn add_factory_to_running_segment_integrates_into_execution() {
                 cfg,
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, cfg));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source, 0),
-                to: BeltEndpointRef::pending_storage(storage),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(source, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });
@@ -1751,9 +1767,11 @@ fn add_factory_to_running_segment_integrates_into_execution() {
                 1,
                 cfg,
             ));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source2, 0),
-                to: BeltEndpointRef::Connected(ConnectionTarget::storage(storage_id, 0)),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(source2, 0),
+                to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::storage(
+                    storage_id, 0,
+                )),
                 belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });
@@ -1784,7 +1802,8 @@ fn add_factory_to_running_segment_integrates_into_execution() {
 fn reconnect_edge_redirects_belt_to_new_storage() {
     use factory_core::world::Universe;
     use factory_core::world::mutation::{
-        BeltEnd, BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec,
+        BeltEnd, BuilderBeltEndpointRef, BuilderConnectionTarget, BuilderPendingEdgeSpec,
+        FactorySpec,
     };
     use factory_types::{ItemBatch, StorageRef};
 
@@ -1816,9 +1835,9 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
             ));
             let storage_a = mutation.add_storage(StorageSpec::new(10_000, cfg));
             let _storage_b = mutation.add_storage(StorageSpec::new(10_000, cfg));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source, 0),
-                to: BeltEndpointRef::pending_storage(storage_a),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(source, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage_a),
                 belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });
@@ -1865,7 +1884,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
             mutation.connect_dangling_end(
                 belt_id,
                 BeltEnd::Front,
-                ConnectionTarget::storage(storage_b_id, 0),
+                BuilderConnectionTarget::storage(storage_b_id, 0),
             );
         })
         .unwrap()
@@ -1975,7 +1994,7 @@ fn remove_one_router_output_branch_other_continues() {
 fn lifecycle_add_run_remove_run() {
     use factory_core::world::Universe;
     use factory_core::world::mutation::{
-        BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec,
+        BuilderBeltEndpointRef, BuilderConnectionTarget, BuilderPendingEdgeSpec, FactorySpec,
     };
     use factory_types::{ItemBatch, StorageRef};
 
@@ -2006,9 +2025,9 @@ fn lifecycle_add_run_remove_run() {
                 cfg,
             ));
             let storage = mutation.add_storage(StorageSpec::new(10_000, cfg));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source, 0),
-                to: BeltEndpointRef::pending_storage(storage),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(source, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });
@@ -2067,9 +2086,11 @@ fn lifecycle_add_run_remove_run() {
                 1,
                 cfg,
             ));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source2, 0),
-                to: BeltEndpointRef::Connected(ConnectionTarget::storage(storage_id, 0)),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(source2, 0),
+                to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::storage(
+                    storage_id, 0,
+                )),
                 belt_length: ITEM_SIZE as BeltDistance * 4,
                 belt_speed: ITEM_SIZE as BeltSpeed,
             });
@@ -2197,16 +2218,20 @@ fn test_remove_router_reports_buffer_item_loss() {
             rr_output_count: 0,
         });
 
-        let belt1 = mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
-            to: BeltEndpointRef::pending_router_priority(router),
+        let belt1 = mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+                storage1, 0,
+            )),
+            to: BuilderBeltEndpointRef::pending_router_priority(router),
             belt_length: 1000,
             belt_speed: 100,
         });
 
-        let belt2 = mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_router_priority(router),
-            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage2, 0)),
+        let belt2 = mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_router_priority(router),
+            to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+                storage2, 0,
+            )),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -2349,16 +2374,20 @@ fn test_remove_router_deallocates_connection_buffers() {
             rr_output_count: 0,
         });
 
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage1, 0)),
-            to: BeltEndpointRef::pending_router_priority(router),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+                storage1, 0,
+            )),
+            to: BuilderBeltEndpointRef::pending_router_priority(router),
             belt_length: 1000,
             belt_speed: 100,
         });
 
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_router_priority(router),
-            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage2, 0)),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_router_priority(router),
+            to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+                storage2, 0,
+            )),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -2565,9 +2594,9 @@ mod best_effort {
         let mut mutation = segment.begin_mutation();
         let f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, cfg));
         let s = mutation.add_storage(StorageSpec::new(100, cfg));
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_factory(f, 0),
-            to: BeltEndpointRef::pending_storage(s),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(f, 0),
+            to: BuilderBeltEndpointRef::pending_storage(s),
             belt_length: 1000,
             belt_speed: 10,
         });
@@ -2591,9 +2620,9 @@ mod best_effort {
         // This storage will succeed
         let s = mutation.add_storage(StorageSpec::new(100, good_cfg));
         // This belt depends on the failed factory — should cascade
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_factory(bad_f, 0),
-            to: BeltEndpointRef::pending_storage(s),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(bad_f, 0),
+            to: BuilderBeltEndpointRef::pending_storage(s),
             belt_length: 1000,
             belt_speed: 10,
         });
@@ -2631,16 +2660,16 @@ mod best_effort {
         let f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, cfg));
         let s = mutation.add_storage(StorageSpec::new(100, cfg));
         // Good belt
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_factory(f, 0),
-            to: BeltEndpointRef::pending_storage(s),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(f, 0),
+            to: BuilderBeltEndpointRef::pending_storage(s),
             belt_length: 1000,
             belt_speed: 10,
         });
         // Bad belt — references a non-existent existing factory
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::factory(FactoryId::new(999), 0),
-            to: BeltEndpointRef::Dangling,
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::factory(FactoryId::new(999), 0),
+            to: BuilderBeltEndpointRef::Dangling,
             belt_length: 500,
             belt_speed: 5,
         });
@@ -2667,9 +2696,9 @@ mod best_effort {
         let mut mutation = segment.begin_mutation();
         let f = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 1, 1, good_cfg));
         let bad_s = mutation.add_storage(StorageSpec::new(100, bad_cfg));
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_factory(f, 0),
-            to: BeltEndpointRef::pending_storage(bad_s),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(f, 0),
+            to: BuilderBeltEndpointRef::pending_storage(bad_s),
             belt_length: 1000,
             belt_speed: 10,
         });
@@ -2703,16 +2732,16 @@ mod best_effort {
         // Good storage (op 2)
         let good_s = mutation.add_storage(StorageSpec::new(100, good_cfg));
         // Belt to good factory — succeeds (op 3)
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_factory(good_f, 0),
-            to: BeltEndpointRef::pending_storage(good_s),
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(good_f, 0),
+            to: BuilderBeltEndpointRef::pending_storage(good_s),
             belt_length: 1000,
             belt_speed: 10,
         });
         // Belt to bad factory — cascaded failure (op 4)
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_factory(bad_f, 0),
-            to: BeltEndpointRef::Dangling,
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(bad_f, 0),
+            to: BuilderBeltEndpointRef::Dangling,
             belt_length: 500,
             belt_speed: 5,
         });

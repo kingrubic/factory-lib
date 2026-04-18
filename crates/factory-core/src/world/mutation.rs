@@ -157,11 +157,12 @@ macro_rules! id_ref {
             Pending($pending),
         }
 
-        impl From<$id> for $ref_name {
-            fn from(id: $id) -> Self {
-                Self::Existing { id, generation: 0 }
-            }
-        }
+        // No `From<$id>` on the wire ref — forcing callers to supply a
+        // generation explicitly via `existing(id, gen)` or the `(id, u16)`
+        // `From` below. If you have a bare `$id` with no tracked
+        // generation, your local state is desynced; resync rather than
+        // fabricating a ref that `validate_wire_ops` will reject the
+        // moment the slot has been reused.
 
         impl From<($id, u16)> for $ref_name {
             fn from((id, generation): ($id, u16)) -> Self {
@@ -226,20 +227,123 @@ id_ref!(
 );
 
 // =============================================================================
+// Builder-side ref types (no generation — in-process use only)
+// =============================================================================
+//
+// These mirror the wire `*IdRef` enums but omit the `generation` field.
+// `SegmentMutation` methods and internal IR (`PendingOperation`, `RemovalOp`,
+// `RecipeOp`, `CategorizedOps`) use these so in-process callers never have
+// to fabricate a generation they don't own. Wire ingress converts
+// `FactoryIdRef -> BuilderFactoryRef` (and siblings) inside
+// `apply_ops_to_mutation`, which runs after `validate_wire_ops` has
+// consumed the caller's generation claim — the drop is explicit and safe.
+//
+// Type invariants:
+//   - `From<FooId>` and `From<PendingFooId>` are provided on the builder type
+//     (safe: no generation field to default).
+//   - `From<FooIdRef> for BuilderFooRef` exists (wire -> builder, lossy).
+//   - The reverse direction does NOT exist: a builder ref cannot be
+//     promoted into a wire ref silently, because it has no generation.
+
+/// Declares a `Builder{Kind}Ref` enum pairing `Existing($id)` with
+/// `Pending($pending)`. Also emits the From impls (bare id, pending id,
+/// and wire `$wire` -> builder).
+macro_rules! builder_ref {
+    ($(#[$meta:meta])* $builder:ident, $wire:ident, $id:ty, $pending:ty) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $builder {
+            Existing($id),
+            Pending($pending),
+        }
+
+        impl From<$id> for $builder {
+            fn from(id: $id) -> Self {
+                Self::Existing(id)
+            }
+        }
+
+        impl From<$pending> for $builder {
+            fn from(id: $pending) -> Self {
+                Self::Pending(id)
+            }
+        }
+
+        impl From<$wire> for $builder {
+            /// Wire -> builder conversion. Drops the generation claim (which
+            /// `validate_wire_ops` has already consumed by this point).
+            fn from(r: $wire) -> Self {
+                match r {
+                    $wire::Existing { id, .. } => Self::Existing(id),
+                    $wire::Pending(p) => Self::Pending(p),
+                }
+            }
+        }
+
+        impl $builder {
+            /// Resolve against the pending->real map built during `commit()`.
+            ///
+            /// Returns `None` when the ref names a pending entity whose add op
+            /// failed (in best-effort mode) or has not been processed yet.
+            pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
+                match self {
+                    Self::Existing(id) => Some(*id),
+                    Self::Pending(p) => map.get(p).copied(),
+                }
+            }
+        }
+    };
+}
+
+builder_ref!(
+    /// Builder-side reference to a factory. Paired with [`FactoryIdRef`] on the wire.
+    BuilderFactoryRef, FactoryIdRef, FactoryId, PendingFactoryId
+);
+
+builder_ref!(
+    /// Builder-side reference to a storage. Paired with [`StorageIdRef`] on the wire.
+    BuilderStorageRef, StorageIdRef, StorageId, PendingStorageId
+);
+
+builder_ref!(
+    /// Builder-side reference to a belt. Paired with [`BeltIdRef`] on the wire.
+    BuilderBeltRef, BeltIdRef, BeltId, PendingBeltId
+);
+
+builder_ref!(
+    /// Builder-side reference to a station. Paired with [`StationIdRef`] on the wire.
+    BuilderStationRef, StationIdRef, StationId, PendingStationId
+);
+
+builder_ref!(
+    /// Builder-side reference to a router. Paired with [`RouterIdRef`] on the wire.
+    BuilderRouterRef, RouterIdRef, RouterId, PendingRouterId
+);
+
+// =============================================================================
 // Connection Target Types
 // =============================================================================
 
-/// Reference to a buffered node (factory, storage, station slot).
+/// Wire-facing reference to a buffered node (factory, storage, station slot).
 ///
-/// Buffered nodes have pre-allocated connection buffers that are selected by index.
+/// The three `Existing*` variants carry a claimed `generation` that
+/// [`super::wire_ops::validate_wire_ops`] checks against the server's
+/// per-array sidecar at ingress. Builder-side code uses
+/// [`BuilderBufferedNodeRef`] (no generation).
+///
+/// Buffered nodes have pre-allocated connection buffers selected by index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum BufferedNodeRef {
     /// An existing factory in the segment.
-    ExistingFactory(FactoryId),
+    ExistingFactory { id: FactoryId, generation: u16 },
     /// An existing storage container in the segment.
-    ExistingStorage(StorageId),
+    ExistingStorage { id: StorageId, generation: u16 },
     /// An existing station slot in the segment.
-    ExistingStationSlot(StationId, StationSlotId),
+    ExistingStationSlot {
+        id: StationId,
+        slot: StationSlotId,
+        generation: u16,
+    },
     /// A factory that will be created by this mutation.
     PendingFactory(PendingFactoryId),
     /// A storage container that will be created by this mutation.
@@ -248,15 +352,24 @@ pub enum BufferedNodeRef {
     PendingStationSlot(PendingStationId, StationSlotId),
 }
 
-impl From<FactoryId> for BufferedNodeRef {
-    fn from(id: FactoryId) -> Self {
-        BufferedNodeRef::ExistingFactory(id)
+impl BufferedNodeRef {
+    /// Construct a wire `ExistingFactory` ref with an explicit generation claim.
+    pub fn existing_factory(id: FactoryId, generation: u16) -> Self {
+        Self::ExistingFactory { id, generation }
     }
-}
 
-impl From<StorageId> for BufferedNodeRef {
-    fn from(id: StorageId) -> Self {
-        BufferedNodeRef::ExistingStorage(id)
+    /// Construct a wire `ExistingStorage` ref with an explicit generation claim.
+    pub fn existing_storage(id: StorageId, generation: u16) -> Self {
+        Self::ExistingStorage { id, generation }
+    }
+
+    /// Construct a wire `ExistingStationSlot` ref with an explicit generation claim.
+    pub fn existing_station_slot(id: StationId, slot: StationSlotId, generation: u16) -> Self {
+        Self::ExistingStationSlot {
+            id,
+            slot,
+            generation,
+        }
     }
 }
 
@@ -302,30 +415,32 @@ pub enum ConnectionTarget {
 }
 
 impl ConnectionTarget {
-    /// Create a connection target for a factory at the given port index.
+    /// Create a wire connection target for a factory at the given port index.
+    ///
+    /// Defaults `generation = 0`. Wire callers with a tracked generation
+    /// should construct the struct variant explicitly. Builder callers
+    /// should use [`BuilderConnectionTarget::factory`] instead.
     pub fn factory(id: FactoryId, index: usize) -> Self {
         ConnectionTarget::Buffered {
-            node: BufferedNodeRef::ExistingFactory(id),
+            node: BufferedNodeRef::ExistingFactory { id, generation: 0 },
             index,
         }
     }
 
-    /// Create a connection target for a storage at the given port index.
+    /// Create a wire connection target for a storage at the given port
+    /// index. Defaults `generation = 0`; see [`ConnectionTarget::factory`].
     pub fn storage(id: StorageId, index: usize) -> Self {
         ConnectionTarget::Buffered {
-            node: BufferedNodeRef::ExistingStorage(id),
+            node: BufferedNodeRef::ExistingStorage { id, generation: 0 },
             index,
         }
     }
 
-    /// Create a connection target for a router at the given port slot.
-    ///
-    /// Uses `generation = 0` (ABA check is a no-op for local callers). Use
-    /// [`RouterIdRef::existing`] + the `Router` ctor explicitly when
-    /// constructing a wire op that needs a real generation claim.
+    /// Create a wire connection target for a router at the given port slot.
+    /// Defaults `generation = 0`; see [`ConnectionTarget::factory`].
     pub fn router(id: RouterId, slot: RouterPortSlot) -> Self {
         ConnectionTarget::Router {
-            router: RouterIdRef::from(id),
+            router: RouterIdRef::Existing { id, generation: 0 },
             slot,
         }
     }
@@ -356,10 +471,15 @@ impl ConnectionTarget {
         }
     }
 
-    /// Create a connection target for an existing station slot.
+    /// Create a wire connection target for an existing station slot.
+    /// Defaults `generation = 0`; see [`ConnectionTarget::factory`].
     pub fn station_slot(id: StationId, slot: StationSlotId) -> Self {
         ConnectionTarget::Buffered {
-            node: BufferedNodeRef::ExistingStationSlot(id, slot),
+            node: BufferedNodeRef::ExistingStationSlot {
+                id,
+                slot,
+                generation: 0,
+            },
             index: 0,
         }
     }
@@ -471,6 +591,249 @@ impl BeltEndpointRef {
     }
 }
 
+// =============================================================================
+// Builder-side wrapper types
+// =============================================================================
+//
+// These mirror `BufferedNodeRef`, `ConnectionTarget`, `BeltEndpointRef`, and
+// `PendingEdgeSpec` but use the builder-side ref types internally — no
+// generation fields anywhere. `SegmentMutation::add_edge` takes the builder
+// variant; `apply_ops_to_mutation` converts from the wire spec via the
+// `From<Wire>` impls below.
+//
+// Only the builder variants appear in the internal IR. The wire types
+// continue to own the rkyv derives and serve as the wire format.
+
+/// Builder-side reference to a buffered node (factory, storage, station slot).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuilderBufferedNodeRef {
+    ExistingFactory(FactoryId),
+    ExistingStorage(StorageId),
+    ExistingStationSlot(StationId, StationSlotId),
+    PendingFactory(PendingFactoryId),
+    PendingStorage(PendingStorageId),
+    PendingStationSlot(PendingStationId, StationSlotId),
+}
+
+impl From<FactoryId> for BuilderBufferedNodeRef {
+    fn from(id: FactoryId) -> Self {
+        Self::ExistingFactory(id)
+    }
+}
+
+impl From<StorageId> for BuilderBufferedNodeRef {
+    fn from(id: StorageId) -> Self {
+        Self::ExistingStorage(id)
+    }
+}
+
+impl From<PendingFactoryId> for BuilderBufferedNodeRef {
+    fn from(id: PendingFactoryId) -> Self {
+        Self::PendingFactory(id)
+    }
+}
+
+impl From<PendingStorageId> for BuilderBufferedNodeRef {
+    fn from(id: PendingStorageId) -> Self {
+        Self::PendingStorage(id)
+    }
+}
+
+impl From<BufferedNodeRef> for BuilderBufferedNodeRef {
+    /// Wire -> builder. Drops `generation` claims on the three `Existing*`
+    /// variants; `validate_wire_ops` has already consumed them.
+    fn from(r: BufferedNodeRef) -> Self {
+        match r {
+            BufferedNodeRef::ExistingFactory { id, .. } => Self::ExistingFactory(id),
+            BufferedNodeRef::ExistingStorage { id, .. } => Self::ExistingStorage(id),
+            BufferedNodeRef::ExistingStationSlot { id, slot, .. } => {
+                Self::ExistingStationSlot(id, slot)
+            }
+            BufferedNodeRef::PendingFactory(p) => Self::PendingFactory(p),
+            BufferedNodeRef::PendingStorage(p) => Self::PendingStorage(p),
+            BufferedNodeRef::PendingStationSlot(p, slot) => Self::PendingStationSlot(p, slot),
+        }
+    }
+}
+
+/// Builder-side connection target (no generation fields).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BuilderConnectionTarget {
+    Buffered {
+        node: BuilderBufferedNodeRef,
+        index: usize,
+    },
+    Router {
+        router: BuilderRouterRef,
+        slot: RouterPortSlot,
+    },
+}
+
+impl BuilderConnectionTarget {
+    pub fn factory(id: FactoryId, index: usize) -> Self {
+        Self::Buffered {
+            node: BuilderBufferedNodeRef::ExistingFactory(id),
+            index,
+        }
+    }
+
+    pub fn storage(id: StorageId, index: usize) -> Self {
+        Self::Buffered {
+            node: BuilderBufferedNodeRef::ExistingStorage(id),
+            index,
+        }
+    }
+
+    pub fn router(id: RouterId, slot: RouterPortSlot) -> Self {
+        Self::Router {
+            router: BuilderRouterRef::Existing(id),
+            slot,
+        }
+    }
+
+    pub fn router_rr(id: RouterId) -> Self {
+        Self::router(id, RouterPortSlot::append(RouterPortKind::RoundRobin))
+    }
+
+    pub fn router_priority(id: RouterId) -> Self {
+        Self::router(id, RouterPortSlot::append(RouterPortKind::Priority))
+    }
+
+    pub fn pending_factory(id: PendingFactoryId, index: usize) -> Self {
+        Self::Buffered {
+            node: BuilderBufferedNodeRef::PendingFactory(id),
+            index,
+        }
+    }
+
+    pub fn pending_storage(id: PendingStorageId, index: usize) -> Self {
+        Self::Buffered {
+            node: BuilderBufferedNodeRef::PendingStorage(id),
+            index,
+        }
+    }
+
+    pub fn station_slot(id: StationId, slot: StationSlotId) -> Self {
+        Self::Buffered {
+            node: BuilderBufferedNodeRef::ExistingStationSlot(id, slot),
+            index: 0,
+        }
+    }
+
+    pub fn pending_station_slot(id: PendingStationId, slot: StationSlotId) -> Self {
+        Self::Buffered {
+            node: BuilderBufferedNodeRef::PendingStationSlot(id, slot),
+            index: 0,
+        }
+    }
+
+    pub fn pending_router(id: PendingRouterId, slot: RouterPortSlot) -> Self {
+        Self::Router {
+            router: BuilderRouterRef::Pending(id),
+            slot,
+        }
+    }
+}
+
+impl From<ConnectionTarget> for BuilderConnectionTarget {
+    fn from(t: ConnectionTarget) -> Self {
+        match t {
+            ConnectionTarget::Buffered { node, index } => Self::Buffered {
+                node: node.into(),
+                index,
+            },
+            ConnectionTarget::Router { router, slot } => Self::Router {
+                router: router.into(),
+                slot,
+            },
+        }
+    }
+}
+
+/// Builder-side belt endpoint ref.
+#[derive(Debug, Clone, Copy)]
+pub enum BuilderBeltEndpointRef {
+    Connected(BuilderConnectionTarget),
+    Dangling,
+}
+
+impl BuilderBeltEndpointRef {
+    pub fn pending_factory(id: PendingFactoryId, index: usize) -> Self {
+        Self::Connected(BuilderConnectionTarget::pending_factory(id, index))
+    }
+
+    pub fn pending_storage(id: PendingStorageId) -> Self {
+        Self::Connected(BuilderConnectionTarget::pending_storage(id, 0))
+    }
+
+    pub fn factory(id: FactoryId, index: usize) -> Self {
+        Self::Connected(BuilderConnectionTarget::factory(id, index))
+    }
+
+    pub fn storage(id: StorageId) -> Self {
+        Self::Connected(BuilderConnectionTarget::storage(id, 0))
+    }
+
+    pub fn router(router: impl Into<BuilderRouterRef>, slot: RouterPortSlot) -> Self {
+        Self::Connected(BuilderConnectionTarget::Router {
+            router: router.into(),
+            slot,
+        })
+    }
+
+    pub fn pending_router_rr(id: PendingRouterId) -> Self {
+        Self::Connected(BuilderConnectionTarget::pending_router(
+            id,
+            RouterPortSlot::append(RouterPortKind::RoundRobin),
+        ))
+    }
+
+    pub fn pending_router_priority(id: PendingRouterId) -> Self {
+        Self::Connected(BuilderConnectionTarget::pending_router(
+            id,
+            RouterPortSlot::append(RouterPortKind::Priority),
+        ))
+    }
+
+    pub fn station_slot(id: StationId, slot: StationSlotId) -> Self {
+        Self::Connected(BuilderConnectionTarget::station_slot(id, slot))
+    }
+
+    pub fn pending_station_slot(id: PendingStationId, slot: StationSlotId) -> Self {
+        Self::Connected(BuilderConnectionTarget::pending_station_slot(id, slot))
+    }
+}
+
+impl From<BeltEndpointRef> for BuilderBeltEndpointRef {
+    fn from(r: BeltEndpointRef) -> Self {
+        match r {
+            BeltEndpointRef::Connected(t) => Self::Connected(t.into()),
+            BeltEndpointRef::Dangling => Self::Dangling,
+        }
+    }
+}
+
+/// Builder-side pending edge spec. Mirrors the wire [`PendingEdgeSpec`] but
+/// uses the builder-side endpoint type (no generation fields).
+#[derive(Debug, Clone)]
+pub struct BuilderPendingEdgeSpec {
+    pub from: BuilderBeltEndpointRef,
+    pub to: BuilderBeltEndpointRef,
+    pub belt_length: BeltDistance,
+    pub belt_speed: BeltSpeed,
+}
+
+impl From<PendingEdgeSpec> for BuilderPendingEdgeSpec {
+    fn from(spec: PendingEdgeSpec) -> Self {
+        Self {
+            from: spec.from.into(),
+            to: spec.to.into(),
+            belt_length: spec.belt_length,
+            belt_speed: spec.belt_speed,
+        }
+    }
+}
+
 /// Which end of a belt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum BeltEnd {
@@ -485,6 +848,11 @@ pub enum BeltEnd {
 // =============================================================================
 
 /// Describes how a belt endpoint should change during a reconnection.
+///
+/// Internal to `SegmentMutation`; uses the builder-side target type. Wire
+/// callers build `BuilderConnectionTarget` via the `From<ConnectionTarget>`
+/// conversion (generation is dropped after `validate_wire_ops` has
+/// consumed the claim).
 #[derive(Debug, Clone)]
 pub enum EndpointChange {
     /// Keep the current endpoint as-is (no change).
@@ -492,12 +860,7 @@ pub enum EndpointChange {
     /// Disconnect this endpoint (make it dangling).
     Disconnect,
     /// Connect this endpoint to the specified target.
-    ///
-    /// For buffered nodes (factory, storage, station slot), the target includes
-    /// the port index. For routers, the target includes the port kind (priority
-    /// or round-robin), and direction is derived from which side of the edge
-    /// this change is applied to.
-    Connect(ConnectionTarget),
+    Connect(BuilderConnectionTarget),
 }
 
 // =============================================================================
@@ -516,13 +879,13 @@ pub enum MutationError {
     /// Referenced belt was not found or has been removed.
     BeltNotFound(BeltId),
     /// Invalid edge endpoint (pending ID doesn't exist or node type mismatch).
-    InvalidEdgeEndpoint { endpoint: ConnectionTarget },
+    InvalidEdgeEndpoint { endpoint: BuilderConnectionTarget },
     /// Duplicate connection on the same slot.
-    DuplicateConnection { target: ConnectionTarget },
+    DuplicateConnection { target: BuilderConnectionTarget },
     /// Belt has both endpoints pointing to dead/removed nodes.
     DanglingEdge { belt: BeltId },
     /// Cannot remove node with active connections (use cascade removal).
-    NodeHasConnections { node: BufferedNodeRef },
+    NodeHasConnections { node: BuilderBufferedNodeRef },
     /// Cannot extend a belt end that is connected to a node.
     CannotExtendConnectedEnd { belt: BeltId, end: BeltEnd },
     /// Belt end is not dangling (cannot connect an already-connected end).
@@ -1163,7 +1526,7 @@ pub(crate) enum PendingOperation {
     /// Add a new edge (belt connection).
     AddEdge {
         pending_id: PendingBeltId,
-        spec: PendingEdgeSpec,
+        spec: BuilderPendingEdgeSpec,
     },
     /// Add a new router.
     AddRouter {
@@ -1172,38 +1535,41 @@ pub(crate) enum PendingOperation {
     },
     /// Remove a factory (cascade = remove connected edges).
     RemoveFactory {
-        factory: FactoryIdRef,
+        factory: BuilderFactoryRef,
         cascade: bool,
     },
     /// Remove a storage container (cascade = remove connected edges).
     RemoveStorage {
-        storage: StorageIdRef,
+        storage: BuilderStorageRef,
         cascade: bool,
     },
     /// Remove a router (cascade = remove referenced belts).
-    RemoveRouter { router: RouterIdRef, cascade: bool },
+    RemoveRouter {
+        router: BuilderRouterRef,
+        cascade: bool,
+    },
     /// Remove a station (cascade = remove connected edges across every slot).
     RemoveStation {
-        station: StationIdRef,
+        station: BuilderStationRef,
         cascade: bool,
     },
     /// Remove a belt.
-    RemoveBelt { belt: BeltIdRef },
+    RemoveBelt { belt: BuilderBeltRef },
     /// Reconnect a dangling edge to new endpoints.
     ReconnectEdge {
-        belt: BeltIdRef,
+        belt: BuilderBeltRef,
         new_from: EndpointChange,
         new_to: EndpointChange,
     },
     /// Resize factory buffers to target counts.
     ResizeFactoryBuffers {
-        factory: FactoryIdRef,
+        factory: BuilderFactoryRef,
         target_inputs: usize,
         target_outputs: usize,
     },
     /// Resize fluid consumer/producer buffers to target counts.
     ResizeFluidBuffers {
-        factory: FactoryIdRef,
+        factory: BuilderFactoryRef,
         target_consumers: usize,
         target_producers: usize,
         consumer_capacity: CompactFluidVolume,
@@ -1211,28 +1577,28 @@ pub(crate) enum PendingOperation {
     },
     /// Set or change a recipe on a factory (requires sufficient buffers).
     SetFactoryRecipe {
-        factory: FactoryIdRef,
+        factory: BuilderFactoryRef,
         recipe: Recipe,
         ticks_per_cycle: u16,
     },
     /// Clear a factory's recipe (returns it to idle state, preserves buffers).
-    ClearFactoryRecipe { factory: FactoryIdRef },
+    ClearFactoryRecipe { factory: BuilderFactoryRef },
     /// Extend a belt from the specified end.
     ExtendBelt {
-        belt: BeltIdRef,
+        belt: BuilderBeltRef,
         end: BeltEnd,
         amount: BeltDistance,
     },
     /// Shrink a belt from the specified end.
     ShrinkBelt {
-        belt: BeltIdRef,
+        belt: BuilderBeltRef,
         end: BeltEnd,
         amount: BeltDistance,
     },
     /// Reassign a router port's kind (Priority ↔ RoundRobin) without disconnecting.
     ReassignRouterPortKind {
-        router: RouterIdRef,
-        belt: BeltIdRef,
+        router: BuilderRouterRef,
+        belt: BuilderBeltRef,
         target: RouterPortSlot,
     },
     /// Add a new station.
@@ -1330,11 +1696,11 @@ impl<'a> SegmentMutation<'a> {
     ///
     /// Each endpoint can be connected to a buffered node (factory, storage, station slot),
     /// a router port, or left dangling. Returns a pending belt ID.
-    pub fn add_edge(&mut self, spec: PendingEdgeSpec) -> PendingBeltId {
+    pub fn add_edge(&mut self, spec: impl Into<BuilderPendingEdgeSpec>) -> PendingBeltId {
         let id = PendingBeltId(Self::alloc_pending(&mut self.pending_belt_count, "belt"));
         self.pending.push(PendingOperation::AddEdge {
             pending_id: id,
-            spec,
+            spec: spec.into(),
         });
         id
     }
@@ -1380,7 +1746,7 @@ impl<'a> SegmentMutation<'a> {
     ///
     /// Accepts either a real [`FactoryId`] or a [`PendingFactoryId`] returned
     /// by an earlier [`SegmentMutation::add_factory`] call in the same batch.
-    pub fn remove_factory(&mut self, factory: impl Into<FactoryIdRef>) -> &mut Self {
+    pub fn remove_factory(&mut self, factory: impl Into<BuilderFactoryRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveFactory {
             factory: factory.into(),
             cascade: true,
@@ -1389,7 +1755,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a factory for removal without cascade (leaves dangling edges).
-    pub fn remove_factory_only(&mut self, factory: impl Into<FactoryIdRef>) -> &mut Self {
+    pub fn remove_factory_only(&mut self, factory: impl Into<BuilderFactoryRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveFactory {
             factory: factory.into(),
             cascade: false,
@@ -1398,7 +1764,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a storage container for removal with cascade (removes connected edges).
-    pub fn remove_storage(&mut self, storage: impl Into<StorageIdRef>) -> &mut Self {
+    pub fn remove_storage(&mut self, storage: impl Into<BuilderStorageRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveStorage {
             storage: storage.into(),
             cascade: true,
@@ -1407,7 +1773,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a storage container for removal without cascade (leaves dangling edges).
-    pub fn remove_storage_only(&mut self, storage: impl Into<StorageIdRef>) -> &mut Self {
+    pub fn remove_storage_only(&mut self, storage: impl Into<BuilderStorageRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveStorage {
             storage: storage.into(),
             cascade: false,
@@ -1416,7 +1782,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a router for removal with cascade (removes referenced belts).
-    pub fn remove_router(&mut self, router: impl Into<RouterIdRef>) -> &mut Self {
+    pub fn remove_router(&mut self, router: impl Into<BuilderRouterRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveRouter {
             router: router.into(),
             cascade: true,
@@ -1425,7 +1791,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a router for removal without cascade (leaves belts dangling).
-    pub fn remove_router_only(&mut self, router: impl Into<RouterIdRef>) -> &mut Self {
+    pub fn remove_router_only(&mut self, router: impl Into<BuilderRouterRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveRouter {
             router: router.into(),
             cascade: false,
@@ -1437,7 +1803,7 @@ impl<'a> SegmentMutation<'a> {
     /// any of the station's slots is removed and its items reported under
     /// `CommitResult::item_loss.belt_items`. Items held in the station's
     /// own slot buffers are reported under `item_loss.station_slots`.
-    pub fn remove_station(&mut self, station: impl Into<StationIdRef>) -> &mut Self {
+    pub fn remove_station(&mut self, station: impl Into<BuilderStationRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveStation {
             station: station.into(),
             cascade: true,
@@ -1449,7 +1815,7 @@ impl<'a> SegmentMutation<'a> {
     /// the station's slots are disconnected and left alive with dangling
     /// endpoints. Items held in the station's own slot buffers are still
     /// reported under `item_loss.station_slots`.
-    pub fn remove_station_only(&mut self, station: impl Into<StationIdRef>) -> &mut Self {
+    pub fn remove_station_only(&mut self, station: impl Into<BuilderStationRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveStation {
             station: station.into(),
             cascade: false,
@@ -1458,7 +1824,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a belt for removal.
-    pub fn remove_belt(&mut self, belt: impl Into<BeltIdRef>) -> &mut Self {
+    pub fn remove_belt(&mut self, belt: impl Into<BuilderBeltRef>) -> &mut Self {
         self.pending
             .push(PendingOperation::RemoveBelt { belt: belt.into() });
         self
@@ -1476,7 +1842,7 @@ impl<'a> SegmentMutation<'a> {
     /// [`EndpointChange::Connect`] to connect a dangling end to a node.
     pub fn reconnect_edge(
         &mut self,
-        belt: impl Into<BeltIdRef>,
+        belt: impl Into<BuilderBeltRef>,
         new_from: EndpointChange,
         new_to: EndpointChange,
     ) -> &mut Self {
@@ -1493,10 +1859,11 @@ impl<'a> SegmentMutation<'a> {
     /// The other end is left unchanged.
     pub fn connect_dangling_end(
         &mut self,
-        belt: impl Into<BeltIdRef>,
+        belt: impl Into<BuilderBeltRef>,
         end: BeltEnd,
-        target: ConnectionTarget,
+        target: impl Into<BuilderConnectionTarget>,
     ) -> &mut Self {
+        let target = target.into();
         let (new_from, new_to) = match end {
             BeltEnd::Back => (EndpointChange::Connect(target), EndpointChange::Keep),
             BeltEnd::Front => (EndpointChange::Keep, EndpointChange::Connect(target)),
@@ -1507,7 +1874,11 @@ impl<'a> SegmentMutation<'a> {
     /// Convenience: disconnects a single end of a belt, making it dangling.
     ///
     /// The other end is left unchanged.
-    pub fn disconnect_belt_end(&mut self, belt: impl Into<BeltIdRef>, end: BeltEnd) -> &mut Self {
+    pub fn disconnect_belt_end(
+        &mut self,
+        belt: impl Into<BuilderBeltRef>,
+        end: BeltEnd,
+    ) -> &mut Self {
         let (new_from, new_to) = match end {
             BeltEnd::Back => (EndpointChange::Disconnect, EndpointChange::Keep),
             BeltEnd::Front => (EndpointChange::Keep, EndpointChange::Disconnect),
@@ -1525,14 +1896,14 @@ impl<'a> SegmentMutation<'a> {
     /// - `BeltEnd::Front` (sink end): connects to a router input port
     pub fn connect_belt_to_router(
         &mut self,
-        belt: impl Into<BeltIdRef>,
+        belt: impl Into<BuilderBeltRef>,
         end: BeltEnd,
-        router: impl Into<RouterIdRef>,
+        router: impl Into<BuilderRouterRef>,
         slot: RouterPortSlot,
     ) -> &mut Self {
         let router_target = match router.into() {
-            RouterIdRef::Existing { id, .. } => ConnectionTarget::router(id, slot),
-            RouterIdRef::Pending(pid) => ConnectionTarget::pending_router(pid, slot),
+            BuilderRouterRef::Existing(id) => BuilderConnectionTarget::router(id, slot),
+            BuilderRouterRef::Pending(pid) => BuilderConnectionTarget::pending_router(pid, slot),
         };
         self.connect_dangling_end(belt, end, router_target)
     }
@@ -1545,8 +1916,8 @@ impl<'a> SegmentMutation<'a> {
     /// are preserved. Direction is inferred from the belt's endpoint.
     pub fn reassign_router_port_kind(
         &mut self,
-        router: impl Into<RouterIdRef>,
-        belt: impl Into<BeltIdRef>,
+        router: impl Into<BuilderRouterRef>,
+        belt: impl Into<BuilderBeltRef>,
         target: RouterPortSlot,
     ) -> &mut Self {
         self.pending.push(PendingOperation::ReassignRouterPortKind {
@@ -1567,7 +1938,7 @@ impl<'a> SegmentMutation<'a> {
     /// (displacing items), appends new buffers when growing.
     pub fn resize_factory_buffers(
         &mut self,
-        factory: impl Into<FactoryIdRef>,
+        factory: impl Into<BuilderFactoryRef>,
         target_inputs: usize,
         target_outputs: usize,
     ) -> &mut Self {
@@ -1584,7 +1955,7 @@ impl<'a> SegmentMutation<'a> {
     /// Requires that the factory has sufficient buffers (resize first if needed).
     pub fn set_factory_recipe(
         &mut self,
-        factory: impl Into<FactoryIdRef>,
+        factory: impl Into<BuilderFactoryRef>,
         recipe: Recipe,
         ticks_per_cycle: u16,
     ) -> &mut Self {
@@ -1602,7 +1973,7 @@ impl<'a> SegmentMutation<'a> {
     /// appends inert buffers when growing.
     pub fn resize_fluid_buffers(
         &mut self,
-        factory: impl Into<FactoryIdRef>,
+        factory: impl Into<BuilderFactoryRef>,
         target_consumers: usize,
         target_producers: usize,
         consumer_capacity: CompactFluidVolume,
@@ -1621,7 +1992,7 @@ impl<'a> SegmentMutation<'a> {
     /// Queues clearing a factory's recipe, returning it to idle state.
     ///
     /// Buffers are preserved. Use `resize_factory_buffers` separately to remove them.
-    pub fn clear_factory_recipe(&mut self, factory: impl Into<FactoryIdRef>) -> &mut Self {
+    pub fn clear_factory_recipe(&mut self, factory: impl Into<BuilderFactoryRef>) -> &mut Self {
         self.pending.push(PendingOperation::ClearFactoryRecipe {
             factory: factory.into(),
         });
@@ -1634,13 +2005,13 @@ impl<'a> SegmentMutation<'a> {
     /// then `set_factory_recipe`.
     pub fn set_factory_recipe_with_buffers(
         &mut self,
-        factory: impl Into<FactoryIdRef>,
+        factory: impl Into<BuilderFactoryRef>,
         recipe: Recipe,
         ticks_per_cycle: u16,
         consumer_capacity: CompactFluidVolume,
         producer_capacity: CompactFluidVolume,
     ) -> &mut Self {
-        let factory: FactoryIdRef = factory.into();
+        let factory: BuilderFactoryRef = factory.into();
         let num_inputs = recipe.input_requirements.len();
         let num_outputs = recipe.output_products.len();
         let num_fluid_in = recipe.fluid_inputs.len();
@@ -1665,7 +2036,7 @@ impl<'a> SegmentMutation<'a> {
     /// The specified end must be dangling (not connected to a node).
     pub fn extend_belt(
         &mut self,
-        belt: impl Into<BeltIdRef>,
+        belt: impl Into<BuilderBeltRef>,
         end: BeltEnd,
         amount: BeltDistance,
     ) -> &mut Self {
@@ -1683,7 +2054,7 @@ impl<'a> SegmentMutation<'a> {
     /// Returns displaced items in the commit result.
     pub fn shrink_belt(
         &mut self,
-        belt: impl Into<BeltIdRef>,
+        belt: impl Into<BuilderBeltRef>,
         end: BeltEnd,
         amount: BeltDistance,
     ) -> &mut Self {
@@ -2471,12 +2842,12 @@ struct CategorizedOps {
     storage_adds: Vec<(usize, PendingStorageId, StorageSpec)>,
     station_adds: Vec<(usize, PendingStationId, StationSpec)>,
     router_adds: Vec<(usize, PendingRouterId, RouterSpec)>,
-    edge_adds: Vec<(usize, PendingBeltId, PendingEdgeSpec)>,
+    edge_adds: Vec<(usize, PendingBeltId, BuilderPendingEdgeSpec)>,
     recipe_ops: Vec<(usize, RecipeOp)>,
-    belt_modifications: Vec<(usize, BeltIdRef, BeltEnd, BeltDistance, bool)>,
+    belt_modifications: Vec<(usize, BuilderBeltRef, BeltEnd, BeltDistance, bool)>,
     removals: Vec<(usize, RemovalOp)>,
-    reconnects: Vec<(usize, BeltIdRef, EndpointChange, EndpointChange)>,
-    port_reassignments: Vec<(usize, RouterIdRef, BeltIdRef, RouterPortSlot)>,
+    reconnects: Vec<(usize, BuilderBeltRef, EndpointChange, EndpointChange)>,
+    port_reassignments: Vec<(usize, BuilderRouterRef, BuilderBeltRef, RouterPortSlot)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -2714,7 +3085,7 @@ fn add_factory_to_segment(
     let generation = segment
         .factory_arrays()
         .generation(factory_id.idx())
-        .unwrap_or(0);
+        .expect("slot just allocated has a generation");
     result.factory_id_map.insert(pending_id, factory_id);
     result.factory_generations.insert(pending_id, generation);
     Ok(())
@@ -2746,7 +3117,7 @@ fn add_storage_to_segment(
     let generation = segment
         .storage_arrays()
         .generation(storage_id.idx())
-        .unwrap_or(0);
+        .expect("slot just allocated has a generation");
     result.storage_id_map.insert(pending_id, storage_id);
     result.storage_generations.insert(pending_id, generation);
     Ok(())
@@ -2769,7 +3140,7 @@ fn add_station_to_segment(
         .drone_state
         .station_arrays()
         .generation(station_ref.local.idx())
-        .unwrap_or(0);
+        .expect("slot just allocated has a generation");
     result.station_id_map.insert(pending_id, station_ref.local);
     result.station_generations.insert(pending_id, generation);
 }
@@ -2811,7 +3182,7 @@ fn add_router_to_segment(
     let router_generation = segment
         .router_arrays()
         .generation(router_id.idx())
-        .unwrap_or(0);
+        .expect("slot just allocated has a generation");
     result.router_id_map.insert(pending_id, router_id);
     result
         .router_generations
@@ -2834,7 +3205,7 @@ fn add_router_to_segment(
 fn add_edge_to_segment(
     segment: &mut Segment,
     pending_id: PendingBeltId,
-    spec: PendingEdgeSpec,
+    spec: BuilderPendingEdgeSpec,
     result: &mut CommitResult,
     registry: &SlotLimitConfigRegistry,
     routers_to_wake: &mut Vec<RouterId>,
@@ -2845,8 +3216,8 @@ fn add_edge_to_segment(
 
     // Track existing routers connected for waking
     for endpoint in [&spec.from, &spec.to] {
-        if let BeltEndpointRef::Connected(ConnectionTarget::Router {
-            router: RouterIdRef::Existing { id: router_id, .. },
+        if let BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::Router {
+            router: BuilderRouterRef::Existing(router_id),
             ..
         }) = endpoint
         {
@@ -2886,7 +3257,7 @@ fn add_edge_to_segment(
     let belt_generation = segment
         .belt_sleep_arrays()
         .generation(belt_id.idx())
-        .unwrap_or(0);
+        .expect("slot just allocated has a generation");
     result.belt_id_map.insert(pending_id, belt_id);
     result.belt_generations.insert(pending_id, belt_generation);
     Ok(())
@@ -3144,7 +3515,7 @@ fn apply_recipe_op(
 /// Applies a belt modification (extend or shrink).
 fn apply_belt_modification(
     segment: &mut Segment,
-    belt_ref: BeltIdRef,
+    belt_ref: BuilderBeltRef,
     end: BeltEnd,
     amount: BeltDistance,
     is_extend: bool,
@@ -3662,7 +4033,9 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         let Some(item_type) = slot_cfg.item_type else {
                             continue;
                         };
-                        let count = slots.item_count(slot_idx).unwrap_or(0);
+                        let count = slots
+                            .item_count(slot_idx)
+                            .expect("slot just allocated has a generation");
                         if count > 0 {
                             stacks.push(Stack::new(item_type, count));
                         }
@@ -3721,7 +4094,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
 /// Validates and resolves one reconnection.
 fn resolve_reconnect(
     segment: &Segment,
-    belt_ref: BeltIdRef,
+    belt_ref: BuilderBeltRef,
     new_from: &EndpointChange,
     new_to: &EndpointChange,
     result: &CommitResult,
@@ -3763,14 +4136,14 @@ fn resolve_reconnect(
                 });
             }
             match target {
-                ConnectionTarget::Buffered { node, index } => {
+                BuilderConnectionTarget::Buffered { node, index } => {
                     let node_id = resolve_buffered_node_ref(segment, *node, result)?;
                     ResolvedEndpoint::ConnectBuffered {
                         node_id,
                         index: *index,
                     }
                 }
-                ConnectionTarget::Router { router, slot } => {
+                BuilderConnectionTarget::Router { router, slot } => {
                     let router_id = resolve_router_ref(segment, *router, result, *slot)?;
                     ResolvedEndpoint::ConnectRouter {
                         router_id,
@@ -3801,14 +4174,14 @@ fn resolve_reconnect(
                 });
             }
             match target {
-                ConnectionTarget::Buffered { node, index } => {
+                BuilderConnectionTarget::Buffered { node, index } => {
                     let node_id = resolve_buffered_node_ref(segment, *node, result)?;
                     ResolvedEndpoint::ConnectBuffered {
                         node_id,
                         index: *index,
                     }
                 }
-                ConnectionTarget::Router { router, slot } => {
+                BuilderConnectionTarget::Router { router, slot } => {
                     let router_id = resolve_router_ref(segment, *router, result, *slot)?;
                     ResolvedEndpoint::ConnectRouter {
                         router_id,
@@ -3978,60 +4351,62 @@ fn finalize_commit(
 /// `ConnectionTarget` placeholder. Used as the dependency-failure error
 /// payload for non-edge ops (recipe / belt-mod / removal / port-reassign)
 /// whose pending ref points to a failed add in best-effort mode.
-fn dependency_failed_error(node: BufferedNodeRef) -> MutationError {
+fn dependency_failed_error(node: BuilderBufferedNodeRef) -> MutationError {
     MutationError::InvalidEdgeEndpoint {
-        endpoint: ConnectionTarget::Buffered { node, index: 0 },
+        endpoint: BuilderConnectionTarget::Buffered { node, index: 0 },
     }
 }
 
 /// Returns `Some(error)` if the factory ref names a pending factory whose
 /// `AddFactory` op failed in the same batch.
 fn factory_ref_dep_failed(
-    r: &FactoryIdRef,
+    r: &BuilderFactoryRef,
     failed: &HashSet<PendingFactoryId>,
 ) -> Option<MutationError> {
     match r {
-        FactoryIdRef::Pending(p) if failed.contains(p) => {
-            Some(dependency_failed_error(BufferedNodeRef::PendingFactory(*p)))
-        }
+        BuilderFactoryRef::Pending(p) if failed.contains(p) => Some(dependency_failed_error(
+            BuilderBufferedNodeRef::PendingFactory(*p),
+        )),
         _ => None,
     }
 }
 
 fn storage_ref_dep_failed(
-    r: &StorageIdRef,
+    r: &BuilderStorageRef,
     failed: &HashSet<PendingStorageId>,
 ) -> Option<MutationError> {
     match r {
-        StorageIdRef::Pending(p) if failed.contains(p) => {
-            Some(dependency_failed_error(BufferedNodeRef::PendingStorage(*p)))
-        }
+        BuilderStorageRef::Pending(p) if failed.contains(p) => Some(dependency_failed_error(
+            BuilderBufferedNodeRef::PendingStorage(*p),
+        )),
         _ => None,
     }
 }
 
 fn router_ref_dep_failed(
-    r: &RouterIdRef,
+    r: &BuilderRouterRef,
     failed: &HashSet<PendingRouterId>,
 ) -> Option<MutationError> {
     match r {
-        RouterIdRef::Pending(p) if failed.contains(p) => Some(MutationError::InvalidEdgeEndpoint {
-            endpoint: ConnectionTarget::Router {
-                router: *r,
-                slot: RouterPortSlot::append(RouterPortKind::Priority),
-            },
-        }),
+        BuilderRouterRef::Pending(p) if failed.contains(p) => {
+            Some(MutationError::InvalidEdgeEndpoint {
+                endpoint: BuilderConnectionTarget::Router {
+                    router: *r,
+                    slot: RouterPortSlot::append(RouterPortKind::Priority),
+                },
+            })
+        }
         _ => None,
     }
 }
 
 fn station_ref_dep_failed(
-    r: &StationIdRef,
+    r: &BuilderStationRef,
     failed: &HashSet<PendingStationId>,
 ) -> Option<MutationError> {
     match r {
-        StationIdRef::Pending(p) if failed.contains(p) => Some(dependency_failed_error(
-            BufferedNodeRef::PendingStationSlot(*p, StationSlotId::new(0)),
+        BuilderStationRef::Pending(p) if failed.contains(p) => Some(dependency_failed_error(
+            BuilderBufferedNodeRef::PendingStationSlot(*p, StationSlotId::new(0)),
         )),
         _ => None,
     }
@@ -4042,9 +4417,9 @@ fn station_ref_dep_failed(
 /// `result.belt_id_map`: a successful add inserts the mapping; a failed
 /// add does not. So a pending belt with no mapping is a dependency
 /// failure.
-fn belt_ref_dep_failed(r: &BeltIdRef, result: &CommitResult) -> Option<MutationError> {
+fn belt_ref_dep_failed(r: &BuilderBeltRef, result: &CommitResult) -> Option<MutationError> {
     match r {
-        BeltIdRef::Pending(p) if !result.belt_id_map.contains_key(p) => {
+        BuilderBeltRef::Pending(p) if !result.belt_id_map.contains_key(p) => {
             // Use a sentinel belt id; the caller cares about the kind, not the id.
             Some(MutationError::BeltNotFound(BeltId::new(0)))
         }
@@ -4053,31 +4428,31 @@ fn belt_ref_dep_failed(r: &BeltIdRef, result: &CommitResult) -> Option<MutationE
 }
 
 fn endpoint_depends_on_failed(
-    endpoint: &BeltEndpointRef,
+    endpoint: &BuilderBeltEndpointRef,
     failed_factories: &HashSet<PendingFactoryId>,
     failed_storages: &HashSet<PendingStorageId>,
     failed_routers: &HashSet<PendingRouterId>,
     failed_stations: &HashSet<PendingStationId>,
 ) -> Option<MutationError> {
     let target = match endpoint {
-        BeltEndpointRef::Dangling => return None,
-        BeltEndpointRef::Connected(target) => target,
+        BuilderBeltEndpointRef::Dangling => return None,
+        BuilderBeltEndpointRef::Connected(target) => target,
     };
     match target {
-        ConnectionTarget::Buffered { node, .. } => match node {
-            BufferedNodeRef::PendingFactory(pid) if failed_factories.contains(pid) => {
+        BuilderConnectionTarget::Buffered { node, .. } => match node {
+            BuilderBufferedNodeRef::PendingFactory(pid) if failed_factories.contains(pid) => {
                 Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
             }
-            BufferedNodeRef::PendingStorage(pid) if failed_storages.contains(pid) => {
+            BuilderBufferedNodeRef::PendingStorage(pid) if failed_storages.contains(pid) => {
                 Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
             }
-            BufferedNodeRef::PendingStationSlot(pid, _) if failed_stations.contains(pid) => {
+            BuilderBufferedNodeRef::PendingStationSlot(pid, _) if failed_stations.contains(pid) => {
                 Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
             }
             _ => None,
         },
-        ConnectionTarget::Router { router, .. } => match router {
-            RouterIdRef::Pending(pid) if failed_routers.contains(pid) => {
+        BuilderConnectionTarget::Router { router, .. } => match router {
+            BuilderRouterRef::Pending(pid) if failed_routers.contains(pid) => {
                 Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
             }
             _ => None,
@@ -4095,7 +4470,7 @@ fn reconnect_depends_on_failed(
     failed_stations: &HashSet<PendingStationId>,
 ) -> Option<MutationError> {
     if let EndpointChange::Connect(target) = new_from {
-        let endpoint_ref = BeltEndpointRef::Connected(*target);
+        let endpoint_ref = BuilderBeltEndpointRef::Connected(*target);
         if let Some(e) = endpoint_depends_on_failed(
             &endpoint_ref,
             failed_factories,
@@ -4107,7 +4482,7 @@ fn reconnect_depends_on_failed(
         }
     }
     if let EndpointChange::Connect(target) = new_to {
-        let endpoint_ref = BeltEndpointRef::Connected(*target);
+        let endpoint_ref = BuilderBeltEndpointRef::Connected(*target);
         if let Some(e) = endpoint_depends_on_failed(
             &endpoint_ref,
             failed_factories,
@@ -4228,8 +4603,8 @@ fn disconnect_sink_with_router_cleanup(
 /// the same router and old/new port kind.
 fn apply_port_reassignment(
     segment: &mut Segment,
-    router_ref: RouterIdRef,
-    belt_ref: BeltIdRef,
+    router_ref: BuilderRouterRef,
+    belt_ref: BuilderBeltRef,
     target: RouterPortSlot,
     result: &CommitResult,
     routers_to_wake: &mut Vec<RouterId>,
@@ -4404,14 +4779,14 @@ fn fix_router_indices_after_insert(
     }
 }
 
-/// Resolves a BufferedNodeRef to a concrete NodeId (factory, storage, or station slot).
+/// Resolves a BuilderBufferedNodeRef to a concrete NodeId (factory, storage, or station slot).
 fn resolve_buffered_node_ref(
     segment: &Segment,
-    node_ref: BufferedNodeRef,
+    node_ref: BuilderBufferedNodeRef,
     result: &CommitResult,
 ) -> Result<NodeId, MutationError> {
     match node_ref {
-        BufferedNodeRef::ExistingFactory(id) => {
+        BuilderBufferedNodeRef::ExistingFactory(id) => {
             // Check bounds - tombstone checking will be added later
             if id.idx() < segment.factory_arrays().len() {
                 Ok(NodeId::Factory(id))
@@ -4419,14 +4794,14 @@ fn resolve_buffered_node_ref(
                 Err(MutationError::FactoryNotFound(id))
             }
         }
-        BufferedNodeRef::ExistingStorage(id) => {
+        BuilderBufferedNodeRef::ExistingStorage(id) => {
             if segment.storage_arrays().is_valid(id) {
                 Ok(NodeId::Storage(id))
             } else {
                 Err(MutationError::StorageNotFound(id))
             }
         }
-        BufferedNodeRef::ExistingStationSlot(station_id, slot_id) => {
+        BuilderBufferedNodeRef::ExistingStationSlot(station_id, slot_id) => {
             let slot_arrays = segment.drone_state().station_arrays().slot_states();
             let Some(station_slots) = slot_arrays.get(station_id.0 as usize) else {
                 return Err(MutationError::StationSlotNotFound {
@@ -4442,30 +4817,30 @@ fn resolve_buffered_node_ref(
             }
             Ok(NodeId::StationSlot(station_id, slot_id))
         }
-        BufferedNodeRef::PendingFactory(pending_id) => result
+        BuilderBufferedNodeRef::PendingFactory(pending_id) => result
             .factory_id_map
             .get(&pending_id)
             .map(|&id| NodeId::Factory(id))
             .ok_or(MutationError::InvalidEdgeEndpoint {
-                endpoint: ConnectionTarget::Buffered {
+                endpoint: BuilderConnectionTarget::Buffered {
                     node: node_ref,
                     index: 0,
                 },
             }),
-        BufferedNodeRef::PendingStorage(pending_id) => result
+        BuilderBufferedNodeRef::PendingStorage(pending_id) => result
             .storage_id_map
             .get(&pending_id)
             .map(|&id| NodeId::Storage(id))
             .ok_or(MutationError::InvalidEdgeEndpoint {
-                endpoint: ConnectionTarget::Buffered {
+                endpoint: BuilderConnectionTarget::Buffered {
                     node: node_ref,
                     index: 0,
                 },
             }),
-        BufferedNodeRef::PendingStationSlot(pending_id, slot_id) => {
+        BuilderBufferedNodeRef::PendingStationSlot(pending_id, slot_id) => {
             let &local_id = result.station_id_map.get(&pending_id).ok_or(
                 MutationError::InvalidEdgeEndpoint {
-                    endpoint: ConnectionTarget::Buffered {
+                    endpoint: BuilderConnectionTarget::Buffered {
                         node: node_ref,
                         index: 0,
                     },
@@ -4489,29 +4864,31 @@ fn resolve_buffered_node_ref(
     }
 }
 
-/// Resolves a RouterIdRef to a concrete RouterId.
+/// Resolves a BuilderRouterRef to a concrete RouterId.
 fn resolve_router_ref(
     segment: &Segment,
-    router_ref: RouterIdRef,
+    router_ref: BuilderRouterRef,
     result: &CommitResult,
     slot: RouterPortSlot,
 ) -> Result<RouterId, MutationError> {
     match router_ref {
-        RouterIdRef::Existing { id, .. } => {
+        BuilderRouterRef::Existing(id) => {
             if segment.router_arrays().is_valid(id) {
                 Ok(id)
             } else {
                 Err(MutationError::RouterNotFound(id))
             }
         }
-        RouterIdRef::Pending(pending_id) => result.router_id_map.get(&pending_id).copied().ok_or(
-            MutationError::InvalidEdgeEndpoint {
-                endpoint: ConnectionTarget::Router {
-                    router: router_ref,
-                    slot,
+        BuilderRouterRef::Pending(pending_id) => {
+            result.router_id_map.get(&pending_id).copied().ok_or(
+                MutationError::InvalidEdgeEndpoint {
+                    endpoint: BuilderConnectionTarget::Router {
+                        router: router_ref,
+                        slot,
+                    },
                 },
-            },
-        ),
+            )
+        }
     }
 }
 
@@ -4605,18 +4982,18 @@ fn allocate_buffer_for_node(
 /// `insert_port_at` depending on the slot's index.
 fn resolve_belt_endpoint(
     segment: &mut Segment,
-    endpoint: &BeltEndpointRef,
+    endpoint: &BuilderBeltEndpointRef,
     result: &CommitResult,
     is_sink: bool,
     registry: &SlotLimitConfigRegistry,
 ) -> Result<Option<(GraphConnectionHandle, BufferRef)>, MutationError> {
     let target = match endpoint {
-        BeltEndpointRef::Dangling => return Ok(None),
-        BeltEndpointRef::Connected(target) => target,
+        BuilderBeltEndpointRef::Dangling => return Ok(None),
+        BuilderBeltEndpointRef::Connected(target) => target,
     };
 
     match target {
-        ConnectionTarget::Router { router, slot } => {
+        BuilderConnectionTarget::Router { router, slot } => {
             let router_id = resolve_router_ref(segment, *router, result, *slot)?;
 
             let direction = if is_sink {
@@ -4645,7 +5022,7 @@ fn resolve_belt_endpoint(
             let handle = GraphConnectionHandle::new(graph_node, graph_kind, port_index);
             Ok(Some((handle, BufferRef::Buffer(buffer_id))))
         }
-        ConnectionTarget::Buffered { node, index } => {
+        BuilderConnectionTarget::Buffered { node, index } => {
             let node_id = resolve_buffered_node_ref(segment, *node, result)?;
             let graph_node: GraphNode = node_id.into();
             let buffer = allocate_buffer_for_node(segment, node_id, *index, is_sink, registry);
@@ -4664,31 +5041,31 @@ fn resolve_belt_endpoint(
 /// Internal enum for tracking removal operations.
 #[derive(Debug, Clone)]
 enum RemovalOp {
-    Factory(FactoryIdRef, bool),
-    Storage(StorageIdRef, bool),
-    Router(RouterIdRef, bool),
-    Station(StationIdRef, bool),
-    Belt(BeltIdRef),
+    Factory(BuilderFactoryRef, bool),
+    Storage(BuilderStorageRef, bool),
+    Router(BuilderRouterRef, bool),
+    Station(BuilderStationRef, bool),
+    Belt(BuilderBeltRef),
 }
 
 /// Internal enum for tracking recipe modification operations.
 #[derive(Debug, Clone)]
 enum RecipeOp {
-    Resize(FactoryIdRef, usize, usize),
+    Resize(BuilderFactoryRef, usize, usize),
     ResizeFluid(
-        FactoryIdRef,
+        BuilderFactoryRef,
         usize,
         usize,
         CompactFluidVolume,
         CompactFluidVolume,
     ),
-    Set(FactoryIdRef, Recipe, u16),
-    Clear(FactoryIdRef),
+    Set(BuilderFactoryRef, Recipe, u16),
+    Clear(BuilderFactoryRef),
 }
 
 impl RecipeOp {
     /// Returns the factory ref this operation targets.
-    fn factory_ref(&self) -> FactoryIdRef {
+    fn factory_ref(&self) -> BuilderFactoryRef {
         match self {
             RecipeOp::Resize(r, _, _)
             | RecipeOp::ResizeFluid(r, _, _, _, _)
@@ -4811,20 +5188,20 @@ mod tests {
         let pending_storage = PendingStorageId(3);
 
         assert!(matches!(
-            BufferedNodeRef::from(factory_id),
-            BufferedNodeRef::ExistingFactory(_)
+            BuilderBufferedNodeRef::from(factory_id),
+            BuilderBufferedNodeRef::ExistingFactory(_)
         ));
         assert!(matches!(
-            BufferedNodeRef::from(storage_id),
-            BufferedNodeRef::ExistingStorage(_)
+            BuilderBufferedNodeRef::from(storage_id),
+            BuilderBufferedNodeRef::ExistingStorage(_)
         ));
         assert!(matches!(
-            BufferedNodeRef::from(pending_factory),
-            BufferedNodeRef::PendingFactory(_)
+            BuilderBufferedNodeRef::from(pending_factory),
+            BuilderBufferedNodeRef::PendingFactory(_)
         ));
         assert!(matches!(
-            BufferedNodeRef::from(pending_storage),
-            BufferedNodeRef::PendingStorage(_)
+            BuilderBufferedNodeRef::from(pending_storage),
+            BuilderBufferedNodeRef::PendingStorage(_)
         ));
     }
 
@@ -4834,7 +5211,7 @@ mod tests {
         let pending_router = PendingRouterId(1);
 
         assert!(matches!(
-            RouterIdRef::from(router_id),
+            RouterIdRef::from((router_id, 0u16)),
             RouterIdRef::Existing { .. }
         ));
         assert!(matches!(
@@ -4850,22 +5227,22 @@ mod tests {
         let router_id = RouterId::new(0);
 
         assert!(matches!(
-            ConnectionTarget::factory(factory_id, 0),
-            ConnectionTarget::Buffered {
-                node: BufferedNodeRef::ExistingFactory(_),
+            BuilderConnectionTarget::factory(factory_id, 0),
+            BuilderConnectionTarget::Buffered {
+                node: BuilderBufferedNodeRef::ExistingFactory(_),
                 ..
             }
         ));
         assert!(matches!(
-            ConnectionTarget::storage(storage_id, 0),
-            ConnectionTarget::Buffered {
-                node: BufferedNodeRef::ExistingStorage(_),
+            BuilderConnectionTarget::storage(storage_id, 0),
+            BuilderConnectionTarget::Buffered {
+                node: BuilderBufferedNodeRef::ExistingStorage(_),
                 ..
             }
         ));
         assert!(matches!(
-            ConnectionTarget::router_rr(router_id),
-            ConnectionTarget::Router {
+            BuilderConnectionTarget::router_rr(router_id),
+            BuilderConnectionTarget::Router {
                 slot: RouterPortSlot {
                     kind: RouterPortKind::RoundRobin,
                     ..
@@ -4874,8 +5251,8 @@ mod tests {
             }
         ));
         assert!(matches!(
-            ConnectionTarget::router_priority(router_id),
-            ConnectionTarget::Router {
+            BuilderConnectionTarget::router_priority(router_id),
+            BuilderConnectionTarget::Router {
                 slot: RouterPortSlot {
                     kind: RouterPortKind::Priority,
                     ..
@@ -4921,7 +5298,7 @@ mod tests {
         assert!(error.to_string().contains("Factory not found"));
 
         let error = MutationError::DuplicateConnection {
-            target: ConnectionTarget::factory(FactoryId::new(0), 1),
+            target: BuilderConnectionTarget::factory(FactoryId::new(0), 1),
         };
         assert!(error.to_string().contains("Duplicate connection"));
     }
@@ -4994,9 +5371,9 @@ mod tests {
         let storage = mutation.add_storage(StorageSpec::new(100, cfg));
 
         // Connect factory output to storage input
-        let belt = mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_factory(factory, 0),
-            to: BeltEndpointRef::pending_storage(storage),
+        let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+            to: BuilderBeltEndpointRef::pending_storage(storage),
             belt_length: 1000,
             belt_speed: 100,
         });
@@ -5032,9 +5409,9 @@ mod tests {
                 TEST_CONFIG_ID,
             ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(factory, 0),
-                to: BeltEndpointRef::pending_storage(storage),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5148,9 +5525,9 @@ mod tests {
                 power_network_id: None,
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::pending_storage(storage),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5196,9 +5573,9 @@ mod tests {
                 power_network_id: None,
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::pending_storage(storage),
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5362,9 +5739,11 @@ mod tests {
                 1,
                 TEST_CONFIG_ID,
             ));
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(factory, 0)),
-                to: BeltEndpointRef::Dangling,
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
+                    factory, 0,
+                )),
+                to: BuilderBeltEndpointRef::Dangling,
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5388,7 +5767,7 @@ mod tests {
             mutation.connect_dangling_end(
                 belt_id,
                 BeltEnd::Front,
-                ConnectionTarget::storage(storage_id, 0),
+                BuilderConnectionTarget::storage(storage_id, 0),
             );
             mutation.commit_default().unwrap();
         }
@@ -5412,9 +5791,11 @@ mod tests {
         let (factory_id, belt_id, _storage_id) = {
             let mut mutation = segment.begin_mutation();
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Dangling,
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Dangling,
+                to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+                    storage, 0,
+                )),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5445,7 +5826,7 @@ mod tests {
             mutation.connect_dangling_end(
                 belt_id,
                 BeltEnd::Back,
-                ConnectionTarget::factory(factory_id, 0),
+                BuilderConnectionTarget::factory(factory_id, 0),
             );
             mutation.commit_default().unwrap();
         }
@@ -5477,9 +5858,9 @@ mod tests {
                 TEST_CONFIG_ID,
             ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(factory, 0),
-                to: BeltEndpointRef::pending_storage(storage),
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5524,9 +5905,9 @@ mod tests {
                 TEST_CONFIG_ID,
             ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(factory, 0),
-                to: BeltEndpointRef::pending_storage(storage),
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5546,7 +5927,7 @@ mod tests {
             mutation.connect_dangling_end(
                 belt_id,
                 BeltEnd::Front,
-                ConnectionTarget::storage(another_storage, 0),
+                BuilderConnectionTarget::storage(another_storage, 0),
             );
             let err = mutation.commit_default().unwrap_err();
             assert!(matches!(
@@ -5566,9 +5947,9 @@ mod tests {
         // Create disconnected belt
         let belt_id = {
             let mut mutation = segment.begin_mutation();
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Dangling,
-                to: BeltEndpointRef::Dangling,
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Dangling,
+                to: BuilderBeltEndpointRef::Dangling,
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5607,9 +5988,9 @@ mod tests {
                 TEST_CONFIG_ID,
             ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(factory, 0),
-                to: BeltEndpointRef::pending_storage(storage),
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5642,7 +6023,7 @@ mod tests {
             mutation.connect_dangling_end(
                 belt_id,
                 BeltEnd::Back,
-                ConnectionTarget::pending_factory(new_factory, 0),
+                BuilderConnectionTarget::pending_factory(new_factory, 0),
             );
             let result = mutation.commit_default().unwrap();
             result.factory(new_factory).unwrap()
@@ -5670,9 +6051,9 @@ mod tests {
         // Create a completely disconnected belt, a factory, and a storage
         let (belt_id, factory_id, storage_id) = {
             let mut mutation = segment.begin_mutation();
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Dangling,
-                to: BeltEndpointRef::Dangling,
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Dangling,
+                to: BuilderBeltEndpointRef::Dangling,
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5703,8 +6084,8 @@ mod tests {
             let mut mutation = segment.begin_mutation();
             mutation.reconnect_edge(
                 belt_id,
-                EndpointChange::Connect(ConnectionTarget::factory(factory_id, 0)),
-                EndpointChange::Connect(ConnectionTarget::storage(storage_id, 0)),
+                EndpointChange::Connect(BuilderConnectionTarget::factory(factory_id, 0)),
+                EndpointChange::Connect(BuilderConnectionTarget::storage(storage_id, 0)),
             );
             mutation.commit_default().unwrap();
         }
@@ -5733,7 +6114,7 @@ mod tests {
         let mut segment = empty_segment();
 
         // Create a storage with belts connecting through a router.
-        // Router ports are pre-allocated; belts connect via ConnectionTarget::Router.
+        // Router ports are pre-allocated; belts connect via BuilderConnectionTarget::Router.
         let (belt_id, belt2_id, router_id) = {
             let mut mutation = segment.begin_mutation();
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
@@ -5747,17 +6128,19 @@ mod tests {
             });
 
             // Belt from storage to router priority input
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                to: BeltEndpointRef::pending_router_priority(router),
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_storage(
+                    storage, 0,
+                )),
+                to: BuilderBeltEndpointRef::pending_router_priority(router),
                 belt_length: 1000,
                 belt_speed: 100,
             });
 
             // Belt from router priority output, dangling at sink
-            let belt2 = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_router_priority(router),
-                to: BeltEndpointRef::Dangling,
+            let belt2 = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_router_priority(router),
+                to: BuilderBeltEndpointRef::Dangling,
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5823,9 +6206,9 @@ mod tests {
                 TEST_CONFIG_ID,
             ));
             let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(factory, 0),
-                to: BeltEndpointRef::pending_storage(storage),
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
                 belt_length: 1000,
                 belt_speed: 100,
             });
@@ -5849,7 +6232,7 @@ mod tests {
             mutation.connect_dangling_end(
                 belt_id,
                 BeltEnd::Back,
-                ConnectionTarget::pending_factory(new_factory, 0),
+                BuilderConnectionTarget::pending_factory(new_factory, 0),
             );
             let result = mutation.commit_default().unwrap();
             result.factory(new_factory).unwrap()
@@ -5903,9 +6286,11 @@ mod tests {
             });
 
             // Belt from source, dangling at front
-            let belt = mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
-                to: BeltEndpointRef::Dangling,
+            let belt = mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
+                    source, 0,
+                )),
+                to: BuilderBeltEndpointRef::Dangling,
                 belt_length: 512,
                 belt_speed: 128,
             });
@@ -5942,7 +6327,7 @@ mod tests {
                 mutation.connect_dangling_end(
                     belt_id,
                     BeltEnd::Front,
-                    ConnectionTarget::storage(storage_id, 0),
+                    BuilderConnectionTarget::storage(storage_id, 0),
                 );
             })
             .unwrap()

@@ -41,5 +41,5 @@ pub use validation::{
 };
 pub use wire_ops::{
     MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError, apply_ops_to_mutation,
-    validate_wire_ops,
+    collect_wire_validation_failures, validate_wire_ops,
 };

@@ -914,8 +914,8 @@ impl SegmentBuilder {
     pub fn build_with_registry(self, registry: &SlotLimitConfigRegistry) -> Segment {
         use crate::logistics::Stack;
         use crate::world::mutation::{
-            BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, PendingRouterId, RouterIdRef,
-            RouterSpec, StorageSpec,
+            BuilderBeltEndpointRef, BuilderConnectionTarget, BuilderPendingEdgeSpec,
+            BuilderRouterRef, PendingRouterId, RouterSpec, StorageSpec,
         };
 
         // RouterBuilder is no longer supported - use EdgeSpec with router endpoints.
@@ -1024,29 +1024,31 @@ impl SegmentBuilder {
             });
         }
 
-        // Helper to convert EdgeSpec endpoint to BeltEndpointRef
+        // Helper to convert EdgeSpec endpoint to BuilderBeltEndpointRef
         let make_endpoint = |endpoint: &Endpoint,
                              pending_factories: &[crate::world::mutation::PendingFactoryId],
                              pending_storages: &[crate::world::mutation::PendingStorageId]|
-         -> BeltEndpointRef {
+         -> BuilderBeltEndpointRef {
             match *endpoint {
                 Endpoint::Factory(idx, port) => {
-                    BeltEndpointRef::Connected(ConnectionTarget::Buffered {
-                        node: crate::world::mutation::BufferedNodeRef::PendingFactory(
+                    BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::Buffered {
+                        node: crate::world::mutation::BuilderBufferedNodeRef::PendingFactory(
                             pending_factories[idx],
                         ),
                         index: port,
                     })
                 }
-                Endpoint::Storage(idx) => BeltEndpointRef::Connected(ConnectionTarget::Buffered {
-                    node: crate::world::mutation::BufferedNodeRef::PendingStorage(
-                        pending_storages[idx],
-                    ),
-                    index: 0,
-                }),
+                Endpoint::Storage(idx) => {
+                    BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::Buffered {
+                        node: crate::world::mutation::BuilderBufferedNodeRef::PendingStorage(
+                            pending_storages[idx],
+                        ),
+                        index: 0,
+                    })
+                }
                 Endpoint::Router(rid, kind) => {
-                    BeltEndpointRef::Connected(ConnectionTarget::Router {
-                        router: RouterIdRef::Pending(PendingRouterId(
+                    BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::Router {
+                        router: BuilderRouterRef::Pending(PendingRouterId(
                             u16::try_from(rid).expect("router index exceeds u16::MAX"),
                         )),
                         slot: RouterPortSlot::append(kind),
@@ -1061,7 +1063,7 @@ impl SegmentBuilder {
                 make_endpoint(&edge_spec.from, &pending_factories, &pending_storages);
             let to_endpoint = make_endpoint(&edge_spec.to, &pending_factories, &pending_storages);
 
-            mutation.add_edge(PendingEdgeSpec {
+            mutation.add_edge(BuilderPendingEdgeSpec {
                 from: from_endpoint,
                 to: to_endpoint,
                 belt_length: edge_spec.belt_length,
@@ -1071,9 +1073,9 @@ impl SegmentBuilder {
 
         // Add explicit (dangling) belts
         for belt_spec in &self.explicit_belts {
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Dangling,
-                to: BeltEndpointRef::Dangling,
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::Dangling,
+                to: BuilderBeltEndpointRef::Dangling,
                 belt_length: belt_spec.length,
                 belt_speed: belt_spec.speed,
             });

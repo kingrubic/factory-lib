@@ -14,8 +14,9 @@
 use crate::logistics::RouterPortSlot;
 use crate::production::Recipe;
 use crate::world::mutation::{
-    BeltEnd, BeltIdRef, FactoryIdRef, FactorySpec, PendingEdgeSpec, RouterIdRef, RouterSpec,
-    SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
+    FactorySpec, PendingEdgeSpec, RouterIdRef, RouterSpec, SegmentMutation, StationIdRef,
+    StationSpec, StorageIdRef, StorageSpec,
 };
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
@@ -255,6 +256,47 @@ pub enum WireValidationError {
     },
 }
 
+impl std::fmt::Display for WireValidationError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SegmentMissing => write!(f, "wire op's target segment is missing"),
+            Self::StaleRef {
+                op_index,
+                kind,
+                error,
+            } => write!(f, "op {op_index}: stale {kind:?} ref ({error:?})"),
+        }
+    }
+}
+
+impl std::error::Error for WireValidationError {}
+
+// Method wrappers on `Universe` for ergonomic parity with the existing
+// `validate_*_ref` family. The free functions remain for callers that
+// don't have an `impl` block handy (`apply_single_mutation_best_effort`
+// inside factory-server uses them).
+impl Universe {
+    /// Shorthand for [`validate_wire_ops`] with this universe as the
+    /// target. Returns on the first stale ref.
+    pub fn validate_wire_ops(
+        &self,
+        segment_id: SegmentId,
+        ops: &[MutationOp],
+    ) -> Result<(), WireValidationError> {
+        validate_wire_ops(self, segment_id, ops)
+    }
+
+    /// Shorthand for [`collect_wire_validation_failures`] with this
+    /// universe as the target. Collects every stale ref in one pass.
+    pub fn collect_wire_validation_failures(
+        &self,
+        segment_id: SegmentId,
+        ops: &[MutationOp],
+    ) -> Vec<WireValidationError> {
+        collect_wire_validation_failures(self, segment_id, ops)
+    }
+}
+
 /// Which `*IdRef` kind the failing ref referred to. Kept narrow so error
 /// consumers can route by entity kind without pattern-matching on the full
 /// `StaleRefError<R>` payload.
@@ -315,101 +357,220 @@ pub fn validate_wire_ops(
         return Err(WireValidationError::SegmentMissing);
     }
     for (op_index, op) in ops.iter().enumerate() {
-        match op {
-            MutationOp::AddFactory { .. }
-            | MutationOp::AddStorage { .. }
-            | MutationOp::AddRouter { .. }
-            | MutationOp::AddEdge { .. }
-            | MutationOp::AddStation { .. } => {
-                // Adds don't reference existing entities.
-            }
-            MutationOp::RemoveFactory { factory, .. }
-            | MutationOp::SetFactoryRecipe { factory, .. }
-            | MutationOp::ClearFactoryRecipe { factory }
-            | MutationOp::ResizeFactoryBuffers { factory, .. }
-            | MutationOp::SetFactoryRecipeWithBuffers { factory, .. } => {
-                if let FactoryIdRef::Existing { id, generation } = factory {
-                    let r = FactoryRef::new(segment_id, *id);
-                    universe.validate_factory_ref(r, *generation).map_err(|e| {
-                        WireValidationError::StaleRef {
-                            op_index,
-                            kind: WireRefKind::Factory,
-                            error: e.into(),
-                        }
-                    })?;
-                }
-            }
-            MutationOp::RemoveStorage { storage, .. } => {
-                if let StorageIdRef::Existing { id, generation } = storage {
-                    let r = StorageRef::new(segment_id, *id);
-                    universe.validate_storage_ref(r, *generation).map_err(|e| {
-                        WireValidationError::StaleRef {
-                            op_index,
-                            kind: WireRefKind::Storage,
-                            error: e.into(),
-                        }
-                    })?;
-                }
-            }
-            MutationOp::RemoveRouter { router, .. } => {
-                if let RouterIdRef::Existing { id, generation } = router {
-                    let r = RouterRef::new(segment_id, *id);
-                    universe.validate_router_ref(r, *generation).map_err(|e| {
-                        WireValidationError::StaleRef {
-                            op_index,
-                            kind: WireRefKind::Router,
-                            error: e.into(),
-                        }
-                    })?;
-                }
-            }
-            MutationOp::RemoveStation { station, .. } => {
-                if let StationIdRef::Existing { id, generation } = station {
-                    let r = StationRef::new(segment_id, *id);
-                    universe.validate_station_ref(r, *generation).map_err(|e| {
-                        WireValidationError::StaleRef {
-                            op_index,
-                            kind: WireRefKind::Station,
-                            error: e.into(),
-                        }
-                    })?;
-                }
-            }
-            MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
-                if let BeltIdRef::Existing { id, generation } = belt {
-                    let r = BeltRef::new(segment_id, *id);
-                    universe.validate_belt_ref(r, *generation).map_err(|e| {
-                        WireValidationError::StaleRef {
-                            op_index,
-                            kind: WireRefKind::Belt,
-                            error: e.into(),
-                        }
-                    })?;
-                }
-            }
-            MutationOp::ConnectBeltToRouter { belt, router, .. } => {
-                if let BeltIdRef::Existing { id, generation } = belt {
-                    let r = BeltRef::new(segment_id, *id);
-                    universe.validate_belt_ref(r, *generation).map_err(|e| {
-                        WireValidationError::StaleRef {
-                            op_index,
-                            kind: WireRefKind::Belt,
-                            error: e.into(),
-                        }
-                    })?;
-                }
-                if let RouterIdRef::Existing { id, generation } = router {
-                    let r = RouterRef::new(segment_id, *id);
-                    universe.validate_router_ref(r, *generation).map_err(|e| {
-                        WireValidationError::StaleRef {
-                            op_index,
-                            kind: WireRefKind::Router,
-                            error: e.into(),
-                        }
-                    })?;
-                }
+        validate_op_at_index(universe, segment_id, op_index, op)?;
+    }
+    Ok(())
+}
+
+/// Per-op variant of [`validate_wire_ops`] — walks every op and collects
+/// every stale-ref failure instead of short-circuiting on the first.
+///
+/// Used by `BestEffort` apply to surface per-op `StaleReference` failures
+/// without aborting the whole batch. Atomic apply uses the short-circuiting
+/// [`validate_wire_ops`] because a single stale ref must abort everything
+/// in that mode.
+///
+/// Returns an empty vec if every ref validates cleanly. If the segment is
+/// missing, returns a single `SegmentMissing` entry (the batch can't
+/// proceed regardless of per-op mode).
+pub fn collect_wire_validation_failures(
+    universe: &Universe,
+    segment_id: SegmentId,
+    ops: &[MutationOp],
+) -> Vec<WireValidationError> {
+    if universe.segment(segment_id).is_none() {
+        return vec![WireValidationError::SegmentMissing];
+    }
+    let mut failures = Vec::new();
+    for (op_index, op) in ops.iter().enumerate() {
+        if let Err(e) = validate_op_at_index(universe, segment_id, op_index, op) {
+            failures.push(e);
+        }
+    }
+    failures
+}
+
+/// Validates the `Existing*` refs inside a single op. Returns `Err` on the
+/// first stale ref in the op (ops with multiple refs — `AddEdge`,
+/// `ConnectBeltToRouter` — report whichever fails first). Returns `Ok(())`
+/// for ops whose refs all validate or that don't reference existing
+/// entities.
+fn validate_op_at_index(
+    universe: &Universe,
+    segment_id: SegmentId,
+    op_index: usize,
+    op: &MutationOp,
+) -> Result<(), WireValidationError> {
+    match op {
+        MutationOp::AddFactory { .. }
+        | MutationOp::AddStorage { .. }
+        | MutationOp::AddRouter { .. }
+        | MutationOp::AddStation { .. } => {
+            // These adds don't reference existing entities.
+        }
+        MutationOp::AddEdge { spec } => {
+            // `AddEdge` endpoints can reference existing factories,
+            // storages, station slots, or routers; any `Existing*`
+            // variant carries a generation claim that must be
+            // validated against the segment's per-array sidecars.
+            validate_endpoint(universe, segment_id, op_index, &spec.from)?;
+            validate_endpoint(universe, segment_id, op_index, &spec.to)?;
+        }
+        MutationOp::RemoveFactory { factory, .. }
+        | MutationOp::SetFactoryRecipe { factory, .. }
+        | MutationOp::ClearFactoryRecipe { factory }
+        | MutationOp::ResizeFactoryBuffers { factory, .. }
+        | MutationOp::SetFactoryRecipeWithBuffers { factory, .. } => {
+            if let FactoryIdRef::Existing { id, generation } = factory {
+                let r = FactoryRef::new(segment_id, *id);
+                universe.validate_factory_ref(r, *generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Factory,
+                        error: e.into(),
+                    }
+                })?;
             }
         }
+        MutationOp::RemoveStorage { storage, .. } => {
+            if let StorageIdRef::Existing { id, generation } = storage {
+                let r = StorageRef::new(segment_id, *id);
+                universe.validate_storage_ref(r, *generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Storage,
+                        error: e.into(),
+                    }
+                })?;
+            }
+        }
+        MutationOp::RemoveRouter { router, .. } => {
+            if let RouterIdRef::Existing { id, generation } = router {
+                let r = RouterRef::new(segment_id, *id);
+                universe.validate_router_ref(r, *generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Router,
+                        error: e.into(),
+                    }
+                })?;
+            }
+        }
+        MutationOp::RemoveStation { station, .. } => {
+            if let StationIdRef::Existing { id, generation } = station {
+                let r = StationRef::new(segment_id, *id);
+                universe.validate_station_ref(r, *generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Station,
+                        error: e.into(),
+                    }
+                })?;
+            }
+        }
+        MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
+            if let BeltIdRef::Existing { id, generation } = belt {
+                let r = BeltRef::new(segment_id, *id);
+                universe.validate_belt_ref(r, *generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Belt,
+                        error: e.into(),
+                    }
+                })?;
+            }
+        }
+        MutationOp::ConnectBeltToRouter { belt, router, .. } => {
+            if let BeltIdRef::Existing { id, generation } = belt {
+                let r = BeltRef::new(segment_id, *id);
+                universe.validate_belt_ref(r, *generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Belt,
+                        error: e.into(),
+                    }
+                })?;
+            }
+            if let RouterIdRef::Existing { id, generation } = router {
+                let r = RouterRef::new(segment_id, *id);
+                universe.validate_router_ref(r, *generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Router,
+                        error: e.into(),
+                    }
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates every `Existing*` ref inside a wire `BeltEndpointRef` (used by
+/// `AddEdge`). Pending refs are skipped — their target entities are being
+/// created by this same batch and have no generation yet.
+fn validate_endpoint(
+    universe: &Universe,
+    segment_id: SegmentId,
+    op_index: usize,
+    endpoint: &BeltEndpointRef,
+) -> Result<(), WireValidationError> {
+    let target = match endpoint {
+        BeltEndpointRef::Dangling => return Ok(()),
+        BeltEndpointRef::Connected(t) => t,
+    };
+    match target {
+        ConnectionTarget::Buffered { node, .. } => match *node {
+            BufferedNodeRef::ExistingFactory { id, generation } => {
+                let r = FactoryRef::new(segment_id, id);
+                universe.validate_factory_ref(r, generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Factory,
+                        error: e.into(),
+                    }
+                })?;
+            }
+            BufferedNodeRef::ExistingStorage { id, generation } => {
+                let r = StorageRef::new(segment_id, id);
+                universe.validate_storage_ref(r, generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Storage,
+                        error: e.into(),
+                    }
+                })?;
+            }
+            BufferedNodeRef::ExistingStationSlot { id, generation, .. } => {
+                let r = StationRef::new(segment_id, id);
+                universe.validate_station_ref(r, generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Station,
+                        error: e.into(),
+                    }
+                })?;
+            }
+            // Pending* variants reference entities created by this same
+            // batch — the builder's pending→real map resolves them at
+            // apply time, no ingress check needed.
+            BufferedNodeRef::PendingFactory(_)
+            | BufferedNodeRef::PendingStorage(_)
+            | BufferedNodeRef::PendingStationSlot(_, _) => {}
+        },
+        ConnectionTarget::Router { router, .. } => match *router {
+            RouterIdRef::Existing { id, generation } => {
+                let r = RouterRef::new(segment_id, id);
+                universe.validate_router_ref(r, generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Router,
+                        error: e.into(),
+                    }
+                })?;
+            }
+            RouterIdRef::Pending(_) => {}
+        },
     }
     Ok(())
 }
