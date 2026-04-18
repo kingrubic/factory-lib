@@ -21,7 +21,7 @@ use crate::world::mutation::{
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
 use factory_types::{
-    BeltRef, CompactFluidVolume, FactoryRef, FluidRate, FluidTankRef, FluidVolume,
+    BeltRef, CompactFluidVolume, FactoryRef, FluidNodeRef, FluidRate, FluidTankRef, FluidVolume,
     PassiveFluidSourceRef, RouterRef, SegmentId, StationRef, StorageRef,
 };
 use rkyv::{Archive, Deserialize, Serialize};
@@ -443,6 +443,7 @@ pub enum WireRefKind {
     Station,
     FluidTank,
     PassiveFluidSource,
+    FluidNode,
 }
 
 /// Stale-ref detail for a single failing ref, without the specific ref type
@@ -557,9 +558,7 @@ fn validate_op_at_index(
         | MutationOp::ClearFactoryRecipe { factory }
         | MutationOp::ResizeFactoryBuffers { factory, .. }
         | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
-        | MutationOp::ConnectFluidInput { factory, .. }
         | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::ConnectFluidOutput { factory, .. }
         | MutationOp::DisconnectFluidOutput { factory, .. } => {
             if let FactoryIdRef::Existing { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
@@ -571,12 +570,20 @@ fn validate_op_at_index(
                     }
                 })?;
             }
-            // The `node` arg on `ConnectFluidInput` / `ConnectFluidOutput`
-            // is a `FluidNodeIdRef`; fluid-node sidecar validation is
-            // deferred (same as `AddTank` / `AttachPassiveFluidSource`'s
-            // node arg). Apply-time `connect_fluid_input_to_segment` /
-            // `connect_fluid_output_to_segment` still reject nonexistent
-            // node ids with `FluidNodeError::NodeNotFound`.
+        }
+        MutationOp::ConnectFluidInput { factory, node, .. }
+        | MutationOp::ConnectFluidOutput { factory, node, .. } => {
+            if let FactoryIdRef::Existing { id, generation } = factory {
+                let r = FactoryRef::new(segment_id, *id);
+                universe.validate_factory_ref(r, *generation).map_err(|e| {
+                    WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::Factory,
+                        error: e.into(),
+                    }
+                })?;
+            }
+            validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
         MutationOp::RemoveStorage { storage, .. } => {
             if let StorageIdRef::Existing { id, generation } = storage {
@@ -652,33 +659,15 @@ fn validate_op_at_index(
             // `AddFluidNode` creates a new entity — no existing ref to
             // validate.
         }
-        MutationOp::RemoveFluidNode { node: _ } => {
-            // FluidNode has no per-slot generation sidecar today, so the
-            // `Existing { id, generation }` arm carries a placeholder
-            // generation that no validator can check. Accept any claim
-            // until a per-node sidecar lands and a corresponding
-            // `Universe::validate_fluid_node_ref` exists. Apply-time
-            // `remove_fluid_node_from_segment` still rejects nonexistent
-            // node ids with `FluidNodeError::NodeNotFound`, which is
-            // surfaced as `MutationError::FluidNodeOperationFailed`.
+        MutationOp::RemoveFluidNode { node } => {
+            validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
-        MutationOp::ConnectFluidNodes { a: _, b: _ }
-        | MutationOp::DisconnectFluidNodes { a: _, b: _ } => {
-            // Same deferral as `RemoveFluidNode`: fluid nodes have no
-            // per-slot generation sidecar, so the `Existing { id, generation
-            // }` arms carry a placeholder generation that no validator can
-            // check. Apply-time `connect_fluid_nodes_in_segment` /
-            // `disconnect_fluid_nodes_in_segment` still reject nonexistent
-            // node ids with `FluidNodeError::NodeNotFound`, surfaced as
-            // `MutationError::FluidNodeOperationFailed`.
+        MutationOp::ConnectFluidNodes { a, b } | MutationOp::DisconnectFluidNodes { a, b } => {
+            validate_fluid_node_id_ref(universe, segment_id, op_index, a)?;
+            validate_fluid_node_id_ref(universe, segment_id, op_index, b)?;
         }
-        MutationOp::AddTank { node: _, .. } => {
-            // `AddTank` creates a new tank entity — no existing tank ref to
-            // validate. Its `node` arg is a `FluidNodeIdRef`; fluid-node
-            // sidecar validation is deferred (see `RemoveFluidNode` arm),
-            // so the node claim passes through unchecked until a per-node
-            // sidecar lands. Apply-time `add_tank_to_segment` still rejects
-            // nonexistent node ids with `FluidNodeError::NodeNotFound`.
+        MutationOp::AddTank { node, .. } => {
+            validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
         MutationOp::RemoveTank { tank } => {
             // First fluid-kind op with real ABA validation on ingress.
@@ -716,10 +705,7 @@ fn validate_op_at_index(
                     })?;
             }
         }
-        MutationOp::AttachPassiveFluidSource { source, node: _ } => {
-            // Validate the source ref; the node ref is a `FluidNodeIdRef`,
-            // which still passes unchecked (fluid-node sidecar deferred —
-            // same deferral as `AddTank`'s node arg).
+        MutationOp::AttachPassiveFluidSource { source, node } => {
             if let PassiveFluidSourceIdRef::Existing { id, generation } = source {
                 let r = PassiveFluidSourceRef::new(segment_id, *id);
                 universe
@@ -730,7 +716,30 @@ fn validate_op_at_index(
                         error: e.into(),
                     })?;
             }
+            validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
+    }
+    Ok(())
+}
+
+/// Validates the `node` arg on any op that takes a `FluidNodeIdRef::Existing`.
+/// Fluid nodes use a monotonic ID counter so only `NotFound` fires here; the
+/// claimed generation is accepted as-is (see `validate_fluid_node_ref`).
+fn validate_fluid_node_id_ref(
+    universe: &Universe,
+    segment_id: SegmentId,
+    op_index: usize,
+    node: &FluidNodeIdRef,
+) -> Result<(), WireValidationError> {
+    if let FluidNodeIdRef::Existing { id, generation } = node {
+        let r = FluidNodeRef::new(segment_id, *id);
+        universe
+            .validate_fluid_node_ref(r, *generation)
+            .map_err(|e| WireValidationError::StaleRef {
+                op_index,
+                kind: WireRefKind::FluidNode,
+                error: e.into(),
+            })?;
     }
     Ok(())
 }

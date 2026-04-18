@@ -3736,3 +3736,129 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
         other => panic!("expected StaleRef, got {:?}", other),
     }
 }
+
+// =============================================================================
+// Post-Phase-3b sweep — fluid-node wire-ingress validation
+// =============================================================================
+
+/// Wire-ingress validation for fluid-node refs: a removed node's id
+/// claimed on a subsequent wire op must surface `WireStaleRefDetail::NotFound`
+/// with `WireRefKind::FluidNode`. Fluid nodes use a monotonic ID counter
+/// (no slot reuse), so `Mismatch` is structurally impossible — only
+/// `NotFound` fires. One test per op family that carries a
+/// `FluidNodeIdRef::Existing` arg (RemoveFluidNode covers the
+/// `validate_fluid_node_id_ref` helper shared by all seven arms).
+#[test]
+fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::wire_ops::{
+        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+    };
+    use factory_core::world::{FluidNodeIdRef, Universe};
+
+    let mut universe = Universe::new();
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+
+    let (node_ref, _network_ref) = universe.add_fluid_node(seg_id).unwrap();
+    universe.remove_fluid_node(node_ref).unwrap();
+
+    let ops = vec![MutationOp::RemoveFluidNode {
+        node: FluidNodeIdRef::existing(node_ref.local, 0),
+    }];
+
+    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+    assert_eq!(failures.len(), 1, "tombstoned node ref must be caught");
+    match &failures[0] {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error,
+        } => {
+            assert_eq!(*op_index, 0);
+            assert_eq!(*kind, WireRefKind::FluidNode);
+            assert_eq!(
+                *error,
+                WireStaleRefDetail::NotFound {
+                    claimed_generation: 0,
+                },
+                "removed fluid node must surface NotFound",
+            );
+        }
+        other => panic!("expected StaleRef, got {:?}", other),
+    }
+}
+
+/// Wire-ingress validation for the `node` arg on `ConnectFluidInput`: a
+/// removed node id referenced in a connect op must surface NotFound
+/// with `WireRefKind::FluidNode`. Covers the shared
+/// `validate_fluid_node_id_ref` path used by ConnectFluidInput /
+/// ConnectFluidOutput / AddTank / AttachPassiveFluidSource.
+#[test]
+fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::mutation::PendingFactoryId;
+    use factory_core::world::wire_ops::{
+        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+    };
+    use factory_core::world::{FactoryIdRef, FluidNodeIdRef, Universe};
+    use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
+
+    let water: FluidType = 1;
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+    let factory_id = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(spec);
+        })
+        .unwrap()
+        .unwrap()
+        .factory(PendingFactoryId(0))
+        .expect("factory added");
+    let (node_ref, _network_ref) = universe.add_fluid_node(seg_id).unwrap();
+    universe.remove_fluid_node(node_ref).unwrap();
+
+    let ops = vec![MutationOp::ConnectFluidInput {
+        factory: FactoryIdRef::existing(factory_id, 0),
+        port: 0,
+        node: FluidNodeIdRef::existing(node_ref.local, 0),
+    }];
+
+    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+    assert_eq!(failures.len(), 1, "tombstoned node arg must be caught");
+    match &failures[0] {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error,
+        } => {
+            assert_eq!(*op_index, 0);
+            assert_eq!(*kind, WireRefKind::FluidNode);
+            assert_eq!(
+                *error,
+                WireStaleRefDetail::NotFound {
+                    claimed_generation: 0,
+                },
+                "removed node on connect must surface NotFound",
+            );
+        }
+        other => panic!("expected StaleRef, got {:?}", other),
+    }
+}

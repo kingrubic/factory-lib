@@ -29,8 +29,8 @@ use super::Universe;
 use super::mutation::{PendingFluidNodeId, PendingFluidTankId, PendingPassiveFluidSourceId};
 use super::orchestrator::InsertError;
 use super::ref_validation::{
-    StaleRefError, ValidatedFluidConsumerRef, ValidatedFluidNetworkRef, ValidatedFluidProducerRef,
-    ValidatedFluidTankRef, ValidatedPassiveFluidSourceRef,
+    StaleRefError, ValidatedFluidConsumerRef, ValidatedFluidNetworkRef, ValidatedFluidNodeRef,
+    ValidatedFluidProducerRef, ValidatedFluidTankRef, ValidatedPassiveFluidSourceRef,
 };
 use super::segment::Segment;
 
@@ -1587,6 +1587,36 @@ impl Universe {
         Ok(ValidatedFluidNetworkRef::new(r))
     }
 
+    /// Validates a wire-borne `FluidNodeRef` against the target segment's
+    /// current `FluidNodeGraph`. Rejects claims that reference a node id
+    /// that doesn't exist (never allocated or already removed).
+    ///
+    /// Fluid nodes use a monotonic ID counter — freed slots are never
+    /// reused — so `Mismatch` is structurally impossible; the validator
+    /// only emits `NotFound` for missing segments or missing nodes. The
+    /// `claimed_generation` is accepted as-is for forward-compat with a
+    /// future slot-reusing allocator. See `ValidatedFluidNodeRef`.
+    pub(super) fn validate_fluid_node_ref(
+        &self,
+        r: FluidNodeRef,
+        claimed_generation: u16,
+    ) -> Result<ValidatedFluidNodeRef, StaleRefError<FluidNodeRef>> {
+        let Some(segment_arc) = self.segment_arc(r.segment) else {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        if !segment.fluid_node_graph.contains_node(r.local) {
+            return Err(StaleRefError::NotFound {
+                r,
+                claimed_generation,
+            });
+        }
+        Ok(ValidatedFluidNodeRef::new(r))
+    }
+
     /// Validates a wire-borne `FluidTankRef` against the server's current
     /// per-slot generation sidecar inside `FluidTankArrays` (#82).
     ///
@@ -2957,6 +2987,65 @@ mod fluid_tank_sidecar_tests {
     #[test]
     fn size_of_fluid_tank_id_is_two_bytes() {
         assert_eq!(core::mem::size_of::<FluidTankId>(), 2);
+    }
+}
+
+#[cfg(test)]
+mod fluid_node_sidecar_tests {
+    //! Tests for `Universe::validate_fluid_node_ref`. Fluid nodes use a
+    //! monotonic ID counter — freed slots are never reused — so there is
+    //! no per-slot generation sidecar and `Mismatch` is structurally
+    //! impossible. All validation failures surface as `NotFound`.
+    use super::*;
+    use crate::utils::builders::SegmentBuilder;
+    use crate::world::ref_validation::StaleRefError;
+    use factory_types::SegmentId;
+
+    fn make_world_with_node() -> (Universe, SegmentId, FluidNodeRef) {
+        let mut universe = Universe::new();
+        let seg_id = universe
+            .add_segment(
+                universe.sole_world().unwrap(),
+                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            )
+            .unwrap();
+        let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
+        (universe, seg_id, node)
+    }
+
+    #[test]
+    fn validate_accepts_live_node_at_any_generation() {
+        let (universe, _seg_id, node) = make_world_with_node();
+        // Generation is irrelevant for fluid nodes today — accept both
+        // the canonical-0 claim and any forward-compat claim.
+        let validated_zero = universe.validate_fluid_node_ref(node, 0).unwrap();
+        assert_eq!(validated_zero.raw(), node);
+        let validated_nonzero = universe.validate_fluid_node_ref(node, 7).unwrap();
+        assert_eq!(validated_nonzero.raw(), node);
+    }
+
+    #[test]
+    fn validate_rejects_removed_node_with_not_found() {
+        let (mut universe, _seg_id, node) = make_world_with_node();
+        universe.remove_fluid_node(node).unwrap();
+        let err = universe.validate_fluid_node_ref(node, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_never_allocated_node_with_not_found() {
+        let (universe, seg_id, _node) = make_world_with_node();
+        let bogus = FluidNodeRef::new(seg_id, factory_types::FluidNodeId(42));
+        let err = universe.validate_fluid_node_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
+    }
+
+    #[test]
+    fn validate_rejects_unknown_segment_with_not_found() {
+        let (universe, _seg_id, _node) = make_world_with_node();
+        let bogus = FluidNodeRef::new(SegmentId::new(999, 0), factory_types::FluidNodeId(0));
+        let err = universe.validate_fluid_node_ref(bogus, 0).unwrap_err();
+        assert!(matches!(err, StaleRefError::NotFound { .. }));
     }
 }
 

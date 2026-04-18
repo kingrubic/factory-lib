@@ -16,9 +16,9 @@
 
 use factory_types::{
     ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DenseId, DroneNetworkId,
-    EnergyBufferId, FactoryRef, FluidConsumerRef, FluidNetworkRef, FluidProducerRef, FluidTankRef,
-    PassiveConsumerId, PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId,
-    RouterRef, StationRef, StorageRef,
+    EnergyBufferId, FactoryRef, FluidConsumerRef, FluidNetworkRef, FluidNodeRef, FluidProducerRef,
+    FluidTankRef, PassiveConsumerId, PassiveFluidSourceRef, PassiveGeneratorId, PowerConsumerRef,
+    PowerNetworkId, RouterRef, StationRef, StorageRef,
 };
 
 use crate::utils::dense_map::DenseMap;
@@ -391,6 +391,31 @@ impl ValidatedFluidTankRef {
     }
 
     pub(super) fn raw(&self) -> FluidTankRef {
+        self.0
+    }
+}
+
+/// Unforgeable wrapper over `FluidNodeRef` proving that a wire request's
+/// claimed node ID exists in the target segment's `FluidNodeGraph`.
+/// Construct via `Universe::validate_fluid_node_ref`.
+///
+/// Fluid nodes use a monotonic counter for IDs (no slot reuse), so
+/// generation bumps are structurally impossible and `Mismatch` never
+/// fires — only `NotFound` (node never existed or was removed). The
+/// `Existing { id, generation }` wire form carries a generation for
+/// forward-compat with a future allocator that reuses slots, but today
+/// any claimed generation is accepted.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Debug)]
+pub(super) struct ValidatedFluidNodeRef(FluidNodeRef);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl ValidatedFluidNodeRef {
+    pub(super) fn new(r: FluidNodeRef) -> Self {
+        Self(r)
+    }
+
+    pub(super) fn raw(&self) -> FluidNodeRef {
         self.0
     }
 }
