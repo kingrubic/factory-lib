@@ -74,26 +74,37 @@ fn expect_passive_fluid_source_error(
 /// if the network actually has fluid available, so we don't burn a tick's
 /// worth of wakes on empty networks.
 fn flush_and_wake(segment: &mut Segment, network_id: FluidNetworkId) {
-    if let Some(network) = segment.fluid_network_mut(network_id) {
+    let has_fluid = if let Some(network) = segment.fluid_network_mut(network_id) {
         network.flush_satisfaction();
-    }
-    let has_fluid = segment
-        .fluid_network(network_id)
-        .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
+        network.total_production() > 0 || network.pool_level() > 0
+    } else {
+        return;
+    };
     if has_fluid {
         segment.targeted_fluid_wake(network_id);
     }
 }
 
 /// Move a single `FluidEntityId`'s buffer membership from `from_net` to
-/// `to_net`: resolves the consumer/producer id for the entity, removes it
-/// from `from_net`'s list, and pushes it onto `to_net`. No-op on entities
-/// whose buffer has already been detached (resolve returns Err, or the
-/// entity is a tank / passive source tracked only in the node graph).
+/// `to_net`. Resolves the consumer/producer id for the entity, removes it
+/// from `from_net`'s list, and pushes it onto `to_net`. Tanks and passive
+/// sources are tracked only in the node graph, not in per-network
+/// membership lists, so they fall through the `_` arm as a no-op.
 ///
-/// Callers must have already updated the buffer's tracked network id to
-/// `to_net` via `sync_fluid_entity_network`; this helper keeps the
-/// per-network membership lists consistent with that sync.
+/// **Caller contract**: the entity MUST currently live in `from_net`'s
+/// membership list. Today the only callers iterate
+/// `fluid_node_graph.entities_in_network(from_net)`, which preserves this
+/// invariant because detach paths (e.g., `disconnect_fluid_input_from_segment`)
+/// call `fluid_node_graph.detach_entity` before any split fires — detached
+/// buffers are never present in the iteration set. Callers must also have
+/// already pointed the buffer's tracked network id at `to_net` via
+/// `sync_fluid_entity_network`; this helper keeps the per-network
+/// membership lists consistent with that sync.
+///
+/// If the invariant breaks, `FluidNetwork::remove_consumer` / `remove_producer`
+/// debug-assert membership and the post-commit `Segment::sanity_check` run
+/// would fire. Nothing in this helper validates the invariant itself — the
+/// debug_assert inside the network primitive is the canonical guard.
 fn move_entity_between_networks(
     segment: &mut Segment,
     entity: &FluidEntityId,
@@ -105,6 +116,13 @@ fn move_entity_between_networks(
             let Ok(cid) = resolve_fluid_consumer(segment, factory_id, idx as usize) else {
                 return;
             };
+            #[cfg(feature = "sanity-check")]
+            debug_assert_eq!(
+                segment.fluid_buffers().consumer_network_id(cid),
+                Some(to_net),
+                "move_entity_between_networks called before sync_fluid_entity_network \
+                 (or on a detached buffer) — membership lists would desync",
+            );
             if let Some(old) = segment.fluid_network_mut(from_net) {
                 old.remove_consumer(cid);
             }
@@ -116,6 +134,13 @@ fn move_entity_between_networks(
             let Ok(pid) = resolve_fluid_producer(segment, factory_id, idx as usize) else {
                 return;
             };
+            #[cfg(feature = "sanity-check")]
+            debug_assert_eq!(
+                segment.fluid_buffers().producer_network_id(pid),
+                Some(to_net),
+                "move_entity_between_networks called before sync_fluid_entity_network \
+                 (or on a detached buffer) — membership lists would desync",
+            );
             if let Some(old) = segment.fluid_network_mut(from_net) {
                 old.remove_producer(pid);
             }

@@ -2935,11 +2935,21 @@ impl<'a> SegmentMutation<'a> {
         for (_, source_ref, node_ref) in ops.fluid_source_attaches {
             apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)?;
         }
-        // Factory fluid port ops — disconnects before connects so a
-        // same-batch "port move" (disconnect from old node + connect to
-        // new node on the same port) succeeds. Both block before
-        // `removals` so the factory + target node still exist when the
-        // refs resolve.
+        // Factory fluid port ops. Two constraints stack here:
+        //
+        //   (a) Disconnects run before connects so a same-batch "port move"
+        //       (disconnect old + connect new on the same port) succeeds
+        //       atomically. Without this, the connect would see the old
+        //       attachment and fail `AlreadyAttached`.
+        //
+        //   (b) Both blocks run before `removals` because
+        //       `apply_removal::Factory` cascades a full fluid-port detach
+        //       (tombstones buffers, clears network membership). If an
+        //       explicit `DisconnectFluidInput(f) + RemoveFactory(f)` pair
+        //       ran disconnect AFTER removal, the cascade would tombstone
+        //       `f` first and the explicit disconnect would abort with
+        //       `FactoryNotFound` — aborting the whole commit. See
+        //       `test_same_batch_disconnect_then_remove_factory_succeeds`.
         for (_, factory, port) in ops.fluid_port_input_disconnects {
             apply_fluid_port_input_disconnect(segment, factory, port, &mut result)?;
         }
@@ -3037,6 +3047,14 @@ impl<'a> SegmentMutation<'a> {
     /// `DependencyFailed` failure kind.
     ///
     /// The segment is always left in a valid state after this call.
+    ///
+    /// **Note on repeated `DependencyFailed` entries**: every op in the batch
+    /// that references a failed pending ref emits its own `DependencyFailed`
+    /// failure — the batch preserves op-order in `failures` rather than
+    /// deduping. A batch like `AddFactory(bad) + DisconnectFluidInput(pending)
+    /// + RemoveFactory(pending)` produces three entries: one `Direct`
+    /// (AddFactory) and two `DependencyFailed`. Callers that need a per-ref
+    /// cascade summary should dedupe by the root `op_index` themselves.
     pub fn commit_best_effort(self, registry: &SlotLimitConfigRegistry) -> BestEffortCommitResult {
         let mut result = CommitResult::default();
         let mut failures = Vec::new();
@@ -3120,96 +3138,54 @@ impl<'a> SegmentMutation<'a> {
         }
         // See the matching comment in `commit` for the ordering rationale:
         // disconnects run before connects so a same-batch "port move"
-        // (disconnect from old node + connect to new) succeeds. Both
-        // block before `removals` so the factory + target node still
-        // exist when the refs resolve.
+        // succeeds, AND both block before `removals` so the cascade
+        // doesn't tombstone the factory first. Unlike `recipe_ops` below
+        // (which does `dep_failed → resolve+is_valid silent-skip →
+        // apply`), the four port-op loops go `dep_failed → apply` with
+        // no is_valid skip. Safe today because `removals` runs AFTER
+        // these loops, so there's no way for the factory to be
+        // tombstoned mid-batch between the dep_failed check and the
+        // apply. If a future reorder moves `removals` earlier, add the
+        // is_valid skip for symmetry.
         for (op_index, factory, port) in ops.fluid_port_input_disconnects {
             if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
+                push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
             }
             if let Err(e) = apply_fluid_port_input_disconnect(segment, factory, port, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
+                push_direct_failure(&mut failures, op_index, e);
             }
         }
         for (op_index, factory, port) in ops.fluid_port_output_disconnects {
             if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
+                push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
             }
             if let Err(e) = apply_fluid_port_output_disconnect(segment, factory, port, &mut result)
             {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
+                push_direct_failure(&mut failures, op_index, e);
             }
         }
         for (op_index, factory, port, node) in ops.fluid_port_input_connects {
             if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
+                push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
             }
             if let Err(e) =
                 apply_fluid_port_input_connect(segment, factory, port, node, &mut result)
             {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
+                push_direct_failure(&mut failures, op_index, e);
             }
         }
         for (op_index, factory, port, node) in ops.fluid_port_output_connects {
             if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
+                push_dep_failure(&mut failures, op_index, dep_error);
                 continue;
             }
             if let Err(e) =
                 apply_fluid_port_output_connect(segment, factory, port, node, &mut result)
             {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
+                push_direct_failure(&mut failures, op_index, e);
             }
         }
         for (_, pending_id, spec) in ops.router_adds {
@@ -5428,6 +5404,38 @@ fn factory_ref_dep_failed(
         )),
         _ => None,
     }
+}
+
+/// Push a `FailureKind::DependencyFailed` entry into a best-effort failures
+/// vec. Shared by the many `dep_failed` guard blocks in `commit_best_effort`.
+fn push_dep_failure(
+    failures: &mut Vec<(usize, OperationFailure)>,
+    op_index: usize,
+    error: MutationError,
+) {
+    failures.push((
+        op_index,
+        OperationFailure {
+            error,
+            kind: FailureKind::DependencyFailed,
+        },
+    ));
+}
+
+/// Push a `FailureKind::Direct` entry into a best-effort failures vec.
+/// Shared by the many direct-apply error arms in `commit_best_effort`.
+fn push_direct_failure(
+    failures: &mut Vec<(usize, OperationFailure)>,
+    op_index: usize,
+    error: MutationError,
+) {
+    failures.push((
+        op_index,
+        OperationFailure {
+            error,
+            kind: FailureKind::Direct,
+        },
+    ));
 }
 
 fn storage_ref_dep_failed(

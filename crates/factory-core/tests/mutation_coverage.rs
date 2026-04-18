@@ -20,6 +20,36 @@ use factory_core::world::mutation::{
 };
 use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, SlotLimitConfigId, StorageId};
 
+/// Assert that `failures` has exactly one `StaleRef` entry at `op_index: 0`
+/// matching the expected kind and detail. Shared by the wire-ingress
+/// tombstone/mismatch tests so each test body stays focused on its
+/// setup rather than a 15-line match block.
+fn assert_single_stale_ref(
+    failures: &[factory_core::world::wire_ops::WireValidationError],
+    expected_kind: factory_core::world::wire_ops::WireRefKind,
+    expected_detail: factory_core::world::wire_ops::WireStaleRefDetail,
+    context: &str,
+) {
+    use factory_core::world::wire_ops::WireValidationError;
+    assert_eq!(
+        failures.len(),
+        1,
+        "{context}: must produce exactly one failure"
+    );
+    match &failures[0] {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error,
+        } => {
+            assert_eq!(*op_index, 0, "{context}: op_index must be 0");
+            assert_eq!(*kind, expected_kind, "{context}: wrong ref kind");
+            assert_eq!(*error, expected_detail, "{context}: wrong stale-ref detail");
+        }
+        other => panic!("{context}: expected StaleRef, got {other:?}"),
+    }
+}
+
 // =============================================================================
 // FactorySpec Builder Methods
 // =============================================================================
@@ -3770,9 +3800,7 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
 #[test]
 fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
     use factory_core::utils::builders::SegmentBuilder;
-    use factory_core::world::wire_ops::{
-        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
-    };
+    use factory_core::world::wire_ops::{MutationOp, WireRefKind, WireStaleRefDetail};
     use factory_core::world::{FluidNodeIdRef, Universe};
 
     let mut universe = Universe::new();
@@ -3790,26 +3818,14 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
         node: FluidNodeIdRef::existing(node_ref.local, 0),
     }];
 
-    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
-    assert_eq!(failures.len(), 1, "tombstoned node ref must be caught");
-    match &failures[0] {
-        WireValidationError::StaleRef {
-            op_index,
-            kind,
-            error,
-        } => {
-            assert_eq!(*op_index, 0);
-            assert_eq!(*kind, WireRefKind::FluidNode);
-            assert_eq!(
-                *error,
-                WireStaleRefDetail::NotFound {
-                    claimed_generation: 0,
-                },
-                "removed fluid node must surface NotFound",
-            );
-        }
-        other => panic!("expected StaleRef, got {:?}", other),
-    }
+    assert_single_stale_ref(
+        &universe.collect_wire_validation_failures(seg_id, &ops),
+        WireRefKind::FluidNode,
+        WireStaleRefDetail::NotFound {
+            claimed_generation: 0,
+        },
+        "removed fluid node",
+    );
 }
 
 /// Wire-ingress validation for the `node` arg on `ConnectFluidInput`: a
@@ -3821,9 +3837,7 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
 fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::mutation::PendingFactoryId;
-    use factory_core::world::wire_ops::{
-        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
-    };
+    use factory_core::world::wire_ops::{MutationOp, WireRefKind, WireStaleRefDetail};
     use factory_core::world::{FactoryIdRef, FluidNodeIdRef, Universe};
     use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
 
@@ -3860,26 +3874,14 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
         node: FluidNodeIdRef::existing(node_ref.local, 0),
     }];
 
-    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
-    assert_eq!(failures.len(), 1, "tombstoned node arg must be caught");
-    match &failures[0] {
-        WireValidationError::StaleRef {
-            op_index,
-            kind,
-            error,
-        } => {
-            assert_eq!(*op_index, 0);
-            assert_eq!(*kind, WireRefKind::FluidNode);
-            assert_eq!(
-                *error,
-                WireStaleRefDetail::NotFound {
-                    claimed_generation: 0,
-                },
-                "removed node on connect must surface NotFound",
-            );
-        }
-        other => panic!("expected StaleRef, got {:?}", other),
-    }
+    assert_single_stale_ref(
+        &universe.collect_wire_validation_failures(seg_id, &ops),
+        WireRefKind::FluidNode,
+        WireStaleRefDetail::NotFound {
+            claimed_generation: 0,
+        },
+        "removed node on connect",
+    );
 }
 
 // =============================================================================
@@ -3953,10 +3955,10 @@ fn test_same_batch_fluid_port_move_succeeds() {
     );
 }
 
-/// Best-effort cascade: when an `AddFactory` fails, downstream
-/// `ConnectFluidInput` / `DisconnectFluidInput` referencing the failed
-/// pending factory must emit `DependencyFailed` (not silent-skip, not
-/// Direct). Mirrors the same-shape check for `recipe_ops` / `edge_adds`.
+/// Best-effort cascade: when an `AddFactory` fails, downstream fluid-port
+/// ops (all four: connect/disconnect × input/output) referencing the
+/// failed pending factory must emit `DependencyFailed`, not silent-skip.
+/// Mirrors the same-shape check for `recipe_ops` / `edge_adds`.
 #[test]
 fn test_best_effort_fluid_port_dep_failed_cascades_from_failed_factory() {
     use factory_core::world::mutation::PendingFluidNodeId;
@@ -3967,17 +3969,20 @@ fn test_best_effort_fluid_port_dep_failed_cascades_from_failed_factory() {
     let mut mutation = segment.begin_mutation();
     let node = mutation.add_fluid_node();
     let bad_factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0, bad_cfg));
+    // Exercise all four port-op loops. Each must emit DependencyFailed
+    // because the factory pending-add failed upstream.
     mutation.connect_fluid_input(bad_factory, 0, node);
+    mutation.connect_fluid_output(bad_factory, 0, node);
     mutation.disconnect_fluid_input(bad_factory, 0);
+    mutation.disconnect_fluid_output(bad_factory, 0);
     let result = mutation.commit_best_effort_default();
 
     assert_eq!(node, PendingFluidNodeId(0));
-    // Three failure entries: AddFactory (Direct), ConnectFluidInput +
-    // DisconnectFluidInput (both DependencyFailed).
+    // Five failure entries: AddFactory (Direct) + 4 port ops (DepFailed).
     assert_eq!(
         result.failures.len(),
-        3,
-        "expected one Direct + two DepFailed"
+        5,
+        "expected one Direct + four DepFailed"
     );
     let direct_count = result
         .failures
@@ -3991,7 +3996,192 @@ fn test_best_effort_fluid_port_dep_failed_cascades_from_failed_factory() {
         .count();
     assert_eq!(direct_count, 1, "exactly one Direct failure (AddFactory)");
     assert_eq!(
-        dep_count, 2,
-        "both fluid port ops must cascade as DependencyFailed",
+        dep_count, 4,
+        "all four port ops must cascade as DependencyFailed",
+    );
+}
+
+/// Same-batch pair: `DisconnectFluidInput(f) + RemoveFactory(f)` must
+/// succeed under atomic commit. `apply_removal::Factory` cascades a full
+/// fluid-port detach, so if disconnect ran AFTER `removals` the cascade
+/// would tombstone the factory first and the explicit disconnect would
+/// abort with `FactoryNotFound` — aborting the whole commit. The ordering
+/// constraint in `commit` (disconnects before `removals`) is the reason
+/// this works; this test pins it.
+#[test]
+fn test_same_batch_disconnect_then_remove_factory_succeeds() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::Universe;
+    use factory_core::world::mutation::PendingFactoryId;
+    use factory_types::{CompactFluidVolume, FactoryRef, FluidRequirement, FluidType};
+
+    let water: FluidType = 1;
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+    let factory_id = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(spec);
+        })
+        .unwrap()
+        .unwrap()
+        .factory(PendingFactoryId(0))
+        .expect("factory added");
+    let factory = FactoryRef::new(seg_id, factory_id);
+    let (node, _) = universe.add_fluid_node(seg_id).unwrap();
+    universe.connect_fluid_input(factory, 0, node).unwrap();
+
+    // Pair disconnect + remove in one atomic batch. Succeeds iff
+    // disconnect runs before `removals` — the commit-ordering invariant.
+    universe
+        .mutate_segment(seg_id, |m| {
+            m.disconnect_fluid_input(factory_id, 0);
+            m.remove_factory(factory_id);
+        })
+        .unwrap()
+        .expect("disconnect+remove same-batch must succeed");
+
+    // Factory is gone.
+    let segment = universe.segment(seg_id).unwrap();
+    let segment = segment.lock().unwrap();
+    assert!(
+        !segment.factory_arrays().is_valid(factory_id),
+        "factory removed atomically with its port disconnect",
+    );
+}
+
+/// Disconnect-only batch (no corresponding connect): queuing just a
+/// disconnect on a currently-connected port must succeed standalone. The
+/// ordering reorder doesn't change this — disconnects without a paired
+/// connect were already supported pre-reorder.
+#[test]
+fn test_disconnect_only_batch_succeeds() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::Universe;
+    use factory_core::world::mutation::PendingFactoryId;
+    use factory_types::{CompactFluidVolume, FactoryRef, FluidRequirement, FluidType};
+
+    let water: FluidType = 1;
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+    let factory_id = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(spec);
+        })
+        .unwrap()
+        .unwrap()
+        .factory(PendingFactoryId(0))
+        .expect("factory added");
+    let factory = FactoryRef::new(seg_id, factory_id);
+    let (node, _) = universe.add_fluid_node(seg_id).unwrap();
+    universe.connect_fluid_input(factory, 0, node).unwrap();
+
+    let commit = universe
+        .mutate_segment(seg_id, |m| {
+            m.disconnect_fluid_input(factory_id, 0);
+        })
+        .unwrap()
+        .expect("disconnect-only batch must succeed");
+    assert_eq!(commit.fluid_port_disconnections.len(), 1);
+
+    // Port is now disconnected.
+    assert!(
+        universe.fluid_input_node(factory, 0).is_none(),
+        "disconnect-only batch cleared the input attachment",
+    );
+}
+
+/// Mixed-factory batch: one factory gets a connect, another gets a
+/// disconnect, in the same commit. The reorder (disconnects before
+/// connects) must not confuse the per-op factory refs — each factory's
+/// own ports are unaffected by the other's ops.
+#[test]
+fn test_mixed_factory_connect_disconnect_batch_succeeds() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::Universe;
+    use factory_core::world::mutation::PendingFactoryId;
+    use factory_types::{CompactFluidVolume, FactoryRef, FluidRequirement, FluidType};
+
+    let water: FluidType = 1;
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+    let factory_a = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(spec.clone());
+        })
+        .unwrap()
+        .unwrap()
+        .factory(PendingFactoryId(0))
+        .map(|id| FactoryRef::new(seg_id, id))
+        .expect("factory A added");
+    let factory_b = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(spec);
+        })
+        .unwrap()
+        .unwrap()
+        .factory(PendingFactoryId(0))
+        .map(|id| FactoryRef::new(seg_id, id))
+        .expect("factory B added");
+    let (node, _) = universe.add_fluid_node(seg_id).unwrap();
+    let (node_for_b, _) = universe.add_fluid_node(seg_id).unwrap();
+
+    // Factory A starts connected; factory B starts disconnected.
+    universe.connect_fluid_input(factory_a, 0, node).unwrap();
+
+    // Batch: disconnect A + connect B. Both must succeed.
+    universe
+        .mutate_segment(seg_id, |m| {
+            m.disconnect_fluid_input(factory_a.local, 0);
+            m.connect_fluid_input(factory_b.local, 0, node_for_b.local);
+        })
+        .unwrap()
+        .expect("mixed-factory batch must succeed");
+
+    assert!(
+        universe.fluid_input_node(factory_a, 0).is_none(),
+        "factory A disconnected",
+    );
+    assert!(
+        universe.fluid_input_node(factory_b, 0).is_some(),
+        "factory B connected",
     );
 }

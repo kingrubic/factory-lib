@@ -395,16 +395,18 @@ impl ValidatedFluidTankRef {
     }
 }
 
-/// Unforgeable wrapper over `FluidNodeRef` proving that a wire request's
-/// claimed node ID exists in the target segment's `FluidNodeGraph`.
-/// Construct via `Universe::validate_fluid_node_ref`.
+/// Wrapper over `FluidNodeRef` proving that a wire request's claimed node ID
+/// exists in the target segment's `FluidNodeGraph`. Construct via
+/// `Universe::validate_fluid_node_ref`.
 ///
-/// Fluid nodes use a monotonic counter for IDs (no slot reuse), so
-/// generation bumps are structurally impossible and `Mismatch` never
-/// fires — only `NotFound` (node never existed or was removed). The
-/// `Existing { id, generation }` wire form carries a generation for
-/// forward-compat with a future allocator that reuses slots, but today
-/// any claimed generation is accepted.
+/// **Does NOT prove identity.** Fluid nodes use a monotonic ID counter
+/// (no slot reuse), so generation bumps are structurally impossible and
+/// today's validator only checks existence — a claimed generation is
+/// accepted as-is. When a future slot-reusing allocator lands, this
+/// wrapper will also prove identity (generation match) and the sibling
+/// `ValidatedFluidTankRef` / `ValidatedPassiveFluidSourceRef` invariant
+/// will hold. Until then, callers should treat this as "existence
+/// checked" and not lean on identity guarantees.
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Debug)]
 pub(super) struct ValidatedFluidNodeRef(FluidNodeRef);

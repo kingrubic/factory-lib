@@ -142,7 +142,11 @@ impl PassiveFluidSourceArrays {
 }
 
 /// Error types for passive fluid source operations.
+/// `#[non_exhaustive]` so adding new variants (e.g., future
+/// `ShimInvariantBroken`-style internal-invariant reports) is a non-breaking
+/// change for downstream `match` arms.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PassiveFluidSourceError {
     /// The source ID does not exist.
     SourceNotFound(PassiveFluidSourceId),

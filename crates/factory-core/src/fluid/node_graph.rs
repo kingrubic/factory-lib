@@ -68,7 +68,12 @@ impl NetworkIdAllocator<FluidNetworkId> for FluidNetAlloc<'_> {
 }
 
 /// Error types for fluid node operations.
+///
+/// `#[non_exhaustive]` so adding new variants (e.g., future
+/// `ShimInvariantBroken`-style internal-invariant reports) is a non-breaking
+/// change for downstream `match` arms.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FluidNodeError {
     NodeNotFound(FluidNodeId),
     NetworkNotFound(FluidNetworkId),
