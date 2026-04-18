@@ -50,10 +50,10 @@ fn parallel_segments_produce_identical_results_per_tick() {
     let segment_1 = build_production_segment(power_node_id, cfg, &universe);
 
     let seg_0_id = universe
-        .add_segment(universe.default_world_id(), segment_0)
+        .add_segment(universe.sole_world().unwrap(), segment_0)
         .unwrap();
     let seg_1_id = universe
-        .add_segment(universe.default_world_id(), segment_1)
+        .add_segment(universe.sole_world().unwrap(), segment_1)
         .unwrap();
 
     // Run 100 ticks, verifying per-tick equivalence
@@ -105,13 +105,13 @@ fn parallel_execution_matches_sequential() {
     let cfg_seq = world_seq.add_slot_limit_config(SlotLimitConfig::unlimited());
     let seg_0_id_seq = world_seq
         .add_segment(
-            world_seq.default_world_id(),
+            world_seq.sole_world().unwrap(),
             build_production_segment(power_node_seq, cfg_seq, &world_seq),
         )
         .unwrap();
     let seg_1_id_seq = world_seq
         .add_segment(
-            world_seq.default_world_id(),
+            world_seq.sole_world().unwrap(),
             build_production_segment(power_node_seq, cfg_seq, &world_seq),
         )
         .unwrap();
@@ -131,13 +131,13 @@ fn parallel_execution_matches_sequential() {
     let cfg_par = world_par.add_slot_limit_config(SlotLimitConfig::unlimited());
     let seg_0_id_par = world_par
         .add_segment(
-            world_par.default_world_id(),
+            world_par.sole_world().unwrap(),
             build_production_segment(power_node_par, cfg_par, &world_par),
         )
         .unwrap();
     let seg_1_id_par = world_par
         .add_segment(
-            world_par.default_world_id(),
+            world_par.sole_world().unwrap(),
             build_production_segment(power_node_par, cfg_par, &world_par),
         )
         .unwrap();

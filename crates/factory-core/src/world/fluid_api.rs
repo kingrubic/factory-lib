@@ -2451,8 +2451,8 @@ mod sidecar_tests {
         let mut universe = Universe::new();
         let seg_id = universe
             .add_segment(
-                universe.default_world_id(),
-                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+                universe.sole_world().unwrap(),
+                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         (universe, seg_id)
@@ -2611,8 +2611,8 @@ mod fluid_tank_sidecar_tests {
         let mut universe = Universe::new();
         let seg_id = universe
             .add_segment(
-                universe.default_world_id(),
-                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+                universe.sole_world().unwrap(),
+                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
@@ -2734,8 +2734,8 @@ mod passive_fluid_source_sidecar_tests {
         let mut universe = Universe::new();
         let seg_id = universe
             .add_segment(
-                universe.default_world_id(),
-                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+                universe.sole_world().unwrap(),
+                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         (universe, seg_id)
@@ -2872,8 +2872,8 @@ mod fluid_consumer_sidecar_tests {
         let mut universe = Universe::new();
         let seg_id = universe
             .add_segment(
-                universe.default_world_id(),
-                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+                universe.sole_world().unwrap(),
+                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         (universe, seg_id)
@@ -2986,8 +2986,8 @@ mod fluid_producer_sidecar_tests {
         let mut universe = Universe::new();
         let seg_id = universe
             .add_segment(
-                universe.default_world_id(),
-                SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+                universe.sole_world().unwrap(),
+                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         (universe, seg_id)

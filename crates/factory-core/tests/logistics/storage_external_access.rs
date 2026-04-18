@@ -21,9 +21,9 @@ fn storage_info_returns_raw_slots() {
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -50,9 +50,9 @@ fn storage_info_nonexistent_returns_none() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     assert!(
@@ -75,9 +75,9 @@ fn storage_info_includes_cursor_positions() {
 
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -107,9 +107,9 @@ fn storage_set_slot_swap_different_type() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -133,9 +133,9 @@ fn storage_set_slot_merge_same_type() {
     let cfg64 = slot_cfg(&mut universe, 64);
     let segment = SegmentBuilder::new()
         .storage(10, cfg64)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -159,9 +159,9 @@ fn storage_set_slot_places_at_exact_index() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -187,9 +187,9 @@ fn storage_take_slot_removes_stack() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -215,9 +215,9 @@ fn storage_take_slot_empty_returns_none() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -235,9 +235,9 @@ fn storage_push_stacks_all_fit() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -257,9 +257,9 @@ fn storage_push_stacks_with_overflow() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(2, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -287,9 +287,9 @@ fn storage_pull_extracts_items() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage_with_items(cfg, ITEM_A, 50)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -311,9 +311,9 @@ fn storage_move_stack_to_empty_slot() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -336,9 +336,9 @@ fn storage_move_stack_swap_different_type() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -363,9 +363,9 @@ fn storage_move_stack_merge_same_type() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -395,9 +395,9 @@ fn storage_split_stack_to_empty_slot() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -420,9 +420,9 @@ fn storage_split_stack_rejects_different_type_target() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -458,10 +458,10 @@ fn push_into_empty_storage_wakes_downstream_belt() {
         .factory(FactoryBuilder::sink(vec![(ITEM_A, 1)], 5).with_power_consumer(power_node, 100))
         .storage(100, cfg)
         .connect_storage_to_factory(0, 0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -497,10 +497,10 @@ fn pull_from_full_storage_wakes_upstream_belt() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node, 100))
         .storage(2, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -535,10 +535,10 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
         .factory(FactoryBuilder::source(ITEM_B, 1, 5).with_power_consumer(power_node, 100))
         .storage(2, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -605,9 +605,9 @@ fn pull_fifo_returns_items_in_insertion_order() {
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -651,9 +651,9 @@ fn pull_lifo_returns_items_in_reverse_insertion_order() {
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -702,9 +702,9 @@ fn pull_lifo_partial_stacks_from_back() {
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -747,9 +747,9 @@ fn pull_lifo_multiple_stacks_drains_from_back() {
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
@@ -801,9 +801,9 @@ fn set_storage_mode_nonexistent_returns_none() {
 
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Valid storage exists
@@ -834,9 +834,9 @@ fn switching_mode_mid_use_changes_extraction_direction() {
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 

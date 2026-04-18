@@ -3,8 +3,8 @@
 //! Every method here threads an explicit `WorldId` (or a `PowerNodeRef` /
 //! `PowerNetworkRef` whose `world` field carries it). Power state is
 //! world-local (see `World` doc comment) — there is no implicit "default
-//! world" routing here. Callers that want the universe's initial world can
-//! get its id via `Universe::default_world_id()` and pass it explicitly.
+//! world" routing here. Callers that want a sole-world shortcut can get its
+//! id via `Universe::sole_world()` and pass it explicitly.
 //!
 //! Cross-world Ref-based helpers (e.g. `connect_power_nodes`) reject
 //! mismatched-world inputs with [`PowerNodeError::CrossWorldConnection`].

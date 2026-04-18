@@ -10,6 +10,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Future Work](docs/claude/future-work.md) — serialization notes
 - [Review Checklists](docs/claude/review-checklists.md) — Rust quality + domain checklists for code review
 - [Networking](docs/claude/networking.md) — client-server architecture, protocol messages, mutation flow
+- [ID Generation Sidecar](docs/claude/id-generation.md) — narrow IDs + per-array sidecars + `Validated*Ref` ingress (why not `{index, gen}` types)
+- [Scope Boundaries](docs/claude/scope-boundaries.md) — what this library does and does not do (sim only, not renderer)
 
 ## Build and Test Commands
 

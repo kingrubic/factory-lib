@@ -67,7 +67,8 @@ pub trait DenseId: Copy {
 /// define_simple_id!(FlightId, u32);
 /// ```
 macro_rules! define_simple_id {
-    ($name:ident, $inner:ty) => {
+    ($(#[$meta:meta])* $name:ident, $inner:ty) => {
+        $(#[$meta])*
         #[derive(
             Debug,
             Clone,
@@ -511,7 +512,25 @@ define_simple_id!(SlotLimitConfigId, u32);
 // World ID (Universe-scoped)
 // =============================================================================
 
-define_simple_id!(WorldId, u16);
+define_simple_id!(
+    /// Identifier for a world within a `Universe`.
+    ///
+    /// # Invariant
+    ///
+    /// Worlds are **never removed** once created. Slot reuse is not possible,
+    /// so `WorldId` is a monotonically assigned counter with no generation
+    /// sidecar — unlike segment-local IDs (see [`SegmentId`] and the
+    /// `docs/claude/id-generation.md` reference doc).
+    ///
+    /// If world removal becomes a requirement, this invariant must be broken
+    /// by adding a `world_generations: Vec<u16>` sidecar on `Universe` plus a
+    /// `ValidatedWorldRef` ingress type, following the pattern documented for
+    /// segment-local IDs. Until then, callers may assume any obtained
+    /// `WorldId` remains valid for the lifetime of the universe it was minted
+    /// in.
+    WorldId,
+    u16
+);
 
 impl WorldId {
     /// Returns the slot index as `usize` for array indexing.

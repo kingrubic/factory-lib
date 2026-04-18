@@ -47,11 +47,11 @@ fn build_test_registry(max_id: SlotLimitConfigId) -> SlotLimitConfigRegistry {
 }
 
 fn create_segment_power_network(universe: &mut Universe) -> (PowerNodeRef, PowerNetworkRef) {
-    let power_node_id = universe.add_power_node(universe.default_world_id());
+    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 500);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 500);
     universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("power node should exist");
@@ -214,7 +214,7 @@ fn drone_mid_flight_roundtrip() {
         cfg,
     );
     let seg_0_id = universe
-        .add_segment(universe.default_world_id(), segment_0)
+        .add_segment(universe.sole_world().unwrap(), segment_0)
         .unwrap();
 
     // Demander at distance 50.
@@ -225,7 +225,7 @@ fn drone_mid_flight_roundtrip() {
         cfg,
     );
     let seg_1_id = universe
-        .add_segment(universe.default_world_id(), segment_1)
+        .add_segment(universe.sole_world().unwrap(), segment_1)
         .unwrap();
 
     // Run enough ticks for drones to start flying (capacity broadcast ~10 ticks

@@ -24,9 +24,9 @@ const ITEM_C: ItemType = 3;
 /// Creates a universe with power, a drone network, and a slot limit config.
 fn setup_world() -> (Universe, PowerNodeRef, PowerNetworkRef, SlotLimitConfigId) {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.default_world_id());
+    let power_node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50_000);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50_000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     universe.add_drone_network();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -35,9 +35,9 @@ fn setup_world() -> (Universe, PowerNodeRef, PowerNetworkRef, SlotLimitConfigId)
 
 /// Creates a second power node + network in the same universe for a second segment.
 fn add_second_power(universe: &mut Universe) -> (PowerNodeRef, PowerNetworkRef) {
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let net = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50_000);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50_000);
     universe.attach_passive_generator(_gen, node).unwrap();
     (node, net)
 }
@@ -203,9 +203,9 @@ fn reserved_incoming_prevents_double_dispatch() {
     // Segment A: supply station pre-filled with items
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     universe
@@ -224,9 +224,9 @@ fn reserved_incoming_prevents_double_dispatch() {
     // Segment B: demand station with capacity=50, min_batch=1
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
@@ -271,9 +271,9 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
     // Build segment with storage
     let segment = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Add demand station (capacity=100, min_batch=50) → belt → storage
@@ -373,9 +373,9 @@ fn cargo_delivery_clears_reservation() {
     // Segment A: supply station pre-filled
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     universe
@@ -394,9 +394,9 @@ fn cargo_delivery_clears_reservation() {
     // Segment B: demand station (capacity=100, min_batch=1)
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
@@ -464,9 +464,9 @@ fn items_never_exceed_capacity_stress() {
     // Segment A: supply station with lots of items
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     universe
@@ -485,9 +485,9 @@ fn items_never_exceed_capacity_stress() {
     // Segment B: demand station with small capacity (20)
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
@@ -528,9 +528,9 @@ fn stale_reservation_timeout_cleanup() {
     // Segment A: supply station pre-filled (will be removed later)
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     universe
@@ -549,9 +549,9 @@ fn stale_reservation_timeout_cleanup() {
     // Segment B: demand station
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
@@ -616,9 +616,9 @@ fn multi_slot_station_independent_reservations() {
     // Segment A: supply for ITEM_A
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
     universe
         .mutate_segment(seg_a_id, |m| {
@@ -638,9 +638,9 @@ fn multi_slot_station_independent_reservations() {
     // Segment B: supply for ITEM_B
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
     universe
         .mutate_segment(seg_b_id, |m| {
@@ -660,9 +660,9 @@ fn multi_slot_station_independent_reservations() {
     // Segment C: supply for ITEM_C
     let segment_c = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_c_id = universe
-        .add_segment(universe.default_world_id(), segment_c)
+        .add_segment(universe.sole_world().unwrap(), segment_c)
         .unwrap();
     universe
         .mutate_segment(seg_c_id, |m| {
@@ -683,9 +683,9 @@ fn multi_slot_station_independent_reservations() {
     let (_power_node_d, power_net_d) = add_second_power(&mut universe);
     let segment_d = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_d_id = universe
-        .add_segment(universe.default_world_id(), segment_d)
+        .add_segment(universe.sole_world().unwrap(), segment_d)
         .unwrap();
     universe
         .mutate_segment(seg_d_id, |m| {
@@ -743,9 +743,9 @@ fn full_to_not_full_resumes_demand() {
     // Segment A: supply station pre-filled
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
     universe
         .mutate_segment(seg_a_id, |m| {
@@ -765,9 +765,9 @@ fn full_to_not_full_resumes_demand() {
     // Segment B: demand station → belt → storage (belt drains items)
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     let result = universe
@@ -855,9 +855,9 @@ fn high_throughput_sustained_flow() {
     // Segment A: source factory → belt → supply station
     let segment_a = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node_a, 100))
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     universe
@@ -876,9 +876,9 @@ fn high_throughput_sustained_flow() {
     // Segment B: second source factory → belt → supply station
     let segment_b = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node_b, 100))
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
@@ -897,9 +897,9 @@ fn high_throughput_sustained_flow() {
     // Segment C: demand station → belt → storage (acts as a sink)
     let segment_c = SegmentBuilder::new()
         .storage(5000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_c_id = universe
-        .add_segment(universe.default_world_id(), segment_c)
+        .add_segment(universe.sole_world().unwrap(), segment_c)
         .unwrap();
 
     universe

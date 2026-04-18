@@ -19,12 +19,12 @@ use factory_core::world::Universe;
 fn buffer_charges_from_surplus_and_reports_stats() {
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 500);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 500);
     universe.attach_energy_buffer(buf, node).unwrap();
 
     // 200W surplus/tick, no consumers → charges 200J per tick, capped at 500J
@@ -33,7 +33,7 @@ fn buffer_charges_from_surplus_and_reports_stats() {
     }
 
     let info = universe
-        .energy_buffer_info(universe.default_world_id(), buf)
+        .energy_buffer_info(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(info.charge, 500); // Capped at capacity
 
@@ -47,12 +47,12 @@ fn buffer_charges_from_surplus_and_reports_stats() {
 fn buffer_charges_from_surplus() {
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     universe.attach_energy_buffer(buf, node).unwrap();
 
     // No consumers: all 100W goes to pool each tick
@@ -81,9 +81,9 @@ fn buffer_charges_from_surplus() {
 fn no_pool_without_buffers() {
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
     // No buffers attached — surplus should not create phantom pool
@@ -103,12 +103,12 @@ fn no_pool_without_buffers() {
 fn detach_retains_proportional_charge_single_buffer() {
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     universe.attach_energy_buffer(buf, node).unwrap();
 
     // Charge for 5 ticks → pool = 500
@@ -119,7 +119,7 @@ fn detach_retains_proportional_charge_single_buffer() {
 
     // Detach: single buffer gets 100% of pool
     let retained = universe
-        .detach_energy_buffer(universe.default_world_id(), buf)
+        .detach_energy_buffer(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(retained, 500);
 
@@ -129,7 +129,7 @@ fn detach_retains_proportional_charge_single_buffer() {
 
     // Buffer remembers its charge
     let info = universe
-        .energy_buffer_info(universe.default_world_id(), buf)
+        .energy_buffer_info(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(info.charge, 500);
     assert!(info.node.is_none());
@@ -140,14 +140,14 @@ fn detach_retains_proportional_charge_single_buffer() {
 fn detach_retains_proportional_charge_multiple_buffers() {
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
     // Two buffers: 1000J and 3000J capacity
-    let buf_small = universe.add_energy_buffer(universe.default_world_id(), 1000);
-    let buf_large = universe.add_energy_buffer(universe.default_world_id(), 3000);
+    let buf_small = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
+    let buf_large = universe.add_energy_buffer(universe.sole_world().unwrap(), 3000);
     universe.attach_energy_buffer(buf_small, node).unwrap();
     universe.attach_energy_buffer(buf_large, node).unwrap();
 
@@ -160,7 +160,7 @@ fn detach_retains_proportional_charge_multiple_buffers() {
 
     // Detach small buffer (1000/4000 = 25% of pool = 250)
     let retained = universe
-        .detach_energy_buffer(universe.default_world_id(), buf_small)
+        .detach_energy_buffer(universe.sole_world().unwrap(), buf_small)
         .unwrap();
     assert_eq!(retained, 250);
 
@@ -175,12 +175,12 @@ fn reattach_to_different_network() {
     let mut universe = Universe::new_sequential();
 
     // Network A: charge a buffer
-    let node_a = universe.add_power_node(universe.default_world_id());
+    let node_a = universe.add_power_node(universe.sole_world().unwrap());
     let network_a = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node_a).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     universe.attach_energy_buffer(buf, node_a).unwrap();
 
     for _ in 0..5 {
@@ -190,12 +190,12 @@ fn reattach_to_different_network() {
 
     // Detach from network A
     let retained = universe
-        .detach_energy_buffer(universe.default_world_id(), buf)
+        .detach_energy_buffer(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(retained, 500);
 
     // Network B: separate network
-    let node_b = universe.add_power_node(universe.default_world_id());
+    let node_b = universe.add_power_node(universe.sole_world().unwrap());
     let network_b = universe.network_for_node(node_b).unwrap();
     assert_ne!(network_a, network_b);
 
@@ -214,12 +214,12 @@ fn reattach_to_different_network() {
 fn remove_buffer_while_attached() {
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     universe.attach_energy_buffer(buf, node).unwrap();
 
     for _ in 0..5 {
@@ -229,7 +229,7 @@ fn remove_buffer_while_attached() {
 
     // Remove while attached — should detach and clean up
     let info = universe
-        .remove_energy_buffer(universe.default_world_id(), buf)
+        .remove_energy_buffer(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(info.capacity, 1000);
     assert_eq!(info.charge, 500);
@@ -242,7 +242,7 @@ fn remove_buffer_while_attached() {
     // Buffer no longer exists
     assert!(
         universe
-            .energy_buffer_info(universe.default_world_id(), buf)
+            .energy_buffer_info(universe.sole_world().unwrap(), buf)
             .is_none()
     );
 }
@@ -251,9 +251,9 @@ fn remove_buffer_while_attached() {
 fn remove_unattached_buffer() {
     let mut universe = Universe::new_sequential();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     let info = universe
-        .remove_energy_buffer(universe.default_world_id(), buf)
+        .remove_energy_buffer(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(info.capacity, 1000);
     assert_eq!(info.charge, 0);
@@ -262,7 +262,7 @@ fn remove_unattached_buffer() {
     // Double remove returns error
     assert!(
         universe
-            .remove_energy_buffer(universe.default_world_id(), buf)
+            .remove_energy_buffer(universe.sole_world().unwrap(), buf)
             .is_err()
     );
 }
@@ -276,11 +276,11 @@ fn network_merge_combines_pools() {
     let mut universe = Universe::new_sequential();
 
     // Network A: buffer with charge
-    let node_a = universe.add_power_node(universe.default_world_id());
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node_a).unwrap();
 
-    let buf_a = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf_a = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     universe.attach_energy_buffer(buf_a, node_a).unwrap();
 
     for _ in 0..3 {
@@ -289,11 +289,11 @@ fn network_merge_combines_pools() {
     // Network A pool: level=300, capacity=1000
 
     // Network B: buffer with charge
-    let node_b = universe.add_power_node(universe.default_world_id());
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
+    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
     universe.attach_passive_generator(_gen, node_b).unwrap();
 
-    let buf_b = universe.add_energy_buffer(universe.default_world_id(), 2000);
+    let buf_b = universe.add_energy_buffer(universe.sole_world().unwrap(), 2000);
     universe.attach_energy_buffer(buf_b, node_b).unwrap();
 
     for _ in 0..4 {
@@ -309,7 +309,7 @@ fn network_merge_combines_pools() {
     // Surviving network should have combined pools
     let surviving_network = merge_result.connection.resulting_network;
     let surviving_ref =
-        factory_types::PowerNetworkRef::new(universe.default_world_id(), surviving_network);
+        factory_types::PowerNetworkRef::new(universe.sole_world().unwrap(), surviving_network);
     let stats = universe.network_stats(surviving_ref).unwrap();
     assert_eq!(stats.pool_capacity, 3000); // 1000 + 2000
     // Pool levels: A had 700 (300 + 4*100), B had 800 (4*200)
@@ -325,17 +325,17 @@ fn network_split_redistributes_pool() {
     let mut universe = Universe::new_sequential();
 
     // Create two nodes and connect them
-    let node_a = universe.add_power_node(universe.default_world_id());
-    let node_b = universe.add_power_node(universe.default_world_id());
+    let node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let node_b = universe.add_power_node(universe.sole_world().unwrap());
     universe.connect_power_nodes(node_a, node_b).unwrap();
 
     let network = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node_a).unwrap();
 
     // Attach buffers to different nodes
-    let buf_a = universe.add_energy_buffer(universe.default_world_id(), 1000);
-    let buf_b = universe.add_energy_buffer(universe.default_world_id(), 3000);
+    let buf_a = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
+    let buf_b = universe.add_energy_buffer(universe.sole_world().unwrap(), 3000);
     universe.attach_energy_buffer(buf_a, node_a).unwrap();
     universe.attach_energy_buffer(buf_b, node_b).unwrap();
 
@@ -385,12 +385,12 @@ fn network_split_redistributes_pool() {
 fn node_removal_detaches_buffers() {
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     universe.attach_energy_buffer(buf, node).unwrap();
 
     for _ in 0..5 {
@@ -402,7 +402,7 @@ fn node_removal_detaches_buffers() {
     universe.remove_power_node(node).unwrap();
 
     let info = universe
-        .energy_buffer_info(universe.default_world_id(), buf)
+        .energy_buffer_info(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(info.charge, 500);
     assert!(info.node.is_none());
@@ -417,10 +417,10 @@ fn node_removal_detaches_buffers() {
 fn attach_already_attached_returns_error() {
     let mut universe = Universe::new_sequential();
 
-    let node_a = universe.add_power_node(universe.default_world_id());
-    let node_b = universe.add_power_node(universe.default_world_id());
+    let node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let node_b = universe.add_power_node(universe.sole_world().unwrap());
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     universe.attach_energy_buffer(buf, node_a).unwrap();
 
     // Trying to attach again should return AlreadyAttached
@@ -435,10 +435,10 @@ fn attach_to_nonexistent_node_returns_error() {
     use factory_types::{PowerNodeId, PowerNodeRef};
 
     let mut universe = Universe::new_sequential();
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
 
     let bad_node_local = PowerNodeId(999);
-    let bad_node = PowerNodeRef::new(universe.default_world_id(), bad_node_local);
+    let bad_node = PowerNodeRef::new(universe.sole_world().unwrap(), bad_node_local);
     assert_eq!(
         universe.attach_energy_buffer(buf, bad_node),
         Err(EnergyBufferError::NodeNotFound(bad_node_local)),
@@ -450,7 +450,7 @@ fn attach_nonexistent_buffer_returns_error() {
     use factory_types::EnergyBufferId;
 
     let mut universe = Universe::new_sequential();
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
 
     let bad_buf = EnergyBufferId::new(999);
     assert_eq!(
@@ -462,12 +462,12 @@ fn attach_nonexistent_buffer_returns_error() {
 #[test]
 fn detach_unattached_returns_none() {
     let mut universe = Universe::new_sequential();
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
 
     // Not attached — detach should return error
     assert!(
         universe
-            .detach_energy_buffer(universe.default_world_id(), buf)
+            .detach_energy_buffer(universe.sole_world().unwrap(), buf)
             .is_err()
     );
 }
@@ -482,23 +482,23 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
     // so satisfaction stayed at the brownout value until the next unrelated event.
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50);
+    let node = universe.add_power_node(universe.sole_world().unwrap());
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
     universe.attach_passive_generator(_gen, node).unwrap();
 
     // Charge a buffer on a separate node, then detach it
-    let node2 = universe.add_power_node(universe.default_world_id());
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
+    let node2 = universe.add_power_node(universe.sole_world().unwrap());
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
     universe.attach_passive_generator(_gen, node2).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 5000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 5000);
     universe.attach_energy_buffer(buf, node2).unwrap();
     for _ in 0..10 {
         universe.run();
     }
     // buf has 2000J charge (200W * 10 ticks)
     let retained = universe
-        .detach_energy_buffer(universe.default_world_id(), buf)
+        .detach_energy_buffer(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(retained, 2000);
 
@@ -511,7 +511,7 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
     // Instead, test the underlying mechanism: attach a charged buffer to a
     // network that currently has 0 production and no consumers.
     // satisfaction should change from 0 to 1024 after attach.
-    let node3 = universe.add_power_node(universe.default_world_id());
+    let node3 = universe.add_power_node(universe.sole_world().unwrap());
     let network3 = universe.network_for_node(node3).unwrap();
     // Empty network: satisfaction = 0 (no production, no consumption)
     universe.run(); // update the network
@@ -531,12 +531,12 @@ fn detach_draining_pool_triggers_brownout_on_next_tick() {
     // Bug: removing all pool energy between ticks didn't set dirty.
     let mut universe = Universe::new_sequential();
 
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
     universe.attach_passive_generator(_gen, node).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 10000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 10000);
     universe.attach_energy_buffer(buf, node).unwrap();
 
     // Charge the pool
@@ -551,7 +551,7 @@ fn detach_draining_pool_triggers_brownout_on_next_tick() {
 
     // Detach buffer → pool drops to 0 (all energy removed)
     universe
-        .detach_energy_buffer(universe.default_world_id(), buf)
+        .detach_energy_buffer(universe.sole_world().unwrap(), buf)
         .unwrap();
     assert_eq!(universe.network_stats(network).unwrap().pool_level, 0);
 
@@ -577,19 +577,19 @@ fn node_removal_split_preserves_buffer_pools() {
     let mut universe = Universe::new_sequential();
 
     // Create a chain: A — B — C (B is a bridge node)
-    let node_a = universe.add_power_node(universe.default_world_id());
-    let node_b = universe.add_power_node(universe.default_world_id());
-    let node_c = universe.add_power_node(universe.default_world_id());
+    let node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_c = universe.add_power_node(universe.sole_world().unwrap());
     universe.connect_power_nodes(node_a, node_b).unwrap();
     universe.connect_power_nodes(node_b, node_c).unwrap();
 
     let network = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node_a).unwrap();
 
     // Attach buffers to nodes A and C
-    let buf_a = universe.add_energy_buffer(universe.default_world_id(), 1000);
-    let buf_c = universe.add_energy_buffer(universe.default_world_id(), 3000);
+    let buf_a = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
+    let buf_c = universe.add_energy_buffer(universe.sole_world().unwrap(), 3000);
     universe.attach_energy_buffer(buf_a, node_a).unwrap();
     universe.attach_energy_buffer(buf_c, node_c).unwrap();
 
@@ -630,13 +630,13 @@ fn node_removal_split_preserves_buffer_pools() {
 
     // Buffers are still queryable
     let info_a = universe
-        .energy_buffer_info(universe.default_world_id(), buf_a)
+        .energy_buffer_info(universe.sole_world().unwrap(), buf_a)
         .unwrap();
     assert!(info_a.node.is_some());
     assert!(info_a.network.is_some());
 
     let info_c = universe
-        .energy_buffer_info(universe.default_world_id(), buf_c)
+        .energy_buffer_info(universe.sole_world().unwrap(), buf_c)
         .unwrap();
     assert!(info_c.node.is_some());
     assert!(info_c.network.is_some());
@@ -647,15 +647,15 @@ fn node_removal_no_split_preserves_network() {
     // Removing a leaf node shouldn't cause problems
     let mut universe = Universe::new_sequential();
 
-    let node_a = universe.add_power_node(universe.default_world_id());
-    let node_b = universe.add_power_node(universe.default_world_id());
+    let node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let node_b = universe.add_power_node(universe.sole_world().unwrap());
     universe.connect_power_nodes(node_a, node_b).unwrap();
 
     let network = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, node_a).unwrap();
 
-    let buf = universe.add_energy_buffer(universe.default_world_id(), 1000);
+    let buf = universe.add_energy_buffer(universe.sole_world().unwrap(), 1000);
     universe.attach_energy_buffer(buf, node_a).unwrap();
 
     for _ in 0..5 {
@@ -679,19 +679,19 @@ fn node_removal_with_buffers_on_bridge_and_surviving_nodes() {
     // have their pools redistributed across the split networks.
     let mut universe = Universe::new_sequential();
 
-    let node_a = universe.add_power_node(universe.default_world_id());
-    let node_b = universe.add_power_node(universe.default_world_id());
-    let node_c = universe.add_power_node(universe.default_world_id());
+    let node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_c = universe.add_power_node(universe.sole_world().unwrap());
     universe.connect_power_nodes(node_a, node_b).unwrap();
     universe.connect_power_nodes(node_b, node_c).unwrap();
 
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
 
     universe.attach_passive_generator(_gen, node_a).unwrap();
 
     // Buffer on bridge (B), buffer on leaf (A)
-    let buf_bridge = universe.add_energy_buffer(universe.default_world_id(), 500);
-    let buf_leaf = universe.add_energy_buffer(universe.default_world_id(), 500);
+    let buf_bridge = universe.add_energy_buffer(universe.sole_world().unwrap(), 500);
+    let buf_leaf = universe.add_energy_buffer(universe.sole_world().unwrap(), 500);
     universe.attach_energy_buffer(buf_bridge, node_b).unwrap();
     universe.attach_energy_buffer(buf_leaf, node_a).unwrap();
 
@@ -705,14 +705,14 @@ fn node_removal_with_buffers_on_bridge_and_surviving_nodes() {
 
     // buf_bridge should be detached with its proportional share (500/1000 = 50% = 500)
     let bridge_info = universe
-        .energy_buffer_info(universe.default_world_id(), buf_bridge)
+        .energy_buffer_info(universe.sole_world().unwrap(), buf_bridge)
         .unwrap();
     assert!(bridge_info.node.is_none());
     assert_eq!(bridge_info.charge, 500);
 
     // buf_leaf still attached to node_a's new network with remaining pool
     let leaf_info = universe
-        .energy_buffer_info(universe.default_world_id(), buf_leaf)
+        .energy_buffer_info(universe.sole_world().unwrap(), buf_leaf)
         .unwrap();
     assert!(leaf_info.node.is_some());
     assert_eq!(leaf_info.charge, 500); // Remaining 500 in pool, buf_leaf is 100% of remaining capacity

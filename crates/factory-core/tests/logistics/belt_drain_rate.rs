@@ -19,7 +19,7 @@ fn setup_source_belt_storage(
 ) -> (Universe, factory_types::SegmentId, factory_types::StorageId) {
     let mut universe = Universe::new();
     let segment_id = universe
-        .add_segment(universe.default_world_id(), empty_segment())
+        .add_segment(universe.sole_world().unwrap(), empty_segment())
         .unwrap();
     let cfg_id = slot_cfg(&mut universe, 100);
 

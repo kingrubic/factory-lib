@@ -277,7 +277,7 @@ fn build_source_segment(
     let edges = fan_in_edges(0, 0, n, 0, INTER_BELT_LEN, BELT_SPEED);
     builder = apply_edges(builder, edges);
 
-    let segment = builder.build_for_world(universe, universe.default_world_id());
+    let segment = builder.build_for_world(universe, universe.sole_world().unwrap());
     SimpleSegmentLayout { segment }
 }
 
@@ -321,7 +321,7 @@ fn build_single_row_segment(
     let edges = fan_in_edges(0, 0, n, 1, INTER_BELT_LEN, BELT_SPEED);
     builder = apply_edges(builder, edges);
 
-    let segment = builder.build_for_world(universe, universe.default_world_id());
+    let segment = builder.build_for_world(universe, universe.sole_world().unwrap());
     SimpleSegmentLayout { segment }
 }
 
@@ -529,11 +529,11 @@ fn main() {
     let mut power_nodes: Vec<PowerNodeRef> = Vec::new();
     let mut power_nets: Vec<PowerNetworkRef> = Vec::new();
     for _ in 0..8 {
-        let node = universe.add_power_node(universe.default_world_id());
+        let node = universe.add_power_node(universe.sole_world().unwrap());
         let net = universe.network_for_node(node).unwrap();
         // Generous power budget (factories run at full speed)
         let pg = universe.add_passive_generator(
-            universe.default_world_id(),
+            universe.sole_world().unwrap(),
             ((n as u64) * ENERGY_PER_TICK * 20) as u32,
         );
         universe.attach_passive_generator(pg, node).unwrap();
@@ -548,50 +548,50 @@ fn main() {
     // Segment 0: N source factories → ITEM_1 (×1 per cycle)
     let seg0_layout = build_source_segment(n, power_nodes[0], cfg, &universe);
     let seg0_id = universe
-        .add_segment(universe.default_world_id(), seg0_layout.segment)
+        .add_segment(universe.sole_world().unwrap(), seg0_layout.segment)
         .unwrap();
 
     // Segments 1-7: linear pass-through chain (each 1:1 processor)
     let seg1_layout =
         build_single_row_segment(n, ITEM_1, 1, ITEM_2, 1, power_nodes[1], cfg, &universe);
     let seg1_id = universe
-        .add_segment(universe.default_world_id(), seg1_layout.segment)
+        .add_segment(universe.sole_world().unwrap(), seg1_layout.segment)
         .unwrap();
 
     let seg2_layout =
         build_single_row_segment(n, ITEM_2, 1, ITEM_3, 1, power_nodes[2], cfg, &universe);
     let seg2_id = universe
-        .add_segment(universe.default_world_id(), seg2_layout.segment)
+        .add_segment(universe.sole_world().unwrap(), seg2_layout.segment)
         .unwrap();
 
     let seg3_layout =
         build_single_row_segment(n, ITEM_3, 1, ITEM_4, 1, power_nodes[3], cfg, &universe);
     let seg3_id = universe
-        .add_segment(universe.default_world_id(), seg3_layout.segment)
+        .add_segment(universe.sole_world().unwrap(), seg3_layout.segment)
         .unwrap();
 
     let seg4_layout =
         build_single_row_segment(n, ITEM_4, 1, ITEM_5, 1, power_nodes[4], cfg, &universe);
     let seg4_id = universe
-        .add_segment(universe.default_world_id(), seg4_layout.segment)
+        .add_segment(universe.sole_world().unwrap(), seg4_layout.segment)
         .unwrap();
 
     let seg5_layout =
         build_single_row_segment(n, ITEM_5, 1, ITEM_6, 1, power_nodes[5], cfg, &universe);
     let seg5_id = universe
-        .add_segment(universe.default_world_id(), seg5_layout.segment)
+        .add_segment(universe.sole_world().unwrap(), seg5_layout.segment)
         .unwrap();
 
     let seg6_layout =
         build_single_row_segment(n, ITEM_6, 1, ITEM_7, 1, power_nodes[6], cfg, &universe);
     let seg6_id = universe
-        .add_segment(universe.default_world_id(), seg6_layout.segment)
+        .add_segment(universe.sole_world().unwrap(), seg6_layout.segment)
         .unwrap();
 
     let seg7_layout =
         build_single_row_segment(n, ITEM_7, 1, FINAL_ITEM, 1, power_nodes[7], cfg, &universe);
     let seg7_id = universe
-        .add_segment(universe.default_world_id(), seg7_layout.segment)
+        .add_segment(universe.sole_world().unwrap(), seg7_layout.segment)
         .unwrap();
 
     eprintln!("All 8 segments built and added to universe.");

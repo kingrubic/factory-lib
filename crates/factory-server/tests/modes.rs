@@ -24,14 +24,14 @@ fn test_world() -> Universe {
     let mut universe = Universe::new();
     universe
         .insert_segment(
-            universe.default_world_id(),
+            universe.sole_world().unwrap(),
             SegmentId::new(0, 0),
             empty_segment(),
         )
         .unwrap();
     universe
         .insert_segment(
-            universe.default_world_id(),
+            universe.sole_world().unwrap(),
             SegmentId::new(1, 0),
             empty_segment(),
         )

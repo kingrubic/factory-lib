@@ -82,7 +82,7 @@ fn main() {
 
     let mut client = ListenHost::new();
     let segment_id = client
-        .add_segment(client.default_world_id(), segment)
+        .add_segment(client.sole_world().unwrap(), segment)
         .unwrap();
 
     // Timing configuration

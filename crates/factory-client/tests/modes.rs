@@ -42,7 +42,7 @@ fn offline_client_runs_ticks() {
     // Add a segment
     client
         .insert_segment(
-            client.default_world_id(),
+            client.sole_world().unwrap(),
             SegmentId::new(0, 0),
             empty_segment(),
         )
@@ -67,21 +67,21 @@ fn offline_client_multiple_segments() {
     // Add multiple segments
     client
         .insert_segment(
-            client.default_world_id(),
+            client.sole_world().unwrap(),
             SegmentId::new(0, 0),
             empty_segment(),
         )
         .unwrap();
     client
         .insert_segment(
-            client.default_world_id(),
+            client.sole_world().unwrap(),
             SegmentId::new(1, 0),
             empty_segment(),
         )
         .unwrap();
     client
         .insert_segment(
-            client.default_world_id(),
+            client.sole_world().unwrap(),
             SegmentId::new(2, 0),
             empty_segment(),
         )
@@ -101,7 +101,7 @@ fn offline_client_services_integration() {
     // Add a segment
     let segment_id = SegmentId::new(42, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     // Initially no caches
@@ -129,7 +129,7 @@ fn offline_client_world_access() {
     // Add segment via client
     client
         .insert_segment(
-            client.default_world_id(),
+            client.sole_world().unwrap(),
             SegmentId::new(0, 0),
             empty_segment(),
         )
@@ -141,7 +141,7 @@ fn offline_client_world_access() {
     // Mutate universe directly
     client
         .insert_segment(
-            client.default_world_id(),
+            client.sole_world().unwrap(),
             SegmentId::new(1, 0),
             empty_segment(),
         )
@@ -195,7 +195,7 @@ fn belt_observation_sees_items_moving() {
             ITEM_SIZE as BeltDistance * belt_slots,
             ITEM_SIZE as BeltSpeed,
         ))
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     // Verify the segment is properly constructed
     assert_eq!(segment.factory_count(), 1, "should have 1 factory");
@@ -204,7 +204,7 @@ fn belt_observation_sees_items_moving() {
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let belt_id = BeltId::new(0);
@@ -351,11 +351,11 @@ fn belt_observation_shows_backup_when_full() {
             ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
             ITEM_SIZE as BeltSpeed,
         ))
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let belt_id = BeltId::new(0);
@@ -501,11 +501,11 @@ fn factory_stalls_when_belt_backed_up() {
             ITEM_SIZE as BeltDistance * belt_slots as BeltDistance,
             ITEM_SIZE as BeltSpeed,
         ))
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let belt_id = BeltId::new(0);
@@ -893,7 +893,7 @@ fn slow_belt_backup_maintains_invariants() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     // Run for many ticks to let the belt fill up and back up.
@@ -936,11 +936,11 @@ fn factory_status_source_in_cycle() {
         .edge(factory_core::utils::builders::EdgeSpec::factory_to_storage(
             0, 0,
         ))
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let factory_id = FactoryId::new(0);
@@ -995,11 +995,11 @@ fn factory_status_waiting_for_inputs() {
         .edge(factory_core::utils::builders::EdgeSpec::factory_to_storage(
             0, 0,
         ))
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let factory_id = FactoryId::new(0);
@@ -1041,11 +1041,11 @@ fn factory_status_outputs_full() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 2).with_slot_limit_config(limited_cfg))
         // No edge - output has nowhere to go, will fill up
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let factory_id = FactoryId::new(0);
@@ -1095,11 +1095,11 @@ fn factory_status_transitions_to_outputs_full() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 3).with_slot_limit_config(limited_cfg))
         // No edge - output has nowhere to go
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let factory_id = FactoryId::new(0);
@@ -1168,7 +1168,7 @@ fn factory_status_sink_waiting_for_inputs() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let factory_id = FactoryId::new(0);
@@ -1220,11 +1220,11 @@ fn factory_status_processor_transitions() {
                 .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
         )
         .edge(EdgeSpec::factory_to_storage(1, 0))
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let processor_id = FactoryId::new(1);
@@ -1298,7 +1298,7 @@ fn factory_status_no_power_when_network_empty() {
     let mut client = ListenHost::new();
 
     // Create power node with NO generators
-    let power_node_id = client.add_power_node(client.default_world_id());
+    let power_node_id = client.add_power_node(client.sole_world().unwrap());
 
     // Build segment with consumer factory attached to the powerless network
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -1306,10 +1306,10 @@ fn factory_status_no_power_when_network_empty() {
         .factory(FactoryBuilder::source(1, 1, 5).with_power_consumer(power_node_id, 100))
         .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = client
-        .add_segment(client.default_world_id(), segment)
+        .add_segment(client.sole_world().unwrap(), segment)
         .unwrap();
     let factory_id = FactoryId::new(0);
 
@@ -1346,7 +1346,7 @@ fn factory_status_producer_has_full_satisfaction() {
     const FUEL: u16 = 50;
 
     let mut client = ListenHost::new();
-    let power_node_id = client.add_power_node(client.default_world_id());
+    let power_node_id = client.add_power_node(client.sole_world().unwrap());
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Producer factory (fuel generator) with fuel input
@@ -1355,10 +1355,10 @@ fn factory_status_producer_has_full_satisfaction() {
         .factory(FactoryBuilder::sink(vec![(FUEL, 1)], 5).with_power_producer(power_node_id, 200))
         .storage(100, cfg) // Not used but keeps structure consistent
         .connect_storage_to_factory(0, 0, 0)
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = client
-        .add_segment(client.default_world_id(), segment)
+        .add_segment(client.sole_world().unwrap(), segment)
         .unwrap();
     let producer_id = FactoryId::new(0);
 
@@ -1416,7 +1416,7 @@ fn factory_status_transitions_no_power_to_in_cycle() {
     const ITEM_A: u16 = 1;
 
     let mut client = ListenHost::new();
-    let power_node_id = client.add_power_node(client.default_world_id());
+    let power_node_id = client.add_power_node(client.sole_world().unwrap());
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -1432,10 +1432,10 @@ fn factory_status_transitions_no_power_to_in_cycle() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = client
-        .add_segment(client.default_world_id(), segment)
+        .add_segment(client.sole_world().unwrap(), segment)
         .unwrap();
     let consumer_id = FactoryId::new(1);
 
@@ -1495,11 +1495,11 @@ fn factory_status_unpowered_has_full_satisfaction() {
         .factory(FactoryBuilder::source(1, 1, 3))
         .storage(100, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(client.universe(), client.universe().default_world_id());
+        .build_for_world(client.universe(), client.universe().sole_world().unwrap());
 
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     let factory_id = FactoryId::new(0);
@@ -1553,7 +1553,7 @@ fn no_recipe_factory_syncs_on_observation() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, segment)
+        .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
 
     // Observe the factory WITHOUT ticking — this should eagerly sync the entry
@@ -1600,7 +1600,7 @@ fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
     const ITEM_A: u16 = 1;
 
     let mut client = ListenHost::new();
-    let power_node_id = client.add_power_node(client.default_world_id());
+    let power_node_id = client.add_power_node(client.sole_world().unwrap());
     let network_id = client
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -1609,7 +1609,7 @@ fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
     // Create empty segment, then mutate to add factories and connections
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let commit = client
@@ -1788,13 +1788,13 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
     let mut client = ListenHost::new();
 
     // Power pole for the miner (consumer) — generator will be attached here later
-    let miner_node = client.add_power_node(client.default_world_id());
+    let miner_node = client.add_power_node(client.sole_world().unwrap());
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create empty segment, then add entities via mutation API
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     // Verify node has a network (used by mutation to resolve factory network_id)
@@ -1983,7 +1983,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let config_id = slot_cfg(&mut client, 100);
@@ -2107,7 +2107,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let config_id = slot_cfg(&mut client, 100);
@@ -2214,7 +2214,7 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2307,7 +2307,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2421,7 +2421,7 @@ fn belt_cache_after_belt_removal() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2499,7 +2499,7 @@ fn factory_cache_after_factory_removal() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2585,7 +2585,7 @@ fn belt_cache_after_reconnect_edge() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2690,7 +2690,7 @@ fn factory_cache_after_set_recipe_with_buffers() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     // Create a no-recipe factory
@@ -2778,7 +2778,7 @@ fn add_factory_then_observe_cache_syncs() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     // Run 10 ticks with empty segment
@@ -2844,7 +2844,7 @@ fn belt_cache_after_shrink_belt() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2946,7 +2946,7 @@ fn factory_buffer_push_pull_via_port() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     // Processor: item 1 → item 2
@@ -3027,7 +3027,7 @@ fn factory_buffer_push_out_of_range_port() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let commit = client
@@ -3074,7 +3074,7 @@ fn observe_factory_enables_buffer_port_count() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     let commit = client
@@ -3127,7 +3127,7 @@ fn factory_slot_reuse_buffer_correctness() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     // Create factory A: 1 input (item 1), 1 output (item 2)
@@ -3269,7 +3269,7 @@ fn recipe_change_buffer_correctness() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     // Start with a no-recipe factory (2 input buffers, 1 output buffer)
@@ -3362,7 +3362,7 @@ fn factory_buffer_slot_info_returns_correct_port() {
     let mut client = ListenHost::new();
     let segment_id = SegmentId::new(0, 0);
     client
-        .insert_segment(client.default_world_id(), segment_id, empty_segment())
+        .insert_segment(client.sole_world().unwrap(), segment_id, empty_segment())
         .unwrap();
 
     // Factory with 2 inputs (items 1, 2) and 1 output (item 3)

@@ -49,7 +49,8 @@
 //! let mut client = ListenHost::new();
 //!
 //! // Add segments and power networks directly
-//! client.insert_segment(client.default_world_id(), segment_id, segment);
+//! let world = client.sole_world().unwrap();
+//! client.insert_segment(world, segment_id, segment);
 //! client.add_power_network(network_id, network);
 //!
 //! // Game loop
@@ -124,7 +125,7 @@ pub use factory_core::utils::DenseMap;
 pub use factory_core::world::mutation::{
     CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
 };
-pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError};
+pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError, WorldCountError};
 pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::collections::{BTreeMap, HashMap};
@@ -429,10 +430,17 @@ impl NetworkedClient {
         self.host.universe()
     }
 
-    /// Returns the default world's ID. Convenience for offline-mode
-    /// segment construction.
-    pub fn default_world_id(&self) -> WorldId {
-        self.host.universe().default_world_id()
+    /// Returns the single world ID when exactly one world exists.
+    ///
+    /// Use in single-world client code; errors loudly the moment a second
+    /// world is added, forcing callers to handle multi-world explicitly.
+    pub fn sole_world(&self) -> Result<WorldId, WorldCountError> {
+        self.host.universe().sole_world()
+    }
+
+    /// Iterates all world IDs in insertion order.
+    pub fn worlds(&self) -> impl Iterator<Item = WorldId> + '_ {
+        self.host.universe().worlds()
     }
 
     /// Returns a copy of the stack size configuration.
@@ -1672,7 +1680,7 @@ impl NetworkedClient {
         // by their owning world so we use the right per-world satisfaction slice.
         // For the common single-world case this collapses to one call.
         let universe = self.host.universe_mut();
-        let world_id = universe.default_world_id();
+        let world_id = universe.sole_world().unwrap();
         let power_satisfactions = universe.collect_network_satisfactions(world_id);
 
         // Group factory IDs by segment to minimize segment locks
@@ -2139,7 +2147,7 @@ impl NetworkedClient {
         segment: Segment,
     ) -> Vec<ClientOutput> {
         // Add segment to universe
-        let world_id = self.host.universe().default_world_id();
+        let world_id = self.host.universe().sole_world().unwrap();
         if let Err(e) = self
             .host
             .universe_mut()

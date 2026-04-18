@@ -40,7 +40,7 @@ fn production_chain_produces_items() {
         &universe,
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run for 100 ticks

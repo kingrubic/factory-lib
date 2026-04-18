@@ -45,7 +45,7 @@ fn dangling_belt_fills_from_storage() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -154,7 +154,7 @@ fn dangling_belt_fills_from_factory() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     let belt_slots: usize = 8;
@@ -260,7 +260,7 @@ fn dangling_belt_stalls_when_full() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -351,7 +351,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -523,7 +523,7 @@ fn full_dangling_belt_wake_is_tick_never() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -590,7 +590,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -683,7 +683,7 @@ fn slow_belt_pull_rate_matches_speed() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 

@@ -47,7 +47,7 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -194,7 +194,7 @@ fn storage_empty_to_non_empty_wakes_downstream() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -308,7 +308,7 @@ fn storage_full_to_non_full_wakes_upstream() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -694,7 +694,7 @@ fn factory_consumes_wakes_upstream_belt() {
         .build();
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -772,7 +772,7 @@ fn router_consumes_wakes_upstream_belt() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
@@ -866,7 +866,7 @@ fn belt_sleeps_on_full_factory_buffer() {
         .build();
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 

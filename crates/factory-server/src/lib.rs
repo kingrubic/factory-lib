@@ -955,7 +955,7 @@ fn execute_tick_impl(
         if current.is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS) {
             // For now, single default world — hash the full universe state.
             // Per-world hashing lands with gh #93.
-            Arc::from([(universe.default_world_id(), universe.state_hash())])
+            Arc::from([(universe.sole_world().unwrap(), universe.state_hash())])
         } else {
             Arc::from([])
         };
@@ -1371,17 +1371,17 @@ mod tests {
 
     fn setup_with_segment() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
         let mut universe = Universe::new();
-        let power_node = universe.add_power_node(universe.default_world_id());
+        let power_node = universe.add_power_node(universe.sole_world().unwrap());
         let _network = universe.network_for_node(power_node).unwrap();
-        let pg = universe.add_passive_generator(universe.default_world_id(), 10000);
+        let pg = universe.add_passive_generator(universe.sole_world().unwrap(), 10000);
         universe.attach_passive_generator(pg, power_node).unwrap();
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
             .storage(100, cfg)
-            .build_for_world(&universe, universe.default_world_id());
+            .build_for_world(&universe, universe.sole_world().unwrap());
         let segment_id = universe
-            .add_segment(universe.default_world_id(), segment)
+            .add_segment(universe.sole_world().unwrap(), segment)
             .unwrap();
 
         let mut subsystem = DedicatedServer::new(universe);
@@ -1418,10 +1418,10 @@ mod tests {
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         universe
             .add_segment(
-                universe.default_world_id(),
+                universe.sole_world().unwrap(),
                 SegmentBuilder::new()
                     .storage(100, cfg)
-                    .build_for_world(&universe, universe.default_world_id()),
+                    .build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         let mut subsystem = DedicatedServer::new(universe);
@@ -1547,18 +1547,18 @@ mod tests {
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let seg0 = universe
             .add_segment(
-                universe.default_world_id(),
+                universe.sole_world().unwrap(),
                 SegmentBuilder::new()
                     .storage(100, cfg)
-                    .build_for_world(&universe, universe.default_world_id()),
+                    .build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         let seg1 = universe
             .add_segment(
-                universe.default_world_id(),
+                universe.sole_world().unwrap(),
                 SegmentBuilder::new()
                     .storage(100, cfg)
-                    .build_for_world(&universe, universe.default_world_id()),
+                    .build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         let segments = vec![seg0, seg1];
@@ -1653,10 +1653,10 @@ mod tests {
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         universe
             .add_segment(
-                universe.default_world_id(),
+                universe.sole_world().unwrap(),
                 SegmentBuilder::new()
                     .storage(100, cfg)
-                    .build_for_world(&universe, universe.default_world_id()),
+                    .build_for_world(&universe, universe.sole_world().unwrap()),
             )
             .unwrap();
         let mut subsystem = DedicatedServer::new(universe);

@@ -49,10 +49,10 @@ fn factory_resumes_after_output_drain_long_belt() {
             EdgeSpec::factory_to_storage(0, 0)
                 .with_belt(ITEM_SIZE as BeltDistance * 32, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run enough ticks for the factory to fill the output buffer,
@@ -85,10 +85,10 @@ fn factory_resumes_after_output_drain_short_belt() {
             EdgeSpec::factory_to_storage(0, 0)
                 .with_belt(ITEM_SIZE as BeltDistance, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     run_checked(&mut universe, segment_id, 500);
 
@@ -112,10 +112,10 @@ fn factory_resumes_after_mutation_attaches_belt() {
     // then go idle.
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 5).with_power_consumer(power_node, 100))
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run until factory fills output buffer and goes idle
@@ -169,10 +169,10 @@ fn input_side_wake_regression() {
         .storage(1000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     run_checked(&mut universe, segment_id, 500);
 
@@ -210,10 +210,10 @@ fn byproduct_factory_no_spurious_wake() {
             EdgeSpec::new(Endpoint::factory_port(0, 1), Endpoint::storage(1))
                 .with_belt(ITEM_SIZE as BeltDistance * 16, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run enough ticks for the byproduct buffer to fill and factory to go idle.
@@ -260,10 +260,10 @@ fn input_threshold_processor_resumes_when_buffer_fills() {
         .storage(1000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run enough ticks for the source to produce 5 items, the processor to
@@ -300,10 +300,10 @@ fn input_threshold_multi_input_waits_for_all() {
         .connect_factories(0, 0, 2, 0) // source A → processor input 0
         .connect_factories(1, 0, 2, 1) // source B → processor input 1
         .connect_factory_to_storage(2, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     run_checked(&mut universe, segment_id, 500);
 
@@ -341,10 +341,10 @@ fn input_threshold_long_belt_suppresses_spurious_wakes() {
                 .with_belt(ITEM_SIZE as BeltDistance * 32, ITEM_SIZE as BeltSpeed),
         )
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     run_checked(&mut universe, segment_id, 1000);
 
@@ -378,10 +378,10 @@ fn input_threshold_double_blocked_factory_recovers() {
         .storage(1000, small_cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     run_checked(&mut universe, segment_id, 1000);
 
@@ -405,10 +405,10 @@ fn input_threshold_sink_factory() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node, 100))
         .factory(FactoryBuilder::sink(vec![(ITEM_A, 3)], 10).with_power_consumer(power_node, 100))
         .connect_factories(0, 0, 1, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run and verify no panics/invariant violations.
@@ -452,10 +452,10 @@ fn miner_downstream_wake_on_restart_from_idle() {
             EdgeSpec::new(Endpoint::storage(0), Endpoint::storage(1))
                 .with_belt(ITEM_SIZE as BeltDistance * 8, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     run_checked(&mut universe, segment_id, 500);
@@ -500,10 +500,10 @@ fn miner_no_item_loss_after_ff_output_blocked() {
             EdgeSpec::new(Endpoint::storage(0), Endpoint::storage(1))
                 .with_belt(ITEM_SIZE as BeltDistance * 8, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     run_checked(&mut universe, segment_id, 500);
@@ -537,10 +537,10 @@ fn miner_steady_state_throughput() {
             EdgeSpec::factory_to_storage(0, 0)
                 .with_belt(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     run_checked(&mut universe, segment_id, 1000);
@@ -572,10 +572,10 @@ fn late_belt_connection_drains_gradually_not_burst() {
     // Source factory: 1 item per tick cycle. No output belt yet.
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 1).with_power_consumer(power_node, 100))
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run until factory fills output buffer (capacity=10) and goes idle.

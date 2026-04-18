@@ -26,10 +26,10 @@ fn storage_to_factory_flow() {
         .storage(100, cfg)
         .connect_factory_to_storage(0, 0) // source -> storage
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run for enough ticks for items to flow through the system
@@ -89,10 +89,10 @@ fn storage_buffers_between_factories() {
         .storage(1000, cfg) // Large buffer
         .connect_factory_to_storage(0, 0)
         .connect_storage_to_factory(0, 1, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run simulation

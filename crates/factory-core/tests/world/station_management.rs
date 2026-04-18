@@ -15,9 +15,9 @@ const ITEM_A: ItemType = 1;
 
 fn setup_world_with_drone_network() -> (Universe, factory_types::PowerNetworkRef) {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.default_world_id());
+    let power_node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100_000);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100_000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     universe.add_drone_network();
     universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -79,7 +79,7 @@ fn set_and_get_station_coords() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Add station at (10, 20)
@@ -129,7 +129,7 @@ fn coord_change_persists_through_simulation() {
         vec![],
     );
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Add supplier and demander stations

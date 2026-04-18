@@ -74,7 +74,7 @@ pub const DEFAULT_GENERATOR_WATTS: Power = 10_000;
 /// ```ignore
 /// let (mut universe, power_node, network) = setup_powered_world(1000);
 /// // Build segment using power_node...
-/// let segment_id = universe.add_segment(universe.default_world_id(), segment).unwrap();
+/// let segment_id = universe.add_segment(universe.sole_world().unwrap(), segment).unwrap();
 /// ```
 pub fn setup_powered_world(power: Power) -> (Universe, PowerNodeRef, PowerNetworkRef) {
     setup_powered_world_with(power, false)
@@ -104,7 +104,7 @@ fn setup_powered_world_with(
 ///
 /// Returns the power node ref and network ref.
 pub fn add_power_network(universe: &mut Universe, power: Power) -> (PowerNodeRef, PowerNetworkRef) {
-    let world_id = universe.default_world_id();
+    let world_id = universe.sole_world().unwrap();
     add_power_network_in(universe, world_id, power)
 }
 

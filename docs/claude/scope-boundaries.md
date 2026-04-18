@@ -1,0 +1,58 @@
+# Scope Boundaries
+
+`factory-lib` is the **core factory simulation**. It is not a game engine, not a
+renderer, and not a spatial layout authority. A higher consumer layer
+(GDExtension binding + Godot scene tree, or a Bevy ECS integration) wraps this
+library and owns everything outside the sim.
+
+## In scope
+
+- Factories, recipes, power networks, fluid networks, belts, routers, storage.
+- Drone logistics: station placement, drone dispatch, inter-segment transport,
+  cross-world transport cost (computed from world-level coordinates).
+- Deterministic tick execution and multi-world orchestration via `Universe`.
+- Serialization of simulation state.
+- Client-side lazy cache + interpolation (`factory-client`) driven by explicit
+  observation sets so the render layer can read smooth values via `RenderTick`.
+- QUIC protocol for server-authoritative play.
+
+## Out of scope
+
+- **Rendering, animation, asset management.** The library has no concept of
+  meshes, sprites, cameras, or view frustums.
+- **Spatial / AABB culling.** The library does not know where a factory is on
+  the map. Positions **only** exist for: worlds (`WorldCoords`, used to
+  compute cross-world drone cost) and stations (`StationSpec.coordinates`, a
+  `GlobalPosition` used for drone distance matching). Factories, belts,
+  storages, routers, and connection buffers have no position in this library.
+- **Player state.** Players, inventories, character movement, combat,
+  chat — all owned by the upper layer.
+- **Intent-level semantics of user actions.** The mutation API exposes
+  mechanism (`CommitMode::{Atomic, BestEffort}`), not intent. The upper layer
+  maps its own notions of "user deliberate action" vs "script cleanup" onto
+  the mechanism primitives at call time.
+- **Blueprints / copy-paste.** Segment-level batching is supported through
+  the mutation API's op vectors; framing those ops as a player-facing
+  "blueprint" is an upper-layer concern.
+
+## Cross-boundary interactions that *are* in scope
+
+- **Cross-segment**: power networks (same-world only) and drone transport.
+  These are the only two ways data flows across segment boundaries inside the
+  sim. There is no such thing as a belt crossing a segment boundary.
+- **Cross-world**: drone shipments only, via `TransportMode::Global` using
+  `GlobalPosition { world: WorldCoords, local: LocalCoords }`. There are no
+  other cross-world interactions — not power, not fluids, not belts.
+
+## Consequences for API design
+
+When proposing public API, check:
+1. Does it assume a rendering layer? (culling, LODs, frame timing beyond
+   `RenderTick` interpolation input — out of scope)
+2. Does it assume factory-level positions? (out of scope)
+3. Does it encode caller intent rather than sim mechanism? (belongs in the
+   upper layer, not here)
+4. Does it require a cross-world sync interaction that isn't drone logistics?
+   (not a legitimate use case in this library)
+
+If any answer is yes, the proposal is in the wrong layer.

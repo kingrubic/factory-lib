@@ -420,7 +420,7 @@ fn build_segment(
         builder = builder.connect_factory_to_storage(mf_idx, storage_idx);
     }
 
-    builder.build_for_world(universe, universe.default_world_id())
+    builder.build_for_world(universe, universe.sole_world().unwrap())
 }
 
 // === Statistics ===
@@ -519,7 +519,7 @@ fn main() {
     let mut universe = Universe::new_with_threads(config.thread_count);
 
     // Create power node and generator
-    let power_node_id = universe.add_power_node(universe.default_world_id());
+    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
     let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -527,7 +527,7 @@ fn main() {
     // Assume average 1.5x energy per factory (some are 2x for assemblers)
     let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
     let with_headroom = (required_power as f64 * 1.2) as u64;
-    let pg = universe.add_passive_generator(universe.default_world_id(), with_headroom as u32);
+    let pg = universe.add_passive_generator(universe.sole_world().unwrap(), with_headroom as u32);
     universe
         .attach_passive_generator(pg, power_node_id)
         .expect("node should exist");
@@ -547,7 +547,7 @@ fn main() {
             &universe,
         );
         let seg_id = universe
-            .add_segment(universe.default_world_id(), segment)
+            .add_segment(universe.sole_world().unwrap(), segment)
             .unwrap();
         segment_ids.push(seg_id);
     }

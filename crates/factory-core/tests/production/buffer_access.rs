@@ -26,9 +26,9 @@ fn setup_processor() -> (Universe, factory_types::SegmentId, FactoryRef) {
             FactoryBuilder::processor(vec![(ITEM_A, 2)], vec![(ITEM_B, 1)], CYCLE_TICKS)
                 .with_slot_limit_config(cfg),
         )
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     (universe, segment_id, factory_ref)

@@ -57,7 +57,7 @@
 //! use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 //!
 //! let mut listen = ListenHost::new();
-//! let segment_id = listen.add_segment(listen.default_world_id(), my_segment)?;
+//! let segment_id = listen.add_segment(listen.sole_world().unwrap(), my_segment)?;
 //!
 //! // Submit a mutation and advance one tick.
 //! let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
@@ -80,7 +80,7 @@ use factory_client::factory_core::power::{
 use factory_client::factory_core::production::{FactoryBufferInfo, FactoryBufferPort};
 use factory_client::factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
 use factory_client::factory_core::world::segment::Segment;
-use factory_client::factory_core::world::{AddSegmentError, Universe};
+use factory_client::factory_core::world::{AddSegmentError, Universe, WorldCountError};
 use factory_client::{
     ActivePowerBufferCacheEntry, ClientView, EntityCache, LocalBeltCache, NetworkedClient,
 };
@@ -233,10 +233,17 @@ impl ListenHost {
         self.client.universe()
     }
 
-    /// Returns the default world's ID. Convenience for setup-time segment
-    /// construction.
-    pub fn default_world_id(&self) -> WorldId {
-        self.client.universe().default_world_id()
+    /// Returns the single world ID when exactly one world exists.
+    ///
+    /// Use in single-world host setup code; errors loudly the moment a second
+    /// world is added, forcing callers to handle multi-world explicitly.
+    pub fn sole_world(&self) -> Result<WorldId, WorldCountError> {
+        self.client.universe().sole_world()
+    }
+
+    /// Iterates all world IDs in insertion order.
+    pub fn worlds(&self) -> impl Iterator<Item = WorldId> + '_ {
+        self.client.universe().worlds()
     }
 
     /// Returns a transient `ClientView` bundling `&mut Universe` with the client
@@ -317,7 +324,7 @@ impl ListenHost {
                     at_tick,
                     local_checksum,
                 } => {
-                    let default_world = self.client.universe().default_world_id();
+                    let default_world = self.client.universe().sole_world().unwrap();
                     self.server_view()
                         .process(ServerInput::ClientRequestResync {
                             client: LISTEN_HOST_LOCAL_CLIENT,

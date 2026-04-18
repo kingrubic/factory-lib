@@ -40,7 +40,7 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment_id = listen
-        .add_segment(listen.default_world_id(), empty_segment())
+        .add_segment(listen.sole_world().unwrap(), empty_segment())
         .unwrap();
 
     // Pre-observe factory id 0 so the factory cache is primed. This is how
@@ -120,7 +120,7 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment_id = listen
-        .add_segment(listen.default_world_id(), empty_segment())
+        .add_segment(listen.sole_world().unwrap(), empty_segment())
         .unwrap();
 
     // Submit one add-factory mutation up front.
@@ -178,7 +178,7 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
 fn listen_mode_local_client_stays_live_across_long_run() {
     let mut listen = ListenHost::new();
     listen
-        .add_segment(listen.default_world_id(), empty_segment())
+        .add_segment(listen.sole_world().unwrap(), empty_segment())
         .unwrap();
 
     // 1500 ticks > 2 × LIVENESS_TIMEOUT_TICKS.
@@ -206,7 +206,7 @@ fn listen_mode_mutation_applied_event_observed() {
     let mut listen = ListenHost::new();
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment_id = listen
-        .add_segment(listen.default_world_id(), empty_segment())
+        .add_segment(listen.sole_world().unwrap(), empty_segment())
         .unwrap();
 
     // Submit three mutations on successive ticks. Each should produce

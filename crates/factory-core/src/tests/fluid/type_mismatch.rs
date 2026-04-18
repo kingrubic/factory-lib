@@ -12,8 +12,8 @@ fn fluid_type_mismatch_prevents_connection() {
     let mut universe = Universe::new();
     let seg_id = universe
         .add_segment(
-            universe.default_world_id(),
-            SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
         )
         .unwrap();
 
@@ -37,8 +37,8 @@ fn fluid_merge_typed_with_typeless_succeeds() {
     let mut universe = Universe::new();
     let seg_id = universe
         .add_segment(
-            universe.default_world_id(),
-            SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
         )
         .unwrap();
 
@@ -63,8 +63,8 @@ fn fluid_merge_same_type_succeeds() {
     let mut universe = Universe::new();
     let seg_id = universe
         .add_segment(
-            universe.default_world_id(),
-            SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
         )
         .unwrap();
 
@@ -85,8 +85,8 @@ fn fluid_typeless_with_typed_succeeds_and_inherits_type() {
     let mut universe = Universe::new();
     let seg_id = universe
         .add_segment(
-            universe.default_world_id(),
-            SegmentBuilder::new().build_for_world(&universe, universe.default_world_id()),
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
         )
         .unwrap();
 

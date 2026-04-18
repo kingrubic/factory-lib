@@ -1097,7 +1097,7 @@ impl SegmentBuilder {
     ///
     /// ```ignore
     /// let mut universe = Universe::new();
-    /// let world = universe.default_world_id();
+    /// let world = universe.sole_world().unwrap();
     /// let power_node = universe.add_power_node(world);
     ///
     /// let segment = SegmentBuilder::new()

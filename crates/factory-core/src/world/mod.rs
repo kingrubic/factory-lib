@@ -28,7 +28,9 @@ pub use mutation::{
     PendingRouterId, PendingStorageId, RecipeChangeInfo, RouterRef, RouterSpec, SegmentMutation,
     StationSpec, StorageSpec,
 };
-pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
+pub use orchestrator::{
+    AddSegmentError, InsertError, SegmentEntityError, Universe, World, WorldCountError,
+};
 pub use ref_validation::StaleRefError;
 pub use segment::Segment;
 pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseSnapshot};

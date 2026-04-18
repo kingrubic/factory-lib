@@ -5467,9 +5467,9 @@ mod tests {
         let mut universe = Universe::new_sequential();
 
         // Power setup
-        let power_node = universe.add_power_node(universe.default_world_id());
+        let power_node = universe.add_power_node(universe.sole_world().unwrap());
         let _network = universe.network_for_node(power_node).unwrap();
-        let pg = universe.add_passive_generator(universe.default_world_id(), 10_000);
+        let pg = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
         universe.attach_passive_generator(pg, power_node).unwrap();
 
         // Create a source factory, storage, and a dangling belt
@@ -5516,7 +5516,7 @@ mod tests {
         };
 
         let segment_id = universe
-            .add_segment(universe.default_world_id(), segment)
+            .add_segment(universe.sole_world().unwrap(), segment)
             .unwrap();
 
         // Run for a bit - items should be produced but not flow to storage (dangling)

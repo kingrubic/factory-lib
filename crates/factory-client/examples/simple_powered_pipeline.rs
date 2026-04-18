@@ -60,13 +60,13 @@ fn main() {
     let mut client = ListenHost::new();
 
     // Create a power node and get its network
-    let power_node_id = client.add_power_node(client.default_world_id());
+    let power_node_id = client.add_power_node(client.sole_world().unwrap());
     let power_network_id = client
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Add a passive generator to the network (200 J/tick = 4 transformers)
-    let pg = client.add_passive_generator(client.default_world_id(), GENERATOR_OUTPUT as u32);
+    let pg = client.add_passive_generator(client.sole_world().unwrap(), GENERATOR_OUTPUT as u32);
     client
         .attach_passive_generator(pg, power_node_id)
         .expect("node should exist");
@@ -101,7 +101,7 @@ fn main() {
         .build();
 
     let segment_id = client
-        .add_segment(client.default_world_id(), segment)
+        .add_segment(client.sole_world().unwrap(), segment)
         .unwrap();
 
     // Timing configuration

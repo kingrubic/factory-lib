@@ -33,11 +33,11 @@ fn factory_produces_at_partial_satisfaction() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with weak passive generator
-    let power_node_id = universe.add_power_node(universe.default_world_id());
+    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
     universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Only 50% of what consumer needs
@@ -50,10 +50,10 @@ fn factory_produces_at_partial_satisfaction() {
         .storage(1000, cfg)
         // Connect: Consumer → Storage
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Initially, factory is idle (hasn't started a cycle yet)
@@ -116,11 +116,11 @@ fn partial_power_bootstraps_to_full_power() {
     let mut universe = Universe::new();
 
     // Create power node and network with weak passive generator
-    let power_node_id = universe.add_power_node(universe.default_world_id());
+    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
     universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Only 50% of what coal producer needs
@@ -134,10 +134,10 @@ fn partial_power_bootstraps_to_full_power() {
         .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 200))
         // Connect: CoalProducer output 0 → PowerProducer input 0
         .connect_factories(0, 0, 1, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Track satisfaction progression
@@ -207,11 +207,11 @@ fn fuel_generator_adds_capacity() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator
-    let power_node_id = universe.add_power_node(universe.default_world_id());
+    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Constant 100
@@ -231,10 +231,10 @@ fn fuel_generator_adds_capacity() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Track states
@@ -296,11 +296,11 @@ fn fuel_generator_increases_capacity_headroom() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator providing exactly enough
-    let power_node_id = universe.add_power_node(universe.default_world_id());
+    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 200);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
     universe
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Covers 2 consumers exactly
@@ -321,10 +321,10 @@ fn fuel_generator_increases_capacity_headroom() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer1 → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Initial satisfaction should be 100% (200/200)

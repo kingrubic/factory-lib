@@ -26,9 +26,9 @@ fn station_charging_counts_as_demand() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = universe.add_power_node(universe.default_world_id());
+    let power_node = universe.add_power_node(universe.sole_world().unwrap());
     let network_id = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let _drone_network = universe.add_drone_network();
@@ -59,7 +59,7 @@ fn station_charging_counts_as_demand() {
     mutation.commit(universe.slot_limit_registry()).unwrap();
 
     universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Tick 1: satisfaction calculated (no consumption yet → 100%),
@@ -108,9 +108,9 @@ fn station_demand_causes_brownout() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = universe.add_power_node(universe.default_world_id());
+    let power_node = universe.add_power_node(universe.sole_world().unwrap());
     let network_id = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let _drone_network = universe.add_drone_network();
@@ -142,7 +142,7 @@ fn station_demand_causes_brownout() {
     mutation.commit(universe.slot_limit_registry()).unwrap();
 
     universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Tick 1: station charges, reports 1000W online
@@ -167,9 +167,9 @@ fn remove_segment_cleans_up_station_demand() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = universe.add_power_node(universe.default_world_id());
+    let power_node = universe.add_power_node(universe.sole_world().unwrap());
     let network_id = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 100);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let _drone_network = universe.add_drone_network();
@@ -201,7 +201,7 @@ fn remove_segment_cleans_up_station_demand() {
     mutation.commit(universe.slot_limit_registry()).unwrap();
 
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Run a couple ticks so station goes online

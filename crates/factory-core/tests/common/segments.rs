@@ -81,7 +81,7 @@ pub fn build_dual_source_dual_processor_segment(
         // Connections: Processors -> Storage
         .connect_factory_to_storage(2, 0)
         .connect_factory_to_storage(3, 0)
-        .build_for_world(universe, universe.default_world_id())
+        .build_for_world(universe, universe.sole_world().unwrap())
 }
 
 /// Test-local registry helper that populates entries up to `max_id`.

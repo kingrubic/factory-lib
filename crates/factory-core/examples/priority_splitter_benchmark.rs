@@ -171,7 +171,7 @@ fn build_chain_segment(
         }
     }
 
-    builder.build_for_world(universe, universe.default_world_id())
+    builder.build_for_world(universe, universe.sole_world().unwrap())
 }
 
 fn main() {
@@ -193,7 +193,7 @@ fn main() {
 
     let segment = build_chain_segment(config.num_chains, config.chain_length, cfg, &universe);
     let seg_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Warmup: 100 ticks to fill pipeline

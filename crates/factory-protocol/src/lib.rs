@@ -47,8 +47,8 @@ pub struct ServerTick {
     /// The client compares each against its local per-world hash and emits
     /// a `ClientRequestResync` on mismatch.
     ///
-    /// Today the server emits a single `(default_world_id, Universe::state_hash())`
-    /// entry because the execution loop only ticks the default world; per-world
+    /// Today the server emits a single `(sole_world_id, Universe::state_hash())`
+    /// entry because the execution loop only ticks the single world; per-world
     /// hashing lands with gh #93.
     pub world_checksums: Vec<(WorldId, u64)>,
 }

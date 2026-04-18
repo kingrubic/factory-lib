@@ -46,10 +46,10 @@ fn measure_throughput(stack_size: u16) -> u32 {
         )
         .storage(1_000_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let seg_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     for _ in 0..NUM_TICKS {
@@ -72,10 +72,10 @@ fn measure_throughput_global_default(stack_size: u16) -> u32 {
         .factory(FactoryBuilder::source(ITEM_A, stack_size, CYCLE_TICKS))
         .storage(1_000_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let seg_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     for _ in 0..NUM_TICKS {
@@ -103,10 +103,10 @@ fn measure_throughput_per_item_override(stack_size: u16) -> u32 {
         .factory(FactoryBuilder::source(ITEM_B, stack_size, CYCLE_TICKS))
         .storage(1_000_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
 
     let seg_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     for _ in 0..NUM_TICKS {

@@ -23,9 +23,9 @@ const ITEM_A: ItemType = 1;
 /// Creates a universe with power, a drone network, and a slot limit config.
 fn setup_world() -> (Universe, PowerNodeRef, PowerNetworkRef, SlotLimitConfigId) {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.default_world_id());
+    let power_node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50_000);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50_000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
     universe.add_drone_network();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -34,9 +34,9 @@ fn setup_world() -> (Universe, PowerNodeRef, PowerNetworkRef, SlotLimitConfigId)
 
 /// Creates a second power node + network in the same universe for a second segment.
 fn add_second_power(universe: &mut Universe) -> (PowerNodeRef, PowerNetworkRef) {
-    let node = universe.add_power_node(universe.default_world_id());
+    let node = universe.add_power_node(universe.sole_world().unwrap());
     let net = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50_000);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50_000);
     universe.attach_passive_generator(_gen, node).unwrap();
     (node, net)
 }
@@ -150,9 +150,9 @@ fn drone_delivers_items_belt_carries_to_storage() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 60).with_power_consumer(power_node_a, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     // Add supply station with pre-filled items
@@ -174,9 +174,9 @@ fn drone_delivers_items_belt_carries_to_storage() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 600).with_power_consumer(power_node_b, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     // Add demand station connected to a second storage via belt
@@ -241,9 +241,9 @@ fn supply_station_fills_via_belt_then_drone_fires() {
     // Segment A: source factory → belt → supply station (starts empty)
     let segment_a = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node_a, 100))
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     // Add supply station connected to factory output via belt
@@ -264,9 +264,9 @@ fn supply_station_fills_via_belt_then_drone_fires() {
     // Segment B: demand station (min_batch=10)
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
@@ -313,9 +313,9 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
     // Build segment with a storage
     let segment = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Add demand station → belt → storage
@@ -387,9 +387,9 @@ fn station_timed_wake_retries_demand() {
     let (mut universe, _power_node, _power_net, _cfg) = setup_world();
 
     // Build segment with just a demand station — no suppliers anywhere
-    let segment = SegmentBuilder::new().build_for_world(&universe, universe.default_world_id());
+    let segment = SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     universe
@@ -463,9 +463,9 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
     let segment = SegmentBuilder::new()
         .storage(1000, cfg) // StorageId(0) — source
         .storage(1000, cfg) // StorageId(1) — destination
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let segment_id = universe
-        .add_segment(universe.default_world_id(), segment)
+        .add_segment(universe.sole_world().unwrap(), segment)
         .unwrap();
 
     // Pre-fill source storage with items
@@ -576,9 +576,9 @@ fn setup_world_with_drone_capacity(
     max_drone_capacity: u16,
 ) -> (Universe, PowerNodeRef, PowerNetworkRef, SlotLimitConfigId) {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.default_world_id());
+    let power_node = universe.add_power_node(universe.sole_world().unwrap());
     let network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.default_world_id(), 50_000);
+    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50_000);
     universe.attach_passive_generator(_gen, power_node).unwrap();
 
     let config = TransportCostConfig {
@@ -601,9 +601,9 @@ fn drone_delivery_wakes_sleeping_output_belt() {
     // Segment A: supply station pre-filled with items
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     universe
@@ -622,9 +622,9 @@ fn drone_delivery_wakes_sleeping_output_belt() {
     // Segment B: demand station → belt → storage (belt initially sleeping, no items)
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
@@ -688,9 +688,9 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
     // Segment A: supply station pre-filled with items
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     universe
@@ -710,9 +710,9 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
     // The storage feeds items into the demand slot via belt, competing with drones.
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg) // StorageId(0) — source for belt
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
@@ -787,9 +787,9 @@ fn concurrent_drone_deliveries_respect_capacity() {
     // Segment A: two supply stations, each pre-filled with items
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_a_id = universe
-        .add_segment(universe.default_world_id(), segment_a)
+        .add_segment(universe.sole_world().unwrap(), segment_a)
         .unwrap();
 
     universe
@@ -814,9 +814,9 @@ fn concurrent_drone_deliveries_respect_capacity() {
     // Segment B: demand station (capacity=100) — no belt, drone-only input
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
-        .build_for_world(&universe, universe.default_world_id());
+        .build_for_world(&universe, universe.sole_world().unwrap());
     let seg_b_id = universe
-        .add_segment(universe.default_world_id(), segment_b)
+        .add_segment(universe.sole_world().unwrap(), segment_b)
         .unwrap();
 
     universe
