@@ -1333,7 +1333,7 @@ pub struct CommitResult {
     /// Factory fluid port connections applied during this mutation. Each
     /// entry is the full `FluidConnectionMutationResult` for the inner node
     /// merge (implicit node connected to junction). Emitted in op order;
-    /// the direct-path shims read `.last()` to extract their result.
+    /// the direct-path shims queue a single op and pop the first entry.
     pub fluid_port_connections: Vec<FluidConnectionMutationResult>,
     /// Factory fluid port disconnections applied during this mutation. Each
     /// entry is the implicit-node removal result (network-splits described
@@ -2935,6 +2935,12 @@ impl<'a> SegmentMutation<'a> {
         for (_, source_ref, node_ref) in ops.fluid_source_attaches {
             apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)?;
         }
+        // Factory fluid port connects run after `factory_adds` and
+        // `fluid_node_adds` so both the factory and the target junction
+        // node are present in the id maps before we resolve the refs.
+        // Slotted with `fluid_source_attaches` as the last of the "attach
+        // existing entities to existing nodes" ops, before the belt/edge
+        // graph touches anything.
         for (_, factory, port, node) in ops.fluid_port_input_connects {
             apply_fluid_port_input_connect(segment, factory, port, node, &mut result)?;
         }
@@ -3121,6 +3127,9 @@ impl<'a> SegmentMutation<'a> {
                 ));
             }
         }
+        // See the matching comment in `commit` for the connect-ordering
+        // rationale: factory + fluid_node adds must have completed so the
+        // refs resolve.
         for (op_index, factory, port, node) in ops.fluid_port_input_connects {
             if let Err(e) =
                 apply_fluid_port_input_connect(segment, factory, port, node, &mut result)

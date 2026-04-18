@@ -458,12 +458,17 @@ impl FluidConsumerBufferArrays {
         Some((network_id, level))
     }
 
-    /// Attaches a consumer buffer to a network.
+    /// Attaches a consumer buffer to a network, seeding
+    /// `last_observed_delivery` with the network's current lifetime-delivered
+    /// counter so subsequent `flush()` calls compute deltas, not historical
+    /// backfill. Callers pass the network's delivered value directly — the
+    /// caller already knows it and avoids building a segment-wide `Vec<u64>`
+    /// per attach (which is quadratic in structural-mutation batches).
     pub fn attach(
         &mut self,
         id: FluidConsumerId,
         network_id: FluidNetworkId,
-        fluid_delivered: &[u64],
+        network_delivered: u64,
     ) -> Option<FluidNetworkId> {
         let idx = id.idx();
         let current = self.network_ids[idx];
@@ -471,11 +476,7 @@ impl FluidConsumerBufferArrays {
             return Some(current);
         }
         self.network_ids[idx] = network_id;
-        let delivered = fluid_delivered
-            .get(network_id.0 as usize)
-            .copied()
-            .unwrap_or(0);
-        self.last_observed_delivery[idx] = delivered;
+        self.last_observed_delivery[idx] = network_delivered;
         None
     }
 
@@ -1195,9 +1196,9 @@ impl FluidBuffers {
         &mut self,
         id: FluidConsumerId,
         network_id: FluidNetworkId,
-        fluid_delivered: &[u64],
+        network_delivered: u64,
     ) -> Option<FluidNetworkId> {
-        self.consumers.attach(id, network_id, fluid_delivered)
+        self.consumers.attach(id, network_id, network_delivered)
     }
 
     pub fn flush_consumers(
@@ -1430,7 +1431,7 @@ mod tests {
     fn add_consumer_creates_empty_buffer() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         assert_eq!(buffers.consumer_level(id), 0);
         assert_eq!(buffers.consumer_capacity(id), 1000);
         assert_eq!(buffers.consumer_fluid_type(id), WATER);
@@ -1441,7 +1442,7 @@ mod tests {
     fn consumer_has_fluid_check() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         assert!(!buffers.consumer_has_fluid(id, 1));
 
         buffers.consumers.levels[id.idx()] = 500;
@@ -1453,7 +1454,7 @@ mod tests {
     fn consume_from_consumer_decrements() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.consumers.levels[id.idx()] = 500;
 
         buffers.consume_from_consumer(id, 200);
@@ -1468,7 +1469,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![5 * 1024];
@@ -1485,7 +1486,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![10 * 512];
@@ -1498,7 +1499,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(100, 500, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![100 * 1024];
@@ -1511,7 +1512,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(200, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![20 * 1024];
@@ -1531,7 +1532,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![5 * 1024];
@@ -1549,7 +1550,7 @@ mod tests {
     fn consumer_level_flushed_clamps_at_capacity() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(100, 500, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![100 * 1024];
@@ -1561,7 +1562,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![5 * 1024];
@@ -1578,7 +1579,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.consumers.levels[id.idx()] = 100;
         buffers.set_consumer_last_observed_delivery(id, 0);
 
@@ -1605,7 +1606,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 5000);
 
         let fluid_delivered = vec![5000];
@@ -1620,8 +1621,8 @@ mod tests {
         let mut fill_totals = new_fill_totals();
         let c0 = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
         let c1 = buffers.add_consumer(1000, 200, TPC_10, STEAM);
-        buffers.attach_consumer(c0, FluidNetworkId(0), &[0, 0]);
-        buffers.attach_consumer(c1, FluidNetworkId(1), &[0, 0]);
+        buffers.attach_consumer(c0, FluidNetworkId(0), 0);
+        buffers.attach_consumer(c1, FluidNetworkId(1), 0);
         buffers.set_consumer_last_observed_delivery(c0, 0);
         buffers.set_consumer_last_observed_delivery(c1, 0);
 
@@ -1637,7 +1638,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(10000, 100, 60, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         let fluid_delivered = vec![60 * 1024];
@@ -1651,7 +1652,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(10000, 10, 100, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         for tick in 1..=100u64 {
@@ -1667,7 +1668,7 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let mut fill_totals = new_fill_totals();
         let id = buffers.add_consumer(10000, 3, 10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_last_observed_delivery(id, 0);
 
         for tick in 1..=10u64 {
@@ -1686,7 +1687,7 @@ mod tests {
     fn predict_fill_ticks_basic() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         let result = buffers.predict_fill_ticks(&[id], &[FLUID_SCALE]);
         assert_eq!(result, Some(10));
     }
@@ -1695,7 +1696,7 @@ mod tests {
     fn predict_fill_ticks_partial_satisfaction() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         let result = buffers.predict_fill_ticks(&[id], &[FLUID_SCALE / 2]);
         assert_eq!(result, Some(20));
     }
@@ -1704,7 +1705,7 @@ mod tests {
     fn predict_fill_ticks_already_full() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.consumers.levels[id.idx()] = 100;
         let result = buffers.predict_fill_ticks(&[id], &[FLUID_SCALE]);
         assert_eq!(result, Some(0));
@@ -1714,7 +1715,7 @@ mod tests {
     fn predict_fill_ticks_zero_satisfaction_returns_none() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         let result = buffers.predict_fill_ticks(&[id], &[0]);
         assert_eq!(result, None);
     }
@@ -1724,8 +1725,8 @@ mod tests {
         let mut buffers = FluidBuffers::new();
         let c0 = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
         let c1 = buffers.add_consumer(1000, 200, TPC_10, STEAM);
-        buffers.attach_consumer(c0, FluidNetworkId(0), &[0]);
-        buffers.attach_consumer(c1, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(c0, FluidNetworkId(0), 0);
+        buffers.attach_consumer(c1, FluidNetworkId(0), 0);
         let result = buffers.predict_fill_ticks(&[c0, c1], &[FLUID_SCALE]);
         assert_eq!(result, Some(10));
 
@@ -1988,7 +1989,7 @@ mod tests {
     fn consumer_wake_threshold_default_is_none() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         assert!(!buffers.consumer_has_wake_threshold(id));
     }
 
@@ -1996,7 +1997,7 @@ mod tests {
     fn consumer_wake_threshold_set_and_clear() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
 
         buffers.set_consumer_wake_threshold(id, 100);
         assert!(buffers.consumer_has_wake_threshold(id));
@@ -2030,7 +2031,7 @@ mod tests {
     fn consumer_threshold_clamps_sentinel_value() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
 
         buffers.set_consumer_wake_threshold(id, u16::MAX);
         assert!(buffers.consumer_has_wake_threshold(id));
@@ -2062,7 +2063,7 @@ mod tests {
     fn deactivate_consumer_clears_threshold() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        buffers.attach_consumer(id, FluidNetworkId(0), &[0]);
+        buffers.attach_consumer(id, FluidNetworkId(0), 0);
         buffers.set_consumer_wake_threshold(id, 100);
 
         buffers.deactivate_consumer(id);

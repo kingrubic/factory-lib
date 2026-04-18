@@ -34,6 +34,16 @@ use super::ref_validation::{
 };
 use super::segment::Segment;
 
+/// Narrows a caller-supplied `usize` port index to the `u8` the wire + graph
+/// types use (`FluidEntityId::Factory{Input,Output}(_, u8)`,
+/// `SegmentMutation::{connect,disconnect}_fluid_{input,output}`'s `port: u8`).
+/// Rejects out-of-range values with `PortIndexOutOfRange` so silent truncation
+/// (`300 as u8 == 44`) cannot mutate a different port than the caller asked
+/// for.
+fn validate_fluid_port_index(port_index: usize) -> Result<u8, FluidNodeError> {
+    u8::try_from(port_index).map_err(|_| FluidNodeError::PortIndexOutOfRange)
+}
+
 /// Maps a `FluidNetworkError` to the corresponding `FluidNodeError` variant,
 /// preserving the specific error kind rather than discarding it.
 fn map_network_error(e: FluidNetworkError) -> FluidNodeError {
@@ -947,10 +957,14 @@ pub(super) fn attach_fluid_input_to_network_in_segment(
         }
     }
 
-    let delivered = segment.build_fluid_delivered_array();
-    if let Some(existing) = segment
-        .fluid_buffers_mut()
-        .attach_consumer(cid, network_id, &delivered)
+    let network_delivered = segment
+        .fluid_network(network_id)
+        .map(|n| n.fluid_delivered(segment.current_tick))
+        .unwrap_or(0);
+    if let Some(existing) =
+        segment
+            .fluid_buffers_mut()
+            .attach_consumer(cid, network_id, network_delivered)
     {
         return Err(FluidNetworkError::AlreadyAttached(existing));
     }
@@ -2246,9 +2260,10 @@ impl Universe {
         input_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        let port = validate_fluid_port_index(input_index)?;
         let commit = self
             .mutate_segment(factory.segment, |m| {
-                m.connect_fluid_input(factory.local, input_index as u8, junction.local);
+                m.connect_fluid_input(factory.local, port, junction.local);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| match e {
@@ -2278,9 +2293,10 @@ impl Universe {
         factory: FactoryRef,
         input_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        let port = validate_fluid_port_index(input_index)?;
         let commit = self
             .mutate_segment(factory.segment, |m| {
-                m.disconnect_fluid_input(factory.local, input_index as u8);
+                m.disconnect_fluid_input(factory.local, port);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| match e {
@@ -2310,9 +2326,10 @@ impl Universe {
         output_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        let port = validate_fluid_port_index(output_index)?;
         let commit = self
             .mutate_segment(factory.segment, |m| {
-                m.connect_fluid_output(factory.local, output_index as u8, junction.local);
+                m.connect_fluid_output(factory.local, port, junction.local);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| match e {
@@ -2338,9 +2355,10 @@ impl Universe {
         factory: FactoryRef,
         output_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        let port = validate_fluid_port_index(output_index)?;
         let commit = self
             .mutate_segment(factory.segment, |m| {
-                m.disconnect_fluid_output(factory.local, output_index as u8);
+                m.disconnect_fluid_output(factory.local, port);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| match e {

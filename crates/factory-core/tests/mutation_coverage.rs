@@ -3578,6 +3578,79 @@ fn test_wire_factory_fluid_port_lifecycle_with_pending_refs() {
     );
 }
 
+/// Shim-boundary port-index narrowing guard: the four
+/// `Universe::{connect,disconnect}_fluid_{input,output}` shims accept
+/// `input_index: usize` but the downstream builder/wire types use `u8`
+/// (matching `FluidEntityId::Factory{Input,Output}`). An `input_index`
+/// that doesn't fit in `u8` must surface as `PortIndexOutOfRange` —
+/// silently truncating to `u8` (`300 as u8 == 44`) would mutate a
+/// different port than the caller asked for.
+#[test]
+fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
+    use factory_core::fluid::FluidNodeError;
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::Universe;
+    use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
+
+    let water: FluidType = 1;
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+    spec.fluid_outputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+    let factory = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(spec);
+        })
+        .unwrap()
+        .unwrap()
+        .factory_id_map
+        .values()
+        .next()
+        .copied()
+        .map(|id| factory_types::FactoryRef::new(seg_id, id))
+        .expect("factory was added");
+    let (junction, _) = universe.add_fluid_node(seg_id).unwrap();
+
+    // Any index > u8::MAX must be rejected before the builder narrows it.
+    let out_of_range = u8::MAX as usize + 1;
+    for result in [
+        universe.connect_fluid_input(factory, out_of_range, junction),
+        universe.connect_fluid_output(factory, out_of_range, junction),
+    ] {
+        assert!(
+            matches!(result, Err(FluidNodeError::PortIndexOutOfRange)),
+            "connect must reject out-of-range port index, got {:?}",
+            result,
+        );
+    }
+    for result in [
+        universe.disconnect_fluid_input(factory, out_of_range),
+        universe.disconnect_fluid_output(factory, out_of_range),
+    ] {
+        assert!(
+            matches!(result, Err(FluidNodeError::PortIndexOutOfRange)),
+            "disconnect must reject out-of-range port index, got {:?}",
+            result,
+        );
+    }
+}
+
 /// Wire-ingress ABA, reused-slot path: a stale
 /// `FactoryIdRef::Existing { generation: 0 }` claim on a slot that was
 /// freed and reallocated (gen 0 → 1) must surface as
