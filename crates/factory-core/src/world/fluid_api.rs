@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use super::Universe;
-use super::mutation::PendingFluidNodeId;
+use super::mutation::{PendingFluidNodeId, PendingFluidTankId};
 use super::orchestrator::InsertError;
 use super::ref_validation::{
     StaleRefError, ValidatedFluidConsumerRef, ValidatedFluidNetworkRef, ValidatedFluidProducerRef,
@@ -710,6 +710,89 @@ pub(super) fn disconnect_fluid_nodes_in_segment(
     })
 }
 
+/// Segment-local equivalent of `Universe::add_tank`. Allocates a tank slot,
+/// attaches the tank entity to `node`, and adds its `capacity` to the
+/// enclosing network. Returns the new tank id and the generation sidecar
+/// value captured at allocation time (see
+/// [`super::mutation::apply_tank_add`] for the mutation-side plumbing).
+///
+/// Takes a locked `&mut Segment` rather than going through Universe so
+/// callers inside a mutation apply pass — which hold the segment's lock
+/// already — don't re-enter Universe.
+pub(super) fn add_tank_to_segment(
+    segment: &mut Segment,
+    node: FluidNodeId,
+    capacity: FluidVolume,
+) -> Result<(FluidTankId, u16), FluidNodeError> {
+    // Verify node exists and get its network
+    let network_id = segment
+        .fluid_node_graph
+        .network_for_node(node)
+        .ok_or(FluidNodeError::NodeNotFound(node))?;
+
+    // Add tank to storage
+    let tank_id = segment.fluid_tanks_mut().add(capacity, node);
+
+    // Capture the per-slot generation sidecar value. This is what
+    // `validate_wire_ops` checks against `FluidTankIdRef::Existing.generation`
+    // on later wire ops; it must be surfaced via `CommitResult` →
+    // `IdMappings.fluid_tanks` so clients can claim it correctly.
+    let generation = segment
+        .fluid_tanks()
+        .generation(tank_id.idx())
+        .expect("slot just allocated has a generation");
+
+    // Register entity in node graph
+    segment
+        .fluid_node_graph
+        .attach_entity(FluidEntityId::Tank(tank_id), node)?;
+
+    // Add capacity to the network
+    if let Some(network) = segment.fluid_network_mut(network_id) {
+        network.add_tank_capacity(capacity);
+    }
+
+    Ok((tank_id, generation))
+}
+
+/// Segment-local equivalent of `Universe::remove_tank`. Removes the tank's
+/// capacity contribution from its network, detaches the entity, and
+/// tombstones the slot. Returns the removed capacity so the direct-path
+/// shim `Universe::remove_tank` can surface it to callers (see
+/// [`super::mutation::apply_tank_removal`]).
+pub(super) fn remove_tank_from_segment(
+    segment: &mut Segment,
+    tank_id: FluidTankId,
+) -> Result<FluidVolume, FluidNodeError> {
+    let entity = FluidEntityId::Tank(tank_id);
+    let node = segment
+        .fluid_node_graph
+        .node_for_entity(entity)
+        .ok_or(FluidNodeError::EntityNotFound)?;
+    let network_id = segment.fluid_node_graph.network_for_node(node);
+
+    // Get tank info before removal
+    let capacity = segment
+        .fluid_tanks()
+        .capacity(tank_id)
+        .ok_or(FluidNodeError::EntityNotFound)?;
+
+    // Detach entity from node graph
+    segment.fluid_node_graph.detach_entity(entity)?;
+
+    // Remove tank from storage
+    segment.fluid_tanks_mut().remove(tank_id);
+
+    // Remove capacity from the network
+    if let Some(nid) = network_id
+        && let Some(network) = segment.fluid_network_mut(nid)
+    {
+        network.remove_tank_capacity(capacity);
+    }
+
+    Ok(capacity)
+}
+
 /// Distributes an old network's pool, capacity, passive sources, and fluid
 /// type across N freshly-created (empty) networks.
 ///
@@ -933,14 +1016,9 @@ impl Universe {
     /// per-slot generation sidecar inside `FluidTankArrays` (#82).
     ///
     /// See `validate_fluid_network_ref` for the general shape and error
-    /// semantics. Infrastructure for the wire-ABA defense umbrella; no
-    /// wire handler consumes the returned `ValidatedFluidTankRef` yet.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a fluid tank mutation consumes the returned
-    // `ValidatedFluidTankRef`. Today only `fluid_tank_sidecar_tests`
-    // calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// semantics. Consumed by `validate_wire_ops` for the `RemoveTank`
+    /// variant — first fluid-kind ABA check on the wire (Phase 3b
+    /// Bundle 2).
     pub(super) fn validate_fluid_tank_ref(
         &self,
         r: FluidTankRef,
@@ -1336,80 +1414,63 @@ impl Universe {
     ///
     /// The tank provides pool capacity to the node's network.
     /// Returns the tank ID.
+    ///
+    /// Delegates through `SegmentMutation::add_tank` so the wire-op and
+    /// in-process paths share identical semantics; the returned tank id
+    /// is pulled back out of `CommitResult`.
     pub fn add_tank(
         &mut self,
         node: FluidNodeRef,
         capacity: FluidVolume,
     ) -> Result<FluidTankId, FluidNodeError> {
         let segment_id = node.segment;
-        let node = node.local;
-        let segment_arc = self
-            .segment_arc(segment_id)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        // Verify node exists and get its network
-        let network_id = segment
-            .fluid_node_graph
-            .network_for_node(node)
-            .ok_or(FluidNodeError::NodeNotFound(node))?;
-
-        // Add tank to storage
-        let tank_id = segment.fluid_tanks_mut().add(capacity, node);
-
-        // Register entity in node graph
-        segment
-            .fluid_node_graph
-            .attach_entity(FluidEntityId::Tank(tank_id), node)?;
-
-        // Add capacity to the network
-        if let Some(network) = segment.fluid_network_mut(network_id) {
-            network.add_tank_capacity(capacity);
-        }
-
-        Ok(tank_id)
+        let commit = self
+            .mutate_segment(segment_id, |m| {
+                let _ = m.add_tank(node.local, capacity);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!("unexpected mutation error from add_tank: {:?}", other),
+            })?;
+        // See `remove_fluid_node` for the `ok_or(NodeNotFound)` rationale:
+        // the apply helper only skips on unresolved pending refs, which the
+        // shim can't produce. The error surface replaces a latent panic.
+        commit
+            .fluid_tank_id_map
+            .get(&PendingFluidTankId(0))
+            .copied()
+            .ok_or(FluidNodeError::NodeNotFound(node.local))
     }
 
     /// Removes a tank from its fluid node.
     ///
     /// Returns the tank's capacity if it existed.
+    ///
+    /// Delegates through `SegmentMutation::remove_tank` so the wire-op
+    /// and in-process paths share identical semantics; the returned
+    /// capacity is pulled back out of `CommitResult`.
     pub fn remove_tank(
         &mut self,
         segment_id: SegmentId,
         tank_id: FluidTankId,
     ) -> Result<FluidVolume, FluidNodeError> {
-        let entity = FluidEntityId::Tank(tank_id);
-        let segment_arc = self
-            .segment_arc(segment_id)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        let node = segment
-            .fluid_node_graph
-            .node_for_entity(entity)
-            .ok_or(FluidNodeError::EntityNotFound)?;
-        let network_id = segment.fluid_node_graph.network_for_node(node);
-
-        // Get tank info before removal
-        let capacity = segment
-            .fluid_tanks()
-            .capacity(tank_id)
-            .ok_or(FluidNodeError::EntityNotFound)?;
-
-        // Detach entity from node graph
-        segment.fluid_node_graph.detach_entity(entity)?;
-
-        // Remove tank from storage
-        segment.fluid_tanks_mut().remove(tank_id);
-
-        // Remove capacity from the network
-        if let Some(nid) = network_id
-            && let Some(network) = segment.fluid_network_mut(nid)
-        {
-            network.remove_tank_capacity(capacity);
-        }
-
-        Ok(capacity)
+        let commit = self
+            .mutate_segment(segment_id, |m| {
+                m.remove_tank(tank_id);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!("unexpected mutation error from remove_tank: {:?}", other),
+            })?;
+        // See `remove_fluid_node` for the `ok_or(...)` rationale.
+        commit
+            .removed_tanks
+            .into_iter()
+            .next()
+            .map(|(_, cap)| cap)
+            .ok_or(FluidNodeError::EntityNotFound)
     }
 
     /// Returns the capacity of a tank.

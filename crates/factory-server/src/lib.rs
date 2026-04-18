@@ -1436,6 +1436,22 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
                 (pending.0, *actual, generation)
             })
             .collect(),
+        fluid_tanks: result
+            .fluid_tank_id_map
+            .iter()
+            .map(|(pending, actual)| {
+                // Fluid tanks: first fluid-kind id map with a real
+                // per-slot sidecar (`FluidTankArrays.generations`). Clients
+                // cite this generation on subsequent wire ops that reference
+                // the tank — `validate_wire_ops` checks it via
+                // `Universe::validate_fluid_tank_ref`.
+                let generation = *result
+                    .fluid_tank_generations
+                    .get(pending)
+                    .expect(MISSING_GEN);
+                (pending.0, *actual, generation)
+            })
+            .collect(),
     }
 }
 

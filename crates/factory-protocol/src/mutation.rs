@@ -14,7 +14,7 @@
 
 use factory_core::world::ItemLossReport;
 use factory_types::{
-    BeltId, FactoryId, FluidNodeId, RouterId, SegmentId, StationId, StorageId, Ticks,
+    BeltId, FactoryId, FluidNodeId, FluidTankId, RouterId, SegmentId, StationId, StorageId, Ticks,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -157,6 +157,11 @@ pub struct IdMappings {
     /// let a future per-node sidecar be adopted without a further wire
     /// break.
     pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,
+    /// Fluid-tank id mappings. First fluid-kind mapping with a real
+    /// generation: clients record the third tuple element and supply it
+    /// back via `FluidTankIdRef::Existing { id, generation }` so later
+    /// wire ops pass `validate_wire_ops`.
+    pub fluid_tanks: Vec<(u16, FluidTankId, u16)>,
 }
 
 // =============================================================================
@@ -480,6 +485,7 @@ mod tests {
             }],
             operation_metadata: vec![Some(vec![42])],
             id_mappings: IdMappings {
+                fluid_tanks: vec![],
                 factories: vec![],
                 storages: vec![],
                 routers: vec![(0, RouterId::new(3), 0)],
@@ -501,6 +507,7 @@ mod tests {
     #[test]
     fn id_mappings_roundtrip() {
         let mappings = IdMappings {
+            fluid_tanks: vec![(0, FluidTankId::new(3), 4)],
             factories: vec![(0, FactoryId::new(10), 0), (1, FactoryId::new(11), 2)],
             storages: vec![(0, StorageId::new(5), 0)],
             routers: vec![],

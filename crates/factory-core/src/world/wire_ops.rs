@@ -15,13 +15,14 @@ use crate::logistics::RouterPortSlot;
 use crate::production::Recipe;
 use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
-    FactorySpec, FluidNodeIdRef, PendingEdgeSpec, RouterIdRef, RouterSpec, SegmentMutation,
-    StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    FactorySpec, FluidNodeIdRef, FluidTankIdRef, PendingEdgeSpec, RouterIdRef, RouterSpec,
+    SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
 use factory_types::{
-    BeltRef, CompactFluidVolume, FactoryRef, RouterRef, SegmentId, StationRef, StorageRef,
+    BeltRef, CompactFluidVolume, FactoryRef, FluidTankRef, FluidVolume, RouterRef, SegmentId,
+    StationRef, StorageRef,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -136,6 +137,18 @@ pub enum MutationOp {
         a: FluidNodeIdRef,
         b: FluidNodeIdRef,
     },
+    /// Add a fluid tank to a node. Maps to `SegmentMutation::add_tank`.
+    /// The tank's `capacity` contributes to the enclosing network's pool.
+    AddTank {
+        node: FluidNodeIdRef,
+        capacity: FluidVolume,
+    },
+    /// Remove a fluid tank. Maps to `SegmentMutation::remove_tank`. The
+    /// tank's capacity is subtracted from the enclosing network's pool.
+    /// First fluid-kind op with a real per-slot sidecar on the wire:
+    /// `validate_wire_ops` checks the generation claim against
+    /// `FluidTankArrays.generations` via `Universe::validate_fluid_tank_ref`.
+    RemoveTank { tank: FluidTankIdRef },
 }
 
 // =============================================================================
@@ -265,6 +278,12 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
             MutationOp::DisconnectFluidNodes { a, b } => {
                 m.disconnect_fluid_nodes(*a, *b);
             }
+            MutationOp::AddTank { node, capacity } => {
+                let _ = m.add_tank(*node, *capacity);
+            }
+            MutationOp::RemoveTank { tank } => {
+                m.remove_tank(*tank);
+            }
         }
     }
 }
@@ -345,6 +364,7 @@ pub enum WireRefKind {
     Router,
     Belt,
     Station,
+    FluidTank,
 }
 
 /// Stale-ref detail for a single failing ref, without the specific ref type
@@ -563,6 +583,29 @@ fn validate_op_at_index(
             // `disconnect_fluid_nodes_in_segment` still reject nonexistent
             // node ids with `FluidNodeError::NodeNotFound`, surfaced as
             // `MutationError::FluidNodeOperationFailed`.
+        }
+        MutationOp::AddTank { node: _, .. } => {
+            // `AddTank` creates a new tank entity — no existing tank ref to
+            // validate. Its `node` arg is a `FluidNodeIdRef`; fluid-node
+            // sidecar validation is deferred (see `RemoveFluidNode` arm),
+            // so the node claim passes through unchecked until a per-node
+            // sidecar lands. Apply-time `add_tank_to_segment` still rejects
+            // nonexistent node ids with `FluidNodeError::NodeNotFound`.
+        }
+        MutationOp::RemoveTank { tank } => {
+            // First fluid-kind op with real ABA validation on ingress.
+            // `FluidTankArrays.generations` is the sidecar;
+            // `Universe::validate_fluid_tank_ref` checks the claim.
+            if let FluidTankIdRef::Existing { id, generation } = tank {
+                let r = FluidTankRef::new(segment_id, *id);
+                universe
+                    .validate_fluid_tank_ref(r, *generation)
+                    .map_err(|e| WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::FluidTank,
+                        error: e.into(),
+                    })?;
+            }
         }
     }
     Ok(())

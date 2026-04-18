@@ -3036,3 +3036,140 @@ fn test_wire_connect_disconnect_fluid_nodes_with_pending_refs() {
         "DisconnectFluidNodes wire op populates fluid_disconnections",
     );
 }
+
+/// Builder path: `SegmentMutation::add_tank` via a pending node ref, then
+/// `remove_tank` via the pending tank ref. Exercises the
+/// `fluid_tank_id_map` / `removed_tanks` population end-to-end within a
+/// single atomic batch.
+#[test]
+fn test_tank_add_then_remove_in_one_batch() {
+    use factory_core::world::mutation::{PendingFluidNodeId, PendingFluidTankId};
+
+    let mut segment = empty_segment();
+    let mut mutation = segment.begin_mutation();
+    let node = mutation.add_fluid_node();
+    let tank = mutation.add_tank(node, 2_500);
+    mutation.remove_tank(tank);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    assert_eq!(node, PendingFluidNodeId(0));
+    assert_eq!(tank, PendingFluidTankId(0));
+    let real_tank = commit
+        .fluid_tank_id_map
+        .get(&tank)
+        .copied()
+        .expect("add_tank populates fluid_tank_id_map");
+    let (removed_id, removed_cap) = commit
+        .removed_tanks
+        .first()
+        .copied()
+        .expect("remove_tank populates removed_tanks");
+    assert_eq!(removed_id, real_tank);
+    assert_eq!(removed_cap, 2_500);
+    // Fresh allocation: generation sidecar starts at 0.
+    assert_eq!(
+        commit.fluid_tank_generations.get(&tank).copied(),
+        Some(0),
+        "first add_tank on a fresh segment has generation 0",
+    );
+}
+
+/// Wire path: a batch of `AddFluidNode`, `AddTank { node: Pending(0), … }`,
+/// and `RemoveTank { tank: Pending(0) }` fed through `apply_ops_to_mutation`
+/// resolves both pending refs end-to-end and populates the tank id map
+/// alongside `removed_tanks`.
+#[test]
+fn test_wire_add_remove_tank_with_pending_refs() {
+    use factory_core::world::mutation::{PendingFluidNodeId, PendingFluidTankId};
+    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+    use factory_core::world::{FluidNodeIdRef, FluidTankIdRef, Segment};
+
+    let mut segment = Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+
+    let ops = vec![
+        MutationOp::AddFluidNode,
+        MutationOp::AddTank {
+            node: FluidNodeIdRef::Pending(PendingFluidNodeId(0)),
+            capacity: 1_000,
+        },
+        MutationOp::RemoveTank {
+            tank: FluidTankIdRef::Pending(PendingFluidTankId(0)),
+        },
+    ];
+
+    let mut mutation = segment.begin_mutation();
+    apply_ops_to_mutation(&mut mutation, &ops);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    let real_tank = commit
+        .fluid_tank_id_map
+        .get(&PendingFluidTankId(0))
+        .copied()
+        .expect("AddTank populates fluid_tank_id_map");
+    let (removed_id, removed_cap) = commit
+        .removed_tanks
+        .first()
+        .copied()
+        .expect("RemoveTank populates removed_tanks");
+    assert_eq!(removed_id, real_tank);
+    assert_eq!(removed_cap, 1_000);
+}
+
+/// Wire-ingress ABA: a stale `FluidTankIdRef::Existing { generation: 0 }`
+/// claim on a slot that was freed and reallocated (new generation = 1)
+/// must be rejected by `validate_wire_ops` / `collect_wire_validation_failures`
+/// with `WireRefKind::FluidTank`. First fluid-kind ABA lock-in on the wire.
+#[test]
+fn test_wire_remove_tank_rejects_stale_generation() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::wire_ops::{MutationOp, WireRefKind, WireValidationError};
+    use factory_core::world::{FluidTankIdRef, Universe};
+    use factory_types::FluidTankRef;
+
+    let mut universe = Universe::new();
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+
+    let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
+    let tank_id = universe.add_tank(node, 1_000).unwrap();
+
+    // Free the slot, reallocate — generation sidecar bumps 0 → 1.
+    universe.remove_tank(seg_id, tank_id).unwrap();
+    let tank_id_reused = universe.add_tank(node, 1_000).unwrap();
+    assert_eq!(tank_id_reused, tank_id, "slot should be reused");
+
+    // Stale ref: caller still claims generation 0 on the reused slot.
+    let stale_ref = FluidTankRef::new(seg_id, tank_id);
+    let ops = vec![MutationOp::RemoveTank {
+        tank: FluidTankIdRef::existing(stale_ref.local, 0),
+    }];
+
+    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+    assert_eq!(failures.len(), 1, "stale tank gen must be caught");
+    match &failures[0] {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error: _,
+        } => {
+            assert_eq!(*op_index, 0);
+            assert_eq!(
+                *kind,
+                WireRefKind::FluidTank,
+                "stale tank ref tags as FluidTank, not a fallback kind",
+            );
+        }
+        other => panic!("expected StaleRef, got {:?}", other),
+    }
+}

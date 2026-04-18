@@ -80,8 +80,8 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
-    FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRequirement, FluidVolume,
-    GlobalPosition, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
+    FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRequirement, FluidTankId,
+    FluidVolume, GlobalPosition, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
     ResearchContribution, RouterId, SlotLimitConfigId, StationId, StationSlotId, StorageId,
     TransportMode,
 };
@@ -138,6 +138,12 @@ pub struct PendingStationId(pub u16);
 /// See [`PendingFactoryId`] for sizing rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingFluidNodeId(pub u16);
+
+/// Pending fluid tank ID for a tank that will be created on commit.
+///
+/// See [`PendingFactoryId`] for sizing rationale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct PendingFluidTankId(pub u16);
 
 // =============================================================================
 // Entity ID references (existing | pending-in-batch)
@@ -248,6 +254,12 @@ id_ref!(
     FluidNodeIdRef, FluidNodeId, PendingFluidNodeId
 );
 
+id_ref!(
+    /// Reference to a fluid tank: either an existing one, or a tank being
+    /// added earlier in the same mutation batch.
+    FluidTankIdRef, FluidTankId, PendingFluidTankId
+);
+
 // =============================================================================
 // Builder-side ref types (no generation — in-process use only)
 // =============================================================================
@@ -345,6 +357,11 @@ builder_ref!(
 builder_ref!(
     /// Builder-side reference to a fluid node. Paired with [`FluidNodeIdRef`] on the wire.
     BuilderFluidNodeRef, FluidNodeIdRef, FluidNodeId, PendingFluidNodeId
+);
+
+builder_ref!(
+    /// Builder-side reference to a fluid tank. Paired with [`FluidTankIdRef`] on the wire.
+    BuilderFluidTankRef, FluidTankIdRef, FluidTankId, PendingFluidTankId
 );
 
 // =============================================================================
@@ -1259,6 +1276,18 @@ pub struct CommitResult {
     /// Fluid node disconnections applied during this mutation. Each entry
     /// is the full disconnection result. Emitted in op order.
     pub fluid_disconnections: Vec<FluidDisconnectionMutationResult>,
+    /// Mapping from pending fluid-tank IDs to actual segment-local tank IDs.
+    pub fluid_tank_id_map: HashMap<PendingFluidTankId, FluidTankId>,
+    /// Per-tank generation sidecar values captured at allocation time.
+    /// Populated in parallel with `fluid_tank_id_map` — the server emits
+    /// these in `IdMappings.fluid_tanks` so clients can construct
+    /// `FluidTankIdRef::Existing { id, generation }` for subsequent wire
+    /// refs that must pass `validate_wire_ops`.
+    pub fluid_tank_generations: HashMap<PendingFluidTankId, u16>,
+    /// Fluid tanks removed during this mutation. Each entry is
+    /// `(tank_id, capacity)` — the capacity is the value the direct-path
+    /// shim `Universe::remove_tank` returns.
+    pub removed_tanks: Vec<(FluidTankId, FluidVolume)>,
 }
 
 impl CommitResult {
@@ -1680,6 +1709,16 @@ pub(crate) enum PendingOperation {
         a: BuilderFluidNodeRef,
         b: BuilderFluidNodeRef,
     },
+    /// Add a fluid tank to a node. The tank contributes its capacity to the
+    /// node's enclosing network's pool.
+    AddTank {
+        pending_id: PendingFluidTankId,
+        node: BuilderFluidNodeRef,
+        capacity: FluidVolume,
+    },
+    /// Remove a fluid tank. Its capacity is subtracted from the enclosing
+    /// network's pool. Fails at apply time if the tank id doesn't resolve.
+    RemoveTank { tank: BuilderFluidTankRef },
 }
 
 // =============================================================================
@@ -1705,6 +1744,7 @@ pub struct SegmentMutation<'a> {
     pending_belt_count: u16,
     pending_station_count: u16,
     pending_fluid_node_count: u16,
+    pending_fluid_tank_count: u16,
 }
 
 impl<'a> SegmentMutation<'a> {
@@ -1719,6 +1759,7 @@ impl<'a> SegmentMutation<'a> {
             pending_belt_count: 0,
             pending_station_count: 0,
             pending_fluid_node_count: 0,
+            pending_fluid_tank_count: 0,
         }
     }
 
@@ -1872,6 +1913,38 @@ impl<'a> SegmentMutation<'a> {
             a: a.into(),
             b: b.into(),
         });
+        self
+    }
+
+    /// Queues a fluid tank to be added to the given node. The tank's
+    /// `capacity` contributes to the enclosing network's pool capacity.
+    /// Fails at apply time if the node doesn't resolve.
+    ///
+    /// Returns a [`PendingFluidTankId`] that later ops in the same batch
+    /// can reference via [`BuilderFluidTankRef::Pending`].
+    pub fn add_tank(
+        &mut self,
+        node: impl Into<BuilderFluidNodeRef>,
+        capacity: FluidVolume,
+    ) -> PendingFluidTankId {
+        let id = PendingFluidTankId(Self::alloc_pending(
+            &mut self.pending_fluid_tank_count,
+            "fluid tank",
+        ));
+        self.pending.push(PendingOperation::AddTank {
+            pending_id: id,
+            node: node.into(),
+            capacity,
+        });
+        id
+    }
+
+    /// Queues a fluid tank for removal. The tank's capacity is subtracted
+    /// from the enclosing network's pool. Fails at apply time if the tank
+    /// ref doesn't resolve (e.g., the slot was freed earlier in the batch).
+    pub fn remove_tank(&mut self, tank: impl Into<BuilderFluidTankRef>) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveTank { tank: tank.into() });
         self
     }
 
@@ -2620,6 +2693,9 @@ impl<'a> SegmentMutation<'a> {
         for (_, pending_id) in ops.fluid_node_adds {
             add_fluid_node_to_segment(segment, pending_id, &mut result);
         }
+        for (_, pending_id, node, capacity) in ops.tank_adds {
+            apply_tank_add(segment, pending_id, node, capacity, &mut result)?;
+        }
         for (_, pending_id, spec) in ops.router_adds {
             add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
         }
@@ -2643,6 +2719,9 @@ impl<'a> SegmentMutation<'a> {
         }
         for (_, removal_op) in ops.removals {
             apply_removal(segment, removal_op, &mut result);
+        }
+        for (_, tank_ref) in ops.tank_removals {
+            apply_tank_removal(segment, tank_ref, &mut result)?;
         }
         for (_, node_ref) in ops.fluid_node_removals {
             apply_fluid_node_removal(segment, node_ref, &mut result)?;
@@ -2741,6 +2820,17 @@ impl<'a> SegmentMutation<'a> {
         }
         for (_, pending_id) in ops.fluid_node_adds {
             add_fluid_node_to_segment(segment, pending_id, &mut result);
+        }
+        for (op_index, pending_id, node, capacity) in ops.tank_adds {
+            if let Err(e) = apply_tank_add(segment, pending_id, node, capacity, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
         }
         for (_, pending_id, spec) in ops.router_adds {
             add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
@@ -2869,6 +2959,17 @@ impl<'a> SegmentMutation<'a> {
                 continue;
             }
             apply_removal(segment, removal_op, &mut result);
+        }
+        for (op_index, tank_ref) in ops.tank_removals {
+            if let Err(e) = apply_tank_removal(segment, tank_ref, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
         }
         for (op_index, node_ref) in ops.fluid_node_removals {
             if let Err(e) = apply_fluid_node_removal(segment, node_ref, &mut result) {
@@ -3037,6 +3138,8 @@ struct CategorizedOps {
     fluid_node_removals: Vec<(usize, BuilderFluidNodeRef)>,
     fluid_node_connects: Vec<(usize, BuilderFluidNodeRef, BuilderFluidNodeRef)>,
     fluid_node_disconnects: Vec<(usize, BuilderFluidNodeRef, BuilderFluidNodeRef)>,
+    tank_adds: Vec<(usize, PendingFluidTankId, BuilderFluidNodeRef, FluidVolume)>,
+    tank_removals: Vec<(usize, BuilderFluidTankRef)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -3066,6 +3169,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut fluid_node_removals = Vec::new();
     let mut fluid_node_connects = Vec::new();
     let mut fluid_node_disconnects = Vec::new();
+    let mut tank_adds = Vec::new();
+    let mut tank_removals = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -3169,6 +3274,16 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::DisconnectFluidNodes { a, b } => {
                 fluid_node_disconnects.push((op_index, a, b));
             }
+            PendingOperation::AddTank {
+                pending_id,
+                node,
+                capacity,
+            } => {
+                tank_adds.push((op_index, pending_id, node, capacity));
+            }
+            PendingOperation::RemoveTank { tank } => {
+                tank_removals.push((op_index, tank));
+            }
         }
     }
 
@@ -3187,6 +3302,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         fluid_node_removals,
         fluid_node_connects,
         fluid_node_disconnects,
+        tank_adds,
+        tank_removals,
     }
 }
 
@@ -3436,6 +3553,45 @@ fn apply_fluid_node_disconnect(
     let disconnection = super::fluid_api::disconnect_fluid_nodes_in_segment(segment, a_id, b_id)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
     result.fluid_disconnections.push(disconnection);
+    Ok(())
+}
+
+/// Applies a queued `AddTank`. Resolves the node ref, delegates to the
+/// shared segment-local helper, and records the new tank id + generation
+/// in `CommitResult`. A silent skip when the node ref can't be resolved
+/// (best-effort with a failed upstream `AddFluidNode`) matches the
+/// convention established by `apply_fluid_node_connect`.
+fn apply_tank_add(
+    segment: &mut Segment,
+    pending_id: PendingFluidTankId,
+    node: BuilderFluidNodeRef,
+    capacity: FluidVolume,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let Some(node_id) = node.resolve(&result.fluid_node_id_map) else {
+        return Ok(());
+    };
+    let (tank_id, generation) =
+        super::fluid_api::add_tank_to_segment(segment, node_id, capacity)
+            .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.fluid_tank_id_map.insert(pending_id, tank_id);
+    result.fluid_tank_generations.insert(pending_id, generation);
+    Ok(())
+}
+
+/// Applies a queued `RemoveTank`. Resolves the tank ref, delegates to the
+/// shared segment-local helper, and records the removed tank's capacity.
+fn apply_tank_removal(
+    segment: &mut Segment,
+    tank_ref: BuilderFluidTankRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let Some(tank_id) = tank_ref.resolve(&result.fluid_tank_id_map) else {
+        return Ok(());
+    };
+    let capacity = super::fluid_api::remove_tank_from_segment(segment, tank_id)
+        .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.removed_tanks.push((tank_id, capacity));
     Ok(())
 }
 
