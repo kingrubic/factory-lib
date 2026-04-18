@@ -3123,15 +3123,19 @@ fn test_wire_add_remove_tank_with_pending_refs() {
 }
 
 /// Wire-ingress ABA: a stale `FluidTankIdRef::Existing { generation: 0 }`
-/// claim on a slot that was freed and reallocated (new generation = 1)
-/// must be rejected by `validate_wire_ops` / `collect_wire_validation_failures`
-/// with `WireRefKind::FluidTank`. First fluid-kind ABA lock-in on the wire.
+/// claim on a slot that was freed and reallocated (slot alive, current
+/// generation = 1) must be rejected as
+/// `WireStaleRefDetail::Mismatch { claimed_generation: 0, current_generation: 1 }`
+/// — the live-slot-with-wrong-gen case. Distinct from the tombstoned-slot
+/// `NotFound` case covered by the sibling test below. First fluid-kind
+/// ABA lock-in on the wire.
 #[test]
-fn test_wire_remove_tank_rejects_stale_generation() {
+fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
     use factory_core::utils::builders::SegmentBuilder;
-    use factory_core::world::wire_ops::{MutationOp, WireRefKind, WireValidationError};
+    use factory_core::world::wire_ops::{
+        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+    };
     use factory_core::world::{FluidTankIdRef, Universe};
-    use factory_types::FluidTankRef;
 
     let mut universe = Universe::new();
     let seg_id = universe
@@ -3144,15 +3148,15 @@ fn test_wire_remove_tank_rejects_stale_generation() {
     let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
     let tank_id = universe.add_tank(node, 1_000).unwrap();
 
-    // Free the slot, reallocate — generation sidecar bumps 0 → 1.
+    // Free the slot, reallocate — generation sidecar bumps 0 → 1 and the
+    // slot index is reused (FluidTankArrays' free list is min-first).
     universe.remove_tank(seg_id, tank_id).unwrap();
     let tank_id_reused = universe.add_tank(node, 1_000).unwrap();
     assert_eq!(tank_id_reused, tank_id, "slot should be reused");
 
     // Stale ref: caller still claims generation 0 on the reused slot.
-    let stale_ref = FluidTankRef::new(seg_id, tank_id);
     let ops = vec![MutationOp::RemoveTank {
-        tank: FluidTankIdRef::existing(stale_ref.local, 0),
+        tank: FluidTankIdRef::existing(tank_id, 0),
     }];
 
     let failures = universe.collect_wire_validation_failures(seg_id, &ops);
@@ -3161,13 +3165,76 @@ fn test_wire_remove_tank_rejects_stale_generation() {
         WireValidationError::StaleRef {
             op_index,
             kind,
-            error: _,
+            error,
         } => {
             assert_eq!(*op_index, 0);
             assert_eq!(
                 *kind,
                 WireRefKind::FluidTank,
                 "stale tank ref tags as FluidTank, not a fallback kind",
+            );
+            // Slot is alive (reallocated) with a bumped generation, so the
+            // detail must be `Mismatch`, not `NotFound`. Pins the
+            // reused-slot-vs-tombstoned distinction in the contract.
+            assert_eq!(
+                *error,
+                WireStaleRefDetail::Mismatch {
+                    claimed_generation: 0,
+                    current_generation: 1,
+                },
+                "reused slot must surface Mismatch with the post-bump generation",
+            );
+        }
+        other => panic!("expected StaleRef, got {:?}", other),
+    }
+}
+
+/// Wire-ingress ABA, tombstoned-slot path: when a tank is removed and NOT
+/// reallocated, its slot stays tombstoned and the ref surfaces as
+/// `WireStaleRefDetail::NotFound { claimed_generation }`. Sibling to
+/// `test_wire_remove_tank_rejects_reused_slot_with_mismatch`; together they
+/// lock in both sub-variants of the ABA contract for fluid tanks.
+#[test]
+fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::wire_ops::{
+        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+    };
+    use factory_core::world::{FluidTankIdRef, Universe};
+
+    let mut universe = Universe::new();
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+
+    let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
+    let tank_id = universe.add_tank(node, 1_000).unwrap();
+    universe.remove_tank(seg_id, tank_id).unwrap();
+    // Slot is tombstoned (not reallocated).
+
+    let ops = vec![MutationOp::RemoveTank {
+        tank: FluidTankIdRef::existing(tank_id, 0),
+    }];
+
+    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+    assert_eq!(failures.len(), 1, "tombstoned tank ref must be caught");
+    match &failures[0] {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error,
+        } => {
+            assert_eq!(*op_index, 0);
+            assert_eq!(*kind, WireRefKind::FluidTank);
+            assert_eq!(
+                *error,
+                WireStaleRefDetail::NotFound {
+                    claimed_generation: 0,
+                },
+                "tombstoned slot must surface NotFound, not Mismatch",
             );
         }
         other => panic!("expected StaleRef, got {:?}", other),
