@@ -3474,25 +3474,34 @@ fn test_factory_fluid_port_lifecycle_in_one_batch() {
     }];
 
     let mut segment = empty_segment();
+    // Batch 1: add factory + node, connect both ports. Disconnects run
+    // before connects in the commit loop (so same-batch "port move"
+    // works), so this batch only queues the forward lifecycle.
     let mut mutation = segment.begin_mutation();
     let factory = mutation.add_factory(spec);
     let node = mutation.add_fluid_node();
     mutation.connect_fluid_input(factory, 0, node);
     mutation.connect_fluid_output(factory, 0, node);
-    mutation.disconnect_fluid_input(factory, 0);
-    mutation.disconnect_fluid_output(factory, 0);
     let commit = mutation.commit_default().expect("atomic commit");
 
     assert_eq!(node, PendingFluidNodeId(0));
-    assert!(
-        commit.factory_id_map.contains_key(&factory),
-        "pending factory ref must resolve"
-    );
+    let real_factory = commit
+        .factory(factory)
+        .expect("pending factory ref must resolve");
     assert_eq!(
         commit.fluid_port_connections.len(),
         2,
         "two connects should record two results (input + output)"
     );
+
+    // Batch 2: disconnect both ports via concrete ref. Separate batch so
+    // we don't trip the builder invariant (disconnects-before-connects
+    // inside a single batch would fail if the ports weren't connected
+    // first).
+    let mut mutation = segment.begin_mutation();
+    mutation.disconnect_fluid_input(real_factory, 0);
+    mutation.disconnect_fluid_output(real_factory, 0);
+    let commit = mutation.commit_default().expect("atomic commit");
     assert_eq!(
         commit.fluid_port_disconnections.len(),
         2,
@@ -3535,7 +3544,9 @@ fn test_wire_factory_fluid_port_lifecycle_with_pending_refs() {
 
     let pending_factory = FactoryIdRef::Pending(PendingFactoryId(0));
     let pending_node = FluidNodeIdRef::Pending(PendingFluidNodeId(0));
-    let ops = vec![
+
+    // Batch 1: add + forward connect.
+    let forward_ops = vec![
         MutationOp::AddFactory { spec: spec.clone() },
         MutationOp::AddFluidNode,
         MutationOp::ConnectFluidInput {
@@ -3548,29 +3559,37 @@ fn test_wire_factory_fluid_port_lifecycle_with_pending_refs() {
             port: 0,
             node: pending_node,
         },
-        MutationOp::DisconnectFluidInput {
-            factory: pending_factory,
-            port: 0,
-        },
-        MutationOp::DisconnectFluidOutput {
-            factory: pending_factory,
-            port: 0,
-        },
     ];
-
     let mut mutation = segment.begin_mutation();
-    apply_ops_to_mutation(&mut mutation, &ops);
+    apply_ops_to_mutation(&mut mutation, &forward_ops);
     let commit = mutation.commit_default().expect("atomic commit");
 
-    assert!(
-        commit.factory_id_map.contains_key(&PendingFactoryId(0)),
-        "AddFactory populates factory_id_map"
-    );
+    let real_factory = commit
+        .factory(PendingFactoryId(0))
+        .expect("AddFactory populates factory_id_map");
     assert_eq!(
         commit.fluid_port_connections.len(),
         2,
         "wire-path connects produce two results"
     );
+
+    // Batch 2: disconnect via concrete refs. Separate batch so
+    // disconnects-before-connects ordering doesn't fail on unconnected
+    // ports queued in the same batch as their connect.
+    let factory_ref = FactoryIdRef::existing(real_factory, 0);
+    let disconnect_ops = vec![
+        MutationOp::DisconnectFluidInput {
+            factory: factory_ref,
+            port: 0,
+        },
+        MutationOp::DisconnectFluidOutput {
+            factory: factory_ref,
+            port: 0,
+        },
+    ];
+    let mut mutation = segment.begin_mutation();
+    apply_ops_to_mutation(&mut mutation, &disconnect_ops);
+    let commit = mutation.commit_default().expect("atomic commit");
     assert_eq!(
         commit.fluid_port_disconnections.len(),
         2,
@@ -3861,4 +3880,118 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
         }
         other => panic!("expected StaleRef, got {:?}", other),
     }
+}
+
+// =============================================================================
+// Post-Phase-3b sweep — batch ordering + best-effort DepFailed cascade
+// =============================================================================
+
+/// Same-batch "port move": queue `disconnect_fluid_input(f, 0);
+/// connect_fluid_input(f, 0, new_node);` in one atomic commit. The new
+/// ordering (disconnects before connects) lets this succeed; previously
+/// the batch would abort with `AlreadyAttached` because the connect ran
+/// first.
+#[test]
+fn test_same_batch_fluid_port_move_succeeds() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::Universe;
+    use factory_core::world::mutation::PendingFactoryId;
+    use factory_types::{CompactFluidVolume, FactoryRef, FluidRequirement, FluidType};
+
+    let water: FluidType = 1;
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+    let factory_id = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(spec);
+        })
+        .unwrap()
+        .unwrap()
+        .factory(PendingFactoryId(0))
+        .expect("factory added");
+    let factory = FactoryRef::new(seg_id, factory_id);
+    let (old_node, _) = universe.add_fluid_node(seg_id).unwrap();
+    let (new_node, _) = universe.add_fluid_node(seg_id).unwrap();
+
+    // Initial connection to old_node.
+    universe.connect_fluid_input(factory, 0, old_node).unwrap();
+
+    // Port move in one batch: disconnect then reconnect. With connects
+    // ordered before disconnects this would fail AlreadyAttached.
+    universe
+        .mutate_segment(seg_id, |m| {
+            m.disconnect_fluid_input(factory_id, 0);
+            m.connect_fluid_input(factory_id, 0, new_node.local);
+        })
+        .unwrap()
+        .expect("port move atomic commit should succeed");
+
+    // Factory input now attached via new_node's network.
+    let input_entity_node = universe.fluid_input_node(factory, 0);
+    assert!(
+        input_entity_node.is_some(),
+        "factory input should be attached after port move",
+    );
+    let input_net = universe.network_for_fluid_node(input_entity_node.unwrap());
+    let new_net = universe.network_for_fluid_node(new_node);
+    assert_eq!(
+        input_net, new_net,
+        "factory input should share a network with the new junction node",
+    );
+}
+
+/// Best-effort cascade: when an `AddFactory` fails, downstream
+/// `ConnectFluidInput` / `DisconnectFluidInput` referencing the failed
+/// pending factory must emit `DependencyFailed` (not silent-skip, not
+/// Direct). Mirrors the same-shape check for `recipe_ops` / `edge_adds`.
+#[test]
+fn test_best_effort_fluid_port_dep_failed_cascades_from_failed_factory() {
+    use factory_core::world::mutation::PendingFluidNodeId;
+
+    let bad_cfg = SlotLimitConfigId(99); // unregistered → AddFactory fails
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+    let node = mutation.add_fluid_node();
+    let bad_factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0, bad_cfg));
+    mutation.connect_fluid_input(bad_factory, 0, node);
+    mutation.disconnect_fluid_input(bad_factory, 0);
+    let result = mutation.commit_best_effort_default();
+
+    assert_eq!(node, PendingFluidNodeId(0));
+    // Three failure entries: AddFactory (Direct), ConnectFluidInput +
+    // DisconnectFluidInput (both DependencyFailed).
+    assert_eq!(
+        result.failures.len(),
+        3,
+        "expected one Direct + two DepFailed"
+    );
+    let direct_count = result
+        .failures
+        .iter()
+        .filter(|(_, f)| matches!(f.kind, FailureKind::Direct))
+        .count();
+    let dep_count = result
+        .failures
+        .iter()
+        .filter(|(_, f)| matches!(f.kind, FailureKind::DependencyFailed))
+        .count();
+    assert_eq!(direct_count, 1, "exactly one Direct failure (AddFactory)");
+    assert_eq!(
+        dep_count, 2,
+        "both fluid port ops must cascade as DependencyFailed",
+    );
 }

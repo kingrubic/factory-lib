@@ -2935,12 +2935,17 @@ impl<'a> SegmentMutation<'a> {
         for (_, source_ref, node_ref) in ops.fluid_source_attaches {
             apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)?;
         }
-        // Factory fluid port connects run after `factory_adds` and
-        // `fluid_node_adds` so both the factory and the target junction
-        // node are present in the id maps before we resolve the refs.
-        // Slotted with `fluid_source_attaches` as the last of the "attach
-        // existing entities to existing nodes" ops, before the belt/edge
-        // graph touches anything.
+        // Factory fluid port ops — disconnects before connects so a
+        // same-batch "port move" (disconnect from old node + connect to
+        // new node on the same port) succeeds. Both block before
+        // `removals` so the factory + target node still exist when the
+        // refs resolve.
+        for (_, factory, port) in ops.fluid_port_input_disconnects {
+            apply_fluid_port_input_disconnect(segment, factory, port, &mut result)?;
+        }
+        for (_, factory, port) in ops.fluid_port_output_disconnects {
+            apply_fluid_port_output_disconnect(segment, factory, port, &mut result)?;
+        }
         for (_, factory, port, node) in ops.fluid_port_input_connects {
             apply_fluid_port_input_connect(segment, factory, port, node, &mut result)?;
         }
@@ -2967,20 +2972,6 @@ impl<'a> SegmentMutation<'a> {
         }
         for (_, belt_id, end, amount, is_extend) in ops.belt_modifications {
             apply_belt_modification(segment, belt_id, end, amount, is_extend, &mut result)?;
-        }
-        // Factory fluid port disconnects run *before* `removals`. A batch
-        // that pairs an explicit `DisconnectFluidInput(f)` with
-        // `RemoveFactory(f)` must succeed — factory removal cascades a full
-        // fluid-port detach, so running disconnect after `removals` would
-        // abort the whole commit when the cascade tombstoned the factory
-        // first. The symmetric attach-side ops (fluid_source_detaches) stay
-        // after `removals` because source detach never touches factory
-        // state and is unaffected by factory removal.
-        for (_, factory, port) in ops.fluid_port_input_disconnects {
-            apply_fluid_port_input_disconnect(segment, factory, port, &mut result)?;
-        }
-        for (_, factory, port) in ops.fluid_port_output_disconnects {
-            apply_fluid_port_output_disconnect(segment, factory, port, &mut result)?;
         }
         for (_, removal_op) in ops.removals {
             apply_removal(segment, removal_op, &mut result);
@@ -3127,10 +3118,65 @@ impl<'a> SegmentMutation<'a> {
                 ));
             }
         }
-        // See the matching comment in `commit` for the connect-ordering
-        // rationale: factory + fluid_node adds must have completed so the
-        // refs resolve.
+        // See the matching comment in `commit` for the ordering rationale:
+        // disconnects run before connects so a same-batch "port move"
+        // (disconnect from old node + connect to new) succeeds. Both
+        // block before `removals` so the factory + target node still
+        // exist when the refs resolve.
+        for (op_index, factory, port) in ops.fluid_port_input_disconnects {
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            if let Err(e) = apply_fluid_port_input_disconnect(segment, factory, port, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, factory, port) in ops.fluid_port_output_disconnects {
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            if let Err(e) = apply_fluid_port_output_disconnect(segment, factory, port, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
         for (op_index, factory, port, node) in ops.fluid_port_input_connects {
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
             if let Err(e) =
                 apply_fluid_port_input_connect(segment, factory, port, node, &mut result)
             {
@@ -3144,6 +3190,16 @@ impl<'a> SegmentMutation<'a> {
             }
         }
         for (op_index, factory, port, node) in ops.fluid_port_output_connects {
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
             if let Err(e) =
                 apply_fluid_port_output_connect(segment, factory, port, node, &mut result)
             {
@@ -3254,32 +3310,6 @@ impl<'a> SegmentMutation<'a> {
             }
             if let Err(e) =
                 apply_belt_modification(segment, belt_ref, end, amount, is_extend, &mut result)
-            {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        // See the matching comment in `commit` for the ordering rationale:
-        // disconnect runs before `removals` so that batches pairing explicit
-        // disconnect with factory removal don't cascade-then-fail.
-        for (op_index, factory, port) in ops.fluid_port_input_disconnects {
-            if let Err(e) = apply_fluid_port_input_disconnect(segment, factory, port, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        for (op_index, factory, port) in ops.fluid_port_output_disconnects {
-            if let Err(e) = apply_fluid_port_output_disconnect(segment, factory, port, &mut result)
             {
                 failures.push((
                     op_index,
