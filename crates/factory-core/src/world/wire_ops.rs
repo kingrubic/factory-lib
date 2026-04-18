@@ -1,0 +1,415 @@
+//! Wire format for segment-scoped mutation ops, and the shared executor
+//! that server and client both use to replay them against `SegmentMutation`.
+//!
+//! This module owns [`MutationOp`] (the canonical IR), the
+//! [`apply_ops_to_mutation`] executor, and [`validate_wire_ops`] — the
+//! pre-apply pass that checks each `*IdRef::Existing` generation claim
+//! against the server's per-array sidecars via `Universe::validate_*_ref`.
+//!
+//! `factory-protocol` re-exports these so existing wire-layer callers keep
+//! working without a crate-boundary hop; the executor lives here so it can
+//! reach `validate_*_ref` (whose wrappers stay `pub(super)` — see
+//! `ref_validation.rs`).
+
+use crate::logistics::RouterPortSlot;
+use crate::production::Recipe;
+use crate::world::mutation::{
+    BeltEnd, BeltIdRef, FactoryIdRef, FactorySpec, PendingEdgeSpec, RouterIdRef, RouterSpec,
+    SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+};
+use crate::world::orchestrator::Universe;
+use crate::world::ref_validation::StaleRefError;
+use factory_types::{
+    BeltRef, CompactFluidVolume, FactoryRef, RouterRef, SegmentId, StationRef, StorageRef,
+};
+use rkyv::{Archive, Deserialize, Serialize};
+
+// =============================================================================
+// Wire IR
+// =============================================================================
+
+/// A single mutation operation mirroring the `SegmentMutation` API.
+///
+/// Each variant maps to a method on `SegmentMutation`. The server validates
+/// and replays these operations to apply the mutation.
+///
+/// Entity references on wire ops are carried as `*IdRef` enums
+/// ([`FactoryIdRef`], [`StorageIdRef`], [`BeltIdRef`], [`StationIdRef`],
+/// [`RouterIdRef`]) so a single request can both add an entity and reference
+/// it in a later op (recipe set, connect, etc.) without waiting for the
+/// server to reply with a real id. Pending ids name the 0-based index into
+/// the `Add*` ops of that kind within the same request's `operations` vec.
+///
+/// Note: not every `SegmentMutation` method is exposed on the wire yet —
+/// `ExtendBelt`, `ShrinkBelt`, `ReconnectEdge`, `ReassignRouterPortKind`,
+/// and `ResizeFluidBuffers` exist on the runtime builder but have no
+/// corresponding `MutationOp` variant. Add variants here as features need
+/// to cross the network boundary.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub enum MutationOp {
+    /// Add a new factory. Maps to `SegmentMutation::add_factory`.
+    AddFactory { spec: FactorySpec },
+    /// Add a new storage container. Maps to `SegmentMutation::add_storage`.
+    AddStorage { spec: StorageSpec },
+    /// Add a new router. Maps to `SegmentMutation::add_router`.
+    AddRouter { spec: RouterSpec },
+    /// Add a new belt edge. Maps to `SegmentMutation::add_edge`.
+    AddEdge { spec: PendingEdgeSpec },
+    /// Add a new station. Maps to `SegmentMutation::add_station`.
+    AddStation { spec: StationSpec },
+    /// Remove a factory (and optionally cascade-remove connected belts).
+    /// Maps to `SegmentMutation::remove_factory` / `remove_factory_only`.
+    RemoveFactory {
+        factory: FactoryIdRef,
+        cascade: bool,
+    },
+    /// Remove a storage container (and optionally cascade-remove connected belts).
+    /// Maps to `SegmentMutation::remove_storage` / `remove_storage_only`.
+    RemoveStorage {
+        storage: StorageIdRef,
+        cascade: bool,
+    },
+    /// Remove a router (and optionally cascade-remove connected belts).
+    /// Maps to `SegmentMutation::remove_router` / `remove_router_only`.
+    RemoveRouter { router: RouterIdRef, cascade: bool },
+    /// Remove a station (and optionally cascade-remove connected belts across
+    /// every slot). Maps to `SegmentMutation::remove_station` /
+    /// `remove_station_only`.
+    RemoveStation {
+        station: StationIdRef,
+        cascade: bool,
+    },
+    /// Remove a belt. Maps to `SegmentMutation::remove_belt`.
+    RemoveBelt { belt: BeltIdRef },
+    /// Set a factory's recipe. Maps to `SegmentMutation::set_factory_recipe`.
+    SetFactoryRecipe {
+        factory: FactoryIdRef,
+        recipe: Recipe,
+        ticks_per_cycle: u16,
+    },
+    /// Clear a factory's recipe. Maps to `SegmentMutation::clear_factory_recipe`.
+    ClearFactoryRecipe { factory: FactoryIdRef },
+    /// Resize factory buffers. Maps to `SegmentMutation::resize_factory_buffers`.
+    ResizeFactoryBuffers {
+        factory: FactoryIdRef,
+        target_inputs: usize,
+        target_outputs: usize,
+    },
+    /// Set recipe with buffer resize. Maps to `SegmentMutation::set_factory_recipe_with_buffers`.
+    /// Buffer counts are derived from the recipe. Fluid buffer capacities use defaults.
+    SetFactoryRecipeWithBuffers {
+        factory: FactoryIdRef,
+        recipe: Recipe,
+        ticks_per_cycle: u16,
+    },
+    /// Connect a belt end to a router. Maps to `SegmentMutation::connect_belt_to_router`.
+    ConnectBeltToRouter {
+        belt: BeltIdRef,
+        belt_end: BeltEnd,
+        router: RouterIdRef,
+        port_slot: RouterPortSlot,
+    },
+    /// Disconnect a belt end. Maps to `SegmentMutation::disconnect_belt_end`.
+    DisconnectBeltEnd { belt: BeltIdRef, belt_end: BeltEnd },
+}
+
+// =============================================================================
+// Wire → runtime executor
+// =============================================================================
+
+/// Default fluid consumer capacity applied by `SetFactoryRecipeWithBuffers`
+/// when the wire variant carries no fluid capacity fields. The game layer is
+/// expected to configure non-zero capacities separately via fluid network
+/// APIs if the recipe has fluid inputs.
+const WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY: CompactFluidVolume = 0;
+
+/// Default fluid producer capacity. See [`WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY`].
+const WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY: CompactFluidVolume = 0;
+
+/// Replays a list of wire [`MutationOp`]s against a [`SegmentMutation`] by
+/// forwarding each variant to its corresponding builder method. Pending refs
+/// are threaded through unchanged; the builder's `commit()` resolves them
+/// against the per-kind pending→real map it populates as `Add*` ops apply.
+///
+/// This is the single source of truth for wire-to-runtime translation —
+/// server and client both call it when applying a broadcast or locally
+/// replayed mutation, so the two never drift. Wire-level validation of
+/// `*IdRef::Existing` generation claims is a separate pre-pass; see
+/// [`validate_wire_ops`].
+pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
+    for op in ops {
+        match op {
+            MutationOp::AddFactory { spec } => {
+                m.add_factory(spec.clone());
+            }
+            MutationOp::AddStorage { spec } => {
+                m.add_storage(spec.clone());
+            }
+            MutationOp::AddRouter { spec } => {
+                m.add_router(spec.clone());
+            }
+            MutationOp::AddEdge { spec } => {
+                m.add_edge(spec.clone());
+            }
+            MutationOp::AddStation { spec } => {
+                m.add_station(spec.clone());
+            }
+            MutationOp::RemoveFactory { factory, cascade } => {
+                if *cascade {
+                    m.remove_factory(*factory);
+                } else {
+                    m.remove_factory_only(*factory);
+                }
+            }
+            MutationOp::RemoveStorage { storage, cascade } => {
+                if *cascade {
+                    m.remove_storage(*storage);
+                } else {
+                    m.remove_storage_only(*storage);
+                }
+            }
+            MutationOp::RemoveRouter { router, cascade } => {
+                if *cascade {
+                    m.remove_router(*router);
+                } else {
+                    m.remove_router_only(*router);
+                }
+            }
+            MutationOp::RemoveStation { station, cascade } => {
+                if *cascade {
+                    m.remove_station(*station);
+                } else {
+                    m.remove_station_only(*station);
+                }
+            }
+            MutationOp::RemoveBelt { belt } => {
+                m.remove_belt(*belt);
+            }
+            MutationOp::SetFactoryRecipe {
+                factory,
+                recipe,
+                ticks_per_cycle,
+            } => {
+                m.set_factory_recipe(*factory, recipe.clone(), *ticks_per_cycle);
+            }
+            MutationOp::ClearFactoryRecipe { factory } => {
+                m.clear_factory_recipe(*factory);
+            }
+            MutationOp::ResizeFactoryBuffers {
+                factory,
+                target_inputs,
+                target_outputs,
+            } => {
+                m.resize_factory_buffers(*factory, *target_inputs, *target_outputs);
+            }
+            MutationOp::SetFactoryRecipeWithBuffers {
+                factory,
+                recipe,
+                ticks_per_cycle,
+            } => {
+                m.set_factory_recipe_with_buffers(
+                    *factory,
+                    recipe.clone(),
+                    *ticks_per_cycle,
+                    WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY,
+                    WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY,
+                );
+            }
+            MutationOp::ConnectBeltToRouter {
+                belt,
+                belt_end,
+                router,
+                port_slot,
+            } => {
+                m.connect_belt_to_router(*belt, *belt_end, *router, *port_slot);
+            }
+            MutationOp::DisconnectBeltEnd { belt, belt_end } => {
+                m.disconnect_belt_end(*belt, *belt_end);
+            }
+        }
+    }
+}
+
+// =============================================================================
+// Wire ingress validation
+// =============================================================================
+
+/// What went wrong during [`validate_wire_ops`]: which op, which ref kind,
+/// and the underlying stale-ref classification.
+///
+/// Wire handlers surface this as [`MutationErrorKind::StaleReference`] (or
+/// `NodeNotFound` for `StaleRefError::NotFound`) after attaching request
+/// context.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireValidationError {
+    /// The op's target segment isn't in the universe. Caller context
+    /// (segment id) is supplied by the wire handler.
+    SegmentMissing,
+    /// An `*IdRef::Existing` in op at `op_index` failed ABA validation.
+    StaleRef {
+        op_index: usize,
+        kind: WireRefKind,
+        /// The raw id (for caller diagnostics) and generations. `NotFound`
+        /// reports only the claimed generation.
+        error: WireStaleRefDetail,
+    },
+}
+
+/// Which `*IdRef` kind the failing ref referred to. Kept narrow so error
+/// consumers can route by entity kind without pattern-matching on the full
+/// `StaleRefError<R>` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, Deserialize, Serialize)]
+pub enum WireRefKind {
+    Factory,
+    Storage,
+    Router,
+    Belt,
+    Station,
+}
+
+/// Stale-ref detail for a single failing ref, without the specific ref type
+/// wrapping (so `WireValidationError` is a flat, public enum).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WireStaleRefDetail {
+    /// Slot was occupied but the generation claim didn't match.
+    Mismatch {
+        claimed_generation: u16,
+        current_generation: u16,
+    },
+    /// Slot is empty, freed, or the enclosing segment is missing.
+    NotFound { claimed_generation: u16 },
+}
+
+impl<R> From<StaleRefError<R>> for WireStaleRefDetail {
+    fn from(e: StaleRefError<R>) -> Self {
+        match e {
+            StaleRefError::Mismatch {
+                claimed_generation,
+                current_generation,
+                ..
+            } => WireStaleRefDetail::Mismatch {
+                claimed_generation,
+                current_generation,
+            },
+            StaleRefError::NotFound {
+                claimed_generation, ..
+            } => WireStaleRefDetail::NotFound { claimed_generation },
+        }
+    }
+}
+
+/// Validates all `*IdRef::Existing` refs in `ops` against the server's
+/// current per-array sidecars. Pending refs are skipped (their entity is
+/// being created right now; no generation is meaningful yet).
+///
+/// Runs in one pass without allocating, returning on the first failure —
+/// the server then converts the failure into a wire-level rejection. Best
+/// effort commits still get a full apply; this pre-pass is purely for
+/// atomic / fail-fast validation.
+pub fn validate_wire_ops(
+    universe: &Universe,
+    segment_id: SegmentId,
+    ops: &[MutationOp],
+) -> Result<(), WireValidationError> {
+    if universe.segment(segment_id).is_none() {
+        return Err(WireValidationError::SegmentMissing);
+    }
+    for (op_index, op) in ops.iter().enumerate() {
+        match op {
+            MutationOp::AddFactory { .. }
+            | MutationOp::AddStorage { .. }
+            | MutationOp::AddRouter { .. }
+            | MutationOp::AddEdge { .. }
+            | MutationOp::AddStation { .. } => {
+                // Adds don't reference existing entities.
+            }
+            MutationOp::RemoveFactory { factory, .. }
+            | MutationOp::SetFactoryRecipe { factory, .. }
+            | MutationOp::ClearFactoryRecipe { factory }
+            | MutationOp::ResizeFactoryBuffers { factory, .. }
+            | MutationOp::SetFactoryRecipeWithBuffers { factory, .. } => {
+                if let FactoryIdRef::Existing { id, generation } = factory {
+                    let r = FactoryRef::new(segment_id, *id);
+                    universe.validate_factory_ref(r, *generation).map_err(|e| {
+                        WireValidationError::StaleRef {
+                            op_index,
+                            kind: WireRefKind::Factory,
+                            error: e.into(),
+                        }
+                    })?;
+                }
+            }
+            MutationOp::RemoveStorage { storage, .. } => {
+                if let StorageIdRef::Existing { id, generation } = storage {
+                    let r = StorageRef::new(segment_id, *id);
+                    universe.validate_storage_ref(r, *generation).map_err(|e| {
+                        WireValidationError::StaleRef {
+                            op_index,
+                            kind: WireRefKind::Storage,
+                            error: e.into(),
+                        }
+                    })?;
+                }
+            }
+            MutationOp::RemoveRouter { router, .. } => {
+                if let RouterIdRef::Existing { id, generation } = router {
+                    let r = RouterRef::new(segment_id, *id);
+                    universe.validate_router_ref(r, *generation).map_err(|e| {
+                        WireValidationError::StaleRef {
+                            op_index,
+                            kind: WireRefKind::Router,
+                            error: e.into(),
+                        }
+                    })?;
+                }
+            }
+            MutationOp::RemoveStation { station, .. } => {
+                if let StationIdRef::Existing { id, generation } = station {
+                    let r = StationRef::new(segment_id, *id);
+                    universe.validate_station_ref(r, *generation).map_err(|e| {
+                        WireValidationError::StaleRef {
+                            op_index,
+                            kind: WireRefKind::Station,
+                            error: e.into(),
+                        }
+                    })?;
+                }
+            }
+            MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
+                if let BeltIdRef::Existing { id, generation } = belt {
+                    let r = BeltRef::new(segment_id, *id);
+                    universe.validate_belt_ref(r, *generation).map_err(|e| {
+                        WireValidationError::StaleRef {
+                            op_index,
+                            kind: WireRefKind::Belt,
+                            error: e.into(),
+                        }
+                    })?;
+                }
+            }
+            MutationOp::ConnectBeltToRouter { belt, router, .. } => {
+                if let BeltIdRef::Existing { id, generation } = belt {
+                    let r = BeltRef::new(segment_id, *id);
+                    universe.validate_belt_ref(r, *generation).map_err(|e| {
+                        WireValidationError::StaleRef {
+                            op_index,
+                            kind: WireRefKind::Belt,
+                            error: e.into(),
+                        }
+                    })?;
+                }
+                if let RouterIdRef::Existing { id, generation } = router {
+                    let r = RouterRef::new(segment_id, *id);
+                    universe.validate_router_ref(r, *generation).map_err(|e| {
+                        WireValidationError::StaleRef {
+                            op_index,
+                            kind: WireRefKind::Router,
+                            error: e.into(),
+                        }
+                    })?;
+                }
+            }
+        }
+    }
+    Ok(())
+}

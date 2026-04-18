@@ -16,6 +16,7 @@ mod ref_validation;
 pub mod segment;
 pub mod snapshot;
 pub mod validation;
+pub mod wire_ops;
 
 pub use compiled_state::{
     CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput, RouterStateSnapshot,
@@ -37,4 +38,8 @@ pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseSnapshot};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,
+};
+pub use wire_ops::{
+    MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError, apply_ops_to_mutation,
+    validate_wire_ops,
 };

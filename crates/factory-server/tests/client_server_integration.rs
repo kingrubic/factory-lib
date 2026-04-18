@@ -6,6 +6,7 @@
 
 use factory_client::{ClientInput, ClientOutput, NetworkedClient};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{StorageSpec, Universe};
 use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
@@ -1198,4 +1199,99 @@ fn liveness_timeout_disconnects_silent_client_without_affecting_others() {
         Some(ClientSyncState::Healthy),
         "live client should remain Healthy while the silent one times out"
     );
+}
+
+// =============================================================================
+// Wire-ingress generation validation (Phase 3)
+// =============================================================================
+
+/// A wire mutation that claims the wrong generation on an `Existing` ref must
+/// be rejected with `MutationErrorKind::StaleReference` and not alter state.
+/// Drives the server directly to inspect the raw `ServerOutput::RejectMutation`
+/// without going through the harness's client dispatch.
+#[test]
+fn wire_validation_rejects_stale_generation_claim() {
+    use factory_core::world::FactoryIdRef;
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_protocol::mutation::{MutationErrorKind, MutationRequest, WireRefKind};
+
+    let mut h = TestHarness::new(1);
+
+    // Add a factory so we have something with a real generation (0 for a
+    // fresh slot).
+    h.submit_mutation(
+        0,
+        vec![CoreMutationOp::AddFactory {
+            spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, h.cfg),
+        }],
+    );
+    h.tick();
+
+    // Recover the newly-assigned factory id.
+    let real_id = {
+        let seg = h.server.universe().segment(h.segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        (0u16..u16::MAX)
+            .map(factory_types::FactoryId::new)
+            .find(|id| seg.factory_arrays().is_valid(*id))
+            .expect("factory present after add")
+    };
+
+    // Submit a remove op with the wrong generation claim (999).
+    let bad_request_id = 999u64;
+    let client_handle = h.clients[0].0;
+    let submit_outputs = h.server.process(ServerInput::ClientMutation {
+        client: client_handle,
+        request: MutationRequest {
+            request_id: bad_request_id,
+            segment_id: h.segment_id,
+            operations: vec![CoreMutationOp::RemoveFactory {
+                factory: FactoryIdRef::existing(real_id, 999),
+                cascade: true,
+            }],
+            operation_metadata: vec![],
+            commit_mode: CommitMode::Atomic,
+        },
+    });
+
+    // Drain a tick so any apply-time validation runs. Collect outputs from
+    // both the submit and the tick so the test doesn't care whether the
+    // reject lands at schedule time or apply time.
+    let tick_outputs = h.server.force_tick();
+    let all_outputs: Vec<_> = submit_outputs.into_iter().chain(tick_outputs).collect();
+
+    // Factory still alive — the stale-gen remove must not have applied.
+    let seg = h.server.universe().segment(h.segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    assert!(
+        seg.factory_arrays().is_valid(real_id),
+        "stale-generation remove must not have applied"
+    );
+    drop(seg);
+
+    // Server emitted a RejectMutation for our bad request with the expected
+    // StaleReference kind/fields.
+    let reject = all_outputs.into_iter().find_map(|o| match o {
+        ServerOutput::RejectMutation { rejection, .. }
+            if rejection.request_id == bad_request_id =>
+        {
+            Some(rejection)
+        }
+        _ => None,
+    });
+    let reject = reject.expect("server should reject stale-gen mutation");
+    match reject.error {
+        MutationErrorKind::StaleReference {
+            kind,
+            expected_gen,
+            actual_gen,
+            ..
+        } => {
+            assert_eq!(kind, WireRefKind::Factory);
+            assert_eq!(expected_gen, 999);
+            assert_eq!(actual_gen, 0);
+        }
+        other => panic!("expected StaleReference, got {:?}", other),
+    }
 }

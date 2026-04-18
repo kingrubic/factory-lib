@@ -54,7 +54,8 @@ use factory_core::world::{
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
-    MutationRequest, MutationScheduled, OperationFailureInfo, apply_ops_to_mutation,
+    MutationRequest, MutationScheduled, OperationFailureInfo, WireStaleRefDetail,
+    WireValidationError, apply_ops_to_mutation, validate_wire_ops,
 };
 use factory_types::{SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -877,6 +878,21 @@ fn handle_client_mutation_impl(
         }];
     }
 
+    // Validate wire-ingress generation claims against the current server
+    // state. This is a schedule-time ABA fast-fail: if a ref's generation is
+    // already stale, there is no point scheduling the mutation. It also
+    // runs inside `apply_single_mutation_*` at apply time to cover state
+    // changes from other pending mutations between schedule and apply.
+    if let Err(wire_err) = validate_wire_ops(universe, request.segment_id, &request.operations) {
+        return vec![ServerOutput::RejectMutation {
+            client,
+            rejection: MutationRejected {
+                request_id: request.request_id,
+                error: wire_validation_error_to_kind(wire_err, request.segment_id),
+            },
+        }];
+    }
+
     // Validate against the projected segment state (current + in-flight mutations).
     // This catches errors at scheduling time so clients never apply mutations
     // that the server would reject.
@@ -1056,6 +1072,9 @@ fn apply_single_mutation_atomic(
     mutation: &ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
+    if let Err(err) = validate_wire_ops(universe, mutation.segment_id, &mutation.operations) {
+        return Err(wire_validation_error_to_kind(err, mutation.segment_id));
+    }
     let result = universe.mutate_segment(mutation.segment_id, |m| {
         apply_ops_to_mutation(m, &mutation.operations);
     });
@@ -1088,6 +1107,9 @@ fn apply_single_mutation_best_effort(
     mutation: &ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
+    if let Err(err) = validate_wire_ops(universe, mutation.segment_id, &mutation.operations) {
+        return Err(wire_validation_error_to_kind(err, mutation.segment_id));
+    }
     let result = universe.mutate_segment_best_effort(mutation.segment_id, |m| {
         apply_ops_to_mutation(m, &mutation.operations);
     });
@@ -1238,33 +1260,64 @@ fn validate_against_projected_state(
         .map_err(mutation_error_to_kind)
 }
 
-/// Build `IdMappings` from a `CommitResult`.
+/// Build `IdMappings` from a `CommitResult`, pairing each real id with the
+/// generation the sidecar held at allocation time.
+///
+/// Missing generations (shouldn't happen post-Phase 3 but defensive) fall
+/// back to 0 so a client that never reused the slot still validates.
 fn build_id_mappings(result: &CommitResult) -> IdMappings {
     IdMappings {
         factories: result
             .factory_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0, *actual))
+            .map(|(pending, actual)| {
+                let generation = result
+                    .factory_generations
+                    .get(pending)
+                    .copied()
+                    .unwrap_or(0);
+                (pending.0, *actual, generation)
+            })
             .collect(),
         storages: result
             .storage_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0, *actual))
+            .map(|(pending, actual)| {
+                let generation = result
+                    .storage_generations
+                    .get(pending)
+                    .copied()
+                    .unwrap_or(0);
+                (pending.0, *actual, generation)
+            })
             .collect(),
         routers: result
             .router_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0, *actual))
+            .map(|(pending, actual)| {
+                let generation = result.router_generations.get(pending).copied().unwrap_or(0);
+                (pending.0, *actual, generation)
+            })
             .collect(),
         belts: result
             .belt_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0, *actual))
+            .map(|(pending, actual)| {
+                let generation = result.belt_generations.get(pending).copied().unwrap_or(0);
+                (pending.0, *actual, generation)
+            })
             .collect(),
         stations: result
             .station_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0, *actual))
+            .map(|(pending, actual)| {
+                let generation = result
+                    .station_generations
+                    .get(pending)
+                    .copied()
+                    .unwrap_or(0);
+                (pending.0, *actual, generation)
+            })
             .collect(),
     }
 }
@@ -1273,6 +1326,42 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
 fn mutation_error_to_kind(err: MutationError) -> MutationErrorKind {
     MutationErrorKind::MutationFailed {
         reason: err.to_string(),
+    }
+}
+
+/// Convert a wire-validation failure into a protocol `MutationErrorKind`.
+fn wire_validation_error_to_kind(
+    err: WireValidationError,
+    segment_id: SegmentId,
+) -> MutationErrorKind {
+    match err {
+        WireValidationError::SegmentMissing => MutationErrorKind::NodeNotFound {
+            description: format!("segment {:?} not found", segment_id),
+        },
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error:
+                WireStaleRefDetail::Mismatch {
+                    claimed_generation,
+                    current_generation,
+                },
+        } => MutationErrorKind::StaleReference {
+            op_index: op_index as u32,
+            kind,
+            expected_gen: claimed_generation,
+            actual_gen: current_generation,
+        },
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error: WireStaleRefDetail::NotFound { claimed_generation },
+        } => MutationErrorKind::NodeNotFound {
+            description: format!(
+                "op {}: {:?} ref not found (claimed generation {})",
+                op_index, kind, claimed_generation
+            ),
+        },
     }
 }
 

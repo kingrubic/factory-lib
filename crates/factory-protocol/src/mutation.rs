@@ -12,14 +12,19 @@
 //! 3. At `apply_at_tick`, server applies mutation → includes `AppliedMutation` in `ServerTick`
 //! 4. All clients apply the same mutation at the same tick (deterministic)
 
-use factory_core::logistics::RouterPortSlot;
-use factory_core::production::Recipe;
-use factory_core::world::{
-    BeltEnd, BeltIdRef, FactoryIdRef, FactorySpec, ItemLossReport, PendingEdgeSpec, RouterIdRef,
-    RouterSpec, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
-};
+use factory_core::world::ItemLossReport;
 use factory_types::{BeltId, FactoryId, RouterId, SegmentId, StationId, StorageId, Ticks};
 use rkyv::{Archive, Deserialize, Serialize};
+
+// Re-export the shared wire IR + executor so callers that reach for
+// `factory_protocol::mutation::{MutationOp, apply_ops_to_mutation,
+// validate_wire_ops}` don't have to know the definitions now live in
+// factory-core. Keeping the re-export here also avoids a wire-level crate
+// boundary hop for consumers that already import from this module.
+pub use factory_core::world::{
+    MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError, apply_ops_to_mutation,
+    validate_wire_ops,
+};
 
 // =============================================================================
 // Client → Server
@@ -59,90 +64,9 @@ pub enum CommitMode {
     BestEffort,
 }
 
-/// A single mutation operation mirroring the `SegmentMutation` API.
-///
-/// Each variant maps to a method on `SegmentMutation`. The server validates
-/// and replays these operations to apply the mutation.
-///
-/// Entity references on wire ops are carried as `*IdRef` enums
-/// ([`FactoryIdRef`], [`StorageIdRef`], [`BeltIdRef`], [`StationIdRef`],
-/// [`RouterIdRef`]) so a single request can both add an entity and reference
-/// it in a later op (recipe set, connect, etc.) without waiting for the
-/// server to reply with a real id. Pending ids name the 0-based index into
-/// the `Add*` ops of that kind within the same request's `operations` vec.
-///
-/// Note: not every `SegmentMutation` method is exposed on the wire yet —
-/// `ExtendBelt`, `ShrinkBelt`, `ReconnectEdge`, `ReassignRouterPortKind`,
-/// and `ResizeFluidBuffers` exist on the runtime builder but have no
-/// corresponding `MutationOp` variant. Add variants here as features need
-/// to cross the network boundary.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub enum MutationOp {
-    /// Add a new factory. Maps to `SegmentMutation::add_factory`.
-    AddFactory { spec: FactorySpec },
-    /// Add a new storage container. Maps to `SegmentMutation::add_storage`.
-    AddStorage { spec: StorageSpec },
-    /// Add a new router. Maps to `SegmentMutation::add_router`.
-    AddRouter { spec: RouterSpec },
-    /// Add a new belt edge. Maps to `SegmentMutation::add_edge`.
-    AddEdge { spec: PendingEdgeSpec },
-    /// Add a new station. Maps to `SegmentMutation::add_station`.
-    AddStation { spec: StationSpec },
-    /// Remove a factory (and optionally cascade-remove connected belts).
-    /// Maps to `SegmentMutation::remove_factory` / `remove_factory_only`.
-    RemoveFactory {
-        factory: FactoryIdRef,
-        cascade: bool,
-    },
-    /// Remove a storage container (and optionally cascade-remove connected belts).
-    /// Maps to `SegmentMutation::remove_storage` / `remove_storage_only`.
-    RemoveStorage {
-        storage: StorageIdRef,
-        cascade: bool,
-    },
-    /// Remove a router (and optionally cascade-remove connected belts).
-    /// Maps to `SegmentMutation::remove_router` / `remove_router_only`.
-    RemoveRouter { router: RouterIdRef, cascade: bool },
-    /// Remove a station (and optionally cascade-remove connected belts across
-    /// every slot). Maps to `SegmentMutation::remove_station` /
-    /// `remove_station_only`.
-    RemoveStation {
-        station: StationIdRef,
-        cascade: bool,
-    },
-    /// Remove a belt. Maps to `SegmentMutation::remove_belt`.
-    RemoveBelt { belt: BeltIdRef },
-    /// Set a factory's recipe. Maps to `SegmentMutation::set_factory_recipe`.
-    SetFactoryRecipe {
-        factory: FactoryIdRef,
-        recipe: Recipe,
-        ticks_per_cycle: u16,
-    },
-    /// Clear a factory's recipe. Maps to `SegmentMutation::clear_factory_recipe`.
-    ClearFactoryRecipe { factory: FactoryIdRef },
-    /// Resize factory buffers. Maps to `SegmentMutation::resize_factory_buffers`.
-    ResizeFactoryBuffers {
-        factory: FactoryIdRef,
-        target_inputs: usize,
-        target_outputs: usize,
-    },
-    /// Set recipe with buffer resize. Maps to `SegmentMutation::set_factory_recipe_with_buffers`.
-    /// Buffer counts are derived from the recipe. Fluid buffer capacities use defaults.
-    SetFactoryRecipeWithBuffers {
-        factory: FactoryIdRef,
-        recipe: Recipe,
-        ticks_per_cycle: u16,
-    },
-    /// Connect a belt end to a router. Maps to `SegmentMutation::connect_belt_to_router`.
-    ConnectBeltToRouter {
-        belt: BeltIdRef,
-        belt_end: BeltEnd,
-        router: RouterIdRef,
-        port_slot: RouterPortSlot,
-    },
-    /// Disconnect a belt end. Maps to `SegmentMutation::disconnect_belt_end`.
-    DisconnectBeltEnd { belt: BeltIdRef, belt_end: BeltEnd },
-}
+// `MutationOp` lives in `factory_core::world::wire_ops`; re-exported at the
+// top of this module so existing `factory_protocol::mutation::MutationOp`
+// paths keep working.
 
 // =============================================================================
 // Server → All Clients (broadcast)
@@ -206,21 +130,25 @@ pub struct OperationFailureInfo {
     pub is_dependency_failure: bool,
 }
 
-/// Mapping from pending ids to actual entity IDs.
+/// Mapping from pending ids to `(pending_index, actual_id, generation)`.
 ///
-/// Each entry is `(pending_index, actual_id)` where `pending_index` is the
-/// 0-based index within the `operations` list for `Add*` ops of that kind.
-/// For example, if `operations` contains two `AddFactory` ops, the first gets
-/// `pending_index = 0` and the second gets `pending_index = 1`. The pending
-/// index matches the `u16` inside the corresponding `Pending*Id` produced by
-/// the builder, widened to `u16` on the wire.
+/// `pending_index` is the 0-based index within the `operations` list for
+/// `Add*` ops of that kind. For example, if `operations` contains two
+/// `AddFactory` ops, the first gets `pending_index = 0` and the second gets
+/// `pending_index = 1`. The index matches the `u16` inside the corresponding
+/// `Pending*Id` produced by the builder.
+///
+/// `generation` is the per-array sidecar value captured at the moment the
+/// entity was allocated. Clients record it alongside the id so later wire
+/// mutations that reference the entity as `Existing { id, generation }`
+/// carry the claim needed by `validate_wire_ops`.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default)]
 pub struct IdMappings {
-    pub factories: Vec<(u16, FactoryId)>,
-    pub storages: Vec<(u16, StorageId)>,
-    pub routers: Vec<(u16, RouterId)>,
-    pub belts: Vec<(u16, BeltId)>,
-    pub stations: Vec<(u16, StationId)>,
+    pub factories: Vec<(u16, FactoryId, u16)>,
+    pub storages: Vec<(u16, StorageId, u16)>,
+    pub routers: Vec<(u16, RouterId, u16)>,
+    pub belts: Vec<(u16, BeltId, u16)>,
+    pub stations: Vec<(u16, StationId, u16)>,
 }
 
 // =============================================================================
@@ -246,140 +174,42 @@ pub struct MutationRejected {
 /// - Protocol errors: reconnect
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub enum MutationErrorKind {
-    /// Referenced entity not found (wrong ID or stale generation).
+    /// Referenced entity not found (wrong ID, unknown segment, or slot freed
+    /// without reuse).
     NodeNotFound { description: String },
     /// Operation is structurally invalid.
     InvalidOperation { reason: String },
     /// Client is not authorized to mutate this segment.
     SegmentNotAssigned,
-    /// Entity was removed and slot reused (generation mismatch).
-    StaleReference { expected_gen: u32, actual_gen: u32 },
+    /// An `Existing` wire ref's claimed generation did not match the server's
+    /// current sidecar. `op_index` is the position within the request's
+    /// `operations` vec; `kind` identifies which entity kind the failing ref
+    /// pointed at.
+    StaleReference {
+        op_index: u32,
+        kind: WireRefKind,
+        expected_gen: u16,
+        actual_gen: u16,
+    },
     /// Another mutation is pending on overlapping entities.
     ConcurrentModification,
     /// Internal mutation error from the segment.
     MutationFailed { reason: String },
 }
 
-// =============================================================================
-// Wire → runtime executor
-// =============================================================================
-
-/// Default fluid consumer capacity applied by `SetFactoryRecipeWithBuffers`
-/// when the wire variant carries no fluid capacity fields. The game layer is
-/// expected to configure non-zero capacities separately via fluid network
-/// APIs if the recipe has fluid inputs.
-const WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY: factory_types::CompactFluidVolume = 0;
-
-/// Default fluid producer capacity. See [`WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY`].
-const WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY: factory_types::CompactFluidVolume = 0;
-
-/// Replays a list of wire [`MutationOp`]s against a [`SegmentMutation`] by
-/// forwarding each variant to its corresponding builder method. Pending refs
-/// are threaded through unchanged; the builder's `commit()` resolves them
-/// against the per-kind pending→real map it populates as `Add*` ops apply.
-///
-/// This is the single source of truth for wire-to-runtime translation —
-/// server and client both call it when applying a broadcast or locally
-/// replayed mutation, so the two never drift.
-pub fn apply_ops_to_mutation(m: &mut factory_core::world::SegmentMutation<'_>, ops: &[MutationOp]) {
-    for op in ops {
-        match op {
-            MutationOp::AddFactory { spec } => {
-                m.add_factory(spec.clone());
-            }
-            MutationOp::AddStorage { spec } => {
-                m.add_storage(spec.clone());
-            }
-            MutationOp::AddRouter { spec } => {
-                m.add_router(spec.clone());
-            }
-            MutationOp::AddEdge { spec } => {
-                m.add_edge(spec.clone());
-            }
-            MutationOp::AddStation { spec } => {
-                m.add_station(spec.clone());
-            }
-            MutationOp::RemoveFactory { factory, cascade } => {
-                if *cascade {
-                    m.remove_factory(*factory);
-                } else {
-                    m.remove_factory_only(*factory);
-                }
-            }
-            MutationOp::RemoveStorage { storage, cascade } => {
-                if *cascade {
-                    m.remove_storage(*storage);
-                } else {
-                    m.remove_storage_only(*storage);
-                }
-            }
-            MutationOp::RemoveRouter { router, cascade } => {
-                if *cascade {
-                    m.remove_router(*router);
-                } else {
-                    m.remove_router_only(*router);
-                }
-            }
-            MutationOp::RemoveStation { station, cascade } => {
-                if *cascade {
-                    m.remove_station(*station);
-                } else {
-                    m.remove_station_only(*station);
-                }
-            }
-            MutationOp::RemoveBelt { belt } => {
-                m.remove_belt(*belt);
-            }
-            MutationOp::SetFactoryRecipe {
-                factory,
-                recipe,
-                ticks_per_cycle,
-            } => {
-                m.set_factory_recipe(*factory, recipe.clone(), *ticks_per_cycle);
-            }
-            MutationOp::ClearFactoryRecipe { factory } => {
-                m.clear_factory_recipe(*factory);
-            }
-            MutationOp::ResizeFactoryBuffers {
-                factory,
-                target_inputs,
-                target_outputs,
-            } => {
-                m.resize_factory_buffers(*factory, *target_inputs, *target_outputs);
-            }
-            MutationOp::SetFactoryRecipeWithBuffers {
-                factory,
-                recipe,
-                ticks_per_cycle,
-            } => {
-                m.set_factory_recipe_with_buffers(
-                    *factory,
-                    recipe.clone(),
-                    *ticks_per_cycle,
-                    WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY,
-                    WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY,
-                );
-            }
-            MutationOp::ConnectBeltToRouter {
-                belt,
-                belt_end,
-                router,
-                port_slot,
-            } => {
-                m.connect_belt_to_router(*belt, *belt_end, *router, *port_slot);
-            }
-            MutationOp::DisconnectBeltEnd { belt, belt_end } => {
-                m.disconnect_belt_end(*belt, *belt_end);
-            }
-        }
-    }
-}
+// `apply_ops_to_mutation` lives in `factory_core::world::wire_ops`;
+// re-exported at the top of this module.
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use factory_core::logistics::RouterPortSlot;
     use factory_core::logistics::StorageMode;
     use factory_core::logistics::router::RouterPortKind;
+    use factory_core::production::Recipe;
+    use factory_core::world::{
+        BeltEnd, BeltIdRef, FactoryIdRef, FactorySpec, RouterIdRef, RouterSpec, StorageSpec,
+    };
     use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
 
     /// Serialize and deserialize via rkyv zero-copy archive, returning the deserialized value.
@@ -419,7 +249,7 @@ mod tests {
                     spec: StorageSpec::new(1000, SlotLimitConfigId::NONE),
                 },
                 MutationOp::RemoveBelt {
-                    belt: BeltIdRef::Existing(BeltId::new(5)),
+                    belt: BeltIdRef::from(BeltId::new(5)),
                 },
             ],
             operation_metadata: vec![None, Some(vec![1, 2, 3])],
@@ -509,16 +339,17 @@ mod tests {
     #[test]
     fn mutation_op_remove_factory_roundtrip() {
         let op = MutationOp::RemoveFactory {
-            factory: FactoryIdRef::Existing(FactoryId::new(3)),
+            factory: FactoryIdRef::existing(FactoryId::new(3), 7),
             cascade: true,
         };
         let rt = roundtrip!(op, MutationOp);
         match rt {
             MutationOp::RemoveFactory {
-                factory: FactoryIdRef::Existing(id),
+                factory: FactoryIdRef::Existing { id, generation },
                 cascade,
             } => {
                 assert_eq!(id.idx(), 3);
+                assert_eq!(generation, 7);
                 assert!(cascade);
             }
             _ => panic!("expected RemoveFactory with existing ref"),
@@ -528,7 +359,7 @@ mod tests {
     #[test]
     fn mutation_op_set_recipe_roundtrip() {
         let op = MutationOp::SetFactoryRecipe {
-            factory: FactoryIdRef::Existing(FactoryId::new(0)),
+            factory: FactoryIdRef::from(FactoryId::new(0)),
             recipe: Recipe {
                 input_requirements: vec![ItemBatch {
                     item_type: 1,
@@ -564,22 +395,32 @@ mod tests {
     #[test]
     fn mutation_op_connect_belt_to_router_roundtrip() {
         let op = MutationOp::ConnectBeltToRouter {
-            belt: BeltIdRef::Existing(BeltId::new(1)),
+            belt: BeltIdRef::existing(BeltId::new(1), 4),
             belt_end: BeltEnd::Front,
-            router: RouterIdRef::Existing(RouterId::new(2)),
+            router: RouterIdRef::existing(RouterId::new(2), 9),
             port_slot: RouterPortSlot::new(RouterPortKind::RoundRobin, 3),
         };
         let rt = roundtrip!(op, MutationOp);
         match rt {
             MutationOp::ConnectBeltToRouter {
-                belt: BeltIdRef::Existing(belt),
+                belt:
+                    BeltIdRef::Existing {
+                        id: belt,
+                        generation: belt_gen,
+                    },
                 belt_end,
-                router: RouterIdRef::Existing(router),
+                router:
+                    RouterIdRef::Existing {
+                        id: router,
+                        generation: router_gen,
+                    },
                 port_slot,
             } => {
                 assert_eq!(belt.idx(), 1);
+                assert_eq!(belt_gen, 4);
                 assert_eq!(belt_end, BeltEnd::Front);
                 assert_eq!(router.idx(), 2);
+                assert_eq!(router_gen, 9);
                 assert_eq!(port_slot.kind, RouterPortKind::RoundRobin);
                 assert_eq!(port_slot.index, 3);
             }
@@ -597,7 +438,7 @@ mod tests {
             request_id: 99,
             segment_id: SegmentId::new(0, 0),
             operations: vec![MutationOp::ClearFactoryRecipe {
-                factory: FactoryIdRef::Existing(FactoryId::new(0)),
+                factory: FactoryIdRef::from(FactoryId::new(0)),
             }],
             operation_metadata: vec![None],
             accepted_at_tick: 100,
@@ -628,7 +469,7 @@ mod tests {
             id_mappings: IdMappings {
                 factories: vec![],
                 storages: vec![],
-                routers: vec![(0, RouterId::new(3))],
+                routers: vec![(0, RouterId::new(3), 0)],
                 belts: vec![],
                 stations: vec![],
             },
@@ -646,10 +487,10 @@ mod tests {
     #[test]
     fn id_mappings_roundtrip() {
         let mappings = IdMappings {
-            factories: vec![(0, FactoryId::new(10)), (1, FactoryId::new(11))],
-            storages: vec![(0, StorageId::new(5))],
+            factories: vec![(0, FactoryId::new(10), 0), (1, FactoryId::new(11), 2)],
+            storages: vec![(0, StorageId::new(5), 0)],
             routers: vec![],
-            belts: vec![(0, BeltId::new(20)), (1, BeltId::new(21))],
+            belts: vec![(0, BeltId::new(20), 0), (1, BeltId::new(21), 5)],
             stations: vec![],
         };
         let rt = roundtrip!(mappings, IdMappings);
@@ -668,6 +509,8 @@ mod tests {
         let msg = MutationRejected {
             request_id: 13,
             error: MutationErrorKind::StaleReference {
+                op_index: 2,
+                kind: WireRefKind::Factory,
                 expected_gen: 1,
                 actual_gen: 3,
             },
@@ -676,9 +519,13 @@ mod tests {
         assert_eq!(rt.request_id, 13);
         match rt.error {
             MutationErrorKind::StaleReference {
+                op_index,
+                kind,
                 expected_gen,
                 actual_gen,
             } => {
+                assert_eq!(op_index, 2);
+                assert_eq!(kind, WireRefKind::Factory);
                 assert_eq!(expected_gen, 1);
                 assert_eq!(actual_gen, 3);
             }

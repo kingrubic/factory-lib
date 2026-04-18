@@ -132,20 +132,40 @@ pub struct PendingStationId(pub u16);
 // being created earlier in the same batch. Generated via `id_ref!` so that the
 // five kinds stay structurally identical.
 
-/// Declares an `{Kind}IdRef` enum pairing `Existing(FooId)` with `Pending(PendingFooId)`,
-/// plus `From` impls and a `resolve(&HashMap<PendingFooId, FooId>) -> Option<FooId>` helper.
+/// Declares an `{Kind}IdRef` enum pairing an ABA-validated `Existing { id,
+/// generation }` with `Pending(PendingFooId)`, plus `From` impls and a
+/// `resolve(&HashMap<PendingFooId, FooId>) -> Option<FooId>` helper.
+///
+/// The `generation` field carries the caller's claimed value; wire ingress
+/// checks it against the server's per-array sidecar in
+/// [`super::wire_ops::validate_wire_ops`]. Runtime callers that don't care
+/// about ABA (tests, local builder composition) default to `generation = 0`
+/// via `From<$id>` — the pre-pass is skipped on local paths, so that default
+/// is only load-bearing when the same mutation crosses the wire.
 macro_rules! id_ref {
     ($(#[$meta:meta])* $ref_name:ident, $id:ty, $pending:ty) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
         pub enum $ref_name {
-            Existing($id),
+            Existing {
+                id: $id,
+                /// Generation claimed at ref-creation time. On the wire path
+                /// this is checked against the server's per-slot sidecar;
+                /// local runtime paths ignore the field.
+                generation: u16,
+            },
             Pending($pending),
         }
 
         impl From<$id> for $ref_name {
             fn from(id: $id) -> Self {
-                Self::Existing(id)
+                Self::Existing { id, generation: 0 }
+            }
+        }
+
+        impl From<($id, u16)> for $ref_name {
+            fn from((id, generation): ($id, u16)) -> Self {
+                Self::Existing { id, generation }
             }
         }
 
@@ -156,13 +176,18 @@ macro_rules! id_ref {
         }
 
         impl $ref_name {
+            /// Construct an `Existing` ref with an explicit claimed generation.
+            pub fn existing(id: $id, generation: u16) -> Self {
+                Self::Existing { id, generation }
+            }
+
             /// Resolve against the pending→real map built during `commit()`.
             ///
             /// Returns `None` when the ref names a pending entity whose add op
             /// failed (in best-effort mode) or has not been processed yet.
             pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
                 match self {
-                    Self::Existing(id) => Some(*id),
+                    Self::Existing { id, .. } => Some(*id),
                     Self::Pending(p) => map.get(p).copied(),
                 }
             }
@@ -294,9 +319,13 @@ impl ConnectionTarget {
     }
 
     /// Create a connection target for a router at the given port slot.
+    ///
+    /// Uses `generation = 0` (ABA check is a no-op for local callers). Use
+    /// [`RouterIdRef::existing`] + the `Router` ctor explicitly when
+    /// constructing a wire op that needs a real generation claim.
     pub fn router(id: RouterId, slot: RouterPortSlot) -> Self {
         ConnectionTarget::Router {
-            router: RouterIdRef::Existing(id),
+            router: RouterIdRef::from(id),
             slot,
         }
     }
@@ -759,6 +788,16 @@ pub struct CommitResult {
     pub belt_id_map: HashMap<PendingBeltId, BeltId>,
     /// Mapping from pending station IDs to actual segment-local station IDs.
     pub station_id_map: HashMap<PendingStationId, StationId>,
+    /// Per-kind generation sidecar values, captured at the moment each
+    /// corresponding `Add*` op allocated its slot. Used by the server to
+    /// emit `IdMappings` entries that include the generation the client
+    /// must claim on subsequent wire refs — see
+    /// [`super::wire_ops::validate_wire_ops`].
+    pub factory_generations: HashMap<PendingFactoryId, u16>,
+    pub storage_generations: HashMap<PendingStorageId, u16>,
+    pub router_generations: HashMap<PendingRouterId, u16>,
+    pub belt_generations: HashMap<PendingBeltId, u16>,
+    pub station_generations: HashMap<PendingStationId, u16>,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
     /// Power generators that went offline during removal.
@@ -1492,7 +1531,7 @@ impl<'a> SegmentMutation<'a> {
         slot: RouterPortSlot,
     ) -> &mut Self {
         let router_target = match router.into() {
-            RouterIdRef::Existing(id) => ConnectionTarget::router(id, slot),
+            RouterIdRef::Existing { id, .. } => ConnectionTarget::router(id, slot),
             RouterIdRef::Pending(pid) => ConnectionTarget::pending_router(pid, slot),
         };
         self.connect_dangling_end(belt, end, router_target)
@@ -2672,7 +2711,12 @@ fn add_factory_to_segment(
             .set_fluid_producer_ids(factory_id, &producer_ids);
     }
 
+    let generation = segment
+        .factory_arrays()
+        .generation(factory_id.idx())
+        .unwrap_or(0);
     result.factory_id_map.insert(pending_id, factory_id);
+    result.factory_generations.insert(pending_id, generation);
     Ok(())
 }
 
@@ -2699,7 +2743,12 @@ fn add_storage_to_segment(
         storage.push(stack.item_type, stack.item_count, config);
     }
     let storage_id = segment.add_storage(storage);
+    let generation = segment
+        .storage_arrays()
+        .generation(storage_id.idx())
+        .unwrap_or(0);
     result.storage_id_map.insert(pending_id, storage_id);
+    result.storage_generations.insert(pending_id, generation);
     Ok(())
 }
 
@@ -2716,7 +2765,13 @@ fn add_station_to_segment(
         spec.network_id,
         spec.power_network_id,
     );
+    let generation = segment
+        .drone_state
+        .station_arrays()
+        .generation(station_ref.local.idx())
+        .unwrap_or(0);
     result.station_id_map.insert(pending_id, station_ref.local);
+    result.station_generations.insert(pending_id, generation);
 }
 
 /// Adds a router to the segment with pre-allocated stack buffers. Infallible.
@@ -2753,7 +2808,14 @@ fn add_router_to_segment(
         }
     }
 
+    let router_generation = segment
+        .router_arrays()
+        .generation(router_id.idx())
+        .unwrap_or(0);
     result.router_id_map.insert(pending_id, router_id);
+    result
+        .router_generations
+        .insert(pending_id, router_generation);
 
     if spec.priority_input_count > 0
         || spec.rr_input_count > 0
@@ -2784,7 +2846,7 @@ fn add_edge_to_segment(
     // Track existing routers connected for waking
     for endpoint in [&spec.from, &spec.to] {
         if let BeltEndpointRef::Connected(ConnectionTarget::Router {
-            router: RouterIdRef::Existing(router_id),
+            router: RouterIdRef::Existing { id: router_id, .. },
             ..
         }) = endpoint
         {
@@ -2821,7 +2883,12 @@ fn add_edge_to_segment(
     };
 
     segment.add_graph_edge(graph_edge);
+    let belt_generation = segment
+        .belt_sleep_arrays()
+        .generation(belt_id.idx())
+        .unwrap_or(0);
     result.belt_id_map.insert(pending_id, belt_id);
+    result.belt_generations.insert(pending_id, belt_generation);
     Ok(())
 }
 
@@ -4430,7 +4497,7 @@ fn resolve_router_ref(
     slot: RouterPortSlot,
 ) -> Result<RouterId, MutationError> {
     match router_ref {
-        RouterIdRef::Existing(id) => {
+        RouterIdRef::Existing { id, .. } => {
             if segment.router_arrays().is_valid(id) {
                 Ok(id)
             } else {
@@ -4768,7 +4835,7 @@ mod tests {
 
         assert!(matches!(
             RouterIdRef::from(router_id),
-            RouterIdRef::Existing(_)
+            RouterIdRef::Existing { .. }
         ));
         assert!(matches!(
             RouterIdRef::from(pending_router),
