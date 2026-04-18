@@ -1173,11 +1173,17 @@ impl Universe {
                     other
                 ),
             })?;
+        // Direct-path calls pass a concrete `FluidNodeId` (never a pending
+        // ref), so `apply_fluid_node_removal`'s unresolved-pending silent-skip
+        // can't fire here today — an empty `removed_fluid_nodes` would mean an
+        // invariant break. Surface it as `NodeNotFound` rather than panicking
+        // so a future apply-side refactor that widens the skip condition
+        // doesn't turn this into a library-level panic.
         let (_, removal) = commit
             .removed_fluid_nodes
             .into_iter()
             .next()
-            .expect("remove_fluid_node populates removed_fluid_nodes");
+            .ok_or(FluidNodeError::NodeNotFound(node.local))?;
         Ok(removal)
     }
 
@@ -1219,11 +1225,14 @@ impl Universe {
                     other
                 ),
             })?;
-        Ok(commit
+        // See `remove_fluid_node` for the `ok_or(NodeNotFound)` rationale:
+        // the apply helper only skips on unresolved pending refs, which the
+        // shim can't produce. The error surface replaces a latent panic.
+        commit
             .fluid_connections
             .into_iter()
             .next()
-            .expect("connect_fluid_nodes populates fluid_connections"))
+            .ok_or(FluidNodeError::NodeNotFound(a.local))
     }
 
     /// Disconnects two fluid nodes, potentially splitting their network.
@@ -1260,11 +1269,12 @@ impl Universe {
                     other
                 ),
             })?;
-        Ok(commit
+        // See `remove_fluid_node` for the `ok_or(NodeNotFound)` rationale.
+        commit
             .fluid_disconnections
             .into_iter()
             .next()
-            .expect("disconnect_fluid_nodes populates fluid_disconnections"))
+            .ok_or(FluidNodeError::NodeNotFound(a.local))
     }
 
     /// Returns the network ref for a fluid node.
