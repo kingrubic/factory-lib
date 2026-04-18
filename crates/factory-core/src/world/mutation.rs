@@ -1330,6 +1330,15 @@ pub struct CommitResult {
     /// `(source_id, rate)` — the rate is what `Universe::remove_passive_fluid_source`
     /// returns to direct-path callers.
     pub removed_fluid_sources: Vec<(PassiveFluidSourceId, FluidRate)>,
+    /// Factory fluid port connections applied during this mutation. Each
+    /// entry is the full `FluidConnectionMutationResult` for the inner node
+    /// merge (implicit node connected to junction). Emitted in op order;
+    /// the direct-path shims read `.last()` to extract their result.
+    pub fluid_port_connections: Vec<FluidConnectionMutationResult>,
+    /// Factory fluid port disconnections applied during this mutation. Each
+    /// entry is the implicit-node removal result (network-splits described
+    /// by `FluidNodeRemovalResult`). Emitted in op order.
+    pub fluid_port_disconnections: Vec<FluidNodeRemovalResult>,
 }
 
 impl CommitResult {
@@ -1787,6 +1796,38 @@ pub(crate) enum PendingOperation {
     DetachPassiveFluidSource {
         source: BuilderPassiveFluidSourceRef,
     },
+    /// Connect a factory's fluid input port to a fluid node. Creates an
+    /// implicit fluid node for the buffer, attaches the buffer to the
+    /// implicit node's network, then connects the implicit node to the
+    /// supplied junction (merging networks). Fails at apply time if the
+    /// factory or junction node don't exist, the port index is out of
+    /// range, the buffer is already attached, or the fluid types are
+    /// incompatible.
+    ConnectFluidInput {
+        factory: BuilderFactoryRef,
+        port: u8,
+        node: BuilderFluidNodeRef,
+    },
+    /// Disconnect a factory's fluid input port. Detaches the buffer and
+    /// removes the implicit node that owned it (which may split the
+    /// enclosing network if the implicit node was a bridge).
+    DisconnectFluidInput {
+        factory: BuilderFactoryRef,
+        port: u8,
+    },
+    /// Connect a factory's fluid output port to a fluid node. Mirror of
+    /// `ConnectFluidInput` for producer buffers.
+    ConnectFluidOutput {
+        factory: BuilderFactoryRef,
+        port: u8,
+        node: BuilderFluidNodeRef,
+    },
+    /// Disconnect a factory's fluid output port. Mirror of
+    /// `DisconnectFluidInput` for producer buffers.
+    DisconnectFluidOutput {
+        factory: BuilderFactoryRef,
+        port: u8,
+    },
 }
 
 // =============================================================================
@@ -2074,6 +2115,69 @@ impl<'a> SegmentMutation<'a> {
             .push(PendingOperation::DetachPassiveFluidSource {
                 source: source.into(),
             });
+        self
+    }
+
+    /// Queues a connect of a factory's fluid input port to a fluid node.
+    /// An implicit fluid node is created to host the factory buffer and is
+    /// merged with `node`'s network at apply time.
+    pub fn connect_fluid_input(
+        &mut self,
+        factory: impl Into<BuilderFactoryRef>,
+        port: u8,
+        node: impl Into<BuilderFluidNodeRef>,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ConnectFluidInput {
+            factory: factory.into(),
+            port,
+            node: node.into(),
+        });
+        self
+    }
+
+    /// Queues a disconnect of a factory's fluid input port. The implicit
+    /// node hosting the buffer is removed at apply time, which may split
+    /// the enclosing network if that node was a bridge.
+    pub fn disconnect_fluid_input(
+        &mut self,
+        factory: impl Into<BuilderFactoryRef>,
+        port: u8,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::DisconnectFluidInput {
+            factory: factory.into(),
+            port,
+        });
+        self
+    }
+
+    /// Queues a connect of a factory's fluid output port to a fluid node.
+    /// Mirror of [`SegmentMutation::connect_fluid_input`] for producer
+    /// buffers.
+    pub fn connect_fluid_output(
+        &mut self,
+        factory: impl Into<BuilderFactoryRef>,
+        port: u8,
+        node: impl Into<BuilderFluidNodeRef>,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ConnectFluidOutput {
+            factory: factory.into(),
+            port,
+            node: node.into(),
+        });
+        self
+    }
+
+    /// Queues a disconnect of a factory's fluid output port. Mirror of
+    /// [`SegmentMutation::disconnect_fluid_input`] for producer buffers.
+    pub fn disconnect_fluid_output(
+        &mut self,
+        factory: impl Into<BuilderFactoryRef>,
+        port: u8,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::DisconnectFluidOutput {
+            factory: factory.into(),
+            port,
+        });
         self
     }
 
@@ -2831,6 +2935,12 @@ impl<'a> SegmentMutation<'a> {
         for (_, source_ref, node_ref) in ops.fluid_source_attaches {
             apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)?;
         }
+        for (_, factory, port, node) in ops.fluid_port_input_connects {
+            apply_fluid_port_input_connect(segment, factory, port, node, &mut result)?;
+        }
+        for (_, factory, port, node) in ops.fluid_port_output_connects {
+            apply_fluid_port_output_connect(segment, factory, port, node, &mut result)?;
+        }
         for (_, pending_id, spec) in ops.router_adds {
             add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
         }
@@ -2851,6 +2961,20 @@ impl<'a> SegmentMutation<'a> {
         }
         for (_, belt_id, end, amount, is_extend) in ops.belt_modifications {
             apply_belt_modification(segment, belt_id, end, amount, is_extend, &mut result)?;
+        }
+        // Factory fluid port disconnects run *before* `removals`. A batch
+        // that pairs an explicit `DisconnectFluidInput(f)` with
+        // `RemoveFactory(f)` must succeed — factory removal cascades a full
+        // fluid-port detach, so running disconnect after `removals` would
+        // abort the whole commit when the cascade tombstoned the factory
+        // first. The symmetric attach-side ops (fluid_source_detaches) stay
+        // after `removals` because source detach never touches factory
+        // state and is unaffected by factory removal.
+        for (_, factory, port) in ops.fluid_port_input_disconnects {
+            apply_fluid_port_input_disconnect(segment, factory, port, &mut result)?;
+        }
+        for (_, factory, port) in ops.fluid_port_output_disconnects {
+            apply_fluid_port_output_disconnect(segment, factory, port, &mut result)?;
         }
         for (_, removal_op) in ops.removals {
             apply_removal(segment, removal_op, &mut result);
@@ -2997,6 +3121,32 @@ impl<'a> SegmentMutation<'a> {
                 ));
             }
         }
+        for (op_index, factory, port, node) in ops.fluid_port_input_connects {
+            if let Err(e) =
+                apply_fluid_port_input_connect(segment, factory, port, node, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, factory, port, node) in ops.fluid_port_output_connects {
+            if let Err(e) =
+                apply_fluid_port_output_connect(segment, factory, port, node, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
         for (_, pending_id, spec) in ops.router_adds {
             add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
         }
@@ -3095,6 +3245,32 @@ impl<'a> SegmentMutation<'a> {
             }
             if let Err(e) =
                 apply_belt_modification(segment, belt_ref, end, amount, is_extend, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        // See the matching comment in `commit` for the ordering rationale:
+        // disconnect runs before `removals` so that batches pairing explicit
+        // disconnect with factory removal don't cascade-then-fail.
+        for (op_index, factory, port) in ops.fluid_port_input_disconnects {
+            if let Err(e) = apply_fluid_port_input_disconnect(segment, factory, port, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, factory, port) in ops.fluid_port_output_disconnects {
+            if let Err(e) = apply_fluid_port_output_disconnect(segment, factory, port, &mut result)
             {
                 failures.push((
                     op_index,
@@ -3331,6 +3507,10 @@ struct CategorizedOps {
     fluid_source_removals: Vec<(usize, BuilderPassiveFluidSourceRef)>,
     fluid_source_attaches: Vec<(usize, BuilderPassiveFluidSourceRef, BuilderFluidNodeRef)>,
     fluid_source_detaches: Vec<(usize, BuilderPassiveFluidSourceRef)>,
+    fluid_port_input_connects: Vec<(usize, BuilderFactoryRef, u8, BuilderFluidNodeRef)>,
+    fluid_port_input_disconnects: Vec<(usize, BuilderFactoryRef, u8)>,
+    fluid_port_output_connects: Vec<(usize, BuilderFactoryRef, u8, BuilderFluidNodeRef)>,
+    fluid_port_output_disconnects: Vec<(usize, BuilderFactoryRef, u8)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -3366,6 +3546,10 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut fluid_source_removals = Vec::new();
     let mut fluid_source_attaches = Vec::new();
     let mut fluid_source_detaches = Vec::new();
+    let mut fluid_port_input_connects = Vec::new();
+    let mut fluid_port_input_disconnects = Vec::new();
+    let mut fluid_port_output_connects = Vec::new();
+    let mut fluid_port_output_disconnects = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -3491,6 +3675,26 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::DetachPassiveFluidSource { source } => {
                 fluid_source_detaches.push((op_index, source));
             }
+            PendingOperation::ConnectFluidInput {
+                factory,
+                port,
+                node,
+            } => {
+                fluid_port_input_connects.push((op_index, factory, port, node));
+            }
+            PendingOperation::DisconnectFluidInput { factory, port } => {
+                fluid_port_input_disconnects.push((op_index, factory, port));
+            }
+            PendingOperation::ConnectFluidOutput {
+                factory,
+                port,
+                node,
+            } => {
+                fluid_port_output_connects.push((op_index, factory, port, node));
+            }
+            PendingOperation::DisconnectFluidOutput { factory, port } => {
+                fluid_port_output_disconnects.push((op_index, factory, port));
+            }
         }
     }
 
@@ -3515,6 +3719,10 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         fluid_source_removals,
         fluid_source_attaches,
         fluid_source_detaches,
+        fluid_port_input_connects,
+        fluid_port_input_disconnects,
+        fluid_port_output_connects,
+        fluid_port_output_disconnects,
     }
 }
 
@@ -3878,6 +4086,83 @@ fn apply_passive_fluid_source_detach(
     };
     super::fluid_api::detach_passive_fluid_source_from_segment(segment, source_id)
         .map_err(|source| MutationError::PassiveFluidSourceOperationFailed { source })?;
+    Ok(())
+}
+
+/// Applies a queued `ConnectFluidInput`. Silent skip if either ref is
+/// unresolved (pending factory or pending node add failed upstream in
+/// best-effort mode).
+fn apply_fluid_port_input_connect(
+    segment: &mut Segment,
+    factory: BuilderFactoryRef,
+    port: u8,
+    node: BuilderFluidNodeRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let (Some(factory_id), Some(node_id)) = (
+        factory.resolve(&result.factory_id_map),
+        node.resolve(&result.fluid_node_id_map),
+    ) else {
+        return Ok(());
+    };
+    let connection =
+        super::fluid_api::connect_fluid_input_to_segment(segment, factory_id, port, node_id)
+            .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.fluid_port_connections.push(connection);
+    Ok(())
+}
+
+/// Applies a queued `DisconnectFluidInput`.
+fn apply_fluid_port_input_disconnect(
+    segment: &mut Segment,
+    factory: BuilderFactoryRef,
+    port: u8,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let Some(factory_id) = factory.resolve(&result.factory_id_map) else {
+        return Ok(());
+    };
+    let removal = super::fluid_api::disconnect_fluid_input_from_segment(segment, factory_id, port)
+        .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.fluid_port_disconnections.push(removal);
+    Ok(())
+}
+
+/// Applies a queued `ConnectFluidOutput`. Mirror of
+/// `apply_fluid_port_input_connect` for producer buffers.
+fn apply_fluid_port_output_connect(
+    segment: &mut Segment,
+    factory: BuilderFactoryRef,
+    port: u8,
+    node: BuilderFluidNodeRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let (Some(factory_id), Some(node_id)) = (
+        factory.resolve(&result.factory_id_map),
+        node.resolve(&result.fluid_node_id_map),
+    ) else {
+        return Ok(());
+    };
+    let connection =
+        super::fluid_api::connect_fluid_output_to_segment(segment, factory_id, port, node_id)
+            .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.fluid_port_connections.push(connection);
+    Ok(())
+}
+
+/// Applies a queued `DisconnectFluidOutput`.
+fn apply_fluid_port_output_disconnect(
+    segment: &mut Segment,
+    factory: BuilderFactoryRef,
+    port: u8,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let Some(factory_id) = factory.resolve(&result.factory_id_map) else {
+        return Ok(());
+    };
+    let removal = super::fluid_api::disconnect_fluid_output_from_segment(segment, factory_id, port)
+        .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.fluid_port_disconnections.push(removal);
     Ok(())
 }
 

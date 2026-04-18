@@ -3442,3 +3442,232 @@ fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found(
         other => panic!("expected StaleRef, got {:?}", other),
     }
 }
+
+// =============================================================================
+// Bundle 4 — factory fluid ports lifecycle coverage
+// =============================================================================
+
+/// Builder path: add a factory with fluid ports + add a fluid node + connect
+/// both input and output + disconnect both, all inside a single atomic
+/// batch via pending refs. Validates intra-batch resolution for
+/// `BuilderFactoryRef::Pending` + `BuilderFluidNodeRef::Pending` and that
+/// the apply helpers populate `fluid_port_connections` /
+/// `fluid_port_disconnections` in op order.
+#[test]
+fn test_factory_fluid_port_lifecycle_in_one_batch() {
+    use factory_core::world::mutation::PendingFluidNodeId;
+    use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
+
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let water: FluidType = 1;
+
+    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+    spec.fluid_outputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let mut segment = empty_segment();
+    let mut mutation = segment.begin_mutation();
+    let factory = mutation.add_factory(spec);
+    let node = mutation.add_fluid_node();
+    mutation.connect_fluid_input(factory, 0, node);
+    mutation.connect_fluid_output(factory, 0, node);
+    mutation.disconnect_fluid_input(factory, 0);
+    mutation.disconnect_fluid_output(factory, 0);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    assert_eq!(node, PendingFluidNodeId(0));
+    assert!(
+        commit.factory_id_map.contains_key(&factory),
+        "pending factory ref must resolve"
+    );
+    assert_eq!(
+        commit.fluid_port_connections.len(),
+        2,
+        "two connects should record two results (input + output)"
+    );
+    assert_eq!(
+        commit.fluid_port_disconnections.len(),
+        2,
+        "two disconnects should record two results (input + output)"
+    );
+}
+
+/// Wire path: same factory fluid port lifecycle as above, routed through
+/// `apply_ops_to_mutation` with `FactoryIdRef::Pending` + `FluidNodeIdRef::Pending`.
+#[test]
+fn test_wire_factory_fluid_port_lifecycle_with_pending_refs() {
+    use factory_core::world::mutation::{PendingFactoryId, PendingFluidNodeId};
+    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+    use factory_core::world::{FactoryIdRef, FluidNodeIdRef, Segment};
+    use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
+
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let water: FluidType = 1;
+
+    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+    spec.fluid_outputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let mut segment = Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+
+    let pending_factory = FactoryIdRef::Pending(PendingFactoryId(0));
+    let pending_node = FluidNodeIdRef::Pending(PendingFluidNodeId(0));
+    let ops = vec![
+        MutationOp::AddFactory { spec: spec.clone() },
+        MutationOp::AddFluidNode,
+        MutationOp::ConnectFluidInput {
+            factory: pending_factory,
+            port: 0,
+            node: pending_node,
+        },
+        MutationOp::ConnectFluidOutput {
+            factory: pending_factory,
+            port: 0,
+            node: pending_node,
+        },
+        MutationOp::DisconnectFluidInput {
+            factory: pending_factory,
+            port: 0,
+        },
+        MutationOp::DisconnectFluidOutput {
+            factory: pending_factory,
+            port: 0,
+        },
+    ];
+
+    let mut mutation = segment.begin_mutation();
+    apply_ops_to_mutation(&mut mutation, &ops);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    assert!(
+        commit.factory_id_map.contains_key(&PendingFactoryId(0)),
+        "AddFactory populates factory_id_map"
+    );
+    assert_eq!(
+        commit.fluid_port_connections.len(),
+        2,
+        "wire-path connects produce two results"
+    );
+    assert_eq!(
+        commit.fluid_port_disconnections.len(),
+        2,
+        "wire-path disconnects produce two results"
+    );
+}
+
+/// Wire-ingress ABA, reused-slot path: a stale
+/// `FactoryIdRef::Existing { generation: 0 }` claim on a slot that was
+/// freed and reallocated (gen 0 → 1) must surface as
+/// `WireStaleRefDetail::Mismatch` with `WireRefKind::Factory` via the
+/// shared connect/disconnect validation arm. The `RemoveFactory` /
+/// `SetFactoryRecipe` arm already covers the tombstoned-`NotFound` path,
+/// so a single reused-slot test locks in the new-op coverage.
+#[test]
+fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::mutation::PendingFluidNodeId;
+    use factory_core::world::wire_ops::{
+        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+    };
+    use factory_core::world::{FactoryIdRef, FluidNodeIdRef, Universe};
+    use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
+
+    let water: FluidType = 1;
+    let mut universe = Universe::new();
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let mut fluid_spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+    fluid_spec.fluid_inputs = vec![FluidRequirement {
+        fluid_type: water,
+        volume_per_cycle: 100 as CompactFluidVolume,
+        buffer_capacity: 1000 as CompactFluidVolume,
+    }];
+
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+
+    // Add, remove, re-add the factory so the slot generation bumps 0 → 1.
+    let factory_id = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(fluid_spec.clone());
+        })
+        .unwrap()
+        .unwrap()
+        .factory_id_map
+        .values()
+        .next()
+        .copied()
+        .expect("first add populated factory_id_map");
+    universe
+        .mutate_segment(seg_id, |m| {
+            m.remove_factory(factory_id);
+        })
+        .unwrap()
+        .unwrap();
+    let reused_id = universe
+        .mutate_segment(seg_id, |m| {
+            let _ = m.add_factory(fluid_spec.clone());
+        })
+        .unwrap()
+        .unwrap()
+        .factory_id_map
+        .values()
+        .next()
+        .copied()
+        .expect("reused slot populated factory_id_map");
+    assert_eq!(reused_id, factory_id, "slot should be reused");
+
+    let ops = vec![MutationOp::ConnectFluidInput {
+        factory: FactoryIdRef::existing(factory_id, 0),
+        port: 0,
+        node: FluidNodeIdRef::Pending(PendingFluidNodeId(0)),
+    }];
+
+    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+    assert_eq!(failures.len(), 1, "stale factory gen must be caught");
+    match &failures[0] {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error,
+        } => {
+            assert_eq!(*op_index, 0);
+            assert_eq!(*kind, WireRefKind::Factory);
+            assert_eq!(
+                *error,
+                WireStaleRefDetail::Mismatch {
+                    claimed_generation: 0,
+                    current_generation: 1,
+                },
+                "reused factory slot must surface Mismatch with post-bump generation",
+            );
+        }
+        other => panic!("expected StaleRef, got {:?}", other),
+    }
+}

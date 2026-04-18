@@ -171,6 +171,29 @@ pub enum MutationOp {
     /// `SegmentMutation::detach_passive_fluid_source`. `validate_wire_ops`
     /// validates the source generation.
     DetachPassiveFluidSource { source: PassiveFluidSourceIdRef },
+    /// Connect a factory's fluid input port to a fluid node. Maps to
+    /// `SegmentMutation::connect_fluid_input`. `validate_wire_ops`
+    /// validates the factory generation; the node ref passes unchecked
+    /// (fluid-node sidecar still deferred).
+    ConnectFluidInput {
+        factory: FactoryIdRef,
+        port: u8,
+        node: FluidNodeIdRef,
+    },
+    /// Disconnect a factory's fluid input port. Maps to
+    /// `SegmentMutation::disconnect_fluid_input`. `validate_wire_ops`
+    /// validates the factory generation.
+    DisconnectFluidInput { factory: FactoryIdRef, port: u8 },
+    /// Connect a factory's fluid output port to a fluid node. Mirror of
+    /// `ConnectFluidInput` for producer buffers.
+    ConnectFluidOutput {
+        factory: FactoryIdRef,
+        port: u8,
+        node: FluidNodeIdRef,
+    },
+    /// Disconnect a factory's fluid output port. Mirror of
+    /// `DisconnectFluidInput` for producer buffers.
+    DisconnectFluidOutput { factory: FactoryIdRef, port: u8 },
 }
 
 // =============================================================================
@@ -317,6 +340,26 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
             }
             MutationOp::DetachPassiveFluidSource { source } => {
                 m.detach_passive_fluid_source(*source);
+            }
+            MutationOp::ConnectFluidInput {
+                factory,
+                port,
+                node,
+            } => {
+                m.connect_fluid_input(*factory, *port, *node);
+            }
+            MutationOp::DisconnectFluidInput { factory, port } => {
+                m.disconnect_fluid_input(*factory, *port);
+            }
+            MutationOp::ConnectFluidOutput {
+                factory,
+                port,
+                node,
+            } => {
+                m.connect_fluid_output(*factory, *port, *node);
+            }
+            MutationOp::DisconnectFluidOutput { factory, port } => {
+                m.disconnect_fluid_output(*factory, *port);
             }
         }
     }
@@ -513,7 +556,11 @@ fn validate_op_at_index(
         | MutationOp::SetFactoryRecipe { factory, .. }
         | MutationOp::ClearFactoryRecipe { factory }
         | MutationOp::ResizeFactoryBuffers { factory, .. }
-        | MutationOp::SetFactoryRecipeWithBuffers { factory, .. } => {
+        | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
+        | MutationOp::ConnectFluidInput { factory, .. }
+        | MutationOp::DisconnectFluidInput { factory, .. }
+        | MutationOp::ConnectFluidOutput { factory, .. }
+        | MutationOp::DisconnectFluidOutput { factory, .. } => {
             if let FactoryIdRef::Existing { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
                 universe.validate_factory_ref(r, *generation).map_err(|e| {
@@ -524,6 +571,12 @@ fn validate_op_at_index(
                     }
                 })?;
             }
+            // The `node` arg on `ConnectFluidInput` / `ConnectFluidOutput`
+            // is a `FluidNodeIdRef`; fluid-node sidecar validation is
+            // deferred (same as `AddTank` / `AttachPassiveFluidSource`'s
+            // node arg). Apply-time `connect_fluid_input_to_segment` /
+            // `connect_fluid_output_to_segment` still reject nonexistent
+            // node ids with `FluidNodeError::NodeNotFound`.
         }
         MutationOp::RemoveStorage { storage, .. } => {
             if let StorageIdRef::Existing { id, generation } = storage {

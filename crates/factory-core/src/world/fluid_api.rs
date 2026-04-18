@@ -914,6 +914,454 @@ pub(super) fn detach_passive_fluid_source_from_segment(
     Ok(())
 }
 
+/// Segment-local equivalent of `Universe::attach_fluid_input_to_network`.
+/// Shared between the direct Universe API path and the queued
+/// `SegmentMutation::connect_fluid_input` builder path. Assumes the caller
+/// holds a mutable borrow of the segment.
+pub(super) fn attach_fluid_input_to_network_in_segment(
+    segment: &mut Segment,
+    factory: FactoryId,
+    input_index: usize,
+    network_id: FluidNetworkId,
+) -> Result<FluidAttachResult, FluidNetworkError> {
+    if segment.fluid_network(network_id).is_none() {
+        return Err(FluidNetworkError::NetworkNotFound(network_id));
+    }
+
+    let cid = resolve_fluid_consumer(segment, factory, input_index)?;
+
+    let buffer_fluid_type = segment.fluid_buffers().consumer_fluid_type(cid);
+    {
+        let network = segment
+            .fluid_network_mut(network_id)
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
+        match network.fluid_type() {
+            None => network.set_fluid_type(buffer_fluid_type),
+            Some(network_type) if network_type != buffer_fluid_type => {
+                return Err(FluidNetworkError::FluidTypeMismatch {
+                    buffer_type: buffer_fluid_type,
+                    network_type,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
+    let delivered = segment.build_fluid_delivered_array();
+    if let Some(existing) = segment
+        .fluid_buffers_mut()
+        .attach_consumer(cid, network_id, &delivered)
+    {
+        return Err(FluidNetworkError::AlreadyAttached(existing));
+    }
+    segment
+        .fluid_network_mut(network_id)
+        .expect("network verified above")
+        .push_consumer(cid);
+
+    if segment.factory_arrays().is_online(factory)
+        && let Some(rate) = segment
+            .factory_arrays()
+            .fluid_consumer_rate(factory, input_index)
+        && rate > 0
+        && let Some(network) = segment.fluid_network_mut(network_id)
+    {
+        network.report_consumption_online(rate);
+    }
+
+    Ok(FluidAttachResult {
+        network: network_id,
+    })
+}
+
+/// Segment-local equivalent of `Universe::detach_fluid_input`.
+pub(super) fn detach_fluid_input_from_network_in_segment(
+    segment: &mut Segment,
+    factory: FactoryId,
+    input_index: usize,
+) -> Result<FluidDetachResult, FluidNetworkError> {
+    let cid = resolve_fluid_consumer(segment, factory, input_index)?;
+
+    let (old_network, level) = segment
+        .fluid_buffers_mut()
+        .detach_consumer(cid)
+        .ok_or(FluidNetworkError::AlreadyDetached)?;
+    if let Some(network) = segment.fluid_network_mut(old_network) {
+        network.remove_consumer(cid);
+    }
+
+    if segment.factory_arrays().is_online(factory)
+        && let Some(rate) = segment
+            .factory_arrays()
+            .fluid_consumer_rate(factory, input_index)
+        && rate > 0
+        && let Some(network) = segment.fluid_network_mut(old_network)
+    {
+        network.report_consumption_offline(rate);
+    }
+
+    Ok(FluidDetachResult {
+        previous_network: old_network,
+        retained_level: level,
+    })
+}
+
+/// Segment-local equivalent of `Universe::attach_fluid_output_to_network`.
+pub(super) fn attach_fluid_output_to_network_in_segment(
+    segment: &mut Segment,
+    factory: FactoryId,
+    output_index: usize,
+    network_id: FluidNetworkId,
+) -> Result<FluidAttachResult, FluidNetworkError> {
+    if segment.fluid_network(network_id).is_none() {
+        return Err(FluidNetworkError::NetworkNotFound(network_id));
+    }
+
+    let pid = resolve_fluid_producer(segment, factory, output_index)?;
+
+    let buffer_fluid_type = segment.fluid_buffers().producer_fluid_type(pid);
+    {
+        let network = segment
+            .fluid_network_mut(network_id)
+            .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
+        match network.fluid_type() {
+            None => network.set_fluid_type(buffer_fluid_type),
+            Some(network_type) if network_type != buffer_fluid_type => {
+                return Err(FluidNetworkError::FluidTypeMismatch {
+                    buffer_type: buffer_fluid_type,
+                    network_type,
+                });
+            }
+            Some(_) => {}
+        }
+    }
+
+    if let Some(existing) = segment.fluid_buffers_mut().attach_producer(pid, network_id) {
+        return Err(FluidNetworkError::AlreadyAttached(existing));
+    }
+    segment
+        .fluid_network_mut(network_id)
+        .expect("network verified above")
+        .push_producer(pid);
+
+    let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+    if vpc > 0
+        && let Some(network) = segment.fluid_network_mut(network_id)
+    {
+        network.add_tank_capacity(vpc as FluidVolume);
+    }
+
+    if segment.factory_arrays().is_online(factory)
+        && let Some(rate) = segment
+            .factory_arrays()
+            .fluid_producer_rate(factory, output_index)
+        && rate > 0
+        && let Some(network) = segment.fluid_network_mut(network_id)
+    {
+        network.report_production_online(rate);
+    }
+
+    Ok(FluidAttachResult {
+        network: network_id,
+    })
+}
+
+/// Segment-local equivalent of `Universe::detach_fluid_output`.
+pub(super) fn detach_fluid_output_from_network_in_segment(
+    segment: &mut Segment,
+    factory: FactoryId,
+    output_index: usize,
+) -> Result<FluidDetachResult, FluidNetworkError> {
+    let pid = resolve_fluid_producer(segment, factory, output_index)?;
+
+    let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
+
+    let (old_network, level) = segment
+        .fluid_buffers_mut()
+        .detach_producer(pid)
+        .ok_or(FluidNetworkError::AlreadyDetached)?;
+    if let Some(network) = segment.fluid_network_mut(old_network) {
+        network.remove_producer(pid);
+    }
+
+    if vpc > 0
+        && let Some(network) = segment.fluid_network_mut(old_network)
+    {
+        network.remove_tank_capacity(vpc as FluidVolume);
+    }
+
+    if segment.factory_arrays().is_online(factory)
+        && let Some(rate) = segment
+            .factory_arrays()
+            .fluid_producer_rate(factory, output_index)
+        && rate > 0
+        && let Some(network) = segment.fluid_network_mut(old_network)
+    {
+        network.report_production_offline(rate);
+    }
+
+    if factory.idx() < segment.fluid_production_reported.len() {
+        segment.fluid_production_reported.clear_bit(factory.idx());
+    }
+
+    Ok(FluidDetachResult {
+        previous_network: old_network,
+        retained_level: level,
+    })
+}
+
+/// Attach a factory fluid port directly to an existing fluid node's
+/// network (without creating a new implicit node). Used by
+/// `connect_factory_fluid_ports` to attach each port to its own existing
+/// node, producing a two-node topology rather than the three-node
+/// topology that [`connect_fluid_input_to_segment`] /
+/// [`connect_fluid_output_to_segment`] produce when they synthesize an
+/// implicit node for every attach. Rolls back the network attach if
+/// registering the entity in the node graph fails.
+pub(super) fn attach_port_to_node_in_segment(
+    segment: &mut Segment,
+    port: FactoryFluidPort,
+    node: FluidNodeId,
+) -> Result<(), FluidNodeError> {
+    let network_id = segment
+        .fluid_node_graph
+        .network_for_node(node)
+        .ok_or(FluidNodeError::NodeNotFound(node))?;
+
+    match port {
+        FactoryFluidPort::Input(factory, index) => {
+            attach_fluid_input_to_network_in_segment(
+                segment,
+                factory.local,
+                index as usize,
+                network_id,
+            )
+            .map_err(map_network_error)?;
+            let entity = FluidEntityId::FactoryInput(factory.local, index);
+            if let Err(e) = segment.fluid_node_graph.attach_entity(entity, node) {
+                let _ = detach_fluid_input_from_network_in_segment(
+                    segment,
+                    factory.local,
+                    index as usize,
+                );
+                return Err(e);
+            }
+        }
+        FactoryFluidPort::Output(factory, index) => {
+            attach_fluid_output_to_network_in_segment(
+                segment,
+                factory.local,
+                index as usize,
+                network_id,
+            )
+            .map_err(map_network_error)?;
+            let entity = FluidEntityId::FactoryOutput(factory.local, index);
+            if let Err(e) = segment.fluid_node_graph.attach_entity(entity, node) {
+                let _ = detach_fluid_output_from_network_in_segment(
+                    segment,
+                    factory.local,
+                    index as usize,
+                );
+                return Err(e);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Detach a factory fluid port from its node, reversing
+/// [`attach_port_to_node_in_segment`]. Used by `connect_factory_fluid_ports`
+/// rollback.
+pub(super) fn detach_port_from_node_in_segment(
+    segment: &mut Segment,
+    port: FactoryFluidPort,
+) -> Result<(), FluidNodeError> {
+    match port {
+        FactoryFluidPort::Input(factory, index) => {
+            let entity = FluidEntityId::FactoryInput(factory.local, index);
+            if segment.fluid_node_graph.node_for_entity(entity).is_some() {
+                segment.fluid_node_graph.detach_entity(entity)?;
+            }
+            detach_fluid_input_from_network_in_segment(segment, factory.local, index as usize)
+                .map_err(map_network_error)?;
+        }
+        FactoryFluidPort::Output(factory, index) => {
+            let entity = FluidEntityId::FactoryOutput(factory.local, index);
+            if segment.fluid_node_graph.node_for_entity(entity).is_some() {
+                segment.fluid_node_graph.detach_entity(entity)?;
+            }
+            detach_fluid_output_from_network_in_segment(segment, factory.local, index as usize)
+                .map_err(map_network_error)?;
+        }
+    }
+    Ok(())
+}
+
+/// Segment-local equivalent of `Universe::connect_fluid_input`. Creates an
+/// implicit fluid node for the factory input port, attaches the factory
+/// buffer to that implicit node's singleton network, registers the entity
+/// in the node graph, and connects the implicit node to the user-supplied
+/// junction (merging the two networks). Rolls back any partial state on
+/// failure so the segment invariants hold.
+pub(super) fn connect_fluid_input_to_segment(
+    segment: &mut Segment,
+    factory: FactoryId,
+    input_index: u8,
+    junction: FluidNodeId,
+) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+    if segment
+        .fluid_node_graph
+        .network_for_node(junction)
+        .is_none()
+    {
+        return Err(FluidNodeError::NodeNotFound(junction));
+    }
+
+    let (implicit_node, implicit_network) = segment.fluid_graph_add_node();
+
+    if let Err(e) = attach_fluid_input_to_network_in_segment(
+        segment,
+        factory,
+        input_index as usize,
+        implicit_network,
+    ) {
+        let _ = remove_fluid_node_from_segment(segment, implicit_node);
+        return Err(map_network_error(e));
+    }
+
+    let entity = FluidEntityId::FactoryInput(factory, input_index);
+    if let Err(e) = segment
+        .fluid_node_graph
+        .attach_entity(entity, implicit_node)
+    {
+        let _ = detach_fluid_input_from_network_in_segment(segment, factory, input_index as usize);
+        let _ = remove_fluid_node_from_segment(segment, implicit_node);
+        return Err(e);
+    }
+
+    match connect_fluid_nodes_in_segment(segment, implicit_node, junction) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            let _ = segment.fluid_node_graph.detach_entity(entity);
+            let _ =
+                detach_fluid_input_from_network_in_segment(segment, factory, input_index as usize);
+            let _ = remove_fluid_node_from_segment(segment, implicit_node);
+            Err(e)
+        }
+    }
+}
+
+/// Segment-local equivalent of `Universe::disconnect_fluid_input`. Looks up
+/// the implicit fluid node the factory input is attached to, detaches the
+/// entity + buffer from the network, then removes the now-empty implicit
+/// node (which may also split the enclosing network if the implicit node
+/// was a bridge).
+pub(super) fn disconnect_fluid_input_from_segment(
+    segment: &mut Segment,
+    factory: FactoryId,
+    input_index: u8,
+) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+    let entity = FluidEntityId::FactoryInput(factory, input_index);
+    let implicit_node = segment
+        .fluid_node_graph
+        .node_for_entity(entity)
+        .ok_or(FluidNodeError::EntityNotFound)?;
+
+    segment.fluid_node_graph.detach_entity(entity)?;
+
+    if let Err(e) =
+        detach_fluid_input_from_network_in_segment(segment, factory, input_index as usize)
+    {
+        let _ = segment
+            .fluid_node_graph
+            .attach_entity(entity, implicit_node);
+        return Err(map_network_error(e));
+    }
+
+    remove_fluid_node_from_segment(segment, implicit_node)
+}
+
+/// Segment-local equivalent of `Universe::connect_fluid_output`. Mirror of
+/// `connect_fluid_input_to_segment` for producer buffers.
+pub(super) fn connect_fluid_output_to_segment(
+    segment: &mut Segment,
+    factory: FactoryId,
+    output_index: u8,
+    junction: FluidNodeId,
+) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+    if segment
+        .fluid_node_graph
+        .network_for_node(junction)
+        .is_none()
+    {
+        return Err(FluidNodeError::NodeNotFound(junction));
+    }
+
+    let (implicit_node, implicit_network) = segment.fluid_graph_add_node();
+
+    if let Err(e) = attach_fluid_output_to_network_in_segment(
+        segment,
+        factory,
+        output_index as usize,
+        implicit_network,
+    ) {
+        let _ = remove_fluid_node_from_segment(segment, implicit_node);
+        return Err(map_network_error(e));
+    }
+
+    let entity = FluidEntityId::FactoryOutput(factory, output_index);
+    if let Err(e) = segment
+        .fluid_node_graph
+        .attach_entity(entity, implicit_node)
+    {
+        let _ =
+            detach_fluid_output_from_network_in_segment(segment, factory, output_index as usize);
+        let _ = remove_fluid_node_from_segment(segment, implicit_node);
+        return Err(e);
+    }
+
+    match connect_fluid_nodes_in_segment(segment, implicit_node, junction) {
+        Ok(r) => Ok(r),
+        Err(e) => {
+            let _ = segment.fluid_node_graph.detach_entity(entity);
+            let _ = detach_fluid_output_from_network_in_segment(
+                segment,
+                factory,
+                output_index as usize,
+            );
+            let _ = remove_fluid_node_from_segment(segment, implicit_node);
+            Err(e)
+        }
+    }
+}
+
+/// Segment-local equivalent of `Universe::disconnect_fluid_output`. Mirror
+/// of `disconnect_fluid_input_from_segment` for producer buffers.
+pub(super) fn disconnect_fluid_output_from_segment(
+    segment: &mut Segment,
+    factory: FactoryId,
+    output_index: u8,
+) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+    let entity = FluidEntityId::FactoryOutput(factory, output_index);
+    let implicit_node = segment
+        .fluid_node_graph
+        .node_for_entity(entity)
+        .ok_or(FluidNodeError::EntityNotFound)?;
+
+    segment.fluid_node_graph.detach_entity(entity)?;
+
+    if let Err(e) =
+        detach_fluid_output_from_network_in_segment(segment, factory, output_index as usize)
+    {
+        let _ = segment
+            .fluid_node_graph
+            .attach_entity(entity, implicit_node);
+        return Err(map_network_error(e));
+    }
+
+    remove_fluid_node_from_segment(segment, implicit_node)
+}
+
 /// Distributes an old network's pool, capacity, passive sources, and fluid
 /// type across N freshly-created (empty) networks.
 ///
@@ -1789,32 +2237,36 @@ impl Universe {
     /// implicit node.
     ///
     /// Returns the resulting network and affected factories (for cache sync).
+    /// Delegates through `SegmentMutation::connect_fluid_input` so the
+    /// wire-op and in-process paths share identical semantics; the
+    /// returned connection result is pulled back out of `CommitResult`.
     pub fn connect_fluid_input(
         &mut self,
         factory: FactoryRef,
         input_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        // Create implicit node for this factory port (on same segment as factory)
-        let (implicit_node, _implicit_net) = self.add_fluid_node(factory.segment)?;
-
-        // Attach factory buffer to the implicit node
-        if let Err(e) = self.attach_fluid_input_to_node(factory, input_index, implicit_node.local) {
-            // Clean up the implicit node on failure
-            let _ = self.remove_fluid_node(implicit_node);
-            return Err(e);
-        }
-
-        // Connect the implicit node to the target junction (merges networks)
-        match self.connect_fluid_nodes(implicit_node, junction) {
-            Ok(result) => Ok(result),
-            Err(e) => {
-                // Clean up: detach entity + remove implicit node
-                let _ = self.detach_fluid_input_from_node(factory, input_index);
-                let _ = self.remove_fluid_node(implicit_node);
-                Err(e)
-            }
-        }
+        let commit = self
+            .mutate_segment(factory.segment, |m| {
+                m.connect_fluid_input(factory.local, input_index as u8, junction.local);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!(
+                    "unexpected mutation error from connect_fluid_input: {:?}",
+                    other
+                ),
+            })?;
+        // Direct-path calls pass concrete refs, so the apply helper's
+        // unresolved-pending silent-skip can't fire here — surface the
+        // invariant as an error rather than panicking if a future apply
+        // refactor widens the skip.
+        commit
+            .fluid_port_connections
+            .into_iter()
+            .next()
+            .ok_or(FluidNodeError::EntityNotFound)
     }
 
     /// Disconnect a factory's fluid input port from its pipe junction.
@@ -1826,23 +2278,23 @@ impl Universe {
         factory: FactoryRef,
         input_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
-        let entity = FluidEntityId::FactoryInput(factory.local, input_index as u8);
-        let implicit_node = {
-            let segment_arc = self
-                .segment_arc(factory.segment)
-                .ok_or(FluidNodeError::SegmentNotFound)?;
-            let segment = segment_arc.lock().expect("segment lock poisoned");
-            segment
-                .fluid_node_graph
-                .node_for_entity(entity)
-                .ok_or(FluidNodeError::EntityNotFound)?
-        };
-
-        // Detach entity from node and network
-        self.detach_fluid_input_from_node(factory, input_index)?;
-
-        // Remove the now entity-free implicit node (handles disconnection + splits)
-        self.remove_fluid_node(FluidNodeRef::new(factory.segment, implicit_node))
+        let commit = self
+            .mutate_segment(factory.segment, |m| {
+                m.disconnect_fluid_input(factory.local, input_index as u8);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!(
+                    "unexpected mutation error from disconnect_fluid_input: {:?}",
+                    other
+                ),
+            })?;
+        commit
+            .fluid_port_disconnections
+            .into_iter()
+            .next()
+            .ok_or(FluidNodeError::EntityNotFound)
     }
 
     /// Connect a factory's fluid output port to a pipe junction.
@@ -1858,25 +2310,23 @@ impl Universe {
         output_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        // Create implicit node for this factory port (on same segment as factory)
-        let (implicit_node, _implicit_net) = self.add_fluid_node(factory.segment)?;
-
-        // Attach factory buffer to the implicit node
-        if let Err(e) = self.attach_fluid_output_to_node(factory, output_index, implicit_node.local)
-        {
-            let _ = self.remove_fluid_node(implicit_node);
-            return Err(e);
-        }
-
-        // Connect the implicit node to the target junction (merges networks)
-        match self.connect_fluid_nodes(implicit_node, junction) {
-            Ok(result) => Ok(result),
-            Err(e) => {
-                let _ = self.detach_fluid_output_from_node(factory, output_index);
-                let _ = self.remove_fluid_node(implicit_node);
-                Err(e)
-            }
-        }
+        let commit = self
+            .mutate_segment(factory.segment, |m| {
+                m.connect_fluid_output(factory.local, output_index as u8, junction.local);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!(
+                    "unexpected mutation error from connect_fluid_output: {:?}",
+                    other
+                ),
+            })?;
+        commit
+            .fluid_port_connections
+            .into_iter()
+            .next()
+            .ok_or(FluidNodeError::EntityNotFound)
     }
 
     /// Disconnect a factory's fluid output port from its pipe junction.
@@ -1888,23 +2338,23 @@ impl Universe {
         factory: FactoryRef,
         output_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
-        let entity = FluidEntityId::FactoryOutput(factory.local, output_index as u8);
-        let implicit_node = {
-            let segment_arc = self
-                .segment_arc(factory.segment)
-                .ok_or(FluidNodeError::SegmentNotFound)?;
-            let segment = segment_arc.lock().expect("segment lock poisoned");
-            segment
-                .fluid_node_graph
-                .node_for_entity(entity)
-                .ok_or(FluidNodeError::EntityNotFound)?
-        };
-
-        // Detach entity from node and network
-        self.detach_fluid_output_from_node(factory, output_index)?;
-
-        // Remove the now entity-free implicit node (handles disconnection + splits)
-        self.remove_fluid_node(FluidNodeRef::new(factory.segment, implicit_node))
+        let commit = self
+            .mutate_segment(factory.segment, |m| {
+                m.disconnect_fluid_output(factory.local, output_index as u8);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!(
+                    "unexpected mutation error from disconnect_fluid_output: {:?}",
+                    other
+                ),
+            })?;
+        commit
+            .fluid_port_disconnections
+            .into_iter()
+            .next()
+            .ok_or(FluidNodeError::EntityNotFound)
     }
 
     // =========================================================================
@@ -1913,10 +2363,15 @@ impl Universe {
 
     /// Connect two factory fluid ports directly (factory-to-factory).
     ///
-    /// Creates an implicit node for each port and connects them, merging their
-    /// networks. Either port may be an input or output. The caller never manages
-    /// the implicit nodes — they are cleaned up automatically on disconnect via
-    /// the existing [`disconnect_fluid_input`] / [`disconnect_fluid_output`] methods.
+    /// Creates one implicit fluid node per port and connects them, merging
+    /// their networks. Either port may be an input or output. The caller
+    /// never manages the implicit nodes — they are cleaned up automatically
+    /// on disconnect via [`disconnect_fluid_input`](Universe::disconnect_fluid_input)
+    /// / [`disconnect_fluid_output`](Universe::disconnect_fluid_output).
+    ///
+    /// Convenience wrapper over the segment-local fluid helpers — not a
+    /// wire op. Holds a single segment lock for the whole sequence and
+    /// rolls back on partial failure.
     ///
     /// Returns the resulting network and affected factories (for cache sync).
     pub fn connect_factory_fluid_ports(
@@ -1924,7 +2379,6 @@ impl Universe {
         port_a: FactoryFluidPort,
         port_b: FactoryFluidPort,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        // Early reject cross-segment connections (fluid networks cannot span segments)
         if port_a.segment() != port_b.segment() {
             return Err(FluidNodeError::SegmentMismatch {
                 segment_a: port_a.segment(),
@@ -1933,238 +2387,33 @@ impl Universe {
         }
 
         let segment_id = port_a.segment();
+        let segment_arc = self
+            .segment_arc(segment_id)
+            .ok_or(FluidNodeError::SegmentNotFound)?;
+        let mut segment = segment_arc.lock().expect("segment lock poisoned");
 
-        // Step 1: Create implicit node for port A
-        let (node_a, _net_a) = self.add_fluid_node(segment_id)?;
-
-        // Step 2: Attach port A to node A
-        if let Err(e) = self.attach_port_to_node(port_a, node_a.local) {
-            let _ = self.remove_fluid_node(node_a);
+        let (node_a, _net_a) = segment.fluid_graph_add_node();
+        if let Err(e) = attach_port_to_node_in_segment(&mut segment, port_a, node_a) {
+            let _ = remove_fluid_node_from_segment(&mut segment, node_a);
             return Err(e);
         }
 
-        // Step 3: Create implicit node for port B
-        let (node_b, _net_b) = match self.add_fluid_node(segment_id) {
-            Ok(result) => result,
-            Err(e) => {
-                let _ = self.detach_port_from_node(port_a);
-                let _ = self.remove_fluid_node(node_a);
-                return Err(e);
-            }
-        };
-
-        // Step 4: Attach port B to node B
-        if let Err(e) = self.attach_port_to_node(port_b, node_b.local) {
-            let _ = self.remove_fluid_node(node_b);
-            let _ = self.detach_port_from_node(port_a);
-            let _ = self.remove_fluid_node(node_a);
+        let (node_b, _net_b) = segment.fluid_graph_add_node();
+        if let Err(e) = attach_port_to_node_in_segment(&mut segment, port_b, node_b) {
+            let _ = remove_fluid_node_from_segment(&mut segment, node_b);
+            let _ = detach_port_from_node_in_segment(&mut segment, port_a);
+            let _ = remove_fluid_node_from_segment(&mut segment, node_a);
             return Err(e);
         }
 
-        // Step 5: Connect implicit nodes (merges networks)
-        match self.connect_fluid_nodes(node_a, node_b) {
+        match connect_fluid_nodes_in_segment(&mut segment, node_a, node_b) {
             Ok(result) => Ok(result),
             Err(e) => {
-                let _ = self.detach_port_from_node(port_b);
-                let _ = self.remove_fluid_node(node_b);
-                let _ = self.detach_port_from_node(port_a);
-                let _ = self.remove_fluid_node(node_a);
+                let _ = detach_port_from_node_in_segment(&mut segment, port_b);
+                let _ = remove_fluid_node_from_segment(&mut segment, node_b);
+                let _ = detach_port_from_node_in_segment(&mut segment, port_a);
+                let _ = remove_fluid_node_from_segment(&mut segment, node_a);
                 Err(e)
-            }
-        }
-    }
-
-    // =========================================================================
-    // Fluid Factory Port Attachment to Nodes (Internal)
-    // =========================================================================
-
-    /// Attach a factory's fluid input buffer to a fluid node.
-    ///
-    /// The buffer will be connected to the node's network. Validates type
-    /// compatibility and registers the entity in the node graph.
-    fn attach_fluid_input_to_node(
-        &mut self,
-        factory: FactoryRef,
-        input_index: usize,
-        node: FluidNodeId,
-    ) -> Result<FluidAttachResult, FluidNodeError> {
-        // Get network for the node
-        let network_id = {
-            let segment_arc = self
-                .segment_arc(factory.segment)
-                .ok_or(FluidNodeError::SegmentNotFound)?;
-            let segment = segment_arc.lock().expect("segment lock poisoned");
-            segment
-                .fluid_node_graph
-                .network_for_node(node)
-                .ok_or(FluidNodeError::NodeNotFound(node))?
-        };
-
-        // First attach to the network (validates type, sets up buffer)
-        let network_ref = FluidNetworkRef::new(factory.segment, network_id);
-        let result = self
-            .attach_fluid_input_to_network(factory, input_index, network_ref)
-            .map_err(map_network_error)?;
-
-        // Register entity in node graph; roll back network attach on failure
-        let entity = FluidEntityId::FactoryInput(factory.local, input_index as u8);
-        let segment_arc = self
-            .segment_arc(factory.segment)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        if let Err(e) = segment.fluid_node_graph.attach_entity(entity, node) {
-            drop(segment);
-            let _ = self.detach_fluid_input(factory, input_index);
-            return Err(e);
-        }
-
-        Ok(result)
-    }
-
-    /// Detach a factory's fluid input buffer from its fluid node.
-    ///
-    /// The buffer is detached from both the node graph and the network.
-    fn detach_fluid_input_from_node(
-        &mut self,
-        factory: FactoryRef,
-        input_index: usize,
-    ) -> Result<FluidDetachResult, FluidNodeError> {
-        let entity = FluidEntityId::FactoryInput(factory.local, input_index as u8);
-
-        // Save the node before detaching so we can roll back
-        let node = {
-            let segment_arc = self
-                .segment_arc(factory.segment)
-                .ok_or(FluidNodeError::SegmentNotFound)?;
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            let node = segment
-                .fluid_node_graph
-                .node_for_entity(entity)
-                .ok_or(FluidNodeError::EntityNotFound)?;
-            segment.fluid_node_graph.detach_entity(entity)?;
-            node
-        };
-
-        // Then detach from network; roll back graph detach on failure
-        match self.detach_fluid_input(factory, input_index) {
-            Ok(result) => Ok(result),
-            Err(_) => {
-                // Re-attach to graph to maintain consistency
-                let segment_arc = self.segment_arc(factory.segment).unwrap();
-                let mut segment = segment_arc.lock().expect("segment lock poisoned");
-                let _ = segment.fluid_node_graph.attach_entity(entity, node);
-                Err(FluidNodeError::EntityNotFound)
-            }
-        }
-    }
-
-    /// Attach a factory's fluid output buffer to a fluid node.
-    ///
-    /// The buffer will be connected to the node's network. Validates type
-    /// compatibility and registers the entity in the node graph.
-    fn attach_fluid_output_to_node(
-        &mut self,
-        factory: FactoryRef,
-        output_index: usize,
-        node: FluidNodeId,
-    ) -> Result<FluidAttachResult, FluidNodeError> {
-        // Get network for the node
-        let network_id = {
-            let segment_arc = self
-                .segment_arc(factory.segment)
-                .ok_or(FluidNodeError::SegmentNotFound)?;
-            let segment = segment_arc.lock().expect("segment lock poisoned");
-            segment
-                .fluid_node_graph
-                .network_for_node(node)
-                .ok_or(FluidNodeError::NodeNotFound(node))?
-        };
-
-        // First attach to the network (validates type, sets up buffer)
-        let network_ref = FluidNetworkRef::new(factory.segment, network_id);
-        let result = self
-            .attach_fluid_output_to_network(factory, output_index, network_ref)
-            .map_err(map_network_error)?;
-
-        // Register entity in node graph; roll back network attach on failure
-        let entity = FluidEntityId::FactoryOutput(factory.local, output_index as u8);
-        let segment_arc = self
-            .segment_arc(factory.segment)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        if let Err(e) = segment.fluid_node_graph.attach_entity(entity, node) {
-            drop(segment);
-            let _ = self.detach_fluid_output(factory, output_index);
-            return Err(e);
-        }
-
-        Ok(result)
-    }
-
-    /// Detach a factory's fluid output buffer from its fluid node.
-    ///
-    /// The buffer is detached from both the node graph and the network.
-    fn detach_fluid_output_from_node(
-        &mut self,
-        factory: FactoryRef,
-        output_index: usize,
-    ) -> Result<FluidDetachResult, FluidNodeError> {
-        let entity = FluidEntityId::FactoryOutput(factory.local, output_index as u8);
-
-        // Save the node before detaching so we can roll back
-        let node = {
-            let segment_arc = self
-                .segment_arc(factory.segment)
-                .ok_or(FluidNodeError::SegmentNotFound)?;
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            let node = segment
-                .fluid_node_graph
-                .node_for_entity(entity)
-                .ok_or(FluidNodeError::EntityNotFound)?;
-            segment.fluid_node_graph.detach_entity(entity)?;
-            node
-        };
-
-        // Then detach from network; roll back graph detach on failure
-        match self.detach_fluid_output(factory, output_index) {
-            Ok(result) => Ok(result),
-            Err(_) => {
-                // Re-attach to graph to maintain consistency
-                let segment_arc = self.segment_arc(factory.segment).unwrap();
-                let mut segment = segment_arc.lock().expect("segment lock poisoned");
-                let _ = segment.fluid_node_graph.attach_entity(entity, node);
-                Err(FluidNodeError::EntityNotFound)
-            }
-        }
-    }
-
-    /// Attach a factory fluid port to a node (dispatches to input or output).
-    fn attach_port_to_node(
-        &mut self,
-        port: FactoryFluidPort,
-        node: FluidNodeId,
-    ) -> Result<FluidAttachResult, FluidNodeError> {
-        match port {
-            FactoryFluidPort::Input(factory, index) => {
-                self.attach_fluid_input_to_node(factory, index as usize, node)
-            }
-            FactoryFluidPort::Output(factory, index) => {
-                self.attach_fluid_output_to_node(factory, index as usize, node)
-            }
-        }
-    }
-
-    /// Detach a factory fluid port from its node (dispatches to input or output).
-    fn detach_port_from_node(
-        &mut self,
-        port: FactoryFluidPort,
-    ) -> Result<FluidDetachResult, FluidNodeError> {
-        match port {
-            FactoryFluidPort::Input(factory, index) => {
-                self.detach_fluid_input_from_node(factory, index as usize)
-            }
-            FactoryFluidPort::Output(factory, index) => {
-                self.detach_fluid_output_from_node(factory, index as usize)
             }
         }
     }
@@ -2440,62 +2689,14 @@ impl Universe {
         input_index: usize,
         network: FluidNetworkRef,
     ) -> Result<FluidAttachResult, FluidNetworkError> {
-        let network_id = network.local;
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        // Verify network exists on this segment
-        if segment.fluid_network(network_id).is_none() {
-            return Err(FluidNetworkError::NetworkNotFound(network_id));
-        }
-
-        let cid = resolve_fluid_consumer(&segment, factory.local, input_index)?;
-
-        // Set network type on first attach, or validate match
-        let buffer_fluid_type = segment.fluid_buffers().consumer_fluid_type(cid);
-        {
-            let network = segment
-                .fluid_network_mut(network_id)
-                .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
-            match network.fluid_type() {
-                None => network.set_fluid_type(buffer_fluid_type),
-                Some(network_type) if network_type != buffer_fluid_type => {
-                    return Err(FluidNetworkError::FluidTypeMismatch {
-                        buffer_type: buffer_fluid_type,
-                        network_type,
-                    });
-                }
-                Some(_) => {} // types match
-            }
-        }
-
-        // Attach the buffer
-        let delivered = segment.build_fluid_delivered_array();
-        if let Some(existing) = segment
-            .fluid_buffers_mut()
-            .attach_consumer(cid, network_id, &delivered)
-        {
-            return Err(FluidNetworkError::AlreadyAttached(existing));
-        }
-        segment
-            .fluid_network_mut(network_id)
-            .expect("network verified above")
-            .push_consumer(cid);
-
-        // Report online if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local)
-            && let Some(rate) = segment
-                .factory_arrays()
-                .fluid_consumer_rate(factory.local, input_index)
-            && rate > 0
-            && let Some(network) = segment.fluid_network_mut(network_id)
-        {
-            network.report_consumption_online(rate);
-        }
-
-        Ok(FluidAttachResult {
-            network: network_id,
-        })
+        attach_fluid_input_to_network_in_segment(
+            &mut segment,
+            factory.local,
+            input_index,
+            network.local,
+        )
     }
 
     /// Detach a factory's fluid input buffer from its network.
@@ -2509,32 +2710,7 @@ impl Universe {
     ) -> Result<FluidDetachResult, FluidNetworkError> {
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        let cid = resolve_fluid_consumer(&segment, factory.local, input_index)?;
-
-        // Detach the buffer
-        let (old_network, level) = segment
-            .fluid_buffers_mut()
-            .detach_consumer(cid)
-            .ok_or(FluidNetworkError::AlreadyDetached)?;
-        if let Some(network) = segment.fluid_network_mut(old_network) {
-            network.remove_consumer(cid);
-        }
-
-        // Report offline if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local)
-            && let Some(rate) = segment
-                .factory_arrays()
-                .fluid_consumer_rate(factory.local, input_index)
-            && rate > 0
-            && let Some(network) = segment.fluid_network_mut(old_network)
-        {
-            network.report_consumption_offline(rate);
-        }
-
-        Ok(FluidDetachResult {
-            previous_network: old_network,
-            retained_level: level,
-        })
+        detach_fluid_input_from_network_in_segment(&mut segment, factory.local, input_index)
     }
 
     /// Attach a factory's fluid output buffer to a network.
@@ -2549,66 +2725,14 @@ impl Universe {
         output_index: usize,
         network: FluidNetworkRef,
     ) -> Result<FluidAttachResult, FluidNetworkError> {
-        let network_id = network.local;
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        // Verify network exists on this segment
-        if segment.fluid_network(network_id).is_none() {
-            return Err(FluidNetworkError::NetworkNotFound(network_id));
-        }
-
-        let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
-
-        // Set network type on first attach, or validate match
-        let buffer_fluid_type = segment.fluid_buffers().producer_fluid_type(pid);
-        {
-            let network = segment
-                .fluid_network_mut(network_id)
-                .ok_or(FluidNetworkError::NetworkNotFound(network_id))?;
-            match network.fluid_type() {
-                None => network.set_fluid_type(buffer_fluid_type),
-                Some(network_type) if network_type != buffer_fluid_type => {
-                    return Err(FluidNetworkError::FluidTypeMismatch {
-                        buffer_type: buffer_fluid_type,
-                        network_type,
-                    });
-                }
-                Some(_) => {} // types match
-            }
-        }
-
-        // Attach the buffer
-        if let Some(existing) = segment.fluid_buffers_mut().attach_producer(pid, network_id) {
-            return Err(FluidNetworkError::AlreadyAttached(existing));
-        }
-        segment
-            .fluid_network_mut(network_id)
-            .expect("network verified above")
-            .push_producer(pid);
-
-        // Add implicit tank capacity from producer's vpc (producer buffer acts as pool extension)
-        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
-        if vpc > 0
-            && let Some(network) = segment.fluid_network_mut(network_id)
-        {
-            network.add_tank_capacity(vpc as FluidVolume);
-        }
-
-        // Report online if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local)
-            && let Some(rate) = segment
-                .factory_arrays()
-                .fluid_producer_rate(factory.local, output_index)
-            && rate > 0
-            && let Some(network) = segment.fluid_network_mut(network_id)
-        {
-            network.report_production_online(rate);
-        }
-
-        Ok(FluidAttachResult {
-            network: network_id,
-        })
+        attach_fluid_output_to_network_in_segment(
+            &mut segment,
+            factory.local,
+            output_index,
+            network.local,
+        )
     }
 
     /// Detach a factory's fluid output buffer from its network.
@@ -2622,50 +2746,7 @@ impl Universe {
     ) -> Result<FluidDetachResult, FluidNetworkError> {
         let segment_arc = self.fluid_segment(factory.segment)?;
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        let pid = resolve_fluid_producer(&segment, factory.local, output_index)?;
-
-        // Read vpc before detaching (needed for implicit capacity removal)
-        let vpc = segment.fluid_buffers().producer_volume_per_cycle(pid);
-
-        // Detach the buffer
-        let (old_network, level) = segment
-            .fluid_buffers_mut()
-            .detach_producer(pid)
-            .ok_or(FluidNetworkError::AlreadyDetached)?;
-        if let Some(network) = segment.fluid_network_mut(old_network) {
-            network.remove_producer(pid);
-        }
-
-        // Remove implicit pool capacity from producer's vpc
-        if vpc > 0
-            && let Some(network) = segment.fluid_network_mut(old_network)
-        {
-            network.remove_tank_capacity(vpc as FluidVolume);
-        }
-
-        // Report offline if factory is mid-cycle
-        if segment.factory_arrays().is_online(factory.local)
-            && let Some(rate) = segment
-                .factory_arrays()
-                .fluid_producer_rate(factory.local, output_index)
-            && rate > 0
-            && let Some(network) = segment.fluid_network_mut(old_network)
-        {
-            network.report_production_offline(rate);
-        }
-
-        // Clear deferred production reporting state so re-attachment to a
-        // different network will correctly report ProductionOnline again.
-        if factory.local.idx() < segment.fluid_production_reported.len() {
-            segment
-                .fluid_production_reported
-                .clear_bit(factory.local.idx());
-        }
-
-        Ok(FluidDetachResult {
-            previous_network: old_network,
-            retained_level: level,
-        })
+        detach_fluid_output_from_network_in_segment(&mut segment, factory.local, output_index)
     }
 }
 
