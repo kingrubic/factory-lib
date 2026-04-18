@@ -54,7 +54,7 @@ use factory_core::world::{
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
-    MutationRequest, MutationScheduled, OperationFailureInfo,
+    MutationRequest, MutationScheduled, OperationFailureInfo, apply_ops_to_mutation,
 };
 use factory_types::{SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -1238,118 +1238,33 @@ fn validate_against_projected_state(
         .map_err(mutation_error_to_kind)
 }
 
-/// Apply a list of `MutationOp`s to a `SegmentMutation`.
-fn apply_ops_to_mutation(m: &mut factory_core::world::SegmentMutation<'_>, ops: &[MutationOp]) {
-    for op in ops {
-        match op {
-            MutationOp::AddFactory { spec } => {
-                m.add_factory(spec.clone());
-            }
-            MutationOp::AddStorage { spec } => {
-                m.add_storage(spec.clone());
-            }
-            MutationOp::AddRouter { spec } => {
-                m.add_router(spec.clone());
-            }
-            MutationOp::AddEdge { spec } => {
-                m.add_edge(spec.clone());
-            }
-            MutationOp::AddStation { spec } => {
-                m.add_station(spec.clone());
-            }
-            MutationOp::RemoveFactory { id, cascade } => {
-                if *cascade {
-                    m.remove_factory(*id);
-                } else {
-                    m.remove_factory_only(*id);
-                }
-            }
-            MutationOp::RemoveStorage { id, cascade } => {
-                if *cascade {
-                    m.remove_storage(*id);
-                } else {
-                    m.remove_storage_only(*id);
-                }
-            }
-            MutationOp::RemoveRouter { id, cascade } => {
-                if *cascade {
-                    m.remove_router(*id);
-                } else {
-                    m.remove_router_only(*id);
-                }
-            }
-            MutationOp::RemoveBelt { id } => {
-                m.remove_belt(*id);
-            }
-            MutationOp::SetFactoryRecipe {
-                factory_id,
-                recipe,
-                ticks_per_cycle,
-            } => {
-                m.set_factory_recipe(*factory_id, recipe.clone(), *ticks_per_cycle);
-            }
-            MutationOp::ClearFactoryRecipe { factory_id } => {
-                m.clear_factory_recipe(*factory_id);
-            }
-            MutationOp::ResizeFactoryBuffers {
-                factory_id,
-                target_inputs,
-                target_outputs,
-            } => {
-                m.resize_factory_buffers(*factory_id, *target_inputs, *target_outputs);
-            }
-            MutationOp::SetFactoryRecipeWithBuffers {
-                factory_id,
-                recipe,
-                ticks_per_cycle,
-            } => {
-                // Use default fluid capacities (0) — game layer should set fluid
-                // buffers separately via fluid network APIs if needed.
-                m.set_factory_recipe_with_buffers(
-                    *factory_id,
-                    recipe.clone(),
-                    *ticks_per_cycle,
-                    0,
-                    0,
-                );
-            }
-            MutationOp::ConnectBeltToRouter {
-                belt_id,
-                belt_end,
-                router_id,
-                port_slot,
-            } => {
-                m.connect_belt_to_router(*belt_id, *belt_end, *router_id, *port_slot);
-            }
-            MutationOp::DisconnectBeltEnd { belt_id, belt_end } => {
-                m.disconnect_belt_end(*belt_id, *belt_end);
-            }
-        }
-    }
-}
-
 /// Build `IdMappings` from a `CommitResult`.
 fn build_id_mappings(result: &CommitResult) -> IdMappings {
     IdMappings {
         factories: result
             .factory_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0 as u32, *actual))
+            .map(|(pending, actual)| (pending.0, *actual))
             .collect(),
         storages: result
             .storage_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0 as u32, *actual))
+            .map(|(pending, actual)| (pending.0, *actual))
             .collect(),
         routers: result
             .router_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0 as u32, *actual))
+            .map(|(pending, actual)| (pending.0, *actual))
             .collect(),
         belts: result
             .belt_id_map
             .iter()
-            .map(|(pending, actual)| (pending.0 as u32, *actual))
+            .map(|(pending, actual)| (pending.0, *actual))
+            .collect(),
+        stations: result
+            .station_id_map
+            .iter()
+            .map(|(pending, actual)| (pending.0, *actual))
             .collect(),
     }
 }

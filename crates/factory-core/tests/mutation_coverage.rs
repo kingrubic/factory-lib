@@ -18,7 +18,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, MutationError,
     PendingEdgeSpec, RouterSpec, StorageSpec,
 };
-use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, StorageId};
+use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, SlotLimitConfigId, StorageId};
 
 // =============================================================================
 // FactorySpec Builder Methods
@@ -2739,4 +2739,80 @@ mod best_effort {
         assert!(result.failures.is_empty());
         assert!(result.result.factory_id_map.is_empty());
     }
+}
+
+// =============================================================================
+// Intra-batch pending refs — Phase 2 capability
+// =============================================================================
+
+/// In one batch: add a factory, then set its recipe by pending ref, then
+/// remove it by pending ref. Validates the resolution path in commit() for
+/// `FactoryIdRef::Pending`.
+#[test]
+fn test_intra_batch_pending_factory_ref_set_recipe_then_remove() {
+    use factory_core::production::Recipe;
+
+    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
+    mutation.set_factory_recipe(
+        pending,
+        Recipe {
+            input_requirements: vec![],
+            output_products: vec![],
+            fluid_inputs: vec![],
+            fluid_outputs: vec![],
+            research_contributions: vec![],
+        },
+        30,
+    );
+    mutation.remove_factory(pending);
+    let result = mutation.commit_default().expect("atomic commit");
+
+    // The factory was added and then removed in the same batch; id_map still
+    // records the mapping because the factory existed at the time of recipe
+    // set, and `removed_factories` holds the resolved real id.
+    let real_id = result
+        .factory_id_map
+        .get(&pending)
+        .copied()
+        .expect("pending→real mapping recorded");
+    assert!(
+        result.removed_factories.contains(&real_id),
+        "pending factory should be removed via its pending ref",
+    );
+}
+
+/// Best-effort: when an `AddFactory` fails, a downstream `SetFactoryRecipe`
+/// targeting the pending ref is silently skipped (not counted as a direct
+/// failure — the dependency failure is the add op).
+#[test]
+fn test_intra_batch_pending_ref_skipped_when_add_fails() {
+    use factory_core::production::Recipe;
+
+    let bad_cfg = SlotLimitConfigId(99); // unregistered → add_factory fails
+    let mut segment = empty_segment();
+
+    let mut mutation = segment.begin_mutation();
+    let bad_pending = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, bad_cfg));
+    mutation.set_factory_recipe(
+        bad_pending,
+        Recipe {
+            input_requirements: vec![],
+            output_products: vec![],
+            fluid_inputs: vec![],
+            fluid_outputs: vec![],
+            research_contributions: vec![],
+        },
+        30,
+    );
+    let result = mutation.commit_best_effort_default();
+
+    // The add fails directly; the set_recipe silently skips because its ref
+    // didn't resolve (no DependencyFailed entry, just one Direct failure).
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].0, 0); // op 0 = add
+    assert!(result.result.factory_id_map.is_empty());
 }

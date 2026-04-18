@@ -92,24 +92,169 @@ const DEFAULT_OUTPUT_STACK_SIZE: u16 = 10;
 // =============================================================================
 
 /// Pending factory ID for a factory that will be created on commit.
+///
+/// The inner value is the 0-based index into the `AddFactory` ops within the
+/// same mutation batch. Narrow (`u16`) for wire efficiency — a batch is
+/// capped at 65,536 adds of any one kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingFactoryId(pub usize);
+pub struct PendingFactoryId(pub u16);
 
 /// Pending storage ID for a storage container that will be created on commit.
+///
+/// See [`PendingFactoryId`] for sizing rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingStorageId(pub usize);
+pub struct PendingStorageId(pub u16);
 
 /// Pending router ID for a router that will be created on commit.
+///
+/// See [`PendingFactoryId`] for sizing rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingRouterId(pub usize);
+pub struct PendingRouterId(pub u16);
 
 /// Pending belt ID for a belt that will be created on commit.
+///
+/// See [`PendingFactoryId`] for sizing rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingBeltId(pub usize);
+pub struct PendingBeltId(pub u16);
 
 /// Pending station ID for a station that will be created on commit.
+///
+/// See [`PendingFactoryId`] for sizing rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingStationId(pub usize);
+pub struct PendingStationId(pub u16);
+
+// =============================================================================
+// Entity ID references (existing | pending-in-batch)
+// =============================================================================
+//
+// These enums let wire mutation ops and the runtime builder reference entities
+// by either a real (already-assigned) ID or by a pending ID that names an entity
+// being created earlier in the same batch. `RouterRef` below already plays this
+// role for routers in connection targets; these are the per-kind siblings for
+// factories, storages, belts, and stations used by recipe/remove/connect ops.
+
+/// Reference to a factory: either an existing one, or a factory being added
+/// earlier in the same mutation batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum FactoryIdRef {
+    Existing(FactoryId),
+    Pending(PendingFactoryId),
+}
+
+impl From<FactoryId> for FactoryIdRef {
+    fn from(id: FactoryId) -> Self {
+        FactoryIdRef::Existing(id)
+    }
+}
+
+impl From<PendingFactoryId> for FactoryIdRef {
+    fn from(id: PendingFactoryId) -> Self {
+        FactoryIdRef::Pending(id)
+    }
+}
+
+impl FactoryIdRef {
+    /// Resolve against the pending→real map built during `commit()`.
+    ///
+    /// Returns `None` when the ref names a pending factory whose `AddFactory`
+    /// op failed (in best-effort mode) or has not been processed yet.
+    pub fn resolve(&self, map: &HashMap<PendingFactoryId, FactoryId>) -> Option<FactoryId> {
+        match self {
+            FactoryIdRef::Existing(id) => Some(*id),
+            FactoryIdRef::Pending(p) => map.get(p).copied(),
+        }
+    }
+}
+
+/// Reference to a storage: either an existing one, or a storage being added
+/// earlier in the same mutation batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum StorageIdRef {
+    Existing(StorageId),
+    Pending(PendingStorageId),
+}
+
+impl From<StorageId> for StorageIdRef {
+    fn from(id: StorageId) -> Self {
+        StorageIdRef::Existing(id)
+    }
+}
+
+impl From<PendingStorageId> for StorageIdRef {
+    fn from(id: PendingStorageId) -> Self {
+        StorageIdRef::Pending(id)
+    }
+}
+
+impl StorageIdRef {
+    /// Resolve against the pending→real map built during `commit()`.
+    pub fn resolve(&self, map: &HashMap<PendingStorageId, StorageId>) -> Option<StorageId> {
+        match self {
+            StorageIdRef::Existing(id) => Some(*id),
+            StorageIdRef::Pending(p) => map.get(p).copied(),
+        }
+    }
+}
+
+/// Reference to a belt: either an existing one, or a belt being added earlier
+/// in the same mutation batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum BeltIdRef {
+    Existing(BeltId),
+    Pending(PendingBeltId),
+}
+
+impl From<BeltId> for BeltIdRef {
+    fn from(id: BeltId) -> Self {
+        BeltIdRef::Existing(id)
+    }
+}
+
+impl From<PendingBeltId> for BeltIdRef {
+    fn from(id: PendingBeltId) -> Self {
+        BeltIdRef::Pending(id)
+    }
+}
+
+impl BeltIdRef {
+    /// Resolve against the pending→real map built during `commit()`.
+    pub fn resolve(&self, map: &HashMap<PendingBeltId, BeltId>) -> Option<BeltId> {
+        match self {
+            BeltIdRef::Existing(id) => Some(*id),
+            BeltIdRef::Pending(p) => map.get(p).copied(),
+        }
+    }
+}
+
+/// Reference to a station: either an existing one, or a station being added
+/// earlier in the same mutation batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum StationIdRef {
+    Existing(StationId),
+    Pending(PendingStationId),
+}
+
+impl From<StationId> for StationIdRef {
+    fn from(id: StationId) -> Self {
+        StationIdRef::Existing(id)
+    }
+}
+
+impl From<PendingStationId> for StationIdRef {
+    fn from(id: PendingStationId) -> Self {
+        StationIdRef::Pending(id)
+    }
+}
+
+impl StationIdRef {
+    /// Resolve against the pending→real map built during `commit()`.
+    pub fn resolve(&self, map: &HashMap<PendingStationId, StationId>) -> Option<StationId> {
+        match self {
+            StationIdRef::Existing(id) => Some(*id),
+            StationIdRef::Pending(p) => map.get(p).copied(),
+        }
+    }
+}
 
 // =============================================================================
 // Connection Target Types
@@ -176,6 +321,16 @@ impl From<RouterId> for RouterRef {
 impl From<PendingRouterId> for RouterRef {
     fn from(id: PendingRouterId) -> Self {
         RouterRef::Pending(id)
+    }
+}
+
+impl RouterRef {
+    /// Resolve against the pending→real map built during `commit()`.
+    pub fn resolve(&self, map: &HashMap<PendingRouterId, RouterId>) -> Option<RouterId> {
+        match self {
+            RouterRef::Existing(id) => Some(*id),
+            RouterRef::Pending(p) => map.get(p).copied(),
+        }
     }
 }
 
@@ -1064,30 +1219,39 @@ pub(crate) enum PendingOperation {
         spec: RouterSpec,
     },
     /// Remove a factory (cascade = remove connected edges).
-    RemoveFactory { id: FactoryId, cascade: bool },
+    RemoveFactory {
+        factory: FactoryIdRef,
+        cascade: bool,
+    },
     /// Remove a storage container (cascade = remove connected edges).
-    RemoveStorage { id: StorageId, cascade: bool },
+    RemoveStorage {
+        storage: StorageIdRef,
+        cascade: bool,
+    },
     /// Remove a router (cascade = remove referenced belts).
-    RemoveRouter { id: RouterId, cascade: bool },
+    RemoveRouter { router: RouterRef, cascade: bool },
     /// Remove a station (cascade = remove connected edges across every slot).
-    RemoveStation { id: StationId, cascade: bool },
+    RemoveStation {
+        station: StationIdRef,
+        cascade: bool,
+    },
     /// Remove a belt.
-    RemoveBelt { id: BeltId },
+    RemoveBelt { belt: BeltIdRef },
     /// Reconnect a dangling edge to new endpoints.
     ReconnectEdge {
-        belt: BeltId,
+        belt: BeltIdRef,
         new_from: EndpointChange,
         new_to: EndpointChange,
     },
     /// Resize factory buffers to target counts.
     ResizeFactoryBuffers {
-        id: FactoryId,
+        factory: FactoryIdRef,
         target_inputs: usize,
         target_outputs: usize,
     },
     /// Resize fluid consumer/producer buffers to target counts.
     ResizeFluidBuffers {
-        id: FactoryId,
+        factory: FactoryIdRef,
         target_consumers: usize,
         target_producers: usize,
         consumer_capacity: CompactFluidVolume,
@@ -1095,28 +1259,28 @@ pub(crate) enum PendingOperation {
     },
     /// Set or change a recipe on a factory (requires sufficient buffers).
     SetFactoryRecipe {
-        id: FactoryId,
+        factory: FactoryIdRef,
         recipe: Recipe,
         ticks_per_cycle: u16,
     },
     /// Clear a factory's recipe (returns it to idle state, preserves buffers).
-    ClearFactoryRecipe { id: FactoryId },
+    ClearFactoryRecipe { factory: FactoryIdRef },
     /// Extend a belt from the specified end.
     ExtendBelt {
-        belt: BeltId,
+        belt: BeltIdRef,
         end: BeltEnd,
         amount: BeltDistance,
     },
     /// Shrink a belt from the specified end.
     ShrinkBelt {
-        belt: BeltId,
+        belt: BeltIdRef,
         end: BeltEnd,
         amount: BeltDistance,
     },
     /// Reassign a router port's kind (Priority ↔ RoundRobin) without disconnecting.
     ReassignRouterPortKind {
-        router: RouterId,
-        belt: BeltId,
+        router: RouterRef,
+        belt: BeltIdRef,
         target: RouterPortSlot,
     },
     /// Add a new station.
@@ -1143,11 +1307,11 @@ pub(crate) enum PendingOperation {
 pub struct SegmentMutation<'a> {
     segment: &'a mut Segment,
     pending: Vec<PendingOperation>,
-    pending_factory_count: usize,
-    pending_storage_count: usize,
-    pending_router_count: usize,
-    pending_belt_count: usize,
-    pending_station_count: usize,
+    pending_factory_count: u16,
+    pending_storage_count: u16,
+    pending_router_count: u16,
+    pending_belt_count: u16,
+    pending_station_count: u16,
 }
 
 impl<'a> SegmentMutation<'a> {
@@ -1240,44 +1404,59 @@ impl<'a> SegmentMutation<'a> {
     // =========================================================================
 
     /// Queues a factory for removal with cascade (removes connected edges).
-    pub fn remove_factory(&mut self, id: FactoryId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::RemoveFactory { id, cascade: true });
+    ///
+    /// Accepts either a real [`FactoryId`] or a [`PendingFactoryId`] returned
+    /// by an earlier [`SegmentMutation::add_factory`] call in the same batch.
+    pub fn remove_factory(&mut self, factory: impl Into<FactoryIdRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveFactory {
+            factory: factory.into(),
+            cascade: true,
+        });
         self
     }
 
     /// Queues a factory for removal without cascade (leaves dangling edges).
-    pub fn remove_factory_only(&mut self, id: FactoryId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::RemoveFactory { id, cascade: false });
+    pub fn remove_factory_only(&mut self, factory: impl Into<FactoryIdRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveFactory {
+            factory: factory.into(),
+            cascade: false,
+        });
         self
     }
 
     /// Queues a storage container for removal with cascade (removes connected edges).
-    pub fn remove_storage(&mut self, id: StorageId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::RemoveStorage { id, cascade: true });
+    pub fn remove_storage(&mut self, storage: impl Into<StorageIdRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveStorage {
+            storage: storage.into(),
+            cascade: true,
+        });
         self
     }
 
     /// Queues a storage container for removal without cascade (leaves dangling edges).
-    pub fn remove_storage_only(&mut self, id: StorageId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::RemoveStorage { id, cascade: false });
+    pub fn remove_storage_only(&mut self, storage: impl Into<StorageIdRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveStorage {
+            storage: storage.into(),
+            cascade: false,
+        });
         self
     }
 
     /// Queues a router for removal with cascade (removes referenced belts).
-    pub fn remove_router(&mut self, id: RouterId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::RemoveRouter { id, cascade: true });
+    pub fn remove_router(&mut self, router: impl Into<RouterRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveRouter {
+            router: router.into(),
+            cascade: true,
+        });
         self
     }
 
     /// Queues a router for removal without cascade (leaves belts dangling).
-    pub fn remove_router_only(&mut self, id: RouterId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::RemoveRouter { id, cascade: false });
+    pub fn remove_router_only(&mut self, router: impl Into<RouterRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveRouter {
+            router: router.into(),
+            cascade: false,
+        });
         self
     }
 
@@ -1285,9 +1464,11 @@ impl<'a> SegmentMutation<'a> {
     /// any of the station's slots is removed and its items reported under
     /// `CommitResult::item_loss.belt_items`. Items held in the station's
     /// own slot buffers are reported under `item_loss.station_slots`.
-    pub fn remove_station(&mut self, id: StationId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::RemoveStation { id, cascade: true });
+    pub fn remove_station(&mut self, station: impl Into<StationIdRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveStation {
+            station: station.into(),
+            cascade: true,
+        });
         self
     }
 
@@ -1295,15 +1476,18 @@ impl<'a> SegmentMutation<'a> {
     /// the station's slots are disconnected and left alive with dangling
     /// endpoints. Items held in the station's own slot buffers are still
     /// reported under `item_loss.station_slots`.
-    pub fn remove_station_only(&mut self, id: StationId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::RemoveStation { id, cascade: false });
+    pub fn remove_station_only(&mut self, station: impl Into<StationIdRef>) -> &mut Self {
+        self.pending.push(PendingOperation::RemoveStation {
+            station: station.into(),
+            cascade: false,
+        });
         self
     }
 
     /// Queues a belt for removal.
-    pub fn remove_belt(&mut self, id: BeltId) -> &mut Self {
-        self.pending.push(PendingOperation::RemoveBelt { id });
+    pub fn remove_belt(&mut self, belt: impl Into<BeltIdRef>) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveBelt { belt: belt.into() });
         self
     }
 
@@ -1319,12 +1503,12 @@ impl<'a> SegmentMutation<'a> {
     /// [`EndpointChange::Connect`] to connect a dangling end to a node.
     pub fn reconnect_edge(
         &mut self,
-        belt: BeltId,
+        belt: impl Into<BeltIdRef>,
         new_from: EndpointChange,
         new_to: EndpointChange,
     ) -> &mut Self {
         self.pending.push(PendingOperation::ReconnectEdge {
-            belt,
+            belt: belt.into(),
             new_from,
             new_to,
         });
@@ -1336,7 +1520,7 @@ impl<'a> SegmentMutation<'a> {
     /// The other end is left unchanged.
     pub fn connect_dangling_end(
         &mut self,
-        belt: BeltId,
+        belt: impl Into<BeltIdRef>,
         end: BeltEnd,
         target: ConnectionTarget,
     ) -> &mut Self {
@@ -1350,7 +1534,7 @@ impl<'a> SegmentMutation<'a> {
     /// Convenience: disconnects a single end of a belt, making it dangling.
     ///
     /// The other end is left unchanged.
-    pub fn disconnect_belt_end(&mut self, belt: BeltId, end: BeltEnd) -> &mut Self {
+    pub fn disconnect_belt_end(&mut self, belt: impl Into<BeltIdRef>, end: BeltEnd) -> &mut Self {
         let (new_from, new_to) = match end {
             BeltEnd::Back => (EndpointChange::Disconnect, EndpointChange::Keep),
             BeltEnd::Front => (EndpointChange::Keep, EndpointChange::Disconnect),
@@ -1368,12 +1552,16 @@ impl<'a> SegmentMutation<'a> {
     /// - `BeltEnd::Front` (sink end): connects to a router input port
     pub fn connect_belt_to_router(
         &mut self,
-        belt: BeltId,
+        belt: impl Into<BeltIdRef>,
         end: BeltEnd,
-        router: RouterId,
+        router: impl Into<RouterRef>,
         slot: RouterPortSlot,
     ) -> &mut Self {
-        self.connect_dangling_end(belt, end, ConnectionTarget::router(router, slot))
+        let router_target = match router.into() {
+            RouterRef::Existing(id) => ConnectionTarget::router(id, slot),
+            RouterRef::Pending(pid) => ConnectionTarget::pending_router(pid, slot),
+        };
+        self.connect_dangling_end(belt, end, router_target)
     }
 
     /// Queues reassigning a router port's kind (Priority ↔ RoundRobin).
@@ -1384,13 +1572,13 @@ impl<'a> SegmentMutation<'a> {
     /// are preserved. Direction is inferred from the belt's endpoint.
     pub fn reassign_router_port_kind(
         &mut self,
-        router: RouterId,
-        belt: BeltId,
+        router: impl Into<RouterRef>,
+        belt: impl Into<BeltIdRef>,
         target: RouterPortSlot,
     ) -> &mut Self {
         self.pending.push(PendingOperation::ReassignRouterPortKind {
-            router,
-            belt,
+            router: router.into(),
+            belt: belt.into(),
             target,
         });
         self
@@ -1406,12 +1594,12 @@ impl<'a> SegmentMutation<'a> {
     /// (displacing items), appends new buffers when growing.
     pub fn resize_factory_buffers(
         &mut self,
-        id: FactoryId,
+        factory: impl Into<FactoryIdRef>,
         target_inputs: usize,
         target_outputs: usize,
     ) -> &mut Self {
         self.pending.push(PendingOperation::ResizeFactoryBuffers {
-            id,
+            factory: factory.into(),
             target_inputs,
             target_outputs,
         });
@@ -1423,12 +1611,12 @@ impl<'a> SegmentMutation<'a> {
     /// Requires that the factory has sufficient buffers (resize first if needed).
     pub fn set_factory_recipe(
         &mut self,
-        id: FactoryId,
+        factory: impl Into<FactoryIdRef>,
         recipe: Recipe,
         ticks_per_cycle: u16,
     ) -> &mut Self {
         self.pending.push(PendingOperation::SetFactoryRecipe {
-            id,
+            factory: factory.into(),
             recipe,
             ticks_per_cycle,
         });
@@ -1441,14 +1629,14 @@ impl<'a> SegmentMutation<'a> {
     /// appends inert buffers when growing.
     pub fn resize_fluid_buffers(
         &mut self,
-        id: FactoryId,
+        factory: impl Into<FactoryIdRef>,
         target_consumers: usize,
         target_producers: usize,
         consumer_capacity: CompactFluidVolume,
         producer_capacity: CompactFluidVolume,
     ) -> &mut Self {
         self.pending.push(PendingOperation::ResizeFluidBuffers {
-            id,
+            factory: factory.into(),
             target_consumers,
             target_producers,
             consumer_capacity,
@@ -1460,9 +1648,10 @@ impl<'a> SegmentMutation<'a> {
     /// Queues clearing a factory's recipe, returning it to idle state.
     ///
     /// Buffers are preserved. Use `resize_factory_buffers` separately to remove them.
-    pub fn clear_factory_recipe(&mut self, id: FactoryId) -> &mut Self {
-        self.pending
-            .push(PendingOperation::ClearFactoryRecipe { id });
+    pub fn clear_factory_recipe(&mut self, factory: impl Into<FactoryIdRef>) -> &mut Self {
+        self.pending.push(PendingOperation::ClearFactoryRecipe {
+            factory: factory.into(),
+        });
         self
     }
 
@@ -1472,7 +1661,7 @@ impl<'a> SegmentMutation<'a> {
     /// then `set_factory_recipe`.
     pub fn set_factory_recipe_with_buffers(
         &mut self,
-        id: FactoryId,
+        factory: impl Into<FactoryIdRef> + Copy,
         recipe: Recipe,
         ticks_per_cycle: u16,
         consumer_capacity: CompactFluidVolume,
@@ -1482,15 +1671,15 @@ impl<'a> SegmentMutation<'a> {
         let num_outputs = recipe.output_products.len();
         let num_fluid_in = recipe.fluid_inputs.len();
         let num_fluid_out = recipe.fluid_outputs.len();
-        self.resize_factory_buffers(id, num_inputs, num_outputs);
+        self.resize_factory_buffers(factory, num_inputs, num_outputs);
         self.resize_fluid_buffers(
-            id,
+            factory,
             num_fluid_in,
             num_fluid_out,
             consumer_capacity,
             producer_capacity,
         );
-        self.set_factory_recipe(id, recipe, ticks_per_cycle)
+        self.set_factory_recipe(factory, recipe, ticks_per_cycle)
     }
 
     // =========================================================================
@@ -1500,9 +1689,17 @@ impl<'a> SegmentMutation<'a> {
     /// Queues a belt extension from the specified end.
     ///
     /// The specified end must be dangling (not connected to a node).
-    pub fn extend_belt(&mut self, belt: BeltId, end: BeltEnd, amount: BeltDistance) -> &mut Self {
-        self.pending
-            .push(PendingOperation::ExtendBelt { belt, end, amount });
+    pub fn extend_belt(
+        &mut self,
+        belt: impl Into<BeltIdRef>,
+        end: BeltEnd,
+        amount: BeltDistance,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ExtendBelt {
+            belt: belt.into(),
+            end,
+            amount,
+        });
         self
     }
 
@@ -1510,9 +1707,17 @@ impl<'a> SegmentMutation<'a> {
     ///
     /// The amount must be less than the belt's current length.
     /// Returns displaced items in the commit result.
-    pub fn shrink_belt(&mut self, belt: BeltId, end: BeltEnd, amount: BeltDistance) -> &mut Self {
-        self.pending
-            .push(PendingOperation::ShrinkBelt { belt, end, amount });
+    pub fn shrink_belt(
+        &mut self,
+        belt: impl Into<BeltIdRef>,
+        end: BeltEnd,
+        amount: BeltDistance,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ShrinkBelt {
+            belt: belt.into(),
+            end,
+            amount,
+        });
         self
     }
 
@@ -1954,12 +2159,15 @@ impl<'a> SegmentMutation<'a> {
         for (_, removal_op) in ops.removals {
             apply_removal(segment, removal_op, &mut result);
         }
-        // Two-pass reconnections for atomicity
+        // Two-pass reconnections for atomicity. `resolve_reconnect` returns
+        // `None` when the belt ref points at a pending `AddEdge` that didn't
+        // produce a real belt (best-effort mode only — in atomic mode any
+        // add failure aborts the whole commit before we get here).
         let mut resolved = Vec::with_capacity(ops.reconnects.len());
-        for (_, belt_id, new_from, new_to) in ops.reconnects {
-            resolved.push(resolve_reconnect(
-                segment, belt_id, &new_from, &new_to, &result,
-            )?);
+        for (_, belt_ref, new_from, new_to) in ops.reconnects {
+            if let Some(r) = resolve_reconnect(segment, belt_ref, &new_from, &new_to, &result)? {
+                resolved.push(r);
+            }
         }
         for r in resolved {
             apply_resolved_reconnect(
@@ -1971,8 +2179,15 @@ impl<'a> SegmentMutation<'a> {
                 &mut factories_to_wake,
             );
         }
-        for (_, router_id, belt_id, target) in ops.port_reassignments {
-            apply_port_reassignment(segment, router_id, belt_id, target, &mut routers_to_wake)?;
+        for (_, router_ref, belt_ref, target) in ops.port_reassignments {
+            apply_port_reassignment(
+                segment,
+                router_ref,
+                belt_ref,
+                target,
+                &result,
+                &mut routers_to_wake,
+            )?;
         }
         finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
         Ok(result)
@@ -2083,8 +2298,15 @@ impl<'a> SegmentMutation<'a> {
             }
         }
         for (op_index, recipe_op) in ops.recipe_ops {
-            // Skip recipe ops on factories that are no longer valid
-            if !segment.factory_arrays().is_valid(recipe_op.factory_id()) {
+            // Skip recipe ops on factories that are no longer valid. The
+            // inner `apply_recipe_op` also performs this check once the ref
+            // is resolved, but we resolve here too so that an unresolvable
+            // ref (pending add failed) is treated as a silent skip in
+            // best-effort mode rather than falling into the failure branch.
+            let Some(fid) = recipe_op.factory_ref().resolve(&result.factory_id_map) else {
+                continue;
+            };
+            if !segment.factory_arrays().is_valid(fid) {
                 continue;
             }
             if let Err(e) = apply_recipe_op(segment, recipe_op, registry, &mut result) {
@@ -2097,9 +2319,9 @@ impl<'a> SegmentMutation<'a> {
                 ));
             }
         }
-        for (op_index, belt_id, end, amount, is_extend) in ops.belt_modifications {
+        for (op_index, belt_ref, end, amount, is_extend) in ops.belt_modifications {
             if let Err(e) =
-                apply_belt_modification(segment, belt_id, end, amount, is_extend, &mut result)
+                apply_belt_modification(segment, belt_ref, end, amount, is_extend, &mut result)
             {
                 failures.push((
                     op_index,
@@ -2114,7 +2336,7 @@ impl<'a> SegmentMutation<'a> {
             apply_removal(segment, removal_op, &mut result);
         }
         // Single-pass reconnections with dependency checking
-        for (op_index, belt_id, new_from, new_to) in ops.reconnects {
+        for (op_index, belt_ref, new_from, new_to) in ops.reconnects {
             if let Some(dep_error) = reconnect_depends_on_failed(
                 &new_from,
                 &new_to,
@@ -2132,8 +2354,8 @@ impl<'a> SegmentMutation<'a> {
                 ));
                 continue;
             }
-            match resolve_reconnect(segment, belt_id, &new_from, &new_to, &result) {
-                Ok(resolved) => {
+            match resolve_reconnect(segment, belt_ref, &new_from, &new_to, &result) {
+                Ok(Some(resolved)) => {
                     apply_resolved_reconnect(
                         segment,
                         resolved,
@@ -2142,6 +2364,10 @@ impl<'a> SegmentMutation<'a> {
                         &mut routers_to_wake,
                         &mut factories_to_wake,
                     );
+                }
+                Ok(None) => {
+                    // Pending belt that didn't get added — the AddEdge failure
+                    // already produced a failure entry; nothing to do here.
                 }
                 Err(e) => {
                     failures.push((
@@ -2154,10 +2380,15 @@ impl<'a> SegmentMutation<'a> {
                 }
             }
         }
-        for (op_index, router_id, belt_id, target) in ops.port_reassignments {
-            if let Err(e) =
-                apply_port_reassignment(segment, router_id, belt_id, target, &mut routers_to_wake)
-            {
+        for (op_index, router_ref, belt_ref, target) in ops.port_reassignments {
+            if let Err(e) = apply_port_reassignment(
+                segment,
+                router_ref,
+                belt_ref,
+                target,
+                &result,
+                &mut routers_to_wake,
+            ) {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -2218,10 +2449,10 @@ struct CategorizedOps {
     router_adds: Vec<(usize, PendingRouterId, RouterSpec)>,
     edge_adds: Vec<(usize, PendingBeltId, PendingEdgeSpec)>,
     recipe_ops: Vec<(usize, RecipeOp)>,
-    belt_modifications: Vec<(usize, BeltId, BeltEnd, BeltDistance, bool)>,
+    belt_modifications: Vec<(usize, BeltIdRef, BeltEnd, BeltDistance, bool)>,
     removals: Vec<(usize, RemovalOp)>,
-    reconnects: Vec<(usize, BeltId, EndpointChange, EndpointChange)>,
-    port_reassignments: Vec<(usize, RouterId, BeltId, RouterPortSlot)>,
+    reconnects: Vec<(usize, BeltIdRef, EndpointChange, EndpointChange)>,
+    port_reassignments: Vec<(usize, RouterRef, BeltIdRef, RouterPortSlot)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -2262,20 +2493,20 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::AddRouter { pending_id, spec } => {
                 router_adds.push((op_index, pending_id, spec));
             }
-            PendingOperation::RemoveFactory { id, cascade } => {
-                removals.push((op_index, RemovalOp::Factory(id, cascade)));
+            PendingOperation::RemoveFactory { factory, cascade } => {
+                removals.push((op_index, RemovalOp::Factory(factory, cascade)));
             }
-            PendingOperation::RemoveStorage { id, cascade } => {
-                removals.push((op_index, RemovalOp::Storage(id, cascade)));
+            PendingOperation::RemoveStorage { storage, cascade } => {
+                removals.push((op_index, RemovalOp::Storage(storage, cascade)));
             }
-            PendingOperation::RemoveRouter { id, cascade } => {
-                removals.push((op_index, RemovalOp::Router(id, cascade)));
+            PendingOperation::RemoveRouter { router, cascade } => {
+                removals.push((op_index, RemovalOp::Router(router, cascade)));
             }
-            PendingOperation::RemoveStation { id, cascade } => {
-                removals.push((op_index, RemovalOp::Station(id, cascade)));
+            PendingOperation::RemoveStation { station, cascade } => {
+                removals.push((op_index, RemovalOp::Station(station, cascade)));
             }
-            PendingOperation::RemoveBelt { id } => {
-                removals.push((op_index, RemovalOp::Belt(id)));
+            PendingOperation::RemoveBelt { belt } => {
+                removals.push((op_index, RemovalOp::Belt(belt)));
             }
             PendingOperation::ReconnectEdge {
                 belt,
@@ -2285,17 +2516,17 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                 reconnects.push((op_index, belt, new_from, new_to));
             }
             PendingOperation::ResizeFactoryBuffers {
-                id,
+                factory,
                 target_inputs,
                 target_outputs,
             } => {
                 recipe_ops.push((
                     op_index,
-                    RecipeOp::Resize(id, target_inputs, target_outputs),
+                    RecipeOp::Resize(factory, target_inputs, target_outputs),
                 ));
             }
             PendingOperation::ResizeFluidBuffers {
-                id,
+                factory,
                 target_consumers,
                 target_producers,
                 consumer_capacity,
@@ -2304,7 +2535,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                 recipe_ops.push((
                     op_index,
                     RecipeOp::ResizeFluid(
-                        id,
+                        factory,
                         target_consumers,
                         target_producers,
                         consumer_capacity,
@@ -2313,14 +2544,14 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                 ));
             }
             PendingOperation::SetFactoryRecipe {
-                id,
+                factory,
                 recipe,
                 ticks_per_cycle,
             } => {
-                recipe_ops.push((op_index, RecipeOp::Set(id, recipe, ticks_per_cycle)));
+                recipe_ops.push((op_index, RecipeOp::Set(factory, recipe, ticks_per_cycle)));
             }
-            PendingOperation::ClearFactoryRecipe { id } => {
-                recipe_ops.push((op_index, RecipeOp::Clear(id)));
+            PendingOperation::ClearFactoryRecipe { factory } => {
+                recipe_ops.push((op_index, RecipeOp::Clear(factory)));
             }
             PendingOperation::ExtendBelt { belt, end, amount } => {
                 belt_modifications.push((op_index, belt, end, amount, true)); // true = extend
@@ -2618,8 +2849,15 @@ fn apply_recipe_op(
     registry: &SlotLimitConfigRegistry,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
+    // Resolve the factory ref against the pending→real map. Falling through
+    // to `Ok(())` here matches the existing "skip factories that were removed
+    // in this same mutation batch" behavior and covers the case where a
+    // best-effort `AddFactory` earlier in the batch failed.
+    let Some(id) = recipe_op.factory_ref().resolve(&result.factory_id_map) else {
+        return Ok(());
+    };
     match recipe_op {
-        RecipeOp::Resize(id, target_inputs, target_outputs) => {
+        RecipeOp::Resize(_, target_inputs, target_outputs) => {
             // Skip factories that were removed in this same mutation batch
             if !segment.factory_arrays().is_valid(id) {
                 return Ok(());
@@ -2716,7 +2954,7 @@ fn apply_recipe_op(
             });
         }
         RecipeOp::ResizeFluid(
-            id,
+            _,
             target_consumers,
             target_producers,
             consumer_capacity,
@@ -2771,7 +3009,7 @@ fn apply_recipe_op(
                     displaced_producers: r.displaced_producers,
                 });
         }
-        RecipeOp::Set(id, recipe, ticks_per_cycle) => {
+        RecipeOp::Set(_, recipe, ticks_per_cycle) => {
             // Skip factories that were removed in this same mutation batch
             if !segment.factory_arrays().is_valid(id) {
                 return Ok(());
@@ -2814,7 +3052,7 @@ fn apply_recipe_op(
                 displaced_fluid_outputs: r.displaced_fluid_outputs,
             });
         }
-        RecipeOp::Clear(id) => {
+        RecipeOp::Clear(_) => {
             // Skip factories that were removed in this same mutation batch
             if !segment.factory_arrays().is_valid(id) {
                 return Ok(());
@@ -2854,12 +3092,18 @@ fn apply_recipe_op(
 /// Applies a belt modification (extend or shrink).
 fn apply_belt_modification(
     segment: &mut Segment,
-    belt_id: BeltId,
+    belt_ref: BeltIdRef,
     end: BeltEnd,
     amount: BeltDistance,
     is_extend: bool,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
+    // Resolve the belt ref. A missing pending means the corresponding
+    // `AddEdge` failed (best-effort) or was never emitted — treat as a skip
+    // since there's nothing to extend/shrink.
+    let Some(belt_id) = belt_ref.resolve(&result.belt_id_map) else {
+        return Ok(());
+    };
     // Validate belt exists
     if segment.belts().get(belt_id.idx()).is_none() {
         return Err(MutationError::BeltNotFound(belt_id));
@@ -2932,7 +3176,10 @@ fn apply_belt_modification(
 /// Applies a removal operation. Infallible (skips invalid IDs).
 fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut CommitResult) {
     match removal_op {
-        RemovalOp::Factory(id, cascade) => {
+        RemovalOp::Factory(factory_ref, cascade) => {
+            let Some(id) = factory_ref.resolve(&result.factory_id_map) else {
+                return; // pending add failed — nothing to remove
+            };
             if !segment.factory_arrays().is_valid(id) {
                 return; // Already removed or invalid
             }
@@ -3139,7 +3386,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             segment.factory_arrays.remove(id);
             result.removed_factories.push(id);
         }
-        RemovalOp::Storage(id, cascade) => {
+        RemovalOp::Storage(storage_ref, cascade) => {
+            let Some(id) = storage_ref.resolve(&result.storage_id_map) else {
+                return;
+            };
             if !segment.storage_arrays().is_valid(id) {
                 return; // Invalid or already tombstoned
             }
@@ -3210,7 +3460,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             segment.storages.remove(id);
             result.removed_storages.push(id);
         }
-        RemovalOp::Router(id, cascade) => {
+        RemovalOp::Router(router_ref, cascade) => {
+            let Some(id) = router_ref.resolve(&result.router_id_map) else {
+                return;
+            };
             if !segment.router_arrays().is_valid(id) {
                 return; // Already removed or invalid
             }
@@ -3277,7 +3530,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             }
             result.removed_routers.push(id);
         }
-        RemovalOp::Station(id, cascade) => {
+        RemovalOp::Station(station_ref, cascade) => {
+            let Some(id) = station_ref.resolve(&result.station_id_map) else {
+                return;
+            };
             if !segment.drone_state.station_arrays().is_valid(id) {
                 return; // Already removed or invalid
             }
@@ -3388,7 +3644,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             segment.drone_state.station_arrays_mut().remove_station(id);
             result.removed_stations.push(id);
         }
-        RemovalOp::Belt(id) => {
+        RemovalOp::Belt(belt_ref) => {
+            let Some(id) = belt_ref.resolve(&result.belt_id_map) else {
+                return;
+            };
             if !segment.belt_sleep_arrays().is_valid(id) {
                 return; // Already removed or invalid
             }
@@ -3410,11 +3669,17 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
 /// Validates and resolves one reconnection.
 fn resolve_reconnect(
     segment: &Segment,
-    belt_id: BeltId,
+    belt_ref: BeltIdRef,
     new_from: &EndpointChange,
     new_to: &EndpointChange,
     result: &CommitResult,
-) -> Result<ResolvedReconnect, MutationError> {
+) -> Result<Option<ResolvedReconnect>, MutationError> {
+    // A missing pending belt means the corresponding `AddEdge` failed in
+    // best-effort mode — nothing to reconnect; emit `None` so callers skip
+    // this entry rather than erroring.
+    let Some(belt_id) = belt_ref.resolve(&result.belt_id_map) else {
+        return Ok(None);
+    };
     let edge_idx = *segment
         .belt_to_graph_edge
         .get(belt_id.idx())
@@ -3519,11 +3784,11 @@ fn resolve_reconnect(
         return Err(MutationError::RouterToRouterEdge { belt: belt_id });
     }
 
-    Ok(ResolvedReconnect {
+    Ok(Some(ResolvedReconnect {
         belt_id,
         from: resolved_from,
         to: resolved_to,
-    })
+    }))
 }
 
 /// Applies a validated reconnection. Infallible after validation.
@@ -3833,11 +4098,18 @@ fn disconnect_sink_with_router_cleanup(
 /// the same router and old/new port kind.
 fn apply_port_reassignment(
     segment: &mut Segment,
-    router_id: RouterId,
-    belt_id: BeltId,
+    router_ref: RouterRef,
+    belt_ref: BeltIdRef,
     target: RouterPortSlot,
+    result: &CommitResult,
     routers_to_wake: &mut Vec<RouterId>,
 ) -> Result<(), MutationError> {
+    let Some(router_id) = router_ref.resolve(&result.router_id_map) else {
+        return Ok(());
+    };
+    let Some(belt_id) = belt_ref.resolve(&result.belt_id_map) else {
+        return Ok(());
+    };
     // 1. Look up the graph edge for this belt.
     let edge_idx = segment
         .belt_to_graph_edge
@@ -4262,36 +4534,36 @@ fn resolve_belt_endpoint(
 /// Internal enum for tracking removal operations.
 #[derive(Debug, Clone)]
 enum RemovalOp {
-    Factory(FactoryId, bool),
-    Storage(StorageId, bool),
-    Router(RouterId, bool),
-    Station(StationId, bool),
-    Belt(BeltId),
+    Factory(FactoryIdRef, bool),
+    Storage(StorageIdRef, bool),
+    Router(RouterRef, bool),
+    Station(StationIdRef, bool),
+    Belt(BeltIdRef),
 }
 
 /// Internal enum for tracking recipe modification operations.
 #[derive(Debug, Clone)]
 enum RecipeOp {
-    Resize(FactoryId, usize, usize),
+    Resize(FactoryIdRef, usize, usize),
     ResizeFluid(
-        FactoryId,
+        FactoryIdRef,
         usize,
         usize,
         CompactFluidVolume,
         CompactFluidVolume,
     ),
-    Set(FactoryId, Recipe, u16),
-    Clear(FactoryId),
+    Set(FactoryIdRef, Recipe, u16),
+    Clear(FactoryIdRef),
 }
 
 impl RecipeOp {
-    /// Returns the factory ID this operation targets.
-    fn factory_id(&self) -> FactoryId {
+    /// Returns the factory ref this operation targets.
+    fn factory_ref(&self) -> FactoryIdRef {
         match self {
-            RecipeOp::Resize(id, _, _)
-            | RecipeOp::ResizeFluid(id, _, _, _, _)
-            | RecipeOp::Set(id, _, _)
-            | RecipeOp::Clear(id) => *id,
+            RecipeOp::Resize(r, _, _)
+            | RecipeOp::ResizeFluid(r, _, _, _, _)
+            | RecipeOp::Set(r, _, _)
+            | RecipeOp::Clear(r) => *r,
         }
     }
 }

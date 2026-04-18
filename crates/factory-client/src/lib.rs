@@ -2248,93 +2248,11 @@ impl Default for NetworkedClient {
 
 /// Apply a list of `MutationOp`s to a `SegmentMutation`.
 ///
-/// Shared logic between client and server for replaying mutation operations.
-fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
-    for op in ops {
-        match op {
-            MutationOp::AddFactory { spec } => {
-                m.add_factory(spec.clone());
-            }
-            MutationOp::AddStorage { spec } => {
-                m.add_storage(spec.clone());
-            }
-            MutationOp::AddRouter { spec } => {
-                m.add_router(spec.clone());
-            }
-            MutationOp::AddEdge { spec } => {
-                m.add_edge(spec.clone());
-            }
-            MutationOp::AddStation { spec } => {
-                m.add_station(spec.clone());
-            }
-            MutationOp::RemoveFactory { id, cascade } => {
-                if *cascade {
-                    m.remove_factory(*id);
-                } else {
-                    m.remove_factory_only(*id);
-                }
-            }
-            MutationOp::RemoveStorage { id, cascade } => {
-                if *cascade {
-                    m.remove_storage(*id);
-                } else {
-                    m.remove_storage_only(*id);
-                }
-            }
-            MutationOp::RemoveRouter { id, cascade } => {
-                if *cascade {
-                    m.remove_router(*id);
-                } else {
-                    m.remove_router_only(*id);
-                }
-            }
-            MutationOp::RemoveBelt { id } => {
-                m.remove_belt(*id);
-            }
-            MutationOp::SetFactoryRecipe {
-                factory_id,
-                recipe,
-                ticks_per_cycle,
-            } => {
-                m.set_factory_recipe(*factory_id, recipe.clone(), *ticks_per_cycle);
-            }
-            MutationOp::ClearFactoryRecipe { factory_id } => {
-                m.clear_factory_recipe(*factory_id);
-            }
-            MutationOp::ResizeFactoryBuffers {
-                factory_id,
-                target_inputs,
-                target_outputs,
-            } => {
-                m.resize_factory_buffers(*factory_id, *target_inputs, *target_outputs);
-            }
-            MutationOp::SetFactoryRecipeWithBuffers {
-                factory_id,
-                recipe,
-                ticks_per_cycle,
-            } => {
-                m.set_factory_recipe_with_buffers(
-                    *factory_id,
-                    recipe.clone(),
-                    *ticks_per_cycle,
-                    0,
-                    0,
-                );
-            }
-            MutationOp::ConnectBeltToRouter {
-                belt_id,
-                belt_end,
-                router_id,
-                port_slot,
-            } => {
-                m.connect_belt_to_router(*belt_id, *belt_end, *router_id, *port_slot);
-            }
-            MutationOp::DisconnectBeltEnd { belt_id, belt_end } => {
-                m.disconnect_belt_end(*belt_id, *belt_end);
-            }
-        }
-    }
-}
+/// Delegates to the shared [`factory_protocol::mutation::apply_ops_to_mutation`]
+/// executor so client and server replay wire ops through a single source of
+/// truth — the function lives in factory-protocol because that crate owns the
+/// `MutationOp` wire definition.
+use factory_protocol::mutation::apply_ops_to_mutation;
 
 /// Prune render caches in response to a `CommitResult`: removes cache entries
 /// for removed belts/factories and invalidates buffer caches for resized factories.
