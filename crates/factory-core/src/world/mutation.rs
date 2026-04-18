@@ -58,6 +58,7 @@
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
 use crate::drone::{DroneError, StationConfig};
+use crate::fluid::{FluidNodeError, FluidNodeRemovalResult};
 use crate::logistics::buffer::{BufferFilter, ConnectionBuffer};
 use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, ReassignResult, RouterPort,
@@ -76,7 +77,7 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
-    FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, FluidVolume,
+    FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRequirement, FluidVolume,
     GlobalPosition, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
     ResearchContribution, RouterId, SlotLimitConfigId, StationId, StationSlotId, StorageId,
     TransportMode,
@@ -122,6 +123,18 @@ pub struct PendingBeltId(pub u16);
 /// See [`PendingFactoryId`] for sizing rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingStationId(pub u16);
+
+/// Pending fluid node ID for a fluid node (pipe junction) that will be created
+/// on commit.
+///
+/// Fluid networks are not directly addressable as pending — they're
+/// implicitly materialized when a node is added or an existing network is
+/// split by disconnect. Clients reference fluid topology by node, tank, or
+/// passive-source handles; the wire carries no `PendingFluidNetworkId`.
+///
+/// See [`PendingFactoryId`] for sizing rationale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct PendingFluidNodeId(pub u16);
 
 // =============================================================================
 // Entity ID references (existing | pending-in-batch)
@@ -226,6 +239,12 @@ id_ref!(
     RouterIdRef, RouterId, PendingRouterId
 );
 
+id_ref!(
+    /// Reference to a fluid node: either an existing one, or a node being
+    /// added earlier in the same mutation batch.
+    FluidNodeIdRef, FluidNodeId, PendingFluidNodeId
+);
+
 // =============================================================================
 // Builder-side ref types (no generation — in-process use only)
 // =============================================================================
@@ -318,6 +337,11 @@ builder_ref!(
 builder_ref!(
     /// Builder-side reference to a router. Paired with [`RouterIdRef`] on the wire.
     BuilderRouterRef, RouterIdRef, RouterId, PendingRouterId
+);
+
+builder_ref!(
+    /// Builder-side reference to a fluid node. Paired with [`FluidNodeIdRef`] on the wire.
+    BuilderFluidNodeRef, FluidNodeIdRef, FluidNodeId, PendingFluidNodeId
 );
 
 // =============================================================================
@@ -912,6 +936,9 @@ pub enum MutationError {
     },
     /// A storage references a `SlotLimitConfigId` that is not registered.
     InvalidSlotLimitConfigId { config_id: SlotLimitConfigId },
+    /// A fluid-node mutation failed (node not found, entities still attached,
+    /// etc.). The underlying `FluidNodeError` carries the specific cause.
+    FluidNodeOperationFailed { source: FluidNodeError },
 }
 
 impl std::fmt::Display for MutationError {
@@ -992,6 +1019,9 @@ impl std::fmt::Display for MutationError {
                     "SlotLimitConfigId {:?} is not registered in the registry",
                     config_id
                 )
+            }
+            Self::FluidNodeOperationFailed { source } => {
+                write!(f, "Fluid node operation failed: {}", source)
             }
         }
     }
@@ -1151,6 +1181,8 @@ pub struct CommitResult {
     pub belt_id_map: HashMap<PendingBeltId, BeltId>,
     /// Mapping from pending station IDs to actual segment-local station IDs.
     pub station_id_map: HashMap<PendingStationId, StationId>,
+    /// Mapping from pending fluid-node IDs to actual segment-local fluid-node IDs.
+    pub fluid_node_id_map: HashMap<PendingFluidNodeId, FluidNodeId>,
     /// Per-kind generation sidecar values, captured at the moment each
     /// corresponding `Add*` op allocated its slot. Used by the server to
     /// emit `IdMappings` entries that include the generation the client
@@ -1161,6 +1193,7 @@ pub struct CommitResult {
     pub router_generations: HashMap<PendingRouterId, u16>,
     pub belt_generations: HashMap<PendingBeltId, u16>,
     pub station_generations: HashMap<PendingStationId, u16>,
+    pub fluid_node_generations: HashMap<PendingFluidNodeId, u16>,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
     /// Power generators that went offline during removal.
@@ -1211,6 +1244,10 @@ pub struct CommitResult {
     pub removed_belts: Vec<BeltId>,
     /// Stations removed during this mutation (including cascade removals).
     pub removed_stations: Vec<StationId>,
+    /// Fluid nodes removed during this mutation. Each entry pairs the removed
+    /// node id with the full `FluidNodeRemovalResult` describing network
+    /// splits, resulting-network ids, and affected factories.
+    pub removed_fluid_nodes: Vec<(FluidNodeId, FluidNodeRemovalResult)>,
 }
 
 impl CommitResult {
@@ -1606,6 +1643,15 @@ pub(crate) enum PendingOperation {
         pending_id: PendingStationId,
         spec: StationSpec,
     },
+    /// Add a fluid node (pipe junction) to the segment. The node is created in
+    /// its own singleton network; subsequent `ConnectFluidNodes` ops can merge
+    /// it into a larger network.
+    AddFluidNode { pending_id: PendingFluidNodeId },
+    /// Remove a fluid node. If the node was a bridge the graph splits into
+    /// multiple networks; factory buffer network ids and online rates are
+    /// transferred during apply. Fails at apply time if any entity is still
+    /// attached to the node.
+    RemoveFluidNode { node: BuilderFluidNodeRef },
 }
 
 // =============================================================================
@@ -1630,6 +1676,7 @@ pub struct SegmentMutation<'a> {
     pending_router_count: u16,
     pending_belt_count: u16,
     pending_station_count: u16,
+    pending_fluid_node_count: u16,
 }
 
 impl<'a> SegmentMutation<'a> {
@@ -1643,6 +1690,7 @@ impl<'a> SegmentMutation<'a> {
             pending_router_count: 0,
             pending_belt_count: 0,
             pending_station_count: 0,
+            pending_fluid_node_count: 0,
         }
     }
 
@@ -1736,6 +1784,32 @@ impl<'a> SegmentMutation<'a> {
             spec,
         });
         id
+    }
+
+    /// Queues a fluid node to be added. The node is created in its own
+    /// singleton network; subsequent [`SegmentMutation::connect_fluid_nodes`]
+    /// calls merge networks together.
+    ///
+    /// Returns a [`PendingFluidNodeId`] that later ops in the same batch can
+    /// reference via [`BuilderFluidNodeRef::Pending`].
+    pub fn add_fluid_node(&mut self) -> PendingFluidNodeId {
+        let id = PendingFluidNodeId(Self::alloc_pending(
+            &mut self.pending_fluid_node_count,
+            "fluid node",
+        ));
+        self.pending
+            .push(PendingOperation::AddFluidNode { pending_id: id });
+        id
+    }
+
+    /// Queues a fluid node for removal. Fails at apply time if any entity is
+    /// still attached. If the node was a bridge, the enclosing network splits
+    /// into multiple networks; factory buffer network ids and online rates are
+    /// transferred to the side that retains each factory.
+    pub fn remove_fluid_node(&mut self, node: impl Into<BuilderFluidNodeRef>) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemoveFluidNode { node: node.into() });
+        self
     }
 
     // =========================================================================
@@ -2480,6 +2554,9 @@ impl<'a> SegmentMutation<'a> {
         for (_, pending_id, spec) in ops.station_adds {
             add_station_to_segment(segment, pending_id, spec, &mut result);
         }
+        for (_, pending_id) in ops.fluid_node_adds {
+            add_fluid_node_to_segment(segment, pending_id, &mut result);
+        }
         for (_, pending_id, spec) in ops.router_adds {
             add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
         }
@@ -2503,6 +2580,9 @@ impl<'a> SegmentMutation<'a> {
         }
         for (_, removal_op) in ops.removals {
             apply_removal(segment, removal_op, &mut result);
+        }
+        for (_, node_ref) in ops.fluid_node_removals {
+            apply_fluid_node_removal(segment, node_ref, &mut result)?;
         }
         // Two-pass reconnections for atomicity. `resolve_reconnect` returns
         // `None` when the belt ref points at a pending `AddEdge` that didn't
@@ -2589,6 +2669,9 @@ impl<'a> SegmentMutation<'a> {
         }
         for (_, pending_id, spec) in ops.station_adds {
             add_station_to_segment(segment, pending_id, spec, &mut result);
+        }
+        for (_, pending_id) in ops.fluid_node_adds {
+            add_fluid_node_to_segment(segment, pending_id, &mut result);
         }
         for (_, pending_id, spec) in ops.router_adds {
             add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
@@ -2717,6 +2800,17 @@ impl<'a> SegmentMutation<'a> {
                 continue;
             }
             apply_removal(segment, removal_op, &mut result);
+        }
+        for (op_index, node_ref) in ops.fluid_node_removals {
+            if let Err(e) = apply_fluid_node_removal(segment, node_ref, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
         }
         // Single-pass reconnections with dependency checking
         for (op_index, belt_ref, new_from, new_to) in ops.reconnects {
@@ -2848,6 +2942,8 @@ struct CategorizedOps {
     removals: Vec<(usize, RemovalOp)>,
     reconnects: Vec<(usize, BuilderBeltRef, EndpointChange, EndpointChange)>,
     port_reassignments: Vec<(usize, BuilderRouterRef, BuilderBeltRef, RouterPortSlot)>,
+    fluid_node_adds: Vec<(usize, PendingFluidNodeId)>,
+    fluid_node_removals: Vec<(usize, BuilderFluidNodeRef)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -2873,6 +2969,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut recipe_ops = Vec::new();
     let mut belt_modifications = Vec::new();
     let mut port_reassignments = Vec::new();
+    let mut fluid_node_adds = Vec::new();
+    let mut fluid_node_removals = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -2964,6 +3062,12 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             } => {
                 port_reassignments.push((op_index, router, belt, target));
             }
+            PendingOperation::AddFluidNode { pending_id } => {
+                fluid_node_adds.push((op_index, pending_id));
+            }
+            PendingOperation::RemoveFluidNode { node } => {
+                fluid_node_removals.push((op_index, node));
+            }
         }
     }
 
@@ -2978,6 +3082,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         removals,
         reconnects,
         port_reassignments,
+        fluid_node_adds,
+        fluid_node_removals,
     }
 }
 
@@ -3143,6 +3249,47 @@ fn add_station_to_segment(
         .expect("slot just allocated has a generation");
     result.station_id_map.insert(pending_id, station_ref.local);
     result.station_generations.insert(pending_id, generation);
+}
+
+/// Adds a fluid node to the segment in its own singleton network.
+/// The `FluidNetAlloc` inside `fluid_graph_add_node` materializes the new
+/// `FluidNetwork` in `fluid_networks` at the same instant the graph mints
+/// the id, so no post-insert is needed here.
+fn add_fluid_node_to_segment(
+    segment: &mut Segment,
+    pending_id: PendingFluidNodeId,
+    result: &mut CommitResult,
+) {
+    let (node_id, _network_id) = segment.fluid_graph_add_node();
+    // FluidNode has no per-slot generation sidecar today (unlike
+    // `FactoryArrays.generations` etc.). The wire `FluidNodeIdRef::Existing`
+    // still carries a generation for future use, but `validate_wire_ops`
+    // currently accepts any claim. Emit 0 here until the per-node sidecar
+    // lands; clients observe 0 and re-claim 0 on subsequent refs.
+    result.fluid_node_id_map.insert(pending_id, node_id);
+    result.fluid_node_generations.insert(pending_id, 0);
+}
+
+/// Applies a queued `RemoveFluidNode`. Resolves the ref, then delegates to
+/// the shared segment-local helper that also powers
+/// `Universe::remove_fluid_node`. Returns `MutationError::FluidNodeOperationFailed`
+/// if the node still has attached entities or the ref points at a pending
+/// add that failed (best-effort path).
+fn apply_fluid_node_removal(
+    segment: &mut Segment,
+    node_ref: BuilderFluidNodeRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let Some(node_id) = node_ref.resolve(&result.fluid_node_id_map) else {
+        // The add this ref depends on failed (best-effort) or was never
+        // submitted — treat as silent skip, matching factory/storage removal
+        // semantics for unresolvable pending refs.
+        return Ok(());
+    };
+    let removal = super::fluid_api::remove_fluid_node_from_segment(segment, node_id)
+        .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.removed_fluid_nodes.push((node_id, removal));
+    Ok(())
 }
 
 /// Adds a router to the segment with pre-allocated stack buffers. Infallible.

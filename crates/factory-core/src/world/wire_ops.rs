@@ -15,8 +15,8 @@ use crate::logistics::RouterPortSlot;
 use crate::production::Recipe;
 use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
-    FactorySpec, PendingEdgeSpec, RouterIdRef, RouterSpec, SegmentMutation, StationIdRef,
-    StationSpec, StorageIdRef, StorageSpec,
+    FactorySpec, FluidNodeIdRef, PendingEdgeSpec, RouterIdRef, RouterSpec, SegmentMutation,
+    StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
@@ -112,6 +112,14 @@ pub enum MutationOp {
     },
     /// Disconnect a belt end. Maps to `SegmentMutation::disconnect_belt_end`.
     DisconnectBeltEnd { belt: BeltIdRef, belt_end: BeltEnd },
+    /// Add a fluid node (pipe junction) in its own singleton network.
+    /// Maps to `SegmentMutation::add_fluid_node`.
+    AddFluidNode,
+    /// Remove a fluid node. Maps to `SegmentMutation::remove_fluid_node`.
+    /// Fails if the node still has attached entities; if it was a bridge the
+    /// enclosing network splits and factory buffer network-ids are
+    /// transferred during apply.
+    RemoveFluidNode { node: FluidNodeIdRef },
 }
 
 // =============================================================================
@@ -226,6 +234,14 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
             }
             MutationOp::DisconnectBeltEnd { belt, belt_end } => {
                 m.disconnect_belt_end(*belt, *belt_end);
+            }
+            MutationOp::AddFluidNode => {
+                // Builder allocates the `PendingFluidNodeId`; downstream ops
+                // address it by its ordinal inside the batch.
+                let _ = m.add_fluid_node();
+            }
+            MutationOp::RemoveFluidNode { node } => {
+                m.remove_fluid_node(*node);
             }
         }
     }
@@ -501,6 +517,20 @@ fn validate_op_at_index(
                     }
                 })?;
             }
+        }
+        MutationOp::AddFluidNode => {
+            // `AddFluidNode` creates a new entity — no existing ref to
+            // validate.
+        }
+        MutationOp::RemoveFluidNode { node: _ } => {
+            // FluidNode has no per-slot generation sidecar today, so the
+            // `Existing { id, generation }` arm carries a placeholder
+            // generation that no validator can check. Accept any claim
+            // until a per-node sidecar lands and a corresponding
+            // `Universe::validate_fluid_node_ref` exists. Apply-time
+            // `remove_fluid_node_from_segment` still rejects nonexistent
+            // node ids with `FluidNodeError::NodeNotFound`, which is
+            // surfaced as `MutationError::FluidNodeOperationFailed`.
         }
     }
     Ok(())

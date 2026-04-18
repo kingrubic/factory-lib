@@ -1421,6 +1421,21 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
                 (pending.0, *actual, generation)
             })
             .collect(),
+        fluid_nodes: result
+            .fluid_node_id_map
+            .iter()
+            .map(|(pending, actual)| {
+                // Fluid nodes: no per-slot sidecar yet; the
+                // `fluid_node_generations` value is always 0 today. The
+                // `expect` still fires if a future code path forgets to
+                // populate the parallel map (same invariant as other kinds).
+                let generation = *result
+                    .fluid_node_generations
+                    .get(pending)
+                    .expect(MISSING_GEN);
+                (pending.0, *actual, generation)
+            })
+            .collect(),
     }
 }
 

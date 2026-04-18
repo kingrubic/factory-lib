@@ -13,7 +13,9 @@
 //! 4. All clients apply the same mutation at the same tick (deterministic)
 
 use factory_core::world::ItemLossReport;
-use factory_types::{BeltId, FactoryId, RouterId, SegmentId, StationId, StorageId, Ticks};
+use factory_types::{
+    BeltId, FactoryId, FluidNodeId, RouterId, SegmentId, StationId, StorageId, Ticks,
+};
 use rkyv::{Archive, Deserialize, Serialize};
 
 // Re-export the shared wire IR + executor so callers that reach for
@@ -149,6 +151,12 @@ pub struct IdMappings {
     pub routers: Vec<(u16, RouterId, u16)>,
     pub belts: Vec<(u16, BeltId, u16)>,
     pub stations: Vec<(u16, StationId, u16)>,
+    /// Fluid-node id mappings. Fluid nodes have no per-slot generation
+    /// sidecar today, so the third tuple element is always `0` — it remains
+    /// in the schema for wire-format symmetry with the other kinds and to
+    /// let a future per-node sidecar be adopted without a further wire
+    /// break.
+    pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,
 }
 
 // =============================================================================
@@ -477,6 +485,7 @@ mod tests {
                 routers: vec![(0, RouterId::new(3), 0)],
                 belts: vec![],
                 stations: vec![],
+                fluid_nodes: vec![],
             },
             item_loss: ItemLossReport::default(),
             operation_failures: vec![],
@@ -497,6 +506,7 @@ mod tests {
             routers: vec![],
             belts: vec![(0, BeltId::new(20), 0), (1, BeltId::new(21), 5)],
             stations: vec![],
+            fluid_nodes: vec![(0, FluidNodeId(7), 0)],
         };
         let rt = roundtrip!(mappings, IdMappings);
         assert_eq!(rt.factories.len(), 2);

@@ -26,6 +26,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use super::Universe;
+use super::mutation::PendingFluidNodeId;
 use super::orchestrator::InsertError;
 use super::ref_validation::{
     StaleRefError, ValidatedFluidConsumerRef, ValidatedFluidNetworkRef, ValidatedFluidProducerRef,
@@ -393,6 +394,69 @@ fn split_fluid_network(
             "pool level must be conserved across split"
         );
     }
+}
+
+/// Segment-local equivalent of `Universe::remove_fluid_node`. Shared between
+/// the direct Universe API path and the queued `SegmentMutation::remove_fluid_node`
+/// builder path (see [`super::mutation::apply_fluid_node_removal`]).
+///
+/// Takes a locked `&mut Segment` rather than `&mut Universe` so callers
+/// inside a mutation apply pass — which hold the segment's lock already —
+/// don't have to re-enter Universe.
+pub(super) fn remove_fluid_node_from_segment(
+    segment: &mut Segment,
+    node_id: factory_types::FluidNodeId,
+) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+    let segment_id = segment.id();
+    let mut result = segment.fluid_graph_remove_node(node_id)?;
+
+    if result.resulting_networks.is_empty() {
+        segment.remove_fluid_network(result.old_network);
+    } else {
+        let delivered = segment.build_fluid_delivered_array();
+        for &network_id in &result.resulting_networks {
+            let entities = segment.fluid_node_graph.entities_in_network(network_id);
+            for entity in &entities {
+                transfer_fluid_entity_online_rate(segment, entity, result.old_network, network_id);
+                sync_fluid_entity_network(segment, entity, network_id, &delivered);
+                if let Some(factory_id) = entity_factory_id(entity) {
+                    result
+                        .affected_factories
+                        .push(FactoryRef::new(segment_id, factory_id));
+                }
+                match entity {
+                    FluidEntityId::FactoryInput(factory_id, idx) => {
+                        if let Ok(cid) = resolve_fluid_consumer(segment, *factory_id, *idx as usize)
+                        {
+                            if let Some(old_net) = segment.fluid_network_mut(result.old_network) {
+                                old_net.remove_consumer(cid);
+                            }
+                            if let Some(new_net) = segment.fluid_network_mut(network_id) {
+                                new_net.push_consumer(cid);
+                            }
+                        }
+                    }
+                    FluidEntityId::FactoryOutput(factory_id, idx) => {
+                        if let Ok(pid) = resolve_fluid_producer(segment, *factory_id, *idx as usize)
+                        {
+                            if let Some(old_net) = segment.fluid_network_mut(result.old_network) {
+                                old_net.remove_producer(pid);
+                            }
+                            if let Some(new_net) = segment.fluid_network_mut(network_id) {
+                                new_net.push_producer(pid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        split_fluid_network_n_way(segment, result.old_network, &result.resulting_networks);
+        segment.remove_fluid_network(result.old_network);
+    }
+
+    Ok(result)
 }
 
 /// Distributes an old network's pool, capacity, passive sources, and fluid
@@ -801,19 +865,34 @@ impl Universe {
     ///
     /// The node is created in its own singleton network on the given segment.
     /// Returns both the node ref and the network ref.
+    ///
+    /// Internally delegates through `SegmentMutation::add_fluid_node` +
+    /// `commit()` so the wire-op and in-process paths share identical
+    /// semantics. The network ref comes from the fresh singleton network the
+    /// allocator mints alongside the node.
     pub fn add_fluid_node(
         &mut self,
         segment_id: SegmentId,
     ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
+        let pending = PendingFluidNodeId(0);
+        let commit = self
+            .mutate_segment(segment_id, |m| {
+                let _ = m.add_fluid_node();
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .unwrap_or_else(|e| panic!("fluid-node add failed inside mutation: {:?}", e));
+        let node_id = *commit
+            .fluid_node_id_map
+            .get(&pending)
+            .expect("add_fluid_node populates fluid_node_id_map");
         let segment_arc = self
             .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        // `FluidNetAlloc` materializes the `FluidNetwork` in `fluid_networks`
-        // at the same instant the graph mints the ID, so no post-insert is
-        // needed here.
-        let (node_id, network_id) = segment.fluid_graph_add_node();
-
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let network_id = segment
+            .fluid_node_graph
+            .network_for_node(node_id)
+            .expect("freshly-added node belongs to its singleton network");
         Ok((
             FluidNodeRef::new(segment_id, node_id),
             FluidNetworkRef::new(segment_id, network_id),
@@ -823,88 +902,32 @@ impl Universe {
     /// Removes a fluid node and all its connections.
     ///
     /// Requires all entities to be detached first (returns error otherwise).
-    /// May cause the network to split into multiple networks if the node was a bridge.
-    ///
-    /// Returns the old network, the list of resulting network IDs, and affected factories.
+    /// May cause the network to split into multiple networks if the node was
+    /// a bridge. Delegates through `SegmentMutation::remove_fluid_node` so
+    /// the wire-op and in-process paths share identical semantics; the
+    /// returned removal result is pulled back out of `CommitResult`.
     pub fn remove_fluid_node(
         &mut self,
         node: FluidNodeRef,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
-        let segment_id = node.segment;
-        let node_id = node.local;
-        let segment_arc = self
-            .segment_arc(segment_id)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        let mut result = segment.fluid_graph_remove_node(node_id)?;
-
-        // If the removed node was a singleton (no adjacent nodes), remove its network
-        if result.resulting_networks.is_empty() {
-            segment.remove_fluid_network(result.old_network);
-        } else {
-            // All resulting networks got new IDs from the graph, and the
-            // allocator already materialized empty `FluidNetwork` objects for
-            // each. We still need to remove the old (now-empty) network and
-            // sync buffer/entity state onto the new networks below.
-
-            // For each new network: sync buffer network IDs, transfer online rates,
-            // and move membership from old network to new network.
-            let delivered = segment.build_fluid_delivered_array();
-            for &network_id in &result.resulting_networks {
-                let entities = segment.fluid_node_graph.entities_in_network(network_id);
-                for entity in &entities {
-                    transfer_fluid_entity_online_rate(
-                        &mut segment,
-                        entity,
-                        result.old_network,
-                        network_id,
-                    );
-                    sync_fluid_entity_network(&mut segment, entity, network_id, &delivered);
-                    if let Some(factory_id) = entity_factory_id(entity) {
-                        result
-                            .affected_factories
-                            .push(FactoryRef::new(segment_id, factory_id));
-                    }
-                    // Move membership from old network to new network
-                    match entity {
-                        FluidEntityId::FactoryInput(factory_id, idx) => {
-                            if let Ok(cid) =
-                                resolve_fluid_consumer(&segment, *factory_id, *idx as usize)
-                            {
-                                if let Some(old_net) = segment.fluid_network_mut(result.old_network)
-                                {
-                                    old_net.remove_consumer(cid);
-                                }
-                                if let Some(new_net) = segment.fluid_network_mut(network_id) {
-                                    new_net.push_consumer(cid);
-                                }
-                            }
-                        }
-                        FluidEntityId::FactoryOutput(factory_id, idx) => {
-                            if let Ok(pid) =
-                                resolve_fluid_producer(&segment, *factory_id, *idx as usize)
-                            {
-                                if let Some(old_net) = segment.fluid_network_mut(result.old_network)
-                                {
-                                    old_net.remove_producer(pid);
-                                }
-                                if let Some(new_net) = segment.fluid_network_mut(network_id) {
-                                    new_net.push_producer(pid);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-            }
-
-            split_fluid_network_n_way(&mut segment, result.old_network, &result.resulting_networks);
-            // Remove the old (now orphaned) network object
-            segment.remove_fluid_network(result.old_network);
-        }
-
-        Ok(result)
+        let commit = self
+            .mutate_segment(node.segment, |m| {
+                m.remove_fluid_node(node.local);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!(
+                    "unexpected mutation error from remove_fluid_node: {:?}",
+                    other
+                ),
+            })?;
+        let (_, removal) = commit
+            .removed_fluid_nodes
+            .into_iter()
+            .next()
+            .expect("remove_fluid_node populates removed_fluid_nodes");
+        Ok(removal)
     }
 
     /// Connects two fluid nodes, potentially merging their networks.

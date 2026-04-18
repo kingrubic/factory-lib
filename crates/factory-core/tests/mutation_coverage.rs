@@ -2852,3 +2852,77 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
     ));
     assert!(result.result.factory_id_map.is_empty());
 }
+
+// =============================================================================
+// Fluid-node wire path (Phase 3 fluid migration PoC)
+// =============================================================================
+
+/// Sanity: `SegmentMutation::add_fluid_node` + `remove_fluid_node` committed
+/// in one batch populates `fluid_node_id_map` and `removed_fluid_nodes`, and
+/// the pending ref in the remove op resolves against the add.
+#[test]
+fn test_fluid_node_add_then_remove_in_one_batch() {
+    use factory_core::world::mutation::PendingFluidNodeId;
+
+    let mut segment = empty_segment();
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_fluid_node();
+    mutation.remove_fluid_node(pending);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    let real_node = commit
+        .fluid_node_id_map
+        .get(&pending)
+        .copied()
+        .expect("add_fluid_node populates fluid_node_id_map");
+    assert_eq!(
+        pending,
+        PendingFluidNodeId(0),
+        "first add_fluid_node allocates index 0",
+    );
+    let (removed_id, _removal_result) = commit
+        .removed_fluid_nodes
+        .first()
+        .expect("remove_fluid_node populates removed_fluid_nodes");
+    assert_eq!(*removed_id, real_node);
+}
+
+/// Wire path: `MutationOp::AddFluidNode` + `MutationOp::RemoveFluidNode` with
+/// a `Pending` ref resolves end-to-end through `apply_ops_to_mutation`.
+#[test]
+fn test_wire_add_remove_fluid_node_with_pending_ref() {
+    use factory_core::world::mutation::PendingFluidNodeId;
+    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+    use factory_core::world::{FluidNodeIdRef, Segment};
+
+    let mut segment = Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+
+    let ops = vec![
+        MutationOp::AddFluidNode,
+        MutationOp::RemoveFluidNode {
+            node: FluidNodeIdRef::Pending(PendingFluidNodeId(0)),
+        },
+    ];
+
+    let mut mutation = segment.begin_mutation();
+    apply_ops_to_mutation(&mut mutation, &ops);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    let real_node = commit
+        .fluid_node_id_map
+        .get(&PendingFluidNodeId(0))
+        .copied()
+        .expect("AddFluidNode populates fluid_node_id_map");
+    let (removed_id, _removal) = commit
+        .removed_fluid_nodes
+        .first()
+        .expect("RemoveFluidNode populates removed_fluid_nodes");
+    assert_eq!(*removed_id, real_node);
+}
