@@ -44,6 +44,89 @@ fn validate_fluid_port_index(port_index: usize) -> Result<u8, FluidNodeError> {
     u8::try_from(port_index).map_err(|_| FluidNodeError::PortIndexOutOfRange)
 }
 
+/// Unwraps a `MutationError::FluidNodeOperationFailed { source }` to the
+/// inner `FluidNodeError`. Library fluid shims each queue a single op of a
+/// known error family, so no other `MutationError` variant can reach the
+/// match arm — the `other` branch panics with the offending op's name to
+/// surface the invariant at the exact call site if a future mutation
+/// pipeline refactor widens the failure taxonomy.
+fn expect_fluid_node_error(e: super::mutation::MutationError, op: &'static str) -> FluidNodeError {
+    match e {
+        super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+        other => panic!("unexpected mutation error from {op}: {other:?}"),
+    }
+}
+
+/// Sibling of [`expect_fluid_node_error`] for shims that wrap the
+/// `PassiveFluidSourceError`-family apply helpers.
+fn expect_passive_fluid_source_error(
+    e: super::mutation::MutationError,
+    op: &'static str,
+) -> PassiveFluidSourceError {
+    match e {
+        super::mutation::MutationError::PassiveFluidSourceOperationFailed { source } => source,
+        other => panic!("unexpected mutation error from {op}: {other:?}"),
+    }
+}
+
+/// After a topology mutation (merge / split) on a fluid network, recompute
+/// satisfaction and wake fluid-blocked consumers on that network — but only
+/// if the network actually has fluid available, so we don't burn a tick's
+/// worth of wakes on empty networks.
+fn flush_and_wake(segment: &mut Segment, network_id: FluidNetworkId) {
+    if let Some(network) = segment.fluid_network_mut(network_id) {
+        network.flush_satisfaction();
+    }
+    let has_fluid = segment
+        .fluid_network(network_id)
+        .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
+    if has_fluid {
+        segment.targeted_fluid_wake(network_id);
+    }
+}
+
+/// Move a single `FluidEntityId`'s buffer membership from `from_net` to
+/// `to_net`: resolves the consumer/producer id for the entity, removes it
+/// from `from_net`'s list, and pushes it onto `to_net`. No-op on entities
+/// whose buffer has already been detached (resolve returns Err, or the
+/// entity is a tank / passive source tracked only in the node graph).
+///
+/// Callers must have already updated the buffer's tracked network id to
+/// `to_net` via `sync_fluid_entity_network`; this helper keeps the
+/// per-network membership lists consistent with that sync.
+fn move_entity_between_networks(
+    segment: &mut Segment,
+    entity: &FluidEntityId,
+    from_net: FluidNetworkId,
+    to_net: FluidNetworkId,
+) {
+    match *entity {
+        FluidEntityId::FactoryInput(factory_id, idx) => {
+            let Ok(cid) = resolve_fluid_consumer(segment, factory_id, idx as usize) else {
+                return;
+            };
+            if let Some(old) = segment.fluid_network_mut(from_net) {
+                old.remove_consumer(cid);
+            }
+            if let Some(new) = segment.fluid_network_mut(to_net) {
+                new.push_consumer(cid);
+            }
+        }
+        FluidEntityId::FactoryOutput(factory_id, idx) => {
+            let Ok(pid) = resolve_fluid_producer(segment, factory_id, idx as usize) else {
+                return;
+            };
+            if let Some(old) = segment.fluid_network_mut(from_net) {
+                old.remove_producer(pid);
+            }
+            if let Some(new) = segment.fluid_network_mut(to_net) {
+                new.push_producer(pid);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Maps a `FluidNetworkError` to the corresponding `FluidNodeError` variant,
 /// preserving the specific error kind rather than discarding it.
 fn map_network_error(e: FluidNetworkError) -> FluidNodeError {
@@ -434,31 +517,7 @@ pub(super) fn remove_fluid_node_from_segment(
                         .affected_factories
                         .push(FactoryRef::new(segment_id, factory_id));
                 }
-                match entity {
-                    FluidEntityId::FactoryInput(factory_id, idx) => {
-                        if let Ok(cid) = resolve_fluid_consumer(segment, *factory_id, *idx as usize)
-                        {
-                            if let Some(old_net) = segment.fluid_network_mut(result.old_network) {
-                                old_net.remove_consumer(cid);
-                            }
-                            if let Some(new_net) = segment.fluid_network_mut(network_id) {
-                                new_net.push_consumer(cid);
-                            }
-                        }
-                    }
-                    FluidEntityId::FactoryOutput(factory_id, idx) => {
-                        if let Ok(pid) = resolve_fluid_producer(segment, *factory_id, *idx as usize)
-                        {
-                            if let Some(old_net) = segment.fluid_network_mut(result.old_network) {
-                                old_net.remove_producer(pid);
-                            }
-                            if let Some(new_net) = segment.fluid_network_mut(network_id) {
-                                new_net.push_producer(pid);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                move_entity_between_networks(segment, entity, result.old_network, network_id);
             }
         }
 
@@ -575,18 +634,7 @@ pub(super) fn connect_fluid_nodes_in_segment(
         // Merge the FluidNetwork objects (pool, capacity, passive sources)
         merge_fluid_networks(segment, result.resulting_network, absorbed_network);
 
-        // Force satisfaction recalculation and wake fluid-blocked factories
-        // in a single scope.
-        if let Some(network) = segment.fluid_network_mut(result.resulting_network) {
-            network.flush_satisfaction();
-        }
-        // Wake fluid-blocked consumers if the merged network has fluid.
-        let has_fluid = segment
-            .fluid_network(result.resulting_network)
-            .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
-        if has_fluid {
-            segment.targeted_fluid_wake(result.resulting_network);
-        }
+        flush_and_wake(segment, result.resulting_network);
     }
 
     Ok(FluidConnectionMutationResult {
@@ -633,50 +681,8 @@ pub(super) fn disconnect_fluid_nodes_in_segment(
         // that are still attached to network_a, remove from a, add to b.
         // Some entities may already be detached (e.g., disconnect_fluid_output
         // detaches before remove_fluid_node triggers the split).
-        {
-            let mut moved_consumers = Vec::new();
-            let mut moved_producers = Vec::new();
-            for entity in &entities_b {
-                match *entity {
-                    FluidEntityId::FactoryInput(factory_id, idx) => {
-                        if let Ok(cid) = resolve_fluid_consumer(segment, factory_id, idx as usize) {
-                            // Only move if still attached to network_a
-                            if segment.fluid_buffers().consumer_network_id(cid)
-                                == Some(result.network_a)
-                            {
-                                moved_consumers.push(cid);
-                            }
-                        }
-                    }
-                    FluidEntityId::FactoryOutput(factory_id, idx) => {
-                        if let Ok(pid) = resolve_fluid_producer(segment, factory_id, idx as usize) {
-                            // Only move if still attached to network_a
-                            if segment.fluid_buffers().producer_network_id(pid)
-                                == Some(result.network_a)
-                            {
-                                moved_producers.push(pid);
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(net_a) = segment.fluid_network_mut(result.network_a) {
-                for &cid in &moved_consumers {
-                    net_a.remove_consumer(cid);
-                }
-                for &pid in &moved_producers {
-                    net_a.remove_producer(pid);
-                }
-            }
-            if let Some(net_b) = segment.fluid_network_mut(result.network_b) {
-                for cid in moved_consumers {
-                    net_b.push_consumer(cid);
-                }
-                for pid in moved_producers {
-                    net_b.push_producer(pid);
-                }
-            }
+        for entity in &entities_b {
+            move_entity_between_networks(segment, entity, result.network_a, result.network_b);
         }
 
         // Collect ALL factories on both halves — satisfaction changes on
@@ -693,25 +699,11 @@ pub(super) fn disconnect_fluid_nodes_in_segment(
         // Distribute pool capacity and level proportionally
         split_fluid_network(segment, result.network_a, result.network_b);
 
-        // Force satisfaction recalculation on both halves so that
-        // client cache reads see post-split values, not stale satisfaction.
-        for &network_id in &[result.network_a, result.network_b] {
-            if let Some(network) = segment.fluid_network_mut(network_id) {
-                network.flush_satisfaction();
-            }
-        }
-
-        // Wake fluid-blocked consumers on both halves — satisfaction on
-        // network_b may have increased if it retained more production
-        // than consumption after the split.
-        for &network_id in &[result.network_a, result.network_b] {
-            let has_fluid = segment
-                .fluid_network(network_id)
-                .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
-            if has_fluid {
-                segment.targeted_fluid_wake(network_id);
-            }
-        }
+        // Recompute satisfaction + wake on both halves. network_a lost
+        // production/pool; network_b is new. Satisfaction on network_b may
+        // have increased if it retained more production than consumption.
+        flush_and_wake(segment, result.network_a);
+        flush_and_wake(segment, result.network_b);
     }
 
     Ok(FluidDisconnectionMutationResult {
@@ -811,13 +803,13 @@ pub(super) fn remove_tank_from_segment(
 pub(super) fn add_passive_fluid_source_to_segment(
     segment: &mut Segment,
     rate: FluidRate,
-) -> Result<(PassiveFluidSourceId, u16), FluidNodeError> {
+) -> (PassiveFluidSourceId, u16) {
     let source_id = segment.fluid_sources_mut().add(rate);
     let generation = segment
         .fluid_sources()
         .generation(source_id.idx())
         .expect("slot just allocated has a generation");
-    Ok((source_id, generation))
+    (source_id, generation)
 }
 
 /// Segment-local equivalent of `Universe::remove_passive_fluid_source`.
@@ -1822,24 +1814,18 @@ impl Universe {
                 m.remove_fluid_node(node.local);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!(
-                    "unexpected mutation error from remove_fluid_node: {:?}",
-                    other
-                ),
-            })?;
+            .map_err(|e| expect_fluid_node_error(e, "remove_fluid_node"))?;
         // Direct-path calls pass a concrete `FluidNodeId` (never a pending
         // ref), so `apply_fluid_node_removal`'s unresolved-pending silent-skip
         // can't fire here today — an empty `removed_fluid_nodes` would mean an
-        // invariant break. Surface it as `NodeNotFound` rather than panicking
+        // invariant break. Surface `ShimInvariantBroken` rather than panicking
         // so a future apply-side refactor that widens the skip condition
         // doesn't turn this into a library-level panic.
         let (_, removal) = commit
             .removed_fluid_nodes
             .into_iter()
             .next()
-            .ok_or(FluidNodeError::NodeNotFound(node.local))?;
+            .ok_or(FluidNodeError::ShimInvariantBroken)?;
         Ok(removal)
     }
 
@@ -1874,21 +1860,13 @@ impl Universe {
                 m.connect_fluid_nodes(a.local, b.local);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!(
-                    "unexpected mutation error from connect_fluid_nodes: {:?}",
-                    other
-                ),
-            })?;
-        // See `remove_fluid_node` for the `ok_or(NodeNotFound)` rationale:
-        // the apply helper only skips on unresolved pending refs, which the
-        // shim can't produce. The error surface replaces a latent panic.
+            .map_err(|e| expect_fluid_node_error(e, "connect_fluid_nodes"))?;
+        // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
         commit
             .fluid_connections
             .into_iter()
             .next()
-            .ok_or(FluidNodeError::NodeNotFound(a.local))
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     /// Disconnects two fluid nodes, potentially splitting their network.
@@ -1918,19 +1896,13 @@ impl Universe {
                 m.disconnect_fluid_nodes(a.local, b.local);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!(
-                    "unexpected mutation error from disconnect_fluid_nodes: {:?}",
-                    other
-                ),
-            })?;
-        // See `remove_fluid_node` for the `ok_or(NodeNotFound)` rationale.
+            .map_err(|e| expect_fluid_node_error(e, "disconnect_fluid_nodes"))?;
+        // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
         commit
             .fluid_disconnections
             .into_iter()
             .next()
-            .ok_or(FluidNodeError::NodeNotFound(a.local))
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     /// Returns the network ref for a fluid node.
@@ -2007,18 +1979,13 @@ impl Universe {
                 let _ = m.add_tank(node.local, capacity);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!("unexpected mutation error from add_tank: {:?}", other),
-            })?;
-        // See `remove_fluid_node` for the `ok_or(NodeNotFound)` rationale:
-        // the apply helper only skips on unresolved pending refs, which the
-        // shim can't produce. The error surface replaces a latent panic.
+            .map_err(|e| expect_fluid_node_error(e, "add_tank"))?;
+        // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
         commit
             .fluid_tank_id_map
             .get(&PendingFluidTankId(0))
             .copied()
-            .ok_or(FluidNodeError::NodeNotFound(node.local))
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     /// Removes a tank from its fluid node.
@@ -2038,17 +2005,14 @@ impl Universe {
                 m.remove_tank(tank_id);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!("unexpected mutation error from remove_tank: {:?}", other),
-            })?;
-        // See `remove_fluid_node` for the `ok_or(...)` rationale.
+            .map_err(|e| expect_fluid_node_error(e, "remove_tank"))?;
+        // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
         commit
             .removed_tanks
             .into_iter()
             .next()
             .map(|(_, cap)| cap)
-            .ok_or(FluidNodeError::EntityNotFound)
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     /// Returns the capacity of a tank.
@@ -2103,22 +2067,14 @@ impl Universe {
                 let _ = m.add_passive_fluid_source(rate);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!(
-                    "unexpected mutation error from add_passive_fluid_source: {:?}",
-                    other
-                ),
-            })?;
-        // Defense-in-depth: the apply helper for AddPassiveFluidSource has no
-        // silent-skip path (no refs to resolve), so this `ok_or` is
-        // unreachable today. `SegmentNotFound` is the closest existing
-        // variant if the invariant ever breaks.
+            .map_err(|e| expect_fluid_node_error(e, "add_passive_fluid_source"))?;
+        // The apply helper for AddPassiveFluidSource has no silent-skip path
+        // (no refs to resolve), so this `ok_or` is unreachable today.
         commit
             .fluid_source_id_map
             .get(&PendingPassiveFluidSourceId(0))
             .copied()
-            .ok_or(FluidNodeError::SegmentNotFound)
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     /// Removes a passive fluid source. If attached, detaches from its node first.
@@ -2138,23 +2094,14 @@ impl Universe {
                 m.remove_passive_fluid_source(source_id);
             })
             .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))?
-            .map_err(|e| match e {
-                super::mutation::MutationError::PassiveFluidSourceOperationFailed { source } => {
-                    source
-                }
-                other => panic!(
-                    "unexpected mutation error from remove_passive_fluid_source: {:?}",
-                    other
-                ),
-            })?;
-        // See `remove_fluid_node` for the `ok_or(...)` rationale: unreachable
-        // from the shim path today; keeps future refactors error-surfacing.
+            .map_err(|e| expect_passive_fluid_source_error(e, "remove_passive_fluid_source"))?;
+        // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
         commit
             .removed_fluid_sources
             .into_iter()
             .next()
             .map(|(_, rate)| rate)
-            .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))
+            .ok_or(PassiveFluidSourceError::ShimInvariantBroken)
     }
 
     /// Attaches a passive fluid source to a fluid node.
@@ -2173,13 +2120,7 @@ impl Universe {
             m.attach_passive_fluid_source(source_id, node);
         })
         .ok_or(FluidNodeError::SegmentNotFound)?
-        .map_err(|e| match e {
-            super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-            other => panic!(
-                "unexpected mutation error from attach_passive_fluid_source: {:?}",
-                other
-            ),
-        })?;
+        .map_err(|e| expect_fluid_node_error(e, "attach_passive_fluid_source"))?;
         Ok(())
     }
 
@@ -2195,13 +2136,7 @@ impl Universe {
             m.detach_passive_fluid_source(source_id);
         })
         .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))?
-        .map_err(|e| match e {
-            super::mutation::MutationError::PassiveFluidSourceOperationFailed { source } => source,
-            other => panic!(
-                "unexpected mutation error from detach_passive_fluid_source: {:?}",
-                other
-            ),
-        })?;
+        .map_err(|e| expect_passive_fluid_source_error(e, "detach_passive_fluid_source"))?;
         Ok(())
     }
 
@@ -2266,22 +2201,16 @@ impl Universe {
                 m.connect_fluid_input(factory.local, port, junction.local);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!(
-                    "unexpected mutation error from connect_fluid_input: {:?}",
-                    other
-                ),
-            })?;
+            .map_err(|e| expect_fluid_node_error(e, "connect_fluid_input"))?;
         // Direct-path calls pass concrete refs, so the apply helper's
         // unresolved-pending silent-skip can't fire here — surface the
-        // invariant as an error rather than panicking if a future apply
-        // refactor widens the skip.
+        // invariant via `ShimInvariantBroken` rather than panicking if a
+        // future apply refactor widens the skip.
         commit
             .fluid_port_connections
             .into_iter()
             .next()
-            .ok_or(FluidNodeError::EntityNotFound)
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     /// Disconnect a factory's fluid input port from its pipe junction.
@@ -2299,18 +2228,12 @@ impl Universe {
                 m.disconnect_fluid_input(factory.local, port);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!(
-                    "unexpected mutation error from disconnect_fluid_input: {:?}",
-                    other
-                ),
-            })?;
+            .map_err(|e| expect_fluid_node_error(e, "disconnect_fluid_input"))?;
         commit
             .fluid_port_disconnections
             .into_iter()
             .next()
-            .ok_or(FluidNodeError::EntityNotFound)
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     /// Connect a factory's fluid output port to a pipe junction.
@@ -2332,18 +2255,12 @@ impl Universe {
                 m.connect_fluid_output(factory.local, port, junction.local);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!(
-                    "unexpected mutation error from connect_fluid_output: {:?}",
-                    other
-                ),
-            })?;
+            .map_err(|e| expect_fluid_node_error(e, "connect_fluid_output"))?;
         commit
             .fluid_port_connections
             .into_iter()
             .next()
-            .ok_or(FluidNodeError::EntityNotFound)
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     /// Disconnect a factory's fluid output port from its pipe junction.
@@ -2361,18 +2278,12 @@ impl Universe {
                 m.disconnect_fluid_output(factory.local, port);
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
-            .map_err(|e| match e {
-                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
-                other => panic!(
-                    "unexpected mutation error from disconnect_fluid_output: {:?}",
-                    other
-                ),
-            })?;
+            .map_err(|e| expect_fluid_node_error(e, "disconnect_fluid_output"))?;
         commit
             .fluid_port_disconnections
             .into_iter()
             .next()
-            .ok_or(FluidNodeError::EntityNotFound)
+            .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
     // =========================================================================

@@ -4033,8 +4033,7 @@ fn apply_passive_fluid_source_add(
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     let (source_id, generation) =
-        super::fluid_api::add_passive_fluid_source_to_segment(segment, rate)
-            .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+        super::fluid_api::add_passive_fluid_source_to_segment(segment, rate);
     result.fluid_source_id_map.insert(pending_id, source_id);
     result
         .fluid_source_generations

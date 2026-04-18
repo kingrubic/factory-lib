@@ -102,6 +102,12 @@ pub enum FluidNodeError {
     AlreadyAttached(FluidNetworkId),
     /// Buffer is not attached to any network.
     AlreadyDetached,
+    /// A shim's post-commit invariant held a concrete ref and expected the
+    /// apply helper to push a single result into the corresponding
+    /// `CommitResult` vec / map, but the extraction was empty. Unreachable
+    /// from direct-path callers; surfaces as a caller-visible error if a
+    /// future apply-helper refactor widens the silent-skip conditions.
+    ShimInvariantBroken,
 }
 
 impl std::fmt::Display for FluidNodeError {
@@ -150,6 +156,7 @@ impl std::fmt::Display for FluidNodeError {
                 write!(f, "buffer already attached to network {:?}", id)
             }
             Self::AlreadyDetached => write!(f, "buffer is not attached to any network"),
+            Self::ShimInvariantBroken => write!(f, "shim post-commit invariant broken"),
         }
     }
 }

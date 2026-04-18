@@ -3619,10 +3619,7 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
         })
         .unwrap()
         .unwrap()
-        .factory_id_map
-        .values()
-        .next()
-        .copied()
+        .factory(factory_core::world::mutation::PendingFactoryId(0))
         .map(|id| factory_types::FactoryRef::new(seg_id, id))
         .expect("factory was added");
     let (junction, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -3686,16 +3683,14 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
         .unwrap();
 
     // Add, remove, re-add the factory so the slot generation bumps 0 → 1.
+    use factory_core::world::mutation::PendingFactoryId;
     let factory_id = universe
         .mutate_segment(seg_id, |m| {
             let _ = m.add_factory(fluid_spec.clone());
         })
         .unwrap()
         .unwrap()
-        .factory_id_map
-        .values()
-        .next()
-        .copied()
+        .factory(PendingFactoryId(0))
         .expect("first add populated factory_id_map");
     universe
         .mutate_segment(seg_id, |m| {
@@ -3709,10 +3704,7 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
         })
         .unwrap()
         .unwrap()
-        .factory_id_map
-        .values()
-        .next()
-        .copied()
+        .factory(PendingFactoryId(0))
         .expect("reused slot populated factory_id_map");
     assert_eq!(reused_id, factory_id, "slot should be reused");
 

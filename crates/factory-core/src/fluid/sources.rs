@@ -148,6 +148,10 @@ pub enum PassiveFluidSourceError {
     SourceNotFound(PassiveFluidSourceId),
     /// The source is not attached to any fluid node.
     NotAttached,
+    /// A shim's post-commit extraction expected a result and the apply
+    /// helper silent-skipped instead. Unreachable from direct-path
+    /// callers; see `FluidNodeError::ShimInvariantBroken`.
+    ShimInvariantBroken,
 }
 
 impl std::fmt::Display for PassiveFluidSourceError {
@@ -157,6 +161,7 @@ impl std::fmt::Display for PassiveFluidSourceError {
             Self::NotAttached => {
                 write!(f, "passive fluid source is not attached to any fluid node")
             }
+            Self::ShimInvariantBroken => write!(f, "shim post-commit invariant broken"),
         }
     }
 }
