@@ -15,7 +15,7 @@
 use factory_core::logistics::RouterPortSlot;
 use factory_core::production::Recipe;
 use factory_core::world::{
-    BeltEnd, BeltIdRef, FactoryIdRef, FactorySpec, ItemLossReport, PendingEdgeSpec, RouterRef,
+    BeltEnd, BeltIdRef, FactoryIdRef, FactorySpec, ItemLossReport, PendingEdgeSpec, RouterIdRef,
     RouterSpec, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 use factory_types::{BeltId, FactoryId, RouterId, SegmentId, StationId, StorageId, Ticks};
@@ -66,10 +66,16 @@ pub enum CommitMode {
 ///
 /// Entity references on wire ops are carried as `*IdRef` enums
 /// ([`FactoryIdRef`], [`StorageIdRef`], [`BeltIdRef`], [`StationIdRef`],
-/// [`RouterRef`]) so a single request can both add an entity and reference
+/// [`RouterIdRef`]) so a single request can both add an entity and reference
 /// it in a later op (recipe set, connect, etc.) without waiting for the
 /// server to reply with a real id. Pending ids name the 0-based index into
 /// the `Add*` ops of that kind within the same request's `operations` vec.
+///
+/// Note: not every `SegmentMutation` method is exposed on the wire yet —
+/// `ExtendBelt`, `ShrinkBelt`, `ReconnectEdge`, `ReassignRouterPortKind`,
+/// and `ResizeFluidBuffers` exist on the runtime builder but have no
+/// corresponding `MutationOp` variant. Add variants here as features need
+/// to cross the network boundary.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub enum MutationOp {
     /// Add a new factory. Maps to `SegmentMutation::add_factory`.
@@ -96,7 +102,7 @@ pub enum MutationOp {
     },
     /// Remove a router (and optionally cascade-remove connected belts).
     /// Maps to `SegmentMutation::remove_router` / `remove_router_only`.
-    RemoveRouter { router: RouterRef, cascade: bool },
+    RemoveRouter { router: RouterIdRef, cascade: bool },
     /// Remove a station (and optionally cascade-remove connected belts across
     /// every slot). Maps to `SegmentMutation::remove_station` /
     /// `remove_station_only`.
@@ -131,7 +137,7 @@ pub enum MutationOp {
     ConnectBeltToRouter {
         belt: BeltIdRef,
         belt_end: BeltEnd,
-        router: RouterRef,
+        router: RouterIdRef,
         port_slot: RouterPortSlot,
     },
     /// Disconnect a belt end. Maps to `SegmentMutation::disconnect_belt_end`.
@@ -258,6 +264,15 @@ pub enum MutationErrorKind {
 // Wire → runtime executor
 // =============================================================================
 
+/// Default fluid consumer capacity applied by `SetFactoryRecipeWithBuffers`
+/// when the wire variant carries no fluid capacity fields. The game layer is
+/// expected to configure non-zero capacities separately via fluid network
+/// APIs if the recipe has fluid inputs.
+const WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY: factory_types::CompactFluidVolume = 0;
+
+/// Default fluid producer capacity. See [`WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY`].
+const WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY: factory_types::CompactFluidVolume = 0;
+
 /// Replays a list of wire [`MutationOp`]s against a [`SegmentMutation`] by
 /// forwarding each variant to its corresponding builder method. Pending refs
 /// are threaded through unchanged; the builder's `commit()` resolves them
@@ -337,9 +352,13 @@ pub fn apply_ops_to_mutation(m: &mut factory_core::world::SegmentMutation<'_>, o
                 recipe,
                 ticks_per_cycle,
             } => {
-                // Default fluid capacities (0). Game layer should set fluid
-                // buffers separately via fluid network APIs if needed.
-                m.set_factory_recipe_with_buffers(*factory, recipe.clone(), *ticks_per_cycle, 0, 0);
+                m.set_factory_recipe_with_buffers(
+                    *factory,
+                    recipe.clone(),
+                    *ticks_per_cycle,
+                    WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY,
+                    WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY,
+                );
             }
             MutationOp::ConnectBeltToRouter {
                 belt,
@@ -547,7 +566,7 @@ mod tests {
         let op = MutationOp::ConnectBeltToRouter {
             belt: BeltIdRef::Existing(BeltId::new(1)),
             belt_end: BeltEnd::Front,
-            router: RouterRef::Existing(RouterId::new(2)),
+            router: RouterIdRef::Existing(RouterId::new(2)),
             port_slot: RouterPortSlot::new(RouterPortKind::RoundRobin, 3),
         };
         let rt = roundtrip!(op, MutationOp);
@@ -555,7 +574,7 @@ mod tests {
             MutationOp::ConnectBeltToRouter {
                 belt: BeltIdRef::Existing(belt),
                 belt_end,
-                router: RouterRef::Existing(router),
+                router: RouterIdRef::Existing(router),
                 port_slot,
             } => {
                 assert_eq!(belt.idx(), 1);
@@ -665,6 +684,69 @@ mod tests {
             }
             _ => panic!("expected StaleReference"),
         }
+    }
+
+    // =========================================================================
+    // Wire IR end-to-end: pending refs across apply_ops_to_mutation
+    // =========================================================================
+
+    /// Constructs `Vec<MutationOp>` with a downstream op that references an
+    /// entity via `Pending(...)`, runs it through `apply_ops_to_mutation`,
+    /// commits, and verifies the pending ref resolved correctly. This
+    /// exercises the Phase 2 central claim (wire ops can reference entities
+    /// added earlier in the same batch) end-to-end through the shared
+    /// executor — not just the builder path.
+    #[test]
+    fn apply_ops_to_mutation_resolves_pending_factory_ref() {
+        use factory_core::production::Recipe;
+        use factory_core::world::{PendingFactoryId, Segment};
+        use factory_types::SlotLimitConfigId;
+
+        let mut segment = Segment::new(
+            vec![],
+            Default::default(),
+            Default::default(),
+            vec![],
+            Default::default(),
+            vec![],
+        );
+
+        let ops = vec![
+            MutationOp::AddFactory {
+                // Config id 0 is the unlimited config that `commit_default`
+                // installs via `SlotLimitConfigRegistry::with_unlimited`.
+                spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, SlotLimitConfigId(0)),
+            },
+            MutationOp::SetFactoryRecipe {
+                factory: FactoryIdRef::Pending(PendingFactoryId(0)),
+                recipe: Recipe {
+                    input_requirements: vec![],
+                    output_products: vec![],
+                    fluid_inputs: vec![],
+                    fluid_outputs: vec![],
+                    research_contributions: vec![],
+                },
+                ticks_per_cycle: 30,
+            },
+            MutationOp::RemoveFactory {
+                factory: FactoryIdRef::Pending(PendingFactoryId(0)),
+                cascade: true,
+            },
+        ];
+
+        let mut mutation = segment.begin_mutation();
+        apply_ops_to_mutation(&mut mutation, &ops);
+        let result = mutation.commit_default().expect("atomic commit");
+
+        // The pending factory was added, its recipe was set via a pending
+        // ref, then it was removed via the same pending ref — all within
+        // one wire-IR batch with no round-trip to learn the real id.
+        let real_id = result
+            .factory_id_map
+            .get(&PendingFactoryId(0))
+            .copied()
+            .expect("pending→real mapping recorded");
+        assert!(result.removed_factories.contains(&real_id));
     }
 
     #[test]

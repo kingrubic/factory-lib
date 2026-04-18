@@ -15,7 +15,7 @@ use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Stack, StackSizeConfig};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::mutation::{
-    BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, MutationError,
+    BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, FailureKind, MutationError,
     PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, SlotLimitConfigId, StorageId};
@@ -2810,9 +2810,16 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
     );
     let result = mutation.commit_best_effort_default();
 
-    // The add fails directly; the set_recipe silently skips because its ref
-    // didn't resolve (no DependencyFailed entry, just one Direct failure).
-    assert_eq!(result.failures.len(), 1);
+    // The add fails directly; the set_recipe is reported as a dependency
+    // failure (symmetric with edge_adds / reconnects). Two failure entries:
+    // one Direct for the add, one DependencyFailed for the recipe set.
+    assert_eq!(result.failures.len(), 2);
     assert_eq!(result.failures[0].0, 0); // op 0 = add
+    assert!(matches!(result.failures[0].1.kind, FailureKind::Direct,));
+    assert_eq!(result.failures[1].0, 1); // op 1 = set_recipe
+    assert!(matches!(
+        result.failures[1].1.kind,
+        FailureKind::DependencyFailed,
+    ));
     assert!(result.result.factory_id_map.is_empty());
 }

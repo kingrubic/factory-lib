@@ -129,132 +129,76 @@ pub struct PendingStationId(pub u16);
 //
 // These enums let wire mutation ops and the runtime builder reference entities
 // by either a real (already-assigned) ID or by a pending ID that names an entity
-// being created earlier in the same batch. `RouterRef` below already plays this
-// role for routers in connection targets; these are the per-kind siblings for
-// factories, storages, belts, and stations used by recipe/remove/connect ops.
+// being created earlier in the same batch. Generated via `id_ref!` so that the
+// five kinds stay structurally identical.
 
-/// Reference to a factory: either an existing one, or a factory being added
-/// earlier in the same mutation batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub enum FactoryIdRef {
-    Existing(FactoryId),
-    Pending(PendingFactoryId),
-}
-
-impl From<FactoryId> for FactoryIdRef {
-    fn from(id: FactoryId) -> Self {
-        FactoryIdRef::Existing(id)
-    }
-}
-
-impl From<PendingFactoryId> for FactoryIdRef {
-    fn from(id: PendingFactoryId) -> Self {
-        FactoryIdRef::Pending(id)
-    }
-}
-
-impl FactoryIdRef {
-    /// Resolve against the pending→real map built during `commit()`.
-    ///
-    /// Returns `None` when the ref names a pending factory whose `AddFactory`
-    /// op failed (in best-effort mode) or has not been processed yet.
-    pub fn resolve(&self, map: &HashMap<PendingFactoryId, FactoryId>) -> Option<FactoryId> {
-        match self {
-            FactoryIdRef::Existing(id) => Some(*id),
-            FactoryIdRef::Pending(p) => map.get(p).copied(),
+/// Declares an `{Kind}IdRef` enum pairing `Existing(FooId)` with `Pending(PendingFooId)`,
+/// plus `From` impls and a `resolve(&HashMap<PendingFooId, FooId>) -> Option<FooId>` helper.
+macro_rules! id_ref {
+    ($(#[$meta:meta])* $ref_name:ident, $id:ty, $pending:ty) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+        pub enum $ref_name {
+            Existing($id),
+            Pending($pending),
         }
-    }
-}
 
-/// Reference to a storage: either an existing one, or a storage being added
-/// earlier in the same mutation batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub enum StorageIdRef {
-    Existing(StorageId),
-    Pending(PendingStorageId),
-}
-
-impl From<StorageId> for StorageIdRef {
-    fn from(id: StorageId) -> Self {
-        StorageIdRef::Existing(id)
-    }
-}
-
-impl From<PendingStorageId> for StorageIdRef {
-    fn from(id: PendingStorageId) -> Self {
-        StorageIdRef::Pending(id)
-    }
-}
-
-impl StorageIdRef {
-    /// Resolve against the pending→real map built during `commit()`.
-    pub fn resolve(&self, map: &HashMap<PendingStorageId, StorageId>) -> Option<StorageId> {
-        match self {
-            StorageIdRef::Existing(id) => Some(*id),
-            StorageIdRef::Pending(p) => map.get(p).copied(),
+        impl From<$id> for $ref_name {
+            fn from(id: $id) -> Self {
+                Self::Existing(id)
+            }
         }
-    }
-}
 
-/// Reference to a belt: either an existing one, or a belt being added earlier
-/// in the same mutation batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub enum BeltIdRef {
-    Existing(BeltId),
-    Pending(PendingBeltId),
-}
-
-impl From<BeltId> for BeltIdRef {
-    fn from(id: BeltId) -> Self {
-        BeltIdRef::Existing(id)
-    }
-}
-
-impl From<PendingBeltId> for BeltIdRef {
-    fn from(id: PendingBeltId) -> Self {
-        BeltIdRef::Pending(id)
-    }
-}
-
-impl BeltIdRef {
-    /// Resolve against the pending→real map built during `commit()`.
-    pub fn resolve(&self, map: &HashMap<PendingBeltId, BeltId>) -> Option<BeltId> {
-        match self {
-            BeltIdRef::Existing(id) => Some(*id),
-            BeltIdRef::Pending(p) => map.get(p).copied(),
+        impl From<$pending> for $ref_name {
+            fn from(id: $pending) -> Self {
+                Self::Pending(id)
+            }
         }
-    }
-}
 
-/// Reference to a station: either an existing one, or a station being added
-/// earlier in the same mutation batch.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub enum StationIdRef {
-    Existing(StationId),
-    Pending(PendingStationId),
-}
-
-impl From<StationId> for StationIdRef {
-    fn from(id: StationId) -> Self {
-        StationIdRef::Existing(id)
-    }
-}
-
-impl From<PendingStationId> for StationIdRef {
-    fn from(id: PendingStationId) -> Self {
-        StationIdRef::Pending(id)
-    }
-}
-
-impl StationIdRef {
-    /// Resolve against the pending→real map built during `commit()`.
-    pub fn resolve(&self, map: &HashMap<PendingStationId, StationId>) -> Option<StationId> {
-        match self {
-            StationIdRef::Existing(id) => Some(*id),
-            StationIdRef::Pending(p) => map.get(p).copied(),
+        impl $ref_name {
+            /// Resolve against the pending→real map built during `commit()`.
+            ///
+            /// Returns `None` when the ref names a pending entity whose add op
+            /// failed (in best-effort mode) or has not been processed yet.
+            pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
+                match self {
+                    Self::Existing(id) => Some(*id),
+                    Self::Pending(p) => map.get(p).copied(),
+                }
+            }
         }
-    }
+    };
 }
+
+id_ref!(
+    /// Reference to a factory: either an existing one, or a factory being added
+    /// earlier in the same mutation batch.
+    FactoryIdRef, FactoryId, PendingFactoryId
+);
+
+id_ref!(
+    /// Reference to a storage: either an existing one, or a storage being added
+    /// earlier in the same mutation batch.
+    StorageIdRef, StorageId, PendingStorageId
+);
+
+id_ref!(
+    /// Reference to a belt: either an existing one, or a belt being added earlier
+    /// in the same mutation batch.
+    BeltIdRef, BeltId, PendingBeltId
+);
+
+id_ref!(
+    /// Reference to a station: either an existing one, or a station being added
+    /// earlier in the same mutation batch.
+    StationIdRef, StationId, PendingStationId
+);
+
+id_ref!(
+    /// Reference to a router: either an existing one, or a router being added
+    /// earlier in the same mutation batch.
+    RouterIdRef, RouterId, PendingRouterId
+);
 
 // =============================================================================
 // Connection Target Types
@@ -303,37 +247,6 @@ impl From<PendingStorageId> for BufferedNodeRef {
     }
 }
 
-/// Reference to a router, either existing or pending creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub enum RouterRef {
-    /// An existing router in the segment.
-    Existing(RouterId),
-    /// A router that will be created by this mutation.
-    Pending(PendingRouterId),
-}
-
-impl From<RouterId> for RouterRef {
-    fn from(id: RouterId) -> Self {
-        RouterRef::Existing(id)
-    }
-}
-
-impl From<PendingRouterId> for RouterRef {
-    fn from(id: PendingRouterId) -> Self {
-        RouterRef::Pending(id)
-    }
-}
-
-impl RouterRef {
-    /// Resolve against the pending→real map built during `commit()`.
-    pub fn resolve(&self, map: &HashMap<PendingRouterId, RouterId>) -> Option<RouterId> {
-        match self {
-            RouterRef::Existing(id) => Some(*id),
-            RouterRef::Pending(p) => map.get(p).copied(),
-        }
-    }
-}
-
 /// Connection target specifying both the node and connection-type-specific information.
 ///
 /// Both variants select a pre-allocated buffer:
@@ -357,7 +270,7 @@ pub enum ConnectionTarget {
     /// - `to` endpoint = input to the router
     Router {
         /// The router to connect to.
-        router: RouterRef,
+        router: RouterIdRef,
         /// Port kind and insert position within that kind's list.
         slot: RouterPortSlot,
     },
@@ -383,7 +296,7 @@ impl ConnectionTarget {
     /// Create a connection target for a router at the given port slot.
     pub fn router(id: RouterId, slot: RouterPortSlot) -> Self {
         ConnectionTarget::Router {
-            router: RouterRef::Existing(id),
+            router: RouterIdRef::Existing(id),
             slot,
         }
     }
@@ -433,7 +346,7 @@ impl ConnectionTarget {
     /// Create a connection target for a pending router at the given port slot.
     pub fn pending_router(id: PendingRouterId, slot: RouterPortSlot) -> Self {
         ConnectionTarget::Router {
-            router: RouterRef::Pending(id),
+            router: RouterIdRef::Pending(id),
             slot,
         }
     }
@@ -495,7 +408,7 @@ impl BeltEndpointRef {
     }
 
     /// Creates a connected endpoint targeting a router at the given port slot.
-    pub fn router(router: impl Into<RouterRef>, slot: RouterPortSlot) -> Self {
+    pub fn router(router: impl Into<RouterIdRef>, slot: RouterPortSlot) -> Self {
         Self::Connected(ConnectionTarget::Router {
             router: router.into(),
             slot,
@@ -1229,7 +1142,7 @@ pub(crate) enum PendingOperation {
         cascade: bool,
     },
     /// Remove a router (cascade = remove referenced belts).
-    RemoveRouter { router: RouterRef, cascade: bool },
+    RemoveRouter { router: RouterIdRef, cascade: bool },
     /// Remove a station (cascade = remove connected edges across every slot).
     RemoveStation {
         station: StationIdRef,
@@ -1279,7 +1192,7 @@ pub(crate) enum PendingOperation {
     },
     /// Reassign a router port's kind (Priority ↔ RoundRobin) without disconnecting.
     ReassignRouterPortKind {
-        router: RouterRef,
+        router: RouterIdRef,
         belt: BeltIdRef,
         target: RouterPortSlot,
     },
@@ -1332,11 +1245,27 @@ impl<'a> SegmentMutation<'a> {
     // Add Operations
     // =========================================================================
 
+    /// Advances a `u16` pending counter, panicking with a clear message if
+    /// it would overflow. Batches are not expected to exceed 65 535 adds of
+    /// a single kind — the explicit panic here replaces a silent release-mode
+    /// wraparound that would otherwise collide pending IDs and corrupt the
+    /// pending→real `IdMappings`.
+    #[track_caller]
+    fn alloc_pending(counter: &mut u16, kind: &'static str) -> u16 {
+        let id = *counter;
+        *counter = counter.checked_add(1).unwrap_or_else(|| {
+            panic!("SegmentMutation: pending {kind} count exceeds u16::MAX; batch too large")
+        });
+        id
+    }
+
     /// Queues a factory to be added.
     /// Returns a pending ID that can be used in edge specifications.
     pub fn add_factory(&mut self, spec: FactorySpec) -> PendingFactoryId {
-        let id = PendingFactoryId(self.pending_factory_count);
-        self.pending_factory_count += 1;
+        let id = PendingFactoryId(Self::alloc_pending(
+            &mut self.pending_factory_count,
+            "factory",
+        ));
         self.pending.push(PendingOperation::AddFactory {
             pending_id: id,
             spec,
@@ -1347,8 +1276,10 @@ impl<'a> SegmentMutation<'a> {
     /// Queues a storage container to be added.
     /// Returns a pending ID that can be used in edge specifications.
     pub fn add_storage(&mut self, spec: StorageSpec) -> PendingStorageId {
-        let id = PendingStorageId(self.pending_storage_count);
-        self.pending_storage_count += 1;
+        let id = PendingStorageId(Self::alloc_pending(
+            &mut self.pending_storage_count,
+            "storage",
+        ));
         self.pending.push(PendingOperation::AddStorage {
             pending_id: id,
             spec,
@@ -1361,8 +1292,7 @@ impl<'a> SegmentMutation<'a> {
     /// Each endpoint can be connected to a buffered node (factory, storage, station slot),
     /// a router port, or left dangling. Returns a pending belt ID.
     pub fn add_edge(&mut self, spec: PendingEdgeSpec) -> PendingBeltId {
-        let id = PendingBeltId(self.pending_belt_count);
-        self.pending_belt_count += 1;
+        let id = PendingBeltId(Self::alloc_pending(&mut self.pending_belt_count, "belt"));
         self.pending.push(PendingOperation::AddEdge {
             pending_id: id,
             spec,
@@ -1376,8 +1306,10 @@ impl<'a> SegmentMutation<'a> {
     /// are pre-allocated for each port during commit. Belts connect to router ports
     /// via `ConnectionTarget::Router` in `PendingEdgeSpec`.
     pub fn add_router(&mut self, spec: RouterSpec) -> PendingRouterId {
-        let id = PendingRouterId(self.pending_router_count);
-        self.pending_router_count += 1;
+        let id = PendingRouterId(Self::alloc_pending(
+            &mut self.pending_router_count,
+            "router",
+        ));
         self.pending.push(PendingOperation::AddRouter {
             pending_id: id,
             spec,
@@ -1390,8 +1322,10 @@ impl<'a> SegmentMutation<'a> {
     /// Returns a pending ID that can be used in edge specifications to connect
     /// belts to the station's slots via `BeltEndpointRef::pending_station_slot`.
     pub fn add_station(&mut self, spec: StationSpec) -> PendingStationId {
-        let id = PendingStationId(self.pending_station_count);
-        self.pending_station_count += 1;
+        let id = PendingStationId(Self::alloc_pending(
+            &mut self.pending_station_count,
+            "station",
+        ));
         self.pending.push(PendingOperation::AddStation {
             pending_id: id,
             spec,
@@ -1443,7 +1377,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a router for removal with cascade (removes referenced belts).
-    pub fn remove_router(&mut self, router: impl Into<RouterRef>) -> &mut Self {
+    pub fn remove_router(&mut self, router: impl Into<RouterIdRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveRouter {
             router: router.into(),
             cascade: true,
@@ -1452,7 +1386,7 @@ impl<'a> SegmentMutation<'a> {
     }
 
     /// Queues a router for removal without cascade (leaves belts dangling).
-    pub fn remove_router_only(&mut self, router: impl Into<RouterRef>) -> &mut Self {
+    pub fn remove_router_only(&mut self, router: impl Into<RouterIdRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveRouter {
             router: router.into(),
             cascade: false,
@@ -1554,12 +1488,12 @@ impl<'a> SegmentMutation<'a> {
         &mut self,
         belt: impl Into<BeltIdRef>,
         end: BeltEnd,
-        router: impl Into<RouterRef>,
+        router: impl Into<RouterIdRef>,
         slot: RouterPortSlot,
     ) -> &mut Self {
         let router_target = match router.into() {
-            RouterRef::Existing(id) => ConnectionTarget::router(id, slot),
-            RouterRef::Pending(pid) => ConnectionTarget::pending_router(pid, slot),
+            RouterIdRef::Existing(id) => ConnectionTarget::router(id, slot),
+            RouterIdRef::Pending(pid) => ConnectionTarget::pending_router(pid, slot),
         };
         self.connect_dangling_end(belt, end, router_target)
     }
@@ -1572,7 +1506,7 @@ impl<'a> SegmentMutation<'a> {
     /// are preserved. Direction is inferred from the belt's endpoint.
     pub fn reassign_router_port_kind(
         &mut self,
-        router: impl Into<RouterRef>,
+        router: impl Into<RouterIdRef>,
         belt: impl Into<BeltIdRef>,
         target: RouterPortSlot,
     ) -> &mut Self {
@@ -1661,12 +1595,13 @@ impl<'a> SegmentMutation<'a> {
     /// then `set_factory_recipe`.
     pub fn set_factory_recipe_with_buffers(
         &mut self,
-        factory: impl Into<FactoryIdRef> + Copy,
+        factory: impl Into<FactoryIdRef>,
         recipe: Recipe,
         ticks_per_cycle: u16,
         consumer_capacity: CompactFluidVolume,
         producer_capacity: CompactFluidVolume,
     ) -> &mut Self {
+        let factory: FactoryIdRef = factory.into();
         let num_inputs = recipe.input_requirements.len();
         let num_outputs = recipe.output_products.len();
         let num_fluid_in = recipe.fluid_inputs.len();
@@ -2298,12 +2233,23 @@ impl<'a> SegmentMutation<'a> {
             }
         }
         for (op_index, recipe_op) in ops.recipe_ops {
-            // Skip recipe ops on factories that are no longer valid. The
-            // inner `apply_recipe_op` also performs this check once the ref
-            // is resolved, but we resolve here too so that an unresolvable
-            // ref (pending add failed) is treated as a silent skip in
-            // best-effort mode rather than falling into the failure branch.
-            let Some(fid) = recipe_op.factory_ref().resolve(&result.factory_id_map) else {
+            // If the target factory's pending add failed, report a
+            // dependency failure so best-effort callers see the cascade
+            // explicitly (symmetric with edge_adds / reconnects).
+            let factory_ref = recipe_op.factory_ref();
+            if let Some(dep_error) = factory_ref_dep_failed(&factory_ref, &failed_factories) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            // Silently skip ops on factories that were removed earlier in
+            // this same batch — the removal is the user's stated intent.
+            let Some(fid) = factory_ref.resolve(&result.factory_id_map) else {
                 continue;
             };
             if !segment.factory_arrays().is_valid(fid) {
@@ -2320,6 +2266,16 @@ impl<'a> SegmentMutation<'a> {
             }
         }
         for (op_index, belt_ref, end, amount, is_extend) in ops.belt_modifications {
+            if let Some(dep_error) = belt_ref_dep_failed(&belt_ref, &result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
             if let Err(e) =
                 apply_belt_modification(segment, belt_ref, end, amount, is_extend, &mut result)
             {
@@ -2332,7 +2288,24 @@ impl<'a> SegmentMutation<'a> {
                 ));
             }
         }
-        for (_, removal_op) in ops.removals {
+        for (op_index, removal_op) in ops.removals {
+            let dep_error = match &removal_op {
+                RemovalOp::Factory(r, _) => factory_ref_dep_failed(r, &failed_factories),
+                RemovalOp::Storage(r, _) => storage_ref_dep_failed(r, &failed_storages),
+                RemovalOp::Router(r, _) => router_ref_dep_failed(r, &failed_routers),
+                RemovalOp::Station(r, _) => station_ref_dep_failed(r, &failed_stations),
+                RemovalOp::Belt(r) => belt_ref_dep_failed(r, &result),
+            };
+            if let Some(dep_error) = dep_error {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
             apply_removal(segment, removal_op, &mut result);
         }
         // Single-pass reconnections with dependency checking
@@ -2381,6 +2354,18 @@ impl<'a> SegmentMutation<'a> {
             }
         }
         for (op_index, router_ref, belt_ref, target) in ops.port_reassignments {
+            let dep_error = router_ref_dep_failed(&router_ref, &failed_routers)
+                .or_else(|| belt_ref_dep_failed(&belt_ref, &result));
+            if let Some(dep_error) = dep_error {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
             if let Err(e) = apply_port_reassignment(
                 segment,
                 router_ref,
@@ -2452,7 +2437,7 @@ struct CategorizedOps {
     belt_modifications: Vec<(usize, BeltIdRef, BeltEnd, BeltDistance, bool)>,
     removals: Vec<(usize, RemovalOp)>,
     reconnects: Vec<(usize, BeltIdRef, EndpointChange, EndpointChange)>,
-    port_reassignments: Vec<(usize, RouterRef, BeltIdRef, RouterPortSlot)>,
+    port_reassignments: Vec<(usize, RouterIdRef, BeltIdRef, RouterPortSlot)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -2799,7 +2784,7 @@ fn add_edge_to_segment(
     // Track existing routers connected for waking
     for endpoint in [&spec.from, &spec.to] {
         if let BeltEndpointRef::Connected(ConnectionTarget::Router {
-            router: RouterRef::Existing(router_id),
+            router: RouterIdRef::Existing(router_id),
             ..
         }) = endpoint
         {
@@ -3922,6 +3907,84 @@ fn finalize_commit(
 /// Checks if a belt endpoint depends on a failed pending entity.
 ///
 /// Returns `Some(MutationError)` if the endpoint references a failed pending ID.
+/// Builds a `MutationError::InvalidEdgeEndpoint` carrying an opaque
+/// `ConnectionTarget` placeholder. Used as the dependency-failure error
+/// payload for non-edge ops (recipe / belt-mod / removal / port-reassign)
+/// whose pending ref points to a failed add in best-effort mode.
+fn dependency_failed_error(node: BufferedNodeRef) -> MutationError {
+    MutationError::InvalidEdgeEndpoint {
+        endpoint: ConnectionTarget::Buffered { node, index: 0 },
+    }
+}
+
+/// Returns `Some(error)` if the factory ref names a pending factory whose
+/// `AddFactory` op failed in the same batch.
+fn factory_ref_dep_failed(
+    r: &FactoryIdRef,
+    failed: &HashSet<PendingFactoryId>,
+) -> Option<MutationError> {
+    match r {
+        FactoryIdRef::Pending(p) if failed.contains(p) => {
+            Some(dependency_failed_error(BufferedNodeRef::PendingFactory(*p)))
+        }
+        _ => None,
+    }
+}
+
+fn storage_ref_dep_failed(
+    r: &StorageIdRef,
+    failed: &HashSet<PendingStorageId>,
+) -> Option<MutationError> {
+    match r {
+        StorageIdRef::Pending(p) if failed.contains(p) => {
+            Some(dependency_failed_error(BufferedNodeRef::PendingStorage(*p)))
+        }
+        _ => None,
+    }
+}
+
+fn router_ref_dep_failed(
+    r: &RouterIdRef,
+    failed: &HashSet<PendingRouterId>,
+) -> Option<MutationError> {
+    match r {
+        RouterIdRef::Pending(p) if failed.contains(p) => Some(MutationError::InvalidEdgeEndpoint {
+            endpoint: ConnectionTarget::Router {
+                router: *r,
+                slot: RouterPortSlot::append(RouterPortKind::Priority),
+            },
+        }),
+        _ => None,
+    }
+}
+
+fn station_ref_dep_failed(
+    r: &StationIdRef,
+    failed: &HashSet<PendingStationId>,
+) -> Option<MutationError> {
+    match r {
+        StationIdRef::Pending(p) if failed.contains(p) => Some(dependency_failed_error(
+            BufferedNodeRef::PendingStationSlot(*p, StationSlotId::new(0)),
+        )),
+        _ => None,
+    }
+}
+
+/// Returns `Some(error)` if the belt ref names a pending belt whose
+/// `AddEdge` op failed in the same batch. Failed belts are tracked via
+/// `result.belt_id_map`: a successful add inserts the mapping; a failed
+/// add does not. So a pending belt with no mapping is a dependency
+/// failure.
+fn belt_ref_dep_failed(r: &BeltIdRef, result: &CommitResult) -> Option<MutationError> {
+    match r {
+        BeltIdRef::Pending(p) if !result.belt_id_map.contains_key(p) => {
+            // Use a sentinel belt id; the caller cares about the kind, not the id.
+            Some(MutationError::BeltNotFound(BeltId::new(0)))
+        }
+        _ => None,
+    }
+}
+
 fn endpoint_depends_on_failed(
     endpoint: &BeltEndpointRef,
     failed_factories: &HashSet<PendingFactoryId>,
@@ -3947,7 +4010,7 @@ fn endpoint_depends_on_failed(
             _ => None,
         },
         ConnectionTarget::Router { router, .. } => match router {
-            RouterRef::Pending(pid) if failed_routers.contains(pid) => {
+            RouterIdRef::Pending(pid) if failed_routers.contains(pid) => {
                 Some(MutationError::InvalidEdgeEndpoint { endpoint: *target })
             }
             _ => None,
@@ -4098,7 +4161,7 @@ fn disconnect_sink_with_router_cleanup(
 /// the same router and old/new port kind.
 fn apply_port_reassignment(
     segment: &mut Segment,
-    router_ref: RouterRef,
+    router_ref: RouterIdRef,
     belt_ref: BeltIdRef,
     target: RouterPortSlot,
     result: &CommitResult,
@@ -4359,22 +4422,22 @@ fn resolve_buffered_node_ref(
     }
 }
 
-/// Resolves a RouterRef to a concrete RouterId.
+/// Resolves a RouterIdRef to a concrete RouterId.
 fn resolve_router_ref(
     segment: &Segment,
-    router_ref: RouterRef,
+    router_ref: RouterIdRef,
     result: &CommitResult,
     slot: RouterPortSlot,
 ) -> Result<RouterId, MutationError> {
     match router_ref {
-        RouterRef::Existing(id) => {
+        RouterIdRef::Existing(id) => {
             if segment.router_arrays().is_valid(id) {
                 Ok(id)
             } else {
                 Err(MutationError::RouterNotFound(id))
             }
         }
-        RouterRef::Pending(pending_id) => result.router_id_map.get(&pending_id).copied().ok_or(
+        RouterIdRef::Pending(pending_id) => result.router_id_map.get(&pending_id).copied().ok_or(
             MutationError::InvalidEdgeEndpoint {
                 endpoint: ConnectionTarget::Router {
                     router: router_ref,
@@ -4536,7 +4599,7 @@ fn resolve_belt_endpoint(
 enum RemovalOp {
     Factory(FactoryIdRef, bool),
     Storage(StorageIdRef, bool),
-    Router(RouterRef, bool),
+    Router(RouterIdRef, bool),
     Station(StationIdRef, bool),
     Belt(BeltIdRef),
 }
@@ -4703,10 +4766,13 @@ mod tests {
         let router_id = RouterId::new(0);
         let pending_router = PendingRouterId(1);
 
-        assert!(matches!(RouterRef::from(router_id), RouterRef::Existing(_)));
         assert!(matches!(
-            RouterRef::from(pending_router),
-            RouterRef::Pending(_)
+            RouterIdRef::from(router_id),
+            RouterIdRef::Existing(_)
+        ));
+        assert!(matches!(
+            RouterIdRef::from(pending_router),
+            RouterIdRef::Pending(_)
         ));
     }
 

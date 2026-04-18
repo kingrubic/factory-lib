@@ -26,7 +26,7 @@ pub use mutation::{
     CompactionResult, ConnectionTarget, EndpointChange, FactoryIdRef, FactorySpec, FailureKind,
     ItemLossReport, MutationError, OperationFailure, PendingBeltId, PendingEdgeSpec,
     PendingFactoryId, PendingRouterId, PendingStationId, PendingStorageId, RecipeChangeInfo,
-    RouterRef, RouterSpec, SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    RouterIdRef, RouterSpec, SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 pub use orchestrator::{
     AddSegmentError, InsertError, SegmentEntityError, Universe, World, WorldCountError,

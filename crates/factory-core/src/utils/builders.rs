@@ -914,7 +914,7 @@ impl SegmentBuilder {
     pub fn build_with_registry(self, registry: &SlotLimitConfigRegistry) -> Segment {
         use crate::logistics::Stack;
         use crate::world::mutation::{
-            BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, PendingRouterId, RouterRef,
+            BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, PendingRouterId, RouterIdRef,
             RouterSpec, StorageSpec,
         };
 
@@ -1046,7 +1046,7 @@ impl SegmentBuilder {
                 }),
                 Endpoint::Router(rid, kind) => {
                     BeltEndpointRef::Connected(ConnectionTarget::Router {
-                        router: RouterRef::Pending(PendingRouterId(
+                        router: RouterIdRef::Pending(PendingRouterId(
                             u16::try_from(rid).expect("router index exceeds u16::MAX"),
                         )),
                         slot: RouterPortSlot::append(kind),
