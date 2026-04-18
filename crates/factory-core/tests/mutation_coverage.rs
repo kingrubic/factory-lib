@@ -2926,3 +2926,113 @@ fn test_wire_add_remove_fluid_node_with_pending_ref() {
         .expect("RemoveFluidNode populates removed_fluid_nodes");
     assert_eq!(*removed_id, real_node);
 }
+
+/// Builder path: `SegmentMutation::add_fluid_node` ×2 → `connect_fluid_nodes`
+/// → `disconnect_fluid_nodes` in one batch. Pending refs in the connect and
+/// disconnect ops resolve against the adds. Commit populates
+/// `fluid_connections` and `fluid_disconnections` in op order.
+#[test]
+fn test_fluid_node_connect_disconnect_in_one_batch() {
+    use factory_core::world::mutation::PendingFluidNodeId;
+
+    let mut segment = empty_segment();
+    let mut mutation = segment.begin_mutation();
+    let a = mutation.add_fluid_node();
+    let b = mutation.add_fluid_node();
+    mutation.connect_fluid_nodes(a, b);
+    mutation.disconnect_fluid_nodes(a, b);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    assert_eq!(a, PendingFluidNodeId(0));
+    assert_eq!(b, PendingFluidNodeId(1));
+    let real_a = commit
+        .fluid_node_id_map
+        .get(&a)
+        .copied()
+        .expect("add_fluid_node populates fluid_node_id_map for a");
+    let real_b = commit
+        .fluid_node_id_map
+        .get(&b)
+        .copied()
+        .expect("add_fluid_node populates fluid_node_id_map for b");
+    assert_ne!(real_a, real_b);
+
+    assert_eq!(
+        commit.fluid_connections.len(),
+        1,
+        "connect_fluid_nodes populates fluid_connections",
+    );
+    assert_eq!(
+        commit.fluid_disconnections.len(),
+        1,
+        "disconnect_fluid_nodes populates fluid_disconnections",
+    );
+    // Connecting two freshly-added singleton networks must merge them; the
+    // connection result carries the graph-level topology change.
+    let merge = &commit.fluid_connections[0];
+    assert!(
+        merge.connection.absorbed_network.is_some(),
+        "connect across two singleton networks must absorb one side",
+    );
+}
+
+/// Wire path: `MutationOp::AddFluidNode` ×2 → `ConnectFluidNodes` →
+/// `DisconnectFluidNodes` with `FluidNodeIdRef::Pending` refs resolves
+/// end-to-end through `apply_ops_to_mutation` and populates the per-op
+/// result vectors on `CommitResult`.
+#[test]
+fn test_wire_connect_disconnect_fluid_nodes_with_pending_refs() {
+    use factory_core::world::mutation::PendingFluidNodeId;
+    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+    use factory_core::world::{FluidNodeIdRef, Segment};
+
+    let mut segment = Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+
+    let pending_a = FluidNodeIdRef::Pending(PendingFluidNodeId(0));
+    let pending_b = FluidNodeIdRef::Pending(PendingFluidNodeId(1));
+    let ops = vec![
+        MutationOp::AddFluidNode,
+        MutationOp::AddFluidNode,
+        MutationOp::ConnectFluidNodes {
+            a: pending_a,
+            b: pending_b,
+        },
+        MutationOp::DisconnectFluidNodes {
+            a: pending_a,
+            b: pending_b,
+        },
+    ];
+
+    let mut mutation = segment.begin_mutation();
+    apply_ops_to_mutation(&mut mutation, &ops);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    let real_a = commit
+        .fluid_node_id_map
+        .get(&PendingFluidNodeId(0))
+        .copied()
+        .expect("AddFluidNode populates fluid_node_id_map for index 0");
+    let real_b = commit
+        .fluid_node_id_map
+        .get(&PendingFluidNodeId(1))
+        .copied()
+        .expect("AddFluidNode populates fluid_node_id_map for index 1");
+    assert_ne!(real_a, real_b);
+    assert_eq!(
+        commit.fluid_connections.len(),
+        1,
+        "ConnectFluidNodes wire op populates fluid_connections",
+    );
+    assert_eq!(
+        commit.fluid_disconnections.len(),
+        1,
+        "DisconnectFluidNodes wire op populates fluid_disconnections",
+    );
+}

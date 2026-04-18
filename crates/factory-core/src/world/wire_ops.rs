@@ -120,6 +120,22 @@ pub enum MutationOp {
     /// enclosing network splits and factory buffer network-ids are
     /// transferred during apply.
     RemoveFluidNode { node: FluidNodeIdRef },
+    /// Connect two fluid nodes. Maps to
+    /// `SegmentMutation::connect_fluid_nodes`. If the nodes were in different
+    /// networks the networks merge at apply time; fails if their fluid types
+    /// are incompatible.
+    ConnectFluidNodes {
+        a: FluidNodeIdRef,
+        b: FluidNodeIdRef,
+    },
+    /// Disconnect two fluid nodes. Maps to
+    /// `SegmentMutation::disconnect_fluid_nodes`. If the disconnection
+    /// splits the network, pool level and capacity are distributed
+    /// proportionally at apply time.
+    DisconnectFluidNodes {
+        a: FluidNodeIdRef,
+        b: FluidNodeIdRef,
+    },
 }
 
 // =============================================================================
@@ -242,6 +258,12 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
             }
             MutationOp::RemoveFluidNode { node } => {
                 m.remove_fluid_node(*node);
+            }
+            MutationOp::ConnectFluidNodes { a, b } => {
+                m.connect_fluid_nodes(*a, *b);
+            }
+            MutationOp::DisconnectFluidNodes { a, b } => {
+                m.disconnect_fluid_nodes(*a, *b);
             }
         }
     }
@@ -531,6 +553,16 @@ fn validate_op_at_index(
             // `remove_fluid_node_from_segment` still rejects nonexistent
             // node ids with `FluidNodeError::NodeNotFound`, which is
             // surfaced as `MutationError::FluidNodeOperationFailed`.
+        }
+        MutationOp::ConnectFluidNodes { a: _, b: _ }
+        | MutationOp::DisconnectFluidNodes { a: _, b: _ } => {
+            // Same deferral as `RemoveFluidNode`: fluid nodes have no
+            // per-slot generation sidecar, so the `Existing { id, generation
+            // }` arms carry a placeholder generation that no validator can
+            // check. Apply-time `connect_fluid_nodes_in_segment` /
+            // `disconnect_fluid_nodes_in_segment` still reject nonexistent
+            // node ids with `FluidNodeError::NodeNotFound`, surfaced as
+            // `MutationError::FluidNodeOperationFailed`.
         }
     }
     Ok(())

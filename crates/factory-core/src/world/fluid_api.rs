@@ -459,6 +459,257 @@ pub(super) fn remove_fluid_node_from_segment(
     Ok(result)
 }
 
+/// Segment-local equivalent of `Universe::connect_fluid_nodes`. Shared between
+/// the direct Universe API path and the queued
+/// `SegmentMutation::connect_fluid_nodes` builder path (see
+/// [`super::mutation::apply_fluid_node_connect`]).
+///
+/// Both nodes must live on the same segment — the caller enforces that and
+/// maps to `FluidNodeError::SegmentMismatch` before entering here.
+pub(super) fn connect_fluid_nodes_in_segment(
+    segment: &mut Segment,
+    a: FluidNodeId,
+    b: FluidNodeId,
+) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+    let segment_id = segment.id();
+
+    // Get networks for both nodes first to check type compatibility
+    let network_a = segment
+        .fluid_node_graph
+        .network_for_node(a)
+        .ok_or(FluidNodeError::NodeNotFound(a))?;
+    let network_b = segment
+        .fluid_node_graph
+        .network_for_node(b)
+        .ok_or(FluidNodeError::NodeNotFound(b))?;
+
+    // If already same network, just add the edge (no merge needed)
+    if network_a != network_b {
+        // Check fluid type compatibility
+        let type_a = segment
+            .fluid_network(network_a)
+            .and_then(|n| n.fluid_type());
+        let type_b = segment
+            .fluid_network(network_b)
+            .and_then(|n| n.fluid_type());
+
+        if let (Some(ta), Some(tb)) = (type_a, type_b)
+            && ta != tb
+        {
+            return Err(FluidNodeError::FluidTypeMismatch {
+                type_a: ta,
+                type_b: tb,
+            });
+        }
+    }
+
+    // Collect entities on the to-be-absorbed side BEFORE the graph merge
+    // (so we know which network each entity was on). The graph merge will
+    // pick one side as `keep` and absorb the other — we need to determine
+    // which side gets absorbed after the merge.
+    let entities_a: Vec<FluidEntityId> = segment.fluid_node_graph.entities_in_network(network_a);
+    let entities_b: Vec<FluidEntityId> = segment.fluid_node_graph.entities_in_network(network_b);
+
+    // Perform the graph connection
+    let result = segment.fluid_node_graph.connect_nodes(a, b)?;
+
+    let mut affected_factories_set = HashSet::new();
+
+    // If networks merged, handle the merge
+    if let Some(absorbed_network) = result.absorbed_network {
+        // Transfer online rates from absorbed → keep (entire network moves)
+        transfer_fluid_online_rates_merge(segment, absorbed_network, result.resulting_network);
+
+        // Determine which entities were on the absorbed side
+        let absorbed_entities = if absorbed_network == network_a {
+            &entities_a
+        } else {
+            &entities_b
+        };
+
+        // Update buffer network IDs for entities that moved
+        let delivered = segment.build_fluid_delivered_array();
+        for entity in absorbed_entities {
+            sync_fluid_entity_network(segment, entity, result.resulting_network, &delivered);
+        }
+
+        // Collect ALL factories on the merged network (both sides).
+        // Factories from the absorbed side may have been stalled at 0%, and
+        // factories on the surviving side may benefit from new production/pool.
+        for entity in entities_a.iter().chain(entities_b.iter()) {
+            if let Some(factory_id) = entity_factory_id(entity) {
+                affected_factories_set.insert(FactoryRef::new(segment_id, factory_id));
+            }
+        }
+
+        // Move membership lists from absorbed → keep before merge removes the absorbed network.
+        {
+            let consumers = segment
+                .fluid_network_mut(absorbed_network)
+                .map(|n| n.take_consumers())
+                .unwrap_or_default();
+            let producers = segment
+                .fluid_network_mut(absorbed_network)
+                .map(|n| n.take_producers())
+                .unwrap_or_default();
+            if let Some(keep_net) = segment.fluid_network_mut(result.resulting_network) {
+                for cid in consumers {
+                    keep_net.push_consumer(cid);
+                }
+                for pid in producers {
+                    keep_net.push_producer(pid);
+                }
+            }
+        }
+
+        // Merge the FluidNetwork objects (pool, capacity, passive sources)
+        merge_fluid_networks(segment, result.resulting_network, absorbed_network);
+
+        // Force satisfaction recalculation and wake fluid-blocked factories
+        // in a single scope.
+        if let Some(network) = segment.fluid_network_mut(result.resulting_network) {
+            network.flush_satisfaction();
+        }
+        // Wake fluid-blocked consumers if the merged network has fluid.
+        let has_fluid = segment
+            .fluid_network(result.resulting_network)
+            .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
+        if has_fluid {
+            segment.targeted_fluid_wake(result.resulting_network);
+        }
+    }
+
+    Ok(FluidConnectionMutationResult {
+        connection: result,
+        affected_factories: affected_factories_set.into_iter().collect(),
+    })
+}
+
+/// Segment-local equivalent of `Universe::disconnect_fluid_nodes`. Shared
+/// between the direct Universe API path and the queued
+/// `SegmentMutation::disconnect_fluid_nodes` builder path (see
+/// [`super::mutation::apply_fluid_node_disconnect`]).
+///
+/// Both nodes must live on the same segment — the caller enforces that and
+/// maps to `FluidNodeError::SegmentMismatch` before entering here.
+pub(super) fn disconnect_fluid_nodes_in_segment(
+    segment: &mut Segment,
+    a: FluidNodeId,
+    b: FluidNodeId,
+) -> Result<FluidDisconnectionMutationResult, FluidNodeError> {
+    let segment_id = segment.id();
+
+    let result = segment.fluid_graph_disconnect_nodes(a, b)?;
+
+    let mut affected_factories_set = HashSet::new();
+
+    if result.did_split() {
+        // The allocator already materialized `network_b` inside the
+        // graph-disconnect call — no post-insert is required here.
+
+        // Get entities on the split-off side (network_b)
+        let entities_b = segment
+            .fluid_node_graph
+            .entities_in_network(result.network_b);
+
+        // Transfer online rates and update buffer network IDs for network_b entities
+        let delivered = segment.build_fluid_delivered_array();
+        for entity in &entities_b {
+            transfer_fluid_entity_online_rate(segment, entity, result.network_a, result.network_b);
+            sync_fluid_entity_network(segment, entity, result.network_b, &delivered);
+        }
+
+        // Move membership lists: resolve consumer/producer IDs from entities_b
+        // that are still attached to network_a, remove from a, add to b.
+        // Some entities may already be detached (e.g., disconnect_fluid_output
+        // detaches before remove_fluid_node triggers the split).
+        {
+            let mut moved_consumers = Vec::new();
+            let mut moved_producers = Vec::new();
+            for entity in &entities_b {
+                match *entity {
+                    FluidEntityId::FactoryInput(factory_id, idx) => {
+                        if let Ok(cid) = resolve_fluid_consumer(segment, factory_id, idx as usize) {
+                            // Only move if still attached to network_a
+                            if segment.fluid_buffers().consumer_network_id(cid)
+                                == Some(result.network_a)
+                            {
+                                moved_consumers.push(cid);
+                            }
+                        }
+                    }
+                    FluidEntityId::FactoryOutput(factory_id, idx) => {
+                        if let Ok(pid) = resolve_fluid_producer(segment, factory_id, idx as usize) {
+                            // Only move if still attached to network_a
+                            if segment.fluid_buffers().producer_network_id(pid)
+                                == Some(result.network_a)
+                            {
+                                moved_producers.push(pid);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(net_a) = segment.fluid_network_mut(result.network_a) {
+                for &cid in &moved_consumers {
+                    net_a.remove_consumer(cid);
+                }
+                for &pid in &moved_producers {
+                    net_a.remove_producer(pid);
+                }
+            }
+            if let Some(net_b) = segment.fluid_network_mut(result.network_b) {
+                for cid in moved_consumers {
+                    net_b.push_consumer(cid);
+                }
+                for pid in moved_producers {
+                    net_b.push_producer(pid);
+                }
+            }
+        }
+
+        // Collect ALL factories on both halves — satisfaction changes on
+        // both sides (network_a loses production/pool, network_b is new).
+        let entities_a = segment
+            .fluid_node_graph
+            .entities_in_network(result.network_a);
+        for entity in entities_a.iter().chain(entities_b.iter()) {
+            if let Some(factory_id) = entity_factory_id(entity) {
+                affected_factories_set.insert(FactoryRef::new(segment_id, factory_id));
+            }
+        }
+
+        // Distribute pool capacity and level proportionally
+        split_fluid_network(segment, result.network_a, result.network_b);
+
+        // Force satisfaction recalculation on both halves so that
+        // client cache reads see post-split values, not stale satisfaction.
+        for &network_id in &[result.network_a, result.network_b] {
+            if let Some(network) = segment.fluid_network_mut(network_id) {
+                network.flush_satisfaction();
+            }
+        }
+
+        // Wake fluid-blocked consumers on both halves — satisfaction on
+        // network_b may have increased if it retained more production
+        // than consumption after the split.
+        for &network_id in &[result.network_a, result.network_b] {
+            let has_fluid = segment
+                .fluid_network(network_id)
+                .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
+            if has_fluid {
+                segment.targeted_fluid_wake(network_id);
+            }
+        }
+    }
+
+    Ok(FluidDisconnectionMutationResult {
+        disconnection: result,
+        affected_factories: affected_factories_set.into_iter().collect(),
+    })
+}
+
 /// Distributes an old network's pool, capacity, passive sources, and fluid
 /// type across N freshly-created (empty) networks.
 ///
@@ -940,6 +1191,10 @@ impl Universe {
     /// On merge: updates factory buffer network IDs and transfers online
     /// production/consumption counters from the absorbed network to the
     /// surviving network.
+    ///
+    /// Delegates through `SegmentMutation::connect_fluid_nodes` so the wire-op
+    /// and in-process paths share identical semantics; the returned connection
+    /// result is pulled back out of `CommitResult`.
     pub fn connect_fluid_nodes(
         &mut self,
         a: FluidNodeRef,
@@ -952,134 +1207,23 @@ impl Universe {
             });
         }
         let segment_id = a.segment;
-        let a = a.local;
-        let b = b.local;
-        let segment_arc = self
-            .segment_arc(segment_id)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        // Get networks for both nodes first to check type compatibility
-        let network_a = segment
-            .fluid_node_graph
-            .network_for_node(a)
-            .ok_or(FluidNodeError::NodeNotFound(a))?;
-        let network_b = segment
-            .fluid_node_graph
-            .network_for_node(b)
-            .ok_or(FluidNodeError::NodeNotFound(b))?;
-
-        // If already same network, just add the edge (no merge needed)
-        if network_a != network_b {
-            // Check fluid type compatibility
-            let type_a = segment
-                .fluid_network(network_a)
-                .and_then(|n| n.fluid_type());
-            let type_b = segment
-                .fluid_network(network_b)
-                .and_then(|n| n.fluid_type());
-
-            if let (Some(ta), Some(tb)) = (type_a, type_b)
-                && ta != tb
-            {
-                return Err(FluidNodeError::FluidTypeMismatch {
-                    type_a: ta,
-                    type_b: tb,
-                });
-            }
-        }
-
-        // Collect entities on the to-be-absorbed side BEFORE the graph merge
-        // (so we know which network each entity was on). The graph merge will
-        // pick one side as `keep` and absorb the other — we need to determine
-        // which side gets absorbed after the merge.
-        let entities_a: Vec<FluidEntityId> =
-            segment.fluid_node_graph.entities_in_network(network_a);
-        let entities_b: Vec<FluidEntityId> =
-            segment.fluid_node_graph.entities_in_network(network_b);
-
-        // Perform the graph connection
-        let result = segment.fluid_node_graph.connect_nodes(a, b)?;
-
-        let mut affected_factories_set = HashSet::new();
-
-        // If networks merged, handle the merge
-        if let Some(absorbed_network) = result.absorbed_network {
-            // Transfer online rates from absorbed → keep (entire network moves)
-            transfer_fluid_online_rates_merge(
-                &mut segment,
-                absorbed_network,
-                result.resulting_network,
-            );
-
-            // Determine which entities were on the absorbed side
-            let absorbed_entities = if absorbed_network == network_a {
-                &entities_a
-            } else {
-                &entities_b
-            };
-
-            // Update buffer network IDs for entities that moved
-            let delivered = segment.build_fluid_delivered_array();
-            for entity in absorbed_entities {
-                sync_fluid_entity_network(
-                    &mut segment,
-                    entity,
-                    result.resulting_network,
-                    &delivered,
-                );
-            }
-
-            // Collect ALL factories on the merged network (both sides).
-            // Factories from the absorbed side may have been stalled at 0%, and
-            // factories on the surviving side may benefit from new production/pool.
-            for entity in entities_a.iter().chain(entities_b.iter()) {
-                if let Some(factory_id) = entity_factory_id(entity) {
-                    affected_factories_set.insert(FactoryRef::new(segment_id, factory_id));
-                }
-            }
-
-            // Move membership lists from absorbed → keep before merge removes the absorbed network.
-            {
-                let consumers = segment
-                    .fluid_network_mut(absorbed_network)
-                    .map(|n| n.take_consumers())
-                    .unwrap_or_default();
-                let producers = segment
-                    .fluid_network_mut(absorbed_network)
-                    .map(|n| n.take_producers())
-                    .unwrap_or_default();
-                if let Some(keep_net) = segment.fluid_network_mut(result.resulting_network) {
-                    for cid in consumers {
-                        keep_net.push_consumer(cid);
-                    }
-                    for pid in producers {
-                        keep_net.push_producer(pid);
-                    }
-                }
-            }
-
-            // Merge the FluidNetwork objects (pool, capacity, passive sources)
-            merge_fluid_networks(&mut segment, result.resulting_network, absorbed_network);
-
-            // Force satisfaction recalculation and wake fluid-blocked factories
-            // in a single scope.
-            if let Some(network) = segment.fluid_network_mut(result.resulting_network) {
-                network.flush_satisfaction();
-            }
-            // Wake fluid-blocked consumers if the merged network has fluid.
-            let has_fluid = segment
-                .fluid_network(result.resulting_network)
-                .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
-            if has_fluid {
-                segment.targeted_fluid_wake(result.resulting_network);
-            }
-        }
-
-        Ok(FluidConnectionMutationResult {
-            connection: result,
-            affected_factories: affected_factories_set.into_iter().collect(),
-        })
+        let commit = self
+            .mutate_segment(segment_id, |m| {
+                m.connect_fluid_nodes(a.local, b.local);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!(
+                    "unexpected mutation error from connect_fluid_nodes: {:?}",
+                    other
+                ),
+            })?;
+        Ok(commit
+            .fluid_connections
+            .into_iter()
+            .next()
+            .expect("connect_fluid_nodes populates fluid_connections"))
     }
 
     /// Disconnects two fluid nodes, potentially splitting their network.
@@ -1088,6 +1232,10 @@ impl Universe {
     /// capacity are distributed proportionally based on buffer + tank capacity
     /// on each side. Also updates factory buffer network IDs and transfers
     /// online production/consumption counters.
+    ///
+    /// Delegates through `SegmentMutation::disconnect_fluid_nodes` so the
+    /// wire-op and in-process paths share identical semantics; the returned
+    /// disconnection result is pulled back out of `CommitResult`.
     pub fn disconnect_fluid_nodes(
         &mut self,
         a: FluidNodeRef,
@@ -1100,131 +1248,23 @@ impl Universe {
             });
         }
         let segment_id = a.segment;
-        let a = a.local;
-        let b = b.local;
-        let segment_arc = self
-            .segment_arc(segment_id)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        let result = segment.fluid_graph_disconnect_nodes(a, b)?;
-
-        let mut affected_factories_set = HashSet::new();
-
-        if result.did_split() {
-            // The allocator already materialized `network_b` inside the
-            // graph-disconnect call — no post-insert is required here.
-
-            // Get entities on the split-off side (network_b)
-            let entities_b = segment
-                .fluid_node_graph
-                .entities_in_network(result.network_b);
-
-            // Transfer online rates and update buffer network IDs for network_b entities
-            let delivered = segment.build_fluid_delivered_array();
-            for entity in &entities_b {
-                transfer_fluid_entity_online_rate(
-                    &mut segment,
-                    entity,
-                    result.network_a,
-                    result.network_b,
-                );
-                sync_fluid_entity_network(&mut segment, entity, result.network_b, &delivered);
-            }
-
-            // Move membership lists: resolve consumer/producer IDs from entities_b
-            // that are still attached to network_a, remove from a, add to b.
-            // Some entities may already be detached (e.g., disconnect_fluid_output
-            // detaches before remove_fluid_node triggers the split).
-            {
-                let mut moved_consumers = Vec::new();
-                let mut moved_producers = Vec::new();
-                for entity in &entities_b {
-                    match *entity {
-                        FluidEntityId::FactoryInput(factory_id, idx) => {
-                            if let Ok(cid) =
-                                resolve_fluid_consumer(&segment, factory_id, idx as usize)
-                            {
-                                // Only move if still attached to network_a
-                                if segment.fluid_buffers().consumer_network_id(cid)
-                                    == Some(result.network_a)
-                                {
-                                    moved_consumers.push(cid);
-                                }
-                            }
-                        }
-                        FluidEntityId::FactoryOutput(factory_id, idx) => {
-                            if let Ok(pid) =
-                                resolve_fluid_producer(&segment, factory_id, idx as usize)
-                            {
-                                // Only move if still attached to network_a
-                                if segment.fluid_buffers().producer_network_id(pid)
-                                    == Some(result.network_a)
-                                {
-                                    moved_producers.push(pid);
-                                }
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(net_a) = segment.fluid_network_mut(result.network_a) {
-                    for &cid in &moved_consumers {
-                        net_a.remove_consumer(cid);
-                    }
-                    for &pid in &moved_producers {
-                        net_a.remove_producer(pid);
-                    }
-                }
-                if let Some(net_b) = segment.fluid_network_mut(result.network_b) {
-                    for cid in moved_consumers {
-                        net_b.push_consumer(cid);
-                    }
-                    for pid in moved_producers {
-                        net_b.push_producer(pid);
-                    }
-                }
-            }
-
-            // Collect ALL factories on both halves — satisfaction changes on
-            // both sides (network_a loses production/pool, network_b is new).
-            let entities_a = segment
-                .fluid_node_graph
-                .entities_in_network(result.network_a);
-            for entity in entities_a.iter().chain(entities_b.iter()) {
-                if let Some(factory_id) = entity_factory_id(entity) {
-                    affected_factories_set.insert(FactoryRef::new(segment_id, factory_id));
-                }
-            }
-
-            // Distribute pool capacity and level proportionally
-            split_fluid_network(&mut segment, result.network_a, result.network_b);
-
-            // Force satisfaction recalculation on both halves so that
-            // client cache reads see post-split values, not stale satisfaction.
-            for &network_id in &[result.network_a, result.network_b] {
-                if let Some(network) = segment.fluid_network_mut(network_id) {
-                    network.flush_satisfaction();
-                }
-            }
-
-            // Wake fluid-blocked consumers on both halves — satisfaction on
-            // network_b may have increased if it retained more production
-            // than consumption after the split.
-            for &network_id in &[result.network_a, result.network_b] {
-                let has_fluid = segment
-                    .fluid_network(network_id)
-                    .is_some_and(|net| net.total_production() > 0 || net.pool_level() > 0);
-                if has_fluid {
-                    segment.targeted_fluid_wake(network_id);
-                }
-            }
-        }
-
-        Ok(FluidDisconnectionMutationResult {
-            disconnection: result,
-            affected_factories: affected_factories_set.into_iter().collect(),
-        })
+        let commit = self
+            .mutate_segment(segment_id, |m| {
+                m.disconnect_fluid_nodes(a.local, b.local);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!(
+                    "unexpected mutation error from disconnect_fluid_nodes: {:?}",
+                    other
+                ),
+            })?;
+        Ok(commit
+            .fluid_disconnections
+            .into_iter()
+            .next()
+            .expect("disconnect_fluid_nodes populates fluid_disconnections"))
     }
 
     /// Returns the network ref for a fluid node.

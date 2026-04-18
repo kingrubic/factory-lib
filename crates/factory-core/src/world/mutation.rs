@@ -58,7 +58,10 @@
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
 use crate::drone::{DroneError, StationConfig};
-use crate::fluid::{FluidNodeError, FluidNodeRemovalResult};
+use crate::fluid::{
+    FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidNodeError,
+    FluidNodeRemovalResult,
+};
 use crate::logistics::buffer::{BufferFilter, ConnectionBuffer};
 use crate::logistics::{
     Belt, BufferRef, ConnectionBufferId, MultiStack, PortDirection, ReassignResult, RouterPort,
@@ -1248,6 +1251,14 @@ pub struct CommitResult {
     /// node id with the full `FluidNodeRemovalResult` describing network
     /// splits, resulting-network ids, and affected factories.
     pub removed_fluid_nodes: Vec<(FluidNodeId, FluidNodeRemovalResult)>,
+    /// Fluid node connections applied during this mutation. Each entry is
+    /// the full connection result (network topology change + affected
+    /// factories). Emitted in op order: callers extracting a single-shim
+    /// connect can read `fluid_connections[0]`.
+    pub fluid_connections: Vec<FluidConnectionMutationResult>,
+    /// Fluid node disconnections applied during this mutation. Each entry
+    /// is the full disconnection result. Emitted in op order.
+    pub fluid_disconnections: Vec<FluidDisconnectionMutationResult>,
 }
 
 impl CommitResult {
@@ -1652,6 +1663,23 @@ pub(crate) enum PendingOperation {
     /// transferred during apply. Fails at apply time if any entity is still
     /// attached to the node.
     RemoveFluidNode { node: BuilderFluidNodeRef },
+    /// Connect two fluid nodes. If the nodes were in different networks the
+    /// networks merge: entities on the absorbed side have their buffer
+    /// network ids and online rates transferred, and pool level / capacity
+    /// combine on the surviving network. Fails at apply time if the two
+    /// networks carry incompatible fluid types.
+    ConnectFluidNodes {
+        a: BuilderFluidNodeRef,
+        b: BuilderFluidNodeRef,
+    },
+    /// Disconnect two fluid nodes. If the disconnection splits the network,
+    /// pool level and capacity are distributed proportionally and entities
+    /// on the split-off side have their buffer network ids and online rates
+    /// transferred.
+    DisconnectFluidNodes {
+        a: BuilderFluidNodeRef,
+        b: BuilderFluidNodeRef,
+    },
 }
 
 // =============================================================================
@@ -1809,6 +1837,41 @@ impl<'a> SegmentMutation<'a> {
     pub fn remove_fluid_node(&mut self, node: impl Into<BuilderFluidNodeRef>) -> &mut Self {
         self.pending
             .push(PendingOperation::RemoveFluidNode { node: node.into() });
+        self
+    }
+
+    /// Queues two fluid nodes to be connected. If the nodes lived in
+    /// different networks the networks merge during apply: entities on the
+    /// absorbed side have their buffer network ids and online rates
+    /// transferred, and pool level / capacity combine on the surviving
+    /// network. Fails at apply time if the two networks carry incompatible
+    /// fluid types.
+    pub fn connect_fluid_nodes(
+        &mut self,
+        a: impl Into<BuilderFluidNodeRef>,
+        b: impl Into<BuilderFluidNodeRef>,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::ConnectFluidNodes {
+            a: a.into(),
+            b: b.into(),
+        });
+        self
+    }
+
+    /// Queues two fluid nodes to be disconnected. If the disconnection
+    /// splits the network, pool level and capacity are distributed
+    /// proportionally and entities on the split-off side have their buffer
+    /// network ids and online rates transferred. A no-op (other than the
+    /// graph edge removal) if the nodes remain in the same network.
+    pub fn disconnect_fluid_nodes(
+        &mut self,
+        a: impl Into<BuilderFluidNodeRef>,
+        b: impl Into<BuilderFluidNodeRef>,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::DisconnectFluidNodes {
+            a: a.into(),
+            b: b.into(),
+        });
         self
     }
 
@@ -2584,6 +2647,12 @@ impl<'a> SegmentMutation<'a> {
         for (_, node_ref) in ops.fluid_node_removals {
             apply_fluid_node_removal(segment, node_ref, &mut result)?;
         }
+        for (_, a, b) in ops.fluid_node_connects {
+            apply_fluid_node_connect(segment, a, b, &mut result)?;
+        }
+        for (_, a, b) in ops.fluid_node_disconnects {
+            apply_fluid_node_disconnect(segment, a, b, &mut result)?;
+        }
         // Two-pass reconnections for atomicity. `resolve_reconnect` returns
         // `None` when the belt ref points at a pending `AddEdge` that didn't
         // produce a real belt (best-effort mode only — in atomic mode any
@@ -2812,6 +2881,28 @@ impl<'a> SegmentMutation<'a> {
                 ));
             }
         }
+        for (op_index, a, b) in ops.fluid_node_connects {
+            if let Err(e) = apply_fluid_node_connect(segment, a, b, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, a, b) in ops.fluid_node_disconnects {
+            if let Err(e) = apply_fluid_node_disconnect(segment, a, b, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
         // Single-pass reconnections with dependency checking
         for (op_index, belt_ref, new_from, new_to) in ops.reconnects {
             if let Some(dep_error) = reconnect_depends_on_failed(
@@ -2944,6 +3035,8 @@ struct CategorizedOps {
     port_reassignments: Vec<(usize, BuilderRouterRef, BuilderBeltRef, RouterPortSlot)>,
     fluid_node_adds: Vec<(usize, PendingFluidNodeId)>,
     fluid_node_removals: Vec<(usize, BuilderFluidNodeRef)>,
+    fluid_node_connects: Vec<(usize, BuilderFluidNodeRef, BuilderFluidNodeRef)>,
+    fluid_node_disconnects: Vec<(usize, BuilderFluidNodeRef, BuilderFluidNodeRef)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -2971,6 +3064,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut port_reassignments = Vec::new();
     let mut fluid_node_adds = Vec::new();
     let mut fluid_node_removals = Vec::new();
+    let mut fluid_node_connects = Vec::new();
+    let mut fluid_node_disconnects = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -3068,6 +3163,12 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::RemoveFluidNode { node } => {
                 fluid_node_removals.push((op_index, node));
             }
+            PendingOperation::ConnectFluidNodes { a, b } => {
+                fluid_node_connects.push((op_index, a, b));
+            }
+            PendingOperation::DisconnectFluidNodes { a, b } => {
+                fluid_node_disconnects.push((op_index, a, b));
+            }
         }
     }
 
@@ -3084,6 +3185,8 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         port_reassignments,
         fluid_node_adds,
         fluid_node_removals,
+        fluid_node_connects,
+        fluid_node_disconnects,
     }
 }
 
@@ -3289,6 +3392,50 @@ fn apply_fluid_node_removal(
     let removal = super::fluid_api::remove_fluid_node_from_segment(segment, node_id)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
     result.removed_fluid_nodes.push((node_id, removal));
+    Ok(())
+}
+
+/// Applies a queued `ConnectFluidNodes`. Resolves both refs, then delegates
+/// to the shared segment-local helper that also powers
+/// `Universe::connect_fluid_nodes`. Pending refs whose add failed
+/// (best-effort path) silently skip — matches the
+/// `apply_fluid_node_removal` convention for unresolvable pending refs.
+fn apply_fluid_node_connect(
+    segment: &mut Segment,
+    a: BuilderFluidNodeRef,
+    b: BuilderFluidNodeRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let (Some(a_id), Some(b_id)) = (
+        a.resolve(&result.fluid_node_id_map),
+        b.resolve(&result.fluid_node_id_map),
+    ) else {
+        return Ok(());
+    };
+    let connection = super::fluid_api::connect_fluid_nodes_in_segment(segment, a_id, b_id)
+        .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.fluid_connections.push(connection);
+    Ok(())
+}
+
+/// Applies a queued `DisconnectFluidNodes`. Resolves both refs, then delegates
+/// to the shared segment-local helper that also powers
+/// `Universe::disconnect_fluid_nodes`.
+fn apply_fluid_node_disconnect(
+    segment: &mut Segment,
+    a: BuilderFluidNodeRef,
+    b: BuilderFluidNodeRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let (Some(a_id), Some(b_id)) = (
+        a.resolve(&result.fluid_node_id_map),
+        b.resolve(&result.fluid_node_id_map),
+    ) else {
+        return Ok(());
+    };
+    let disconnection = super::fluid_api::disconnect_fluid_nodes_in_segment(segment, a_id, b_id)
+        .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.fluid_disconnections.push(disconnection);
     Ok(())
 }
 
