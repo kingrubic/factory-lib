@@ -15,14 +15,14 @@ use crate::logistics::RouterPortSlot;
 use crate::production::Recipe;
 use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
-    FactorySpec, FluidNodeIdRef, FluidTankIdRef, PendingEdgeSpec, RouterIdRef, RouterSpec,
-    SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    FactorySpec, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef, PendingEdgeSpec,
+    RouterIdRef, RouterSpec, SegmentMutation, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
 use factory_types::{
-    BeltRef, CompactFluidVolume, FactoryRef, FluidTankRef, FluidVolume, RouterRef, SegmentId,
-    StationRef, StorageRef,
+    BeltRef, CompactFluidVolume, FactoryRef, FluidRate, FluidTankRef, FluidVolume,
+    PassiveFluidSourceRef, RouterRef, SegmentId, StationRef, StorageRef,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -149,6 +149,28 @@ pub enum MutationOp {
     /// `validate_wire_ops` checks the generation claim against
     /// `FluidTankArrays.generations` via `Universe::validate_fluid_tank_ref`.
     RemoveTank { tank: FluidTankIdRef },
+    /// Add a passive fluid source with the given production `rate`. Maps to
+    /// `SegmentMutation::add_passive_fluid_source`. Sources start unattached;
+    /// a later `AttachPassiveFluidSource` binds them to a node.
+    AddPassiveFluidSource { rate: FluidRate },
+    /// Remove a passive fluid source. Maps to
+    /// `SegmentMutation::remove_passive_fluid_source`. If attached, detaches
+    /// first. `validate_wire_ops` checks the generation claim via
+    /// `Universe::validate_passive_fluid_source_ref` — second fluid-kind
+    /// sidecar consumer on the wire.
+    RemovePassiveFluidSource { source: PassiveFluidSourceIdRef },
+    /// Attach an existing passive fluid source to a node. Maps to
+    /// `SegmentMutation::attach_passive_fluid_source`. `validate_wire_ops`
+    /// validates the source generation; the node ref passes unchecked
+    /// (fluid-node sidecar still deferred).
+    AttachPassiveFluidSource {
+        source: PassiveFluidSourceIdRef,
+        node: FluidNodeIdRef,
+    },
+    /// Detach a passive fluid source from its current node. Maps to
+    /// `SegmentMutation::detach_passive_fluid_source`. `validate_wire_ops`
+    /// validates the source generation.
+    DetachPassiveFluidSource { source: PassiveFluidSourceIdRef },
 }
 
 // =============================================================================
@@ -284,6 +306,18 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
             MutationOp::RemoveTank { tank } => {
                 m.remove_tank(*tank);
             }
+            MutationOp::AddPassiveFluidSource { rate } => {
+                let _ = m.add_passive_fluid_source(*rate);
+            }
+            MutationOp::RemovePassiveFluidSource { source } => {
+                m.remove_passive_fluid_source(*source);
+            }
+            MutationOp::AttachPassiveFluidSource { source, node } => {
+                m.attach_passive_fluid_source(*source, *node);
+            }
+            MutationOp::DetachPassiveFluidSource { source } => {
+                m.detach_passive_fluid_source(*source);
+            }
         }
     }
 }
@@ -365,6 +399,7 @@ pub enum WireRefKind {
     Belt,
     Station,
     FluidTank,
+    PassiveFluidSource,
 }
 
 /// Stale-ref detail for a single failing ref, without the specific ref type
@@ -603,6 +638,42 @@ fn validate_op_at_index(
                     .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::FluidTank,
+                        error: e.into(),
+                    })?;
+            }
+        }
+        MutationOp::AddPassiveFluidSource { .. } => {
+            // `AddPassiveFluidSource` creates a new entity — no existing ref
+            // to validate.
+        }
+        MutationOp::RemovePassiveFluidSource { source }
+        | MutationOp::DetachPassiveFluidSource { source } => {
+            // Second fluid-kind op family with real ABA validation (after
+            // `RemoveTank`). `PassiveFluidSourceArrays.generations` is the
+            // sidecar; `Universe::validate_passive_fluid_source_ref` checks
+            // the claim.
+            if let PassiveFluidSourceIdRef::Existing { id, generation } = source {
+                let r = PassiveFluidSourceRef::new(segment_id, *id);
+                universe
+                    .validate_passive_fluid_source_ref(r, *generation)
+                    .map_err(|e| WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::PassiveFluidSource,
+                        error: e.into(),
+                    })?;
+            }
+        }
+        MutationOp::AttachPassiveFluidSource { source, node: _ } => {
+            // Validate the source ref; the node ref is a `FluidNodeIdRef`,
+            // which still passes unchecked (fluid-node sidecar deferred —
+            // same deferral as `AddTank`'s node arg).
+            if let PassiveFluidSourceIdRef::Existing { id, generation } = source {
+                let r = PassiveFluidSourceRef::new(segment_id, *id);
+                universe
+                    .validate_passive_fluid_source_ref(r, *generation)
+                    .map_err(|e| WireValidationError::StaleRef {
+                        op_index,
+                        kind: WireRefKind::PassiveFluidSource,
                         error: e.into(),
                     })?;
             }

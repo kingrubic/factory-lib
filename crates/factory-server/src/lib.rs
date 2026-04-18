@@ -1452,6 +1452,21 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
                 (pending.0, *actual, generation)
             })
             .collect(),
+        fluid_sources: result
+            .fluid_source_id_map
+            .iter()
+            .map(|(pending, actual)| {
+                // Passive fluid sources: second fluid-kind id map with a
+                // real sidecar (`PassiveFluidSourceArrays.generations`).
+                // Consumed by `{Remove,Attach,Detach}PassiveFluidSource`
+                // via `Universe::validate_passive_fluid_source_ref`.
+                let generation = *result
+                    .fluid_source_generations
+                    .get(pending)
+                    .expect(MISSING_GEN);
+                (pending.0, *actual, generation)
+            })
+            .collect(),
     }
 }
 

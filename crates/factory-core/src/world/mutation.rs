@@ -60,7 +60,7 @@
 use crate::drone::{DroneError, StationConfig};
 use crate::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidNodeError,
-    FluidNodeRemovalResult,
+    FluidNodeRemovalResult, PassiveFluidSourceError,
 };
 use crate::logistics::buffer::{BufferFilter, ConnectionBuffer};
 use crate::logistics::{
@@ -80,10 +80,10 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
-    FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRequirement, FluidTankId,
-    FluidVolume, GlobalPosition, ItemBatch, NodeId, Power, PowerNetworkId, PowerNodeId, PowerRole,
-    ResearchContribution, RouterId, SlotLimitConfigId, StationId, StationSlotId, StorageId,
-    TransportMode,
+    FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
+    FluidTankId, FluidVolume, GlobalPosition, ItemBatch, NodeId, PassiveFluidSourceId, Power,
+    PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId, SlotLimitConfigId,
+    StationId, StationSlotId, StorageId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -144,6 +144,16 @@ pub struct PendingFluidNodeId(pub u16);
 /// See [`PendingFactoryId`] for sizing rationale.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct PendingFluidTankId(pub u16);
+
+/// Pending passive fluid source ID for a source that will be created on commit.
+///
+/// Sources allocate unattached — the returned id resolves against
+/// `CommitResult::fluid_source_id_map` in subsequent attach/detach/remove
+/// ops inside the same batch.
+///
+/// See [`PendingFactoryId`] for sizing rationale.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct PendingPassiveFluidSourceId(pub u16);
 
 // =============================================================================
 // Entity ID references (existing | pending-in-batch)
@@ -260,6 +270,12 @@ id_ref!(
     FluidTankIdRef, FluidTankId, PendingFluidTankId
 );
 
+id_ref!(
+    /// Reference to a passive fluid source: either an existing one, or a
+    /// source being added earlier in the same mutation batch.
+    PassiveFluidSourceIdRef, PassiveFluidSourceId, PendingPassiveFluidSourceId
+);
+
 // =============================================================================
 // Builder-side ref types (no generation — in-process use only)
 // =============================================================================
@@ -362,6 +378,13 @@ builder_ref!(
 builder_ref!(
     /// Builder-side reference to a fluid tank. Paired with [`FluidTankIdRef`] on the wire.
     BuilderFluidTankRef, FluidTankIdRef, FluidTankId, PendingFluidTankId
+);
+
+builder_ref!(
+    /// Builder-side reference to a passive fluid source. Paired with
+    /// [`PassiveFluidSourceIdRef`] on the wire.
+    BuilderPassiveFluidSourceRef, PassiveFluidSourceIdRef, PassiveFluidSourceId,
+    PendingPassiveFluidSourceId
 );
 
 // =============================================================================
@@ -959,6 +982,10 @@ pub enum MutationError {
     /// A fluid-node mutation failed (node not found, entities still attached,
     /// etc.). The underlying `FluidNodeError` carries the specific cause.
     FluidNodeOperationFailed { source: FluidNodeError },
+    /// Passive fluid source operation (remove / detach) failed. Mirrors
+    /// `FluidNodeOperationFailed` but wraps `PassiveFluidSourceError`, which
+    /// has its own error taxonomy (`SourceNotFound`, `NotAttached`).
+    PassiveFluidSourceOperationFailed { source: PassiveFluidSourceError },
 }
 
 impl std::fmt::Display for MutationError {
@@ -1042,6 +1069,9 @@ impl std::fmt::Display for MutationError {
             }
             Self::FluidNodeOperationFailed { source } => {
                 write!(f, "Fluid node operation failed: {}", source)
+            }
+            Self::PassiveFluidSourceOperationFailed { source } => {
+                write!(f, "Passive fluid source operation failed: {}", source)
             }
         }
     }
@@ -1288,6 +1318,18 @@ pub struct CommitResult {
     /// `(tank_id, capacity)` — the capacity is the value the direct-path
     /// shim `Universe::remove_tank` returns.
     pub removed_tanks: Vec<(FluidTankId, FluidVolume)>,
+    /// Mapping from pending passive-fluid-source IDs to actual
+    /// segment-local source IDs.
+    pub fluid_source_id_map: HashMap<PendingPassiveFluidSourceId, PassiveFluidSourceId>,
+    /// Per-source generation sidecar values captured at allocation time
+    /// (second fluid-kind kind with a real per-slot sidecar). Surfaced in
+    /// `IdMappings.fluid_sources` so clients can cite them on subsequent
+    /// wire ops that must pass `validate_wire_ops`.
+    pub fluid_source_generations: HashMap<PendingPassiveFluidSourceId, u16>,
+    /// Passive fluid sources removed during this mutation. Each entry is
+    /// `(source_id, rate)` — the rate is what `Universe::remove_passive_fluid_source`
+    /// returns to direct-path callers.
+    pub removed_fluid_sources: Vec<(PassiveFluidSourceId, FluidRate)>,
 }
 
 impl CommitResult {
@@ -1719,6 +1761,32 @@ pub(crate) enum PendingOperation {
     /// Remove a fluid tank. Its capacity is subtracted from the enclosing
     /// network's pool. Fails at apply time if the tank id doesn't resolve.
     RemoveTank { tank: BuilderFluidTankRef },
+    /// Add a passive fluid source with the given production rate. The
+    /// source is allocated unattached — a later `AttachPassiveFluidSource`
+    /// binds it to a node and starts contributing to the network.
+    AddPassiveFluidSource {
+        pending_id: PendingPassiveFluidSourceId,
+        rate: FluidRate,
+    },
+    /// Remove a passive fluid source. If attached, the apply helper
+    /// detaches it first and subtracts its rate from the enclosing
+    /// network.
+    RemovePassiveFluidSource {
+        source: BuilderPassiveFluidSourceRef,
+    },
+    /// Attach an existing (unattached) passive fluid source to a node.
+    /// The source's rate is added to the node's network's passive
+    /// production.
+    AttachPassiveFluidSource {
+        source: BuilderPassiveFluidSourceRef,
+        node: BuilderFluidNodeRef,
+    },
+    /// Detach a passive fluid source from its current node. The source
+    /// stays alive but contributes zero to any network until the next
+    /// attach.
+    DetachPassiveFluidSource {
+        source: BuilderPassiveFluidSourceRef,
+    },
 }
 
 // =============================================================================
@@ -1745,6 +1813,7 @@ pub struct SegmentMutation<'a> {
     pending_station_count: u16,
     pending_fluid_node_count: u16,
     pending_fluid_tank_count: u16,
+    pending_fluid_source_count: u16,
 }
 
 impl<'a> SegmentMutation<'a> {
@@ -1760,6 +1829,7 @@ impl<'a> SegmentMutation<'a> {
             pending_station_count: 0,
             pending_fluid_node_count: 0,
             pending_fluid_tank_count: 0,
+            pending_fluid_source_count: 0,
         }
     }
 
@@ -1945,6 +2015,65 @@ impl<'a> SegmentMutation<'a> {
     pub fn remove_tank(&mut self, tank: impl Into<BuilderFluidTankRef>) -> &mut Self {
         self.pending
             .push(PendingOperation::RemoveTank { tank: tank.into() });
+        self
+    }
+
+    /// Queues a passive fluid source to be added with the given production
+    /// `rate`. Sources start unattached — use
+    /// [`SegmentMutation::attach_passive_fluid_source`] to bind the returned
+    /// pending id to a node.
+    pub fn add_passive_fluid_source(&mut self, rate: FluidRate) -> PendingPassiveFluidSourceId {
+        let id = PendingPassiveFluidSourceId(Self::alloc_pending(
+            &mut self.pending_fluid_source_count,
+            "passive fluid source",
+        ));
+        self.pending.push(PendingOperation::AddPassiveFluidSource {
+            pending_id: id,
+            rate,
+        });
+        id
+    }
+
+    /// Queues a passive fluid source for removal. If the source is attached
+    /// at apply time, it is detached first and its rate is subtracted from
+    /// the enclosing network.
+    pub fn remove_passive_fluid_source(
+        &mut self,
+        source: impl Into<BuilderPassiveFluidSourceRef>,
+    ) -> &mut Self {
+        self.pending
+            .push(PendingOperation::RemovePassiveFluidSource {
+                source: source.into(),
+            });
+        self
+    }
+
+    /// Queues a passive fluid source to be attached to a node. Fails at
+    /// apply time if the source is already attached or the node doesn't
+    /// exist.
+    pub fn attach_passive_fluid_source(
+        &mut self,
+        source: impl Into<BuilderPassiveFluidSourceRef>,
+        node: impl Into<BuilderFluidNodeRef>,
+    ) -> &mut Self {
+        self.pending
+            .push(PendingOperation::AttachPassiveFluidSource {
+                source: source.into(),
+                node: node.into(),
+            });
+        self
+    }
+
+    /// Queues a passive fluid source to be detached from its current node.
+    /// The source stays alive — reattach later to reactivate it.
+    pub fn detach_passive_fluid_source(
+        &mut self,
+        source: impl Into<BuilderPassiveFluidSourceRef>,
+    ) -> &mut Self {
+        self.pending
+            .push(PendingOperation::DetachPassiveFluidSource {
+                source: source.into(),
+            });
         self
     }
 
@@ -2696,6 +2825,12 @@ impl<'a> SegmentMutation<'a> {
         for (_, pending_id, node, capacity) in ops.tank_adds {
             apply_tank_add(segment, pending_id, node, capacity, &mut result)?;
         }
+        for (_, pending_id, rate) in ops.fluid_source_adds {
+            apply_passive_fluid_source_add(segment, pending_id, rate, &mut result)?;
+        }
+        for (_, source_ref, node_ref) in ops.fluid_source_attaches {
+            apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)?;
+        }
         for (_, pending_id, spec) in ops.router_adds {
             add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
         }
@@ -2719,6 +2854,12 @@ impl<'a> SegmentMutation<'a> {
         }
         for (_, removal_op) in ops.removals {
             apply_removal(segment, removal_op, &mut result);
+        }
+        for (_, source_ref) in ops.fluid_source_detaches {
+            apply_passive_fluid_source_detach(segment, source_ref, &mut result)?;
+        }
+        for (_, source_ref) in ops.fluid_source_removals {
+            apply_passive_fluid_source_removal(segment, source_ref, &mut result)?;
         }
         for (_, tank_ref) in ops.tank_removals {
             apply_tank_removal(segment, tank_ref, &mut result)?;
@@ -2823,6 +2964,30 @@ impl<'a> SegmentMutation<'a> {
         }
         for (op_index, pending_id, node, capacity) in ops.tank_adds {
             if let Err(e) = apply_tank_add(segment, pending_id, node, capacity, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, pending_id, rate) in ops.fluid_source_adds {
+            if let Err(e) = apply_passive_fluid_source_add(segment, pending_id, rate, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, source_ref, node_ref) in ops.fluid_source_attaches {
+            if let Err(e) =
+                apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)
+            {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -2959,6 +3124,28 @@ impl<'a> SegmentMutation<'a> {
                 continue;
             }
             apply_removal(segment, removal_op, &mut result);
+        }
+        for (op_index, source_ref) in ops.fluid_source_detaches {
+            if let Err(e) = apply_passive_fluid_source_detach(segment, source_ref, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, source_ref) in ops.fluid_source_removals {
+            if let Err(e) = apply_passive_fluid_source_removal(segment, source_ref, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
         }
         for (op_index, tank_ref) in ops.tank_removals {
             if let Err(e) = apply_tank_removal(segment, tank_ref, &mut result) {
@@ -3140,6 +3327,10 @@ struct CategorizedOps {
     fluid_node_disconnects: Vec<(usize, BuilderFluidNodeRef, BuilderFluidNodeRef)>,
     tank_adds: Vec<(usize, PendingFluidTankId, BuilderFluidNodeRef, FluidVolume)>,
     tank_removals: Vec<(usize, BuilderFluidTankRef)>,
+    fluid_source_adds: Vec<(usize, PendingPassiveFluidSourceId, FluidRate)>,
+    fluid_source_removals: Vec<(usize, BuilderPassiveFluidSourceRef)>,
+    fluid_source_attaches: Vec<(usize, BuilderPassiveFluidSourceRef, BuilderFluidNodeRef)>,
+    fluid_source_detaches: Vec<(usize, BuilderPassiveFluidSourceRef)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -3171,6 +3362,10 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut fluid_node_disconnects = Vec::new();
     let mut tank_adds = Vec::new();
     let mut tank_removals = Vec::new();
+    let mut fluid_source_adds = Vec::new();
+    let mut fluid_source_removals = Vec::new();
+    let mut fluid_source_attaches = Vec::new();
+    let mut fluid_source_detaches = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -3284,6 +3479,18 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::RemoveTank { tank } => {
                 tank_removals.push((op_index, tank));
             }
+            PendingOperation::AddPassiveFluidSource { pending_id, rate } => {
+                fluid_source_adds.push((op_index, pending_id, rate));
+            }
+            PendingOperation::RemovePassiveFluidSource { source } => {
+                fluid_source_removals.push((op_index, source));
+            }
+            PendingOperation::AttachPassiveFluidSource { source, node } => {
+                fluid_source_attaches.push((op_index, source, node));
+            }
+            PendingOperation::DetachPassiveFluidSource { source } => {
+                fluid_source_detaches.push((op_index, source));
+            }
         }
     }
 
@@ -3304,6 +3511,10 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         fluid_node_disconnects,
         tank_adds,
         tank_removals,
+        fluid_source_adds,
+        fluid_source_removals,
+        fluid_source_attaches,
+        fluid_source_detaches,
     }
 }
 
@@ -3592,6 +3803,81 @@ fn apply_tank_removal(
     let capacity = super::fluid_api::remove_tank_from_segment(segment, tank_id)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
     result.removed_tanks.push((tank_id, capacity));
+    Ok(())
+}
+
+/// Applies a queued `AddPassiveFluidSource`. Delegates to the shared helper
+/// and records the new source id + its sidecar generation in `CommitResult`.
+/// Sources are allocated unattached; a later attach op binds them to a node.
+fn apply_passive_fluid_source_add(
+    segment: &mut Segment,
+    pending_id: PendingPassiveFluidSourceId,
+    rate: FluidRate,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let (source_id, generation) =
+        super::fluid_api::add_passive_fluid_source_to_segment(segment, rate)
+            .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    result.fluid_source_id_map.insert(pending_id, source_id);
+    result
+        .fluid_source_generations
+        .insert(pending_id, generation);
+    Ok(())
+}
+
+/// Applies a queued `RemovePassiveFluidSource`. Resolves the ref, delegates
+/// to the shared helper, and records the returned rate so the direct-path
+/// shim can surface it.
+fn apply_passive_fluid_source_removal(
+    segment: &mut Segment,
+    source_ref: BuilderPassiveFluidSourceRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let Some(source_id) = source_ref.resolve(&result.fluid_source_id_map) else {
+        return Ok(());
+    };
+    let rate = super::fluid_api::remove_passive_fluid_source_from_segment(segment, source_id)
+        .map_err(|source| MutationError::PassiveFluidSourceOperationFailed { source })?;
+    result.removed_fluid_sources.push((source_id, rate));
+    Ok(())
+}
+
+/// Applies a queued `AttachPassiveFluidSource`. Resolves both refs
+/// (source + target node) and delegates. Source refs resolve against
+/// `fluid_source_id_map`; node refs resolve against `fluid_node_id_map`.
+/// Returns `FluidNodeOperationFailed` on error (attach returns
+/// `FluidNodeError`, not `PassiveFluidSourceError`).
+fn apply_passive_fluid_source_attach(
+    segment: &mut Segment,
+    source_ref: BuilderPassiveFluidSourceRef,
+    node_ref: BuilderFluidNodeRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let (Some(source_id), Some(node_id)) = (
+        source_ref.resolve(&result.fluid_source_id_map),
+        node_ref.resolve(&result.fluid_node_id_map),
+    ) else {
+        return Ok(());
+    };
+    super::fluid_api::attach_passive_fluid_source_to_segment(segment, source_id, node_id)
+        .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    Ok(())
+}
+
+/// Applies a queued `DetachPassiveFluidSource`. Resolves the ref and
+/// delegates. Returns `PassiveFluidSourceOperationFailed` on error (detach
+/// returns `PassiveFluidSourceError`, with variants `SourceNotFound` and
+/// `NotAttached`).
+fn apply_passive_fluid_source_detach(
+    segment: &mut Segment,
+    source_ref: BuilderPassiveFluidSourceRef,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let Some(source_id) = source_ref.resolve(&result.fluid_source_id_map) else {
+        return Ok(());
+    };
+    super::fluid_api::detach_passive_fluid_source_from_segment(segment, source_id)
+        .map_err(|source| MutationError::PassiveFluidSourceOperationFailed { source })?;
     Ok(())
 }
 

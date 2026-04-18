@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use super::Universe;
-use super::mutation::{PendingFluidNodeId, PendingFluidTankId};
+use super::mutation::{PendingFluidNodeId, PendingFluidTankId, PendingPassiveFluidSourceId};
 use super::orchestrator::InsertError;
 use super::ref_validation::{
     StaleRefError, ValidatedFluidConsumerRef, ValidatedFluidNetworkRef, ValidatedFluidProducerRef,
@@ -793,6 +793,127 @@ pub(super) fn remove_tank_from_segment(
     Ok(capacity)
 }
 
+/// Segment-local equivalent of `Universe::add_passive_fluid_source`.
+/// Allocates an unattached source with the given production `rate` and
+/// returns the new id plus its per-slot generation sidecar value (second
+/// fluid-kind kind with a real sidecar). Attach happens via a separate
+/// call.
+pub(super) fn add_passive_fluid_source_to_segment(
+    segment: &mut Segment,
+    rate: FluidRate,
+) -> Result<(PassiveFluidSourceId, u16), FluidNodeError> {
+    let source_id = segment.fluid_sources_mut().add(rate);
+    let generation = segment
+        .fluid_sources()
+        .generation(source_id.idx())
+        .expect("slot just allocated has a generation");
+    Ok((source_id, generation))
+}
+
+/// Segment-local equivalent of `Universe::remove_passive_fluid_source`.
+/// If the source is currently attached, detaches it first and subtracts
+/// its rate + implicit capacity from the enclosing network. Returns the
+/// removed rate so the direct-path shim can surface it.
+pub(super) fn remove_passive_fluid_source_from_segment(
+    segment: &mut Segment,
+    source_id: PassiveFluidSourceId,
+) -> Result<FluidRate, PassiveFluidSourceError> {
+    if !segment.fluid_sources().is_valid(source_id) {
+        return Err(PassiveFluidSourceError::SourceNotFound(source_id));
+    }
+    let rate = segment.fluid_sources().rate[source_id.idx()];
+    let node_id = segment.fluid_sources().node[source_id.idx()];
+
+    if !node_id.is_none() {
+        // Detach entity from node graph.
+        let _ = segment
+            .fluid_node_graph
+            .detach_entity(FluidEntityId::PassiveSource(source_id));
+
+        // Remove production rate and implicit capacity from the network.
+        if let Some(network_id) = segment.fluid_node_graph.network_for_node(node_id)
+            && let Some(network) = segment.fluid_network_mut(network_id)
+        {
+            network.remove_passive_source(rate);
+            network.remove_tank_capacity(rate);
+        }
+    }
+
+    segment.fluid_sources_mut().remove(source_id);
+    Ok(rate)
+}
+
+/// Segment-local equivalent of `Universe::attach_passive_fluid_source`.
+/// Verifies the source is alive and unattached, then registers it on the
+/// node and adds its rate + implicit capacity to the node's network.
+pub(super) fn attach_passive_fluid_source_to_segment(
+    segment: &mut Segment,
+    source_id: PassiveFluidSourceId,
+    node: FluidNodeId,
+) -> Result<(), FluidNodeError> {
+    if !segment.fluid_sources().is_valid(source_id) {
+        return Err(FluidNodeError::EntityNotFound);
+    }
+    let idx = source_id.idx();
+    if !segment.fluid_sources().node[idx].is_none() {
+        return Err(FluidNodeError::EntityAlreadyAttached);
+    }
+    let rate = segment.fluid_sources().rate[idx];
+
+    // Verify node exists and get its network
+    let network_id = segment
+        .fluid_node_graph
+        .network_for_node(node)
+        .ok_or(FluidNodeError::NodeNotFound(node))?;
+
+    // Register entity in node graph
+    segment
+        .fluid_node_graph
+        .attach_entity(FluidEntityId::PassiveSource(source_id), node)?;
+
+    // Add production rate and implicit capacity to the network
+    if let Some(network) = segment.fluid_network_mut(network_id) {
+        network.add_passive_source(rate);
+        network.add_tank_capacity(rate);
+    }
+
+    segment.fluid_sources_mut().node[idx] = node;
+    Ok(())
+}
+
+/// Segment-local equivalent of `Universe::detach_passive_fluid_source`.
+/// Verifies the source is attached, then detaches from the graph and
+/// subtracts its rate + implicit capacity from the enclosing network.
+/// The source slot stays alive — reattach later to reactivate it.
+pub(super) fn detach_passive_fluid_source_from_segment(
+    segment: &mut Segment,
+    source_id: PassiveFluidSourceId,
+) -> Result<(), PassiveFluidSourceError> {
+    if !segment.fluid_sources().is_valid(source_id) {
+        return Err(PassiveFluidSourceError::SourceNotFound(source_id));
+    }
+    let idx = source_id.idx();
+    let node_id = segment.fluid_sources().node[idx];
+    if node_id.is_none() {
+        return Err(PassiveFluidSourceError::NotAttached);
+    }
+    let rate = segment.fluid_sources().rate[idx];
+
+    segment.fluid_sources_mut().node[idx] = FluidNodeId::NONE;
+
+    let _ = segment
+        .fluid_node_graph
+        .detach_entity(FluidEntityId::PassiveSource(source_id));
+
+    if let Some(network_id) = segment.fluid_node_graph.network_for_node(node_id)
+        && let Some(network) = segment.fluid_network_mut(network_id)
+    {
+        network.remove_passive_source(rate);
+        network.remove_tank_capacity(rate);
+    }
+    Ok(())
+}
+
 /// Distributes an old network's pool, capacity, passive sources, and fluid
 /// type across N freshly-created (empty) networks.
 ///
@@ -1041,15 +1162,10 @@ impl Universe {
     /// `PassiveFluidSourceArrays` (#82).
     ///
     /// See `validate_fluid_network_ref` for the general shape and error
-    /// semantics. Infrastructure for the wire-ABA defense umbrella; no
-    /// wire handler consumes the returned
-    /// `ValidatedPassiveFluidSourceRef` yet.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a passive fluid source mutation consumes the returned
-    // `ValidatedPassiveFluidSourceRef`. Today only
-    // `passive_fluid_source_sidecar_tests` calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// semantics. Consumed by `validate_wire_ops` for
+    /// `RemovePassiveFluidSource`, `AttachPassiveFluidSource`, and
+    /// `DetachPassiveFluidSource` — second fluid-kind ABA check on the
+    /// wire (Phase 3b Bundle 3).
     pub(super) fn validate_passive_fluid_source_ref(
         &self,
         r: PassiveFluidSourceRef,
@@ -1511,137 +1627,119 @@ impl Universe {
     /// Creates a new passive fluid source with the given production rate on a segment.
     ///
     /// Starts unattached. Attach to a fluid node via [`attach_passive_fluid_source`].
+    ///
+    /// Delegates through `SegmentMutation::add_passive_fluid_source` so the
+    /// wire-op and in-process paths share identical semantics; the returned
+    /// source id is pulled back out of `CommitResult`.
     pub fn add_passive_fluid_source(
         &mut self,
         segment_id: SegmentId,
         rate: FluidRate,
     ) -> Result<PassiveFluidSourceId, FluidNodeError> {
-        let segment_arc = self
-            .segment_arc(segment_id)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-        Ok(segment.fluid_sources_mut().add(rate))
+        let commit = self
+            .mutate_segment(segment_id, |m| {
+                let _ = m.add_passive_fluid_source(rate);
+            })
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| match e {
+                super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+                other => panic!(
+                    "unexpected mutation error from add_passive_fluid_source: {:?}",
+                    other
+                ),
+            })?;
+        // Defense-in-depth: the apply helper for AddPassiveFluidSource has no
+        // silent-skip path (no refs to resolve), so this `ok_or` is
+        // unreachable today. `SegmentNotFound` is the closest existing
+        // variant if the invariant ever breaks.
+        commit
+            .fluid_source_id_map
+            .get(&PendingPassiveFluidSourceId(0))
+            .copied()
+            .ok_or(FluidNodeError::SegmentNotFound)
     }
 
     /// Removes a passive fluid source. If attached, detaches from its node first.
     ///
     /// Returns the source's rate on success.
+    ///
+    /// Delegates through `SegmentMutation::remove_passive_fluid_source` so
+    /// the wire-op and in-process paths share identical semantics; the
+    /// returned rate is pulled back out of `CommitResult`.
     pub fn remove_passive_fluid_source(
         &mut self,
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<FluidRate, PassiveFluidSourceError> {
-        let Some(segment_arc) = self.segment_arc(segment_id) else {
-            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
-        };
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        if !segment.fluid_sources().is_valid(source_id) {
-            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
-        }
-        let rate = segment.fluid_sources().rate[source_id.idx()];
-        let node_id = segment.fluid_sources().node[source_id.idx()];
-
-        if !node_id.is_none() {
-            // Detach entity from node graph
-            let _ = segment
-                .fluid_node_graph
-                .detach_entity(FluidEntityId::PassiveSource(source_id));
-
-            // Remove production rate and implicit capacity from the network
-            if let Some(network_id) = segment.fluid_node_graph.network_for_node(node_id)
-                && let Some(network) = segment.fluid_network_mut(network_id)
-            {
-                network.remove_passive_source(rate);
-                network.remove_tank_capacity(rate);
-            }
-        }
-
-        // Remove source from storage
-        segment.fluid_sources_mut().remove(source_id);
-
-        Ok(rate)
+        let commit = self
+            .mutate_segment(segment_id, |m| {
+                m.remove_passive_fluid_source(source_id);
+            })
+            .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))?
+            .map_err(|e| match e {
+                super::mutation::MutationError::PassiveFluidSourceOperationFailed { source } => {
+                    source
+                }
+                other => panic!(
+                    "unexpected mutation error from remove_passive_fluid_source: {:?}",
+                    other
+                ),
+            })?;
+        // See `remove_fluid_node` for the `ok_or(...)` rationale: unreachable
+        // from the shim path today; keeps future refactors error-surfacing.
+        commit
+            .removed_fluid_sources
+            .into_iter()
+            .next()
+            .map(|(_, rate)| rate)
+            .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))
     }
 
     /// Attaches a passive fluid source to a fluid node.
     ///
     /// The source's production rate is immediately applied to the node's network.
+    ///
+    /// Delegates through `SegmentMutation::attach_passive_fluid_source` so
+    /// the wire-op and in-process paths share identical semantics.
     pub fn attach_passive_fluid_source(
         &mut self,
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
         node: FluidNodeId,
     ) -> Result<(), FluidNodeError> {
-        let segment_arc = self
-            .segment_arc(segment_id)
-            .ok_or(FluidNodeError::SegmentNotFound)?;
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        if !segment.fluid_sources().is_valid(source_id) {
-            return Err(FluidNodeError::EntityNotFound);
-        }
-        let idx = source_id.idx();
-        if !segment.fluid_sources().node[idx].is_none() {
-            return Err(FluidNodeError::EntityAlreadyAttached);
-        }
-        let rate = segment.fluid_sources().rate[idx];
-
-        // Verify node exists and get its network
-        let network_id = segment
-            .fluid_node_graph
-            .network_for_node(node)
-            .ok_or(FluidNodeError::NodeNotFound(node))?;
-
-        // Register entity in node graph
-        segment
-            .fluid_node_graph
-            .attach_entity(FluidEntityId::PassiveSource(source_id), node)?;
-
-        // Add production rate and implicit capacity to the network
-        if let Some(network) = segment.fluid_network_mut(network_id) {
-            network.add_passive_source(rate);
-            network.add_tank_capacity(rate);
-        }
-
-        segment.fluid_sources_mut().node[idx] = node;
+        self.mutate_segment(segment_id, |m| {
+            m.attach_passive_fluid_source(source_id, node);
+        })
+        .ok_or(FluidNodeError::SegmentNotFound)?
+        .map_err(|e| match e {
+            super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+            other => panic!(
+                "unexpected mutation error from attach_passive_fluid_source: {:?}",
+                other
+            ),
+        })?;
         Ok(())
     }
 
     /// Detaches a passive fluid source from its fluid node.
+    ///
+    /// Delegates through `SegmentMutation::detach_passive_fluid_source`.
     pub fn detach_passive_fluid_source(
         &mut self,
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<(), PassiveFluidSourceError> {
-        let Some(segment_arc) = self.segment_arc(segment_id) else {
-            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
-        };
-        let mut segment = segment_arc.lock().expect("segment lock poisoned");
-
-        if !segment.fluid_sources().is_valid(source_id) {
-            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
-        }
-        let idx = source_id.idx();
-        let node_id = segment.fluid_sources().node[idx];
-        if node_id.is_none() {
-            return Err(PassiveFluidSourceError::NotAttached);
-        }
-        let rate = segment.fluid_sources().rate[idx];
-
-        segment.fluid_sources_mut().node[idx] = FluidNodeId::NONE;
-
-        // Detach entity from node graph
-        let _ = segment
-            .fluid_node_graph
-            .detach_entity(FluidEntityId::PassiveSource(source_id));
-
-        // Remove production rate and implicit capacity from the network
-        if let Some(network_id) = segment.fluid_node_graph.network_for_node(node_id)
-            && let Some(network) = segment.fluid_network_mut(network_id)
-        {
-            network.remove_passive_source(rate);
-            network.remove_tank_capacity(rate);
-        }
+        self.mutate_segment(segment_id, |m| {
+            m.detach_passive_fluid_source(source_id);
+        })
+        .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))?
+        .map_err(|e| match e {
+            super::mutation::MutationError::PassiveFluidSourceOperationFailed { source } => source,
+            other => panic!(
+                "unexpected mutation error from detach_passive_fluid_source: {:?}",
+                other
+            ),
+        })?;
         Ok(())
     }
 

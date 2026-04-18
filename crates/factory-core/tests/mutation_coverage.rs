@@ -3240,3 +3240,205 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
         other => panic!("expected StaleRef, got {:?}", other),
     }
 }
+
+/// Builder path: full passive-fluid-source lifecycle (add → attach → detach
+/// → remove) in a single atomic batch. Exercises pending-ref resolution
+/// for both the new fluid-source id map AND the attach/detach flow's
+/// rate accounting.
+#[test]
+fn test_passive_fluid_source_lifecycle_in_one_batch() {
+    use factory_core::world::mutation::{PendingFluidNodeId, PendingPassiveFluidSourceId};
+
+    let mut segment = empty_segment();
+    let mut mutation = segment.begin_mutation();
+    let node = mutation.add_fluid_node();
+    let source = mutation.add_passive_fluid_source(500);
+    mutation.attach_passive_fluid_source(source, node);
+    mutation.detach_passive_fluid_source(source);
+    mutation.remove_passive_fluid_source(source);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    assert_eq!(node, PendingFluidNodeId(0));
+    assert_eq!(source, PendingPassiveFluidSourceId(0));
+    let real_source = commit
+        .fluid_source_id_map
+        .get(&source)
+        .copied()
+        .expect("add_passive_fluid_source populates fluid_source_id_map");
+    let (removed_id, removed_rate) = commit
+        .removed_fluid_sources
+        .first()
+        .copied()
+        .expect("remove_passive_fluid_source populates removed_fluid_sources");
+    assert_eq!(removed_id, real_source);
+    assert_eq!(removed_rate, 500);
+    // Fresh allocation: generation starts at 0 (second fluid-kind with a
+    // real sidecar captured in CommitResult).
+    assert_eq!(
+        commit.fluid_source_generations.get(&source).copied(),
+        Some(0),
+        "first add_passive_fluid_source on a fresh segment has generation 0",
+    );
+}
+
+/// Wire path: full source lifecycle through `apply_ops_to_mutation` with
+/// `FluidNodeIdRef::Pending` / `PassiveFluidSourceIdRef::Pending` refs
+/// resolving end-to-end.
+#[test]
+fn test_wire_passive_fluid_source_lifecycle_with_pending_refs() {
+    use factory_core::world::mutation::{PendingFluidNodeId, PendingPassiveFluidSourceId};
+    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+    use factory_core::world::{FluidNodeIdRef, PassiveFluidSourceIdRef, Segment};
+
+    let mut segment = Segment::new(
+        vec![],
+        Default::default(),
+        Default::default(),
+        vec![],
+        Default::default(),
+        vec![],
+    );
+
+    let pending_node = FluidNodeIdRef::Pending(PendingFluidNodeId(0));
+    let pending_source = PassiveFluidSourceIdRef::Pending(PendingPassiveFluidSourceId(0));
+    let ops = vec![
+        MutationOp::AddFluidNode,
+        MutationOp::AddPassiveFluidSource { rate: 750 },
+        MutationOp::AttachPassiveFluidSource {
+            source: pending_source,
+            node: pending_node,
+        },
+        MutationOp::DetachPassiveFluidSource {
+            source: pending_source,
+        },
+        MutationOp::RemovePassiveFluidSource {
+            source: pending_source,
+        },
+    ];
+
+    let mut mutation = segment.begin_mutation();
+    apply_ops_to_mutation(&mut mutation, &ops);
+    let commit = mutation.commit_default().expect("atomic commit");
+
+    let real_source = commit
+        .fluid_source_id_map
+        .get(&PendingPassiveFluidSourceId(0))
+        .copied()
+        .expect("AddPassiveFluidSource populates fluid_source_id_map");
+    let (removed_id, removed_rate) = commit
+        .removed_fluid_sources
+        .first()
+        .copied()
+        .expect("RemovePassiveFluidSource populates removed_fluid_sources");
+    assert_eq!(removed_id, real_source);
+    assert_eq!(removed_rate, 750);
+}
+
+/// Wire-ingress ABA, reused-slot path: a stale
+/// `PassiveFluidSourceIdRef::Existing { generation: 0 }` claim on a slot
+/// that was freed and reallocated (gen 0 → 1) must surface as
+/// `WireStaleRefDetail::Mismatch` with `WireRefKind::PassiveFluidSource`.
+/// Second fluid-kind ABA lock-in on the wire (after tanks).
+#[test]
+fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::wire_ops::{
+        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+    };
+    use factory_core::world::{PassiveFluidSourceIdRef, Universe};
+
+    let mut universe = Universe::new();
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+
+    let source_id = universe.add_passive_fluid_source(seg_id, 100).unwrap();
+    // Free the slot, reallocate — generation bumps 0 → 1, same slot index.
+    universe
+        .remove_passive_fluid_source(seg_id, source_id)
+        .unwrap();
+    let source_id_reused = universe.add_passive_fluid_source(seg_id, 200).unwrap();
+    assert_eq!(source_id_reused, source_id, "slot should be reused");
+
+    let ops = vec![MutationOp::RemovePassiveFluidSource {
+        source: PassiveFluidSourceIdRef::existing(source_id, 0),
+    }];
+
+    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+    assert_eq!(failures.len(), 1, "stale source gen must be caught");
+    match &failures[0] {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error,
+        } => {
+            assert_eq!(*op_index, 0);
+            assert_eq!(*kind, WireRefKind::PassiveFluidSource);
+            assert_eq!(
+                *error,
+                WireStaleRefDetail::Mismatch {
+                    claimed_generation: 0,
+                    current_generation: 1,
+                },
+                "reused source slot must surface Mismatch with post-bump generation",
+            );
+        }
+        other => panic!("expected StaleRef, got {:?}", other),
+    }
+}
+
+/// Wire-ingress ABA, tombstoned-slot path, via the `Detach` validation arm
+/// (not `Remove`) — exercises a distinct `validate_op_at_index` branch and
+/// confirms tombstoned sources surface `WireStaleRefDetail::NotFound`.
+/// Bundle 3 has three arms with real ABA validation (Remove/Attach/Detach);
+/// this test routes through Detach to lock in the full coverage matrix.
+#[test]
+fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found() {
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::wire_ops::{
+        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+    };
+    use factory_core::world::{PassiveFluidSourceIdRef, Universe};
+
+    let mut universe = Universe::new();
+    let seg_id = universe
+        .add_segment(
+            universe.sole_world().unwrap(),
+            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+        )
+        .unwrap();
+
+    let source_id = universe.add_passive_fluid_source(seg_id, 100).unwrap();
+    universe
+        .remove_passive_fluid_source(seg_id, source_id)
+        .unwrap();
+    // Slot is tombstoned (not reallocated).
+
+    let ops = vec![MutationOp::DetachPassiveFluidSource {
+        source: PassiveFluidSourceIdRef::existing(source_id, 0),
+    }];
+
+    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+    assert_eq!(failures.len(), 1, "tombstoned source ref must be caught");
+    match &failures[0] {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error,
+        } => {
+            assert_eq!(*op_index, 0);
+            assert_eq!(*kind, WireRefKind::PassiveFluidSource);
+            assert_eq!(
+                *error,
+                WireStaleRefDetail::NotFound {
+                    claimed_generation: 0,
+                },
+                "tombstoned slot must surface NotFound via the Detach arm",
+            );
+        }
+        other => panic!("expected StaleRef, got {:?}", other),
+    }
+}

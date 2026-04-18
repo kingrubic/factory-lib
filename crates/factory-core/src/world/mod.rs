@@ -25,10 +25,11 @@ pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndp
 pub use mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BestEffortCommitResult, BufferedNodeRef, CommitResult,
     CompactionResult, ConnectionTarget, EndpointChange, FactoryIdRef, FactorySpec, FailureKind,
-    FluidNodeIdRef, FluidTankIdRef, ItemLossReport, MutationError, OperationFailure, PendingBeltId,
-    PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId, PendingFluidTankId, PendingRouterId,
-    PendingStationId, PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation,
-    StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    FluidNodeIdRef, FluidTankIdRef, ItemLossReport, MutationError, OperationFailure,
+    PassiveFluidSourceIdRef, PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId,
+    PendingFluidTankId, PendingPassiveFluidSourceId, PendingRouterId, PendingStationId,
+    PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation, StationIdRef,
+    StationSpec, StorageIdRef, StorageSpec,
 };
 pub use orchestrator::{
     AddSegmentError, InsertError, SegmentEntityError, Universe, World, WorldCountError,

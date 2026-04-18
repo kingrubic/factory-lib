@@ -14,7 +14,8 @@
 
 use factory_core::world::ItemLossReport;
 use factory_types::{
-    BeltId, FactoryId, FluidNodeId, FluidTankId, RouterId, SegmentId, StationId, StorageId, Ticks,
+    BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId, SegmentId,
+    StationId, StorageId, Ticks,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -162,6 +163,11 @@ pub struct IdMappings {
     /// back via `FluidTankIdRef::Existing { id, generation }` so later
     /// wire ops pass `validate_wire_ops`.
     pub fluid_tanks: Vec<(u16, FluidTankId, u16)>,
+    /// Passive-fluid-source id mappings. Second fluid-kind mapping with a
+    /// real per-slot generation sidecar (after tanks). Used by
+    /// `{Remove,Attach,Detach}PassiveFluidSource` wire ops that cite the
+    /// generation on `Existing` refs.
+    pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
 }
 
 // =============================================================================
@@ -485,6 +491,7 @@ mod tests {
             }],
             operation_metadata: vec![Some(vec![42])],
             id_mappings: IdMappings {
+                fluid_sources: vec![],
                 fluid_tanks: vec![],
                 factories: vec![],
                 storages: vec![],
@@ -507,6 +514,7 @@ mod tests {
     #[test]
     fn id_mappings_roundtrip() {
         let mappings = IdMappings {
+            fluid_sources: vec![(0, PassiveFluidSourceId::new(5), 6)],
             fluid_tanks: vec![(0, FluidTankId::new(3), 4)],
             factories: vec![(0, FactoryId::new(10), 0), (1, FactoryId::new(11), 2)],
             storages: vec![(0, StorageId::new(5), 0)],
