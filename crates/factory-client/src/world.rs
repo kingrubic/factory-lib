@@ -597,7 +597,16 @@ impl<'a> ClientWorldMut<'a> {
         segment_id: SegmentId,
         tank_id: FluidTankId,
     ) -> Result<FluidVolume, FluidNodeError> {
-        self.core.remove_tank(segment_id, tank_id)
+        let result = self.core.remove_tank(segment_id, tank_id)?;
+        // Drop the tank ref from observation — `FluidTankId` slots are
+        // tombstoned and reused, so a stale ref would silently observe the
+        // next tank allocated at this slot. The direct `Universe::remove_tank`
+        // path does not fire `prune_commit_caches`, so handle the cleanup
+        // here.
+        let world_id = self.core.id();
+        self.services
+            .unobserve_fluid_tank(world_id, FluidTankRef::new(segment_id, tank_id));
+        Ok(result)
     }
 
     pub fn add_passive_fluid_source(
@@ -1470,8 +1479,21 @@ impl<'a> ObservationMut<'a> {
         for &apb_id in &set.active_power_buffers {
             self.observe_active_power_buffer(apb_id);
         }
+        // Tanks: register all, then sync ONCE. `observe_fluid_tank` eagerly
+        // syncs (which walks every observed tank); calling it in a loop is
+        // O(N·M). Register without syncing here and let the batch sync catch
+        // up at the end.
+        let mut any_tank = false;
         for &tank in &set.fluid_tanks {
-            self.observe_fluid_tank(tank);
+            if self.contains_segment(tank.segment) {
+                self.services.observe_fluid_tank(self.world_id, tank);
+                any_tank = true;
+            }
+        }
+        if any_tank {
+            let tick = self.universe.current_tick();
+            self.services
+                .sync_fluid_network_pools(self.universe, self.world_id, tick);
         }
     }
 

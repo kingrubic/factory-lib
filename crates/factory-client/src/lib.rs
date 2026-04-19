@@ -949,16 +949,17 @@ use factory_protocol::mutation::apply_ops_to_mutation;
 /// Free function so it can be called from `ClientView` methods that hold disjoint
 /// field borrows, without needing `&mut ClientSubsystem`.
 fn prune_commit_caches(
+    universe: &Universe,
     services: &mut ClientServices,
     segment_id: SegmentId,
     commit: &CommitResult,
 ) {
-    if !commit.removed_belts.is_empty()
-        && let Some(cache) = services.belt_cache_mut(segment_id)
-    {
-        for &belt_id in &commit.removed_belts {
-            cache.remove(belt_id);
-        }
+    // Belts: route through `unobserve_belt` so `belt_observations` is cleaned
+    // alongside `belt_caches`. `BeltId` slots are reused by tombstoned SoA
+    // arrays; if a removed belt's id stays in the observation set, a reused
+    // slot's new belt would be silently observed.
+    for &belt_id in &commit.removed_belts {
+        services.unobserve_belt(segment_id, belt_id);
     }
     if !commit.removed_factories.is_empty() {
         if let Some(cache) = services.factory_cache_mut(segment_id) {
@@ -976,6 +977,19 @@ fn prune_commit_caches(
     }
     for &factory_id in &commit.removed_factories {
         services.invalidate_factory_buffer_cache(segment_id, factory_id);
+    }
+    // Fluid tanks: same slot-reuse concern as belts. `FluidTankId` is a
+    // tombstoned narrow index; a stale `FluidTankRef` in the per-world
+    // observed-tanks Vec would silently observe the next tank allocated in
+    // the freed slot. Route through `unobserve_fluid_tank` for the tank's
+    // owning world.
+    if !commit.removed_tanks.is_empty()
+        && let Some(world_id) = universe.world_for_segment(segment_id)
+    {
+        for &(tank_id, _) in &commit.removed_tanks {
+            let tank_ref = factory_types::FluidTankRef::new(segment_id, tank_id);
+            services.unobserve_fluid_tank(world_id, tank_ref);
+        }
     }
     for change in &commit.recipe_changes {
         match change {
@@ -1109,7 +1123,7 @@ pub(crate) fn apply_commit_cache_effects_impl(
     segment_id: SegmentId,
     commit: &CommitResult,
 ) {
-    prune_commit_caches(services, segment_id, commit);
+    prune_commit_caches(universe, services, segment_id, commit);
 
     let fluid_resized: Vec<FactoryId> = commit
         .recipe_changes

@@ -1522,3 +1522,165 @@ fn clear_observation_drops_fluid_tanks() {
         .unwrap_or_default();
     assert!(observed.is_empty());
 }
+
+// =============================================================================
+// Phase 5.5 — adversarial-review regression tests.
+// =============================================================================
+
+/// Regression: removing an observed belt must drop it from belt_observations
+/// too. Otherwise `BeltId` slot reuse (tombstoned SoA arrays recycle indices)
+/// would silently observe the next belt allocated at the same slot.
+#[test]
+fn removed_belt_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
+    use factory_client::SlotLimitConfig;
+    use factory_client::factory_core::utils::builders::EdgeSpec;
+    use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE};
+
+    let mut client = NetworkedClient::new_standalone();
+    let world = client.sole_world().unwrap();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 3))
+        .storage(100, cfg)
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
+        )
+        .build_for_world(client.universe(), world);
+    let seg_id = client.world_mut(world).unwrap().add_segment(seg).unwrap();
+
+    let belt_id = BeltId::new(0);
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_belt(seg_id, belt_id);
+
+    // Remove the belt via mutation. prune_commit_caches should pull the id
+    // out of belt_observations.
+    client
+        .world_mut(world)
+        .unwrap()
+        .mutate_segment(seg_id, |m| {
+            m.remove_belt(belt_id);
+        })
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        client
+            .observation(world)
+            .unwrap()
+            .observed_belts(seg_id)
+            .is_none(),
+        "removed belt must be dropped from the observation set"
+    );
+}
+
+/// Regression: removing an observed tank must drop it from observed_fluid_tanks.
+/// FluidTankId is a tombstoned narrow slot index — without this cleanup, a
+/// reused slot's new tank would silently appear in the observation set.
+#[test]
+fn removed_tank_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
+    let (mut client, world, seg_id, t_a, _t_b) = single_world_shared_network_with_tanks();
+    for _ in 0..3 {
+        client.tick();
+    }
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_fluid_tank(t_a);
+    assert!(
+        client
+            .observation(world)
+            .unwrap()
+            .observed_fluid_tanks()
+            .unwrap()
+            .contains(&t_a)
+    );
+
+    // Remove t_a. `remove_tank` routes through mutate_segment → commit →
+    // prune_commit_caches.
+    client
+        .world_mut(world)
+        .unwrap()
+        .remove_tank(seg_id, t_a.local)
+        .unwrap();
+
+    let observed = client
+        .observation(world)
+        .unwrap()
+        .observed_fluid_tanks()
+        .map(|t| t.to_vec())
+        .unwrap_or_default();
+    assert!(
+        !observed.contains(&t_a),
+        "removed tank ref must be dropped from the observation set; got {observed:?}"
+    );
+}
+
+/// Regression: `sync_fluid_network_pools` must not preserve stale cache
+/// entries when `fluid_network_stats` / `fluid_pool_rate_per_tick` return
+/// `None` for a still-resolvable tank network. Originally the network was
+/// inserted into the `retained` set before the stats fetch, so a transient
+/// stats failure would keep a stale entry through `prune_missing`.
+///
+/// Hard to engineer a transient stats failure in a unit test (the stats/rate
+/// calls can't realistically return None mid-sync without a structural race),
+/// so this test exercises the expected behavior via the steady-state path
+/// and leaves the race-window verification to code review.
+#[test]
+fn tank_network_stats_available_during_sync_keeps_entry_current() {
+    let (mut client, world, _seg_id, t_a, _t_b) = single_world_shared_network_with_tanks();
+    for _ in 0..5 {
+        client.tick();
+    }
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_fluid_tank(t_a);
+
+    // Cache entry exists and matches the current network.
+    let network = client
+        .world(world)
+        .unwrap()
+        .fluid_tank_network(t_a)
+        .expect("tank resolves to network");
+    let obs = client.observation(world).unwrap();
+    let cache = obs.fluid_network_pool_cache().unwrap();
+    assert!(cache.get(network).is_some(), "entry exists post-observe");
+}
+
+/// Regression: extend_observation with many fluid tanks must not be O(N·M).
+/// Pre-fix, `observe_fluid_tank` eagerly called `sync_fluid_network_pools`
+/// for every added tank; with M already-observed tanks the loop was
+/// quadratic. The fix registers observations inside `extend_observation`
+/// without mid-loop syncing and does ONE sync at the end. This test is a
+/// behavior check (not a perf check): adding many tanks leaves exactly one
+/// shared cache entry for the shared network.
+#[test]
+fn extend_observation_batches_tank_sync() {
+    let (mut client, world, _seg_id, t_a, t_b) = single_world_shared_network_with_tanks();
+    for _ in 0..3 {
+        client.tick();
+    }
+
+    // Add both tanks via extend_observation — they share one network.
+    let extension = ObservationSet::with_fluid_tanks(vec![t_a, t_b]);
+    client
+        .observation_mut(world)
+        .unwrap()
+        .extend_observation(&extension);
+
+    let obs = client.observation(world).unwrap();
+    let cache = obs.fluid_network_pool_cache().unwrap();
+    assert_eq!(
+        cache.entries().count(),
+        1,
+        "shared network has exactly one cache entry after batch extend"
+    );
+    // Both tanks are in the observed set.
+    let observed = cache.observed_tanks().to_vec();
+    assert!(observed.contains(&t_a) && observed.contains(&t_b));
+}

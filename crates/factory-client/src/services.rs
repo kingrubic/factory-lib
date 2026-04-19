@@ -562,23 +562,29 @@ impl ClientServices {
             let Some(network) = world.fluid_tank_network(tank) else {
                 continue;
             };
-            if retained.insert(network) {
-                // First tank resolving to this network this tick — sync once.
-                let (Some(stats), Some(rate)) = (
-                    world.fluid_network_stats(network),
-                    world.fluid_pool_rate_per_tick(network),
-                ) else {
-                    continue;
-                };
-                let entry = cache.get_or_create(network);
-                entry.sync(
-                    stats.pool_level,
-                    stats.pool_capacity,
-                    rate,
-                    stats.satisfaction,
-                    tick,
-                );
+            if retained.contains(&network) {
+                // Already synced this tick via a sibling tank.
+                continue;
             }
+            // Resolve stats + rate; only mark the network as retained after
+            // both succeed. If stats fail transiently (mid-structural-op),
+            // don't preserve a stale cache entry across prune_missing — the
+            // next successful sync will rebuild it.
+            let (Some(stats), Some(rate)) = (
+                world.fluid_network_stats(network),
+                world.fluid_pool_rate_per_tick(network),
+            ) else {
+                continue;
+            };
+            retained.insert(network);
+            let entry = cache.get_or_create(network);
+            entry.sync(
+                stats.pool_level,
+                stats.pool_capacity,
+                rate,
+                stats.satisfaction,
+                tick,
+            );
         }
         cache.prune_missing(&retained);
     }
