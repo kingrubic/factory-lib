@@ -9,8 +9,14 @@ use factory_types::{FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId
 fn power_node_add_creates_singleton_network() {
     let mut universe = Universe::new();
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     let net_a = universe.network_for_node(node_a).unwrap();
     let net_b = universe.network_for_node(node_b).unwrap();
@@ -23,14 +29,24 @@ fn power_node_add_creates_singleton_network() {
 fn power_nodes_connect_merges_networks() {
     let mut universe = Universe::new();
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     let net_a_before = universe.network_for_node(node_a).unwrap();
     let net_b_before = universe.network_for_node(node_b).unwrap();
     assert_ne!(net_a_before, net_b_before);
 
-    let result = universe.connect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Should merge into lower ID network
     let expected_network = if net_a_before.local.0 < net_b_before.local.0 {
@@ -50,12 +66,26 @@ fn power_nodes_connect_merges_networks() {
 fn power_nodes_disconnect_splits_network() {
     let mut universe = Universe::new();
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
-    let result = universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
 
     assert!(result.disconnection.did_split());
     assert_ne!(
@@ -73,19 +103,44 @@ fn power_nodes_disconnect_splits_network() {
 fn power_nodes_disconnect_without_split() {
     let mut universe = Universe::new();
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let node_c = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_c = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     // Create triangle: A-B, B-C, C-A
-    universe.connect_power_nodes(node_a, node_b).unwrap();
-    universe.connect_power_nodes(node_b, node_c).unwrap();
-    universe.connect_power_nodes(node_c, node_a).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .connect_power_nodes(node_b, node_c)
+        .unwrap();
+    universe
+        .world_mut(node_c.world)
+        .unwrap()
+        .connect_power_nodes(node_c, node_a)
+        .unwrap();
 
     let network_before = universe.network_for_node(node_a).unwrap();
 
     // Disconnect A-B (but A and B still connected via C)
-    let result = universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
 
     assert!(!result.disconnection.did_split());
     assert_eq!(
@@ -99,20 +154,32 @@ fn power_nodes_disconnect_without_split() {
 fn power_node_attach_entity() {
     let mut universe = Universe::new();
 
-    let node = universe.add_power_node(universe.sole_world().unwrap());
+    let node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let seg = SegmentId::new(0, 0);
     let factory_ref = FactoryRef::new(seg, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
-    universe.attach_to_power_node(entity, node).unwrap();
+    universe
+        .world_mut(node.world)
+        .unwrap()
+        .attach_to_power_node(entity, node)
+        .unwrap();
 
     let network = universe.network_for_node(node).unwrap();
     assert_eq!(
-        universe.network_for_entity(universe.sole_world().unwrap(), entity),
+        universe
+            .world(universe.sole_world().unwrap())
+            .and_then(|w| w.network_for_entity(entity)),
         Some(network)
     );
 
-    let entities = universe.entities_on_node(node);
+    let entities = universe
+        .world(node.world)
+        .map(|w| w.entities_on_node(node))
+        .unwrap_or_default();
     assert_eq!(entities.len(), 1);
     assert_eq!(entities[0], entity);
 }
@@ -121,37 +188,67 @@ fn power_node_attach_entity() {
 fn power_node_detach_entity() {
     let mut universe = Universe::new();
 
-    let node = universe.add_power_node(universe.sole_world().unwrap());
+    let node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let seg = SegmentId::new(0, 0);
     let factory_ref = FactoryRef::new(seg, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
-    universe.attach_to_power_node(entity, node).unwrap();
     universe
-        .detach_from_power(universe.sole_world().unwrap(), entity)
+        .world_mut(node.world)
+        .unwrap()
+        .attach_to_power_node(entity, node)
+        .unwrap();
+    universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .detach_from_power(entity)
         .unwrap();
 
     assert_eq!(
-        universe.network_for_entity(universe.sole_world().unwrap(), entity),
+        universe
+            .world(universe.sole_world().unwrap())
+            .and_then(|w| w.network_for_entity(entity)),
         None
     );
-    assert!(universe.entities_on_node(node).is_empty());
+    assert!(
+        universe
+            .world(node.world)
+            .map(|w| w.entities_on_node(node))
+            .unwrap_or_default()
+            .is_empty()
+    );
 }
 
 #[test]
 fn power_node_remove_detaches_entities() {
     let mut universe = Universe::new();
 
-    let node = universe.add_power_node(universe.sole_world().unwrap());
+    let node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let seg = SegmentId::new(0, 0);
     let factory_ref = FactoryRef::new(seg, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
-    universe.attach_to_power_node(entity, node).unwrap();
-    universe.remove_power_node(node).unwrap();
+    universe
+        .world_mut(node.world)
+        .unwrap()
+        .attach_to_power_node(entity, node)
+        .unwrap();
+    universe
+        .world_mut(node.world)
+        .unwrap()
+        .remove_power_node(node)
+        .unwrap();
 
     assert_eq!(
-        universe.network_for_entity(universe.sole_world().unwrap(), entity),
+        universe
+            .world(universe.sole_world().unwrap())
+            .and_then(|w| w.network_for_entity(entity)),
         None
     );
 }
@@ -161,18 +258,39 @@ fn power_node_remove_with_connections_splits() {
     let mut universe = Universe::new();
 
     // Create chain: A - B - C
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let node_c = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_c = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
-    universe.connect_power_nodes(node_a, node_b).unwrap();
-    universe.connect_power_nodes(node_b, node_c).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .connect_power_nodes(node_b, node_c)
+        .unwrap();
 
     let network_before = universe.network_for_node(node_a).unwrap();
     assert_eq!(universe.network_for_node(node_c), Some(network_before));
 
     // Remove middle node
-    universe.remove_power_node(node_b).unwrap();
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .remove_power_node(node_b)
+        .unwrap();
 
     // A and C should now be in different networks
     let net_a = universe.network_for_node(node_a).unwrap();
@@ -184,22 +302,41 @@ fn power_node_remove_with_connections_splits() {
 fn power_nodes_in_network_query() {
     let mut universe = Universe::new();
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let node_c = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_c = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     // Connect A and B, leave C separate
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     let network_ab = universe.network_for_node(node_a).unwrap();
     let network_c = universe.network_for_node(node_c).unwrap();
 
-    let nodes_ab = universe.nodes_in_network(network_ab);
+    let nodes_ab = universe
+        .world(network_ab.world)
+        .map(|w| w.nodes_in_network(network_ab))
+        .unwrap_or_default();
     assert_eq!(nodes_ab.len(), 2);
     assert!(nodes_ab.contains(&node_a));
     assert!(nodes_ab.contains(&node_b));
 
-    let nodes_c = universe.nodes_in_network(network_c);
+    let nodes_c = universe
+        .world(network_c.world)
+        .map(|w| w.nodes_in_network(network_c))
+        .unwrap_or_default();
     assert_eq!(nodes_c.len(), 1);
     assert!(nodes_c.contains(&node_c));
 }
@@ -208,23 +345,39 @@ fn power_nodes_in_network_query() {
 fn power_node_entity_follows_network_merge() {
     let mut universe = Universe::new();
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     let seg = SegmentId::new(0, 0);
     let factory_ref = FactoryRef::new(seg, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);
 
     // Attach entity to node A
-    universe.attach_to_power_node(entity, node_a).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_to_power_node(entity, node_a)
+        .unwrap();
 
     // Connect A and B - networks merge
-    let result = universe.connect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Entity should now be on the merged network
     let world_id = universe.sole_world().unwrap();
     assert_eq!(
-        universe.network_for_entity(world_id, entity),
+        universe
+            .world(world_id)
+            .and_then(|w| w.network_for_entity(entity)),
         Some(factory_types::PowerNetworkRef::new(
             world_id,
             result.connection.resulting_network
@@ -240,8 +393,14 @@ fn network_merge_syncs_factory_configs() {
     let mut universe = Universe::new();
 
     // Create two separate power nodes with different networks
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     let network_a = universe.network_for_node(node_a).unwrap();
     let network_b = universe.network_for_node(node_b).unwrap();
@@ -267,7 +426,11 @@ fn network_merge_syncs_factory_configs() {
     }
 
     // Connect the power nodes - networks merge
-    let result = universe.connect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
     let merged_network = result.connection.resulting_network;
 
     // Verify both factories now have the merged network
@@ -286,12 +449,29 @@ fn network_split_syncs_factory_configs() {
     let mut universe = Universe::new();
 
     // Create three power nodes in a chain: A - B - C
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let node_c = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_c = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
-    universe.connect_power_nodes(node_a, node_b).unwrap();
-    universe.connect_power_nodes(node_b, node_c).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .connect_power_nodes(node_b, node_c)
+        .unwrap();
 
     let network_before = universe.network_for_node(node_a).unwrap();
     assert_eq!(universe.network_for_node(node_c), Some(network_before));
@@ -312,7 +492,11 @@ fn network_split_syncs_factory_configs() {
     // (via power_node_id in the factory config).
 
     // Disconnect A-B, splitting the network
-    let result = universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
     assert!(result.disconnection.did_split());
 
     // Verify factories have been synced to their respective networks
@@ -337,7 +521,10 @@ fn network_split_syncs_factory_configs() {
 fn attach_detach_syncs_factory_config() {
     let mut universe = Universe::new();
 
-    let node = universe.add_power_node(universe.sole_world().unwrap());
+    let node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network = universe.network_for_node(node).unwrap();
 
     // Create a factory with no power node but with energy requirements
@@ -360,6 +547,8 @@ fn attach_detach_syncs_factory_config() {
 
     // Attach to power node
     universe
+        .world_mut(node.world)
+        .unwrap()
         .attach_to_power_node(PoweredEntityId::Factory(factory_ref), node)
         .unwrap();
 
@@ -373,10 +562,9 @@ fn attach_detach_syncs_factory_config() {
 
     // Detach from power
     universe
-        .detach_from_power(
-            universe.sole_world().unwrap(),
-            PoweredEntityId::Factory(factory_ref),
-        )
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .detach_from_power(PoweredEntityId::Factory(factory_ref))
         .unwrap();
 
     // Verify factory config was synced back to None
@@ -395,7 +583,10 @@ fn attach_detach_syncs_factory_config() {
 fn generator_auto_attaches_during_segment_insertion() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe.network_for_node(power_node_id).unwrap();
 
     // Create a segment with a generator that has power_node_id set
@@ -431,8 +622,14 @@ fn generator_follows_network_merge() {
     let mut universe = Universe::new();
 
     // Create two separate power nodes
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     let network_a = universe.network_for_node(node_a).unwrap();
     let network_b = universe.network_for_node(node_b).unwrap();
@@ -463,7 +660,11 @@ fn generator_follows_network_merge() {
     }
 
     // Merge networks
-    let result = universe.connect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Verify generator's network_id was updated
     {
@@ -480,12 +681,29 @@ fn generator_follows_network_split() {
     let mut universe = Universe::new();
 
     // Create chain: A - B - C
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let node_c = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_c = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
-    universe.connect_power_nodes(node_a, node_b).unwrap();
-    universe.connect_power_nodes(node_b, node_c).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .connect_power_nodes(node_b, node_c)
+        .unwrap();
 
     let network_before = universe.network_for_node(node_a).unwrap();
 
@@ -518,7 +736,11 @@ fn generator_follows_network_split() {
     }
 
     // Split by disconnecting A-B
-    let result = universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
     assert!(result.disconnection.did_split());
 
     // Verify generators are now on different networks
@@ -551,7 +773,10 @@ fn reject_power_independent_factory_attachment() {
     use factory_core::power::PowerNodeError;
 
     let mut universe = Universe::new();
-    let node = universe.add_power_node(universe.sole_world().unwrap());
+    let node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     // Create segment with factory that has no power requirements and no power output
     let segment = SegmentBuilder::new()
@@ -565,6 +790,9 @@ fn reject_power_independent_factory_attachment() {
     let entity = PoweredEntityId::Factory(factory_ref);
 
     // Should reject attachment since factory doesn't participate in power
-    let result = universe.attach_to_power_node(entity, node);
+    let result = universe
+        .world_mut(node.world)
+        .unwrap()
+        .attach_to_power_node(entity, node);
     assert_eq!(result, Err(PowerNodeError::PowerNotRequired));
 }

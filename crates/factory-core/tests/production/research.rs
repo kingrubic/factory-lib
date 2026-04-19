@@ -24,10 +24,20 @@ const RESEARCH_BLUE: ResearchTypeId = ResearchTypeId(1);
 #[test]
 fn source_factory_accumulates_research() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -65,10 +75,20 @@ fn source_factory_accumulates_research() {
 #[test]
 fn multiple_research_types_accumulate_independently() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), (WATTS * 2) as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator((WATTS * 2) as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -110,10 +130,20 @@ fn multiple_research_types_accumulate_independently() {
 #[test]
 fn drain_returns_points_and_resets() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -160,10 +190,20 @@ fn drain_returns_points_and_resets() {
 #[test]
 fn factory_without_research_does_not_contribute() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -191,7 +231,10 @@ fn factory_without_research_does_not_contribute() {
 #[test]
 fn no_power_means_no_research() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     // No generator — 0% satisfaction
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -223,10 +266,20 @@ fn no_power_means_no_research() {
 #[test]
 fn sink_factory_with_research_accumulates() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), (WATTS * 2) as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator((WATTS * 2) as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Source → Sink(research)
     let segment = SegmentBuilder::new()
@@ -263,10 +316,20 @@ fn sink_factory_with_research_accumulates() {
 #[test]
 fn multi_segment_research_merges() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), (WATTS * 2) as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator((WATTS * 2) as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Segment 1: contributes RESEARCH_RED
@@ -318,10 +381,20 @@ fn multi_segment_research_merges() {
 #[test]
 fn research_cap_blocks_production() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -370,10 +443,20 @@ fn research_cap_blocks_production() {
 #[test]
 fn research_cap_raise_resumes_production() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -422,10 +505,20 @@ fn research_cap_raise_resumes_production() {
 #[test]
 fn drain_unblocks_capped_research() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -472,10 +565,20 @@ fn drain_unblocks_capped_research() {
 #[test]
 fn research_cap_zero_blocks_immediately() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -513,10 +616,20 @@ fn research_cap_zero_blocks_immediately() {
 #[test]
 fn uncapped_types_unaffected() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), (WATTS * 3) as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator((WATTS * 3) as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -577,10 +690,20 @@ fn uncapped_types_unaffected() {
 #[test]
 fn remove_cap_unblocks() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -623,10 +746,20 @@ fn remove_cap_unblocks() {
 #[test]
 fn multi_segment_research_cap() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), (WATTS * 2) as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator((WATTS * 2) as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two segments both produce RESEARCH_RED
@@ -678,10 +811,20 @@ fn research_slightly_overshoots_cap() {
     // Within a single tick, research can slightly exceed the cap.
     // The blocked set is computed BEFORE segment execution.
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -723,10 +866,20 @@ fn research_slightly_overshoots_cap() {
 /// return (universe, segment_id, factory_id).
 fn setup_no_recipe_factory() -> (Universe, factory_types::SegmentId, factory_types::FactoryId) {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create segment with a storage (output sink) and a no-recipe factory
@@ -915,10 +1068,20 @@ fn clear_recipe_stops_research() {
 #[test]
 fn multiple_research_contributions_per_recipe() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Use builder with chained with_research calls for multiple types
@@ -954,10 +1117,20 @@ fn multiple_research_contributions_per_recipe() {
 #[test]
 fn research_blocked_any_type_blocks_factory() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), WATTS as u32);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(WATTS as u32);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Factory produces both red and blue research

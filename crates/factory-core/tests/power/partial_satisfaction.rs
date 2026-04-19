@@ -33,12 +33,20 @@ fn factory_produces_at_partial_satisfaction() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with weak passive generator
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Only 50% of what consumer needs
 
@@ -61,7 +69,10 @@ fn factory_produces_at_partial_satisfaction() {
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     universe.run();
     checker.verify_world(&universe);
-    let initial_satisfaction = universe.power_satisfaction(network_id);
+    let initial_satisfaction = universe
+        .world(network_id.world)
+        .map(|w| w.power_satisfaction(network_id))
+        .unwrap_or(0);
     assert_eq!(
         initial_satisfaction, POWER_SCALE,
         "Initial satisfaction should be 100% (idle factory doesn't consume), got {}",
@@ -73,7 +84,10 @@ fn factory_produces_at_partial_satisfaction() {
     for _ in 0..30 {
         universe.run();
         checker.verify_world(&universe);
-        let satisfaction = universe.power_satisfaction(network_id);
+        let satisfaction = universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0);
         if satisfaction == POWER_SCALE / 2 {
             saw_partial_satisfaction = true;
         }
@@ -116,12 +130,20 @@ fn partial_power_bootstraps_to_full_power() {
     let mut universe = Universe::new();
 
     // Create power node and network with weak passive generator
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Only 50% of what coal producer needs
 
@@ -148,7 +170,10 @@ fn partial_power_bootstraps_to_full_power() {
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     universe.run();
     checker.verify_world(&universe);
-    let initial_satisfaction = universe.power_satisfaction(network_id);
+    let initial_satisfaction = universe
+        .world(network_id.world)
+        .map(|w| w.power_satisfaction(network_id))
+        .unwrap_or(0);
     if initial_satisfaction < POWER_SCALE {
         saw_partial_satisfaction = true;
     }
@@ -159,7 +184,10 @@ fn partial_power_bootstraps_to_full_power() {
         universe.run();
         checker.verify_world(&universe);
 
-        let satisfaction = universe.power_satisfaction(network_id);
+        let satisfaction = universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0);
         if satisfaction < POWER_SCALE {
             saw_partial_satisfaction = true;
         }
@@ -207,12 +235,20 @@ fn fuel_generator_adds_capacity() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Constant 100
 
@@ -253,7 +289,10 @@ fn fuel_generator_adds_capacity() {
         let is_online = guard.factory_arrays().state(gen_id).unwrap().is_online;
         drop(guard);
 
-        let satisfaction = universe.power_satisfaction(network_id);
+        let satisfaction = universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0);
 
         if is_online {
             saw_fuel_generator_online = true;
@@ -296,12 +335,20 @@ fn fuel_generator_increases_capacity_headroom() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator providing exactly enough
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist"); // Covers 2 consumers exactly
 
@@ -331,7 +378,10 @@ fn fuel_generator_increases_capacity_headroom() {
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     universe.run();
     checker.verify_world(&universe);
-    let initial_satisfaction = universe.power_satisfaction(network_id);
+    let initial_satisfaction = universe
+        .world(network_id.world)
+        .map(|w| w.power_satisfaction(network_id))
+        .unwrap_or(0);
     assert_eq!(
         initial_satisfaction, POWER_SCALE,
         "Initial satisfaction should be 100%"
@@ -358,7 +408,10 @@ fn fuel_generator_increases_capacity_headroom() {
     );
 
     // Satisfaction should still be 100% (now with extra headroom)
-    let final_satisfaction = universe.power_satisfaction(network_id);
+    let final_satisfaction = universe
+        .world(network_id.world)
+        .map(|w| w.power_satisfaction(network_id))
+        .unwrap_or(0);
     assert_eq!(
         final_satisfaction, POWER_SCALE,
         "Satisfaction should remain 100% with extra capacity"

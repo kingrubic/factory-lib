@@ -47,12 +47,20 @@ fn build_test_registry(max_id: SlotLimitConfigId) -> SlotLimitConfigRegistry {
 }
 
 fn create_segment_power_network(universe: &mut Universe) -> (PowerNodeRef, PowerNetworkRef) {
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 500);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(500);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("power node should exist");
     (power_node_id, network_id)

@@ -37,7 +37,10 @@ fn empty_segment_can_compile() {
 fn single_source_factory_can_compile() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -75,11 +78,17 @@ fn single_source_factory_can_compile() {
 fn multiple_networks_prevents_compilation() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network_a = universe
         .network_for_node(power_node_a)
         .expect("power node should have network");
-    let power_node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network_b = universe
         .network_for_node(power_node_b)
         .expect("power node should have network");
@@ -136,7 +145,10 @@ fn decompile_on_no_power() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -169,6 +181,8 @@ fn decompile_on_no_power() {
 
     // Initialize network (needed since empty networks start at 0%)
     universe
+        .world_mut(network_id.world)
+        .unwrap()
         .power_network_mut(network_id)
         .expect("network should exist")
         .update(0, &[]);
@@ -177,7 +191,10 @@ fn decompile_on_no_power() {
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..20 {
         segment.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -191,7 +208,10 @@ fn decompile_on_no_power() {
     // Run one tick with full power
     segment.set_network_satisfactions(&[1024]);
     {
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
     }
@@ -200,7 +220,10 @@ fn decompile_on_no_power() {
     // Run a tick with zero power - should decompile
     segment.set_network_satisfactions(&[0]); // No power
     {
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
     }
@@ -216,7 +239,10 @@ fn decompile_restores_state() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -236,7 +262,10 @@ fn decompile_restores_state() {
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -249,7 +278,10 @@ fn decompile_restores_state() {
     // Run a few ticks in compiled mode
     for _ in 0..5 {
         segment.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -262,7 +294,10 @@ fn decompile_restores_state() {
     // Verify we can continue running in interpreted mode
     let tick_before = segment.current_tick();
     segment.set_network_satisfactions(&[1024]);
-    let network_ref = universe.power_network(network_id).unwrap();
+    let network_ref = universe
+        .world(network_id.world)
+        .and_then(|w| w.power_network(network_id))
+        .unwrap();
     segment.prepare_sync_bitmaps();
     segment.run(&[network_ref], &config, &registry);
     assert!(
@@ -277,7 +312,10 @@ fn compiled_advances_tick_counter() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -296,7 +334,10 @@ fn compiled_advances_tick_counter() {
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..5 {
         segment.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -309,7 +350,10 @@ fn compiled_advances_tick_counter() {
     // Run 10 ticks in compiled mode
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -329,7 +373,10 @@ fn factory_classification() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -364,6 +411,8 @@ fn factory_classification() {
 
     // Initialize network satisfaction (needed since empty networks start at 0%)
     universe
+        .world_mut(network_id.world)
+        .unwrap()
         .power_network_mut(network_id)
         .expect("network should exist")
         .update(0, &[]);
@@ -373,7 +422,10 @@ fn factory_classification() {
     for _ in 0..20 {
         segment.set_network_satisfactions(&[1024]);
 
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -410,7 +462,10 @@ fn compilation_captures_factory_state() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -430,7 +485,10 @@ fn compilation_captures_factory_state() {
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -460,11 +518,17 @@ fn compilation_captures_factory_state() {
 fn can_compile_reports_errors() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network_a = universe
         .network_for_node(power_node_a)
         .expect("power node should have network");
-    let power_node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network_b = universe
         .network_for_node(power_node_b)
         .expect("power node should have network");
@@ -512,7 +576,10 @@ fn can_compile_reports_errors() {
 fn compile_idempotent() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -541,7 +608,10 @@ fn compile_idempotent() {
 fn decompile_reason_topology_changed() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -617,7 +687,10 @@ fn balanced_chain_compiles() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -642,7 +715,10 @@ fn balanced_chain_compiles() {
     let mut checker = BeltOrderChecker::from_segment(&segment);
     for _ in 0..30 {
         segment.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -660,7 +736,10 @@ fn balanced_chain_compiles() {
     // Run in compiled mode
     for _ in 0..10 {
         segment.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment.prepare_sync_bitmaps();
         segment.run(&[network_ref], &config, &registry);
         checker.verify_segment(&segment);
@@ -682,7 +761,10 @@ fn compiled_vs_interpreted_output_equivalence() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -711,7 +793,10 @@ fn compiled_vs_interpreted_output_equivalence() {
     for _ in 0..prime_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
         compiled.prepare_sync_bitmaps();
@@ -737,7 +822,10 @@ fn compiled_vs_interpreted_output_equivalence() {
     for tick in 0..test_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
         compiled.prepare_sync_bitmaps();
@@ -783,7 +871,10 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -816,7 +907,10 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     for _ in 0..prime_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
         compiled.prepare_sync_bitmaps();
@@ -833,7 +927,10 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     for _ in 0..test_ticks {
         interpreted.set_network_satisfactions(&[1024]);
         compiled.set_network_satisfactions(&[1024]);
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         interpreted.prepare_sync_bitmaps();
         interpreted.run(&[network_ref], &config, &registry);
         compiled.prepare_sync_bitmaps();

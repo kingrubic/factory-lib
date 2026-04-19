@@ -28,13 +28,30 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two power nodes, connected into one network
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
 
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Segment: factory 0 (consumer on node_a) → storage 0
     //          factory 1 (consumer on node_b) → storage 1
@@ -64,7 +81,11 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     assert!(items_b_before > 0, "Factory B should have produced items");
 
     // Split the network
-    let result = universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
     assert!(result.disconnection.did_split());
 
     // Check satisfaction on both sides
@@ -75,8 +96,14 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     // Run one tick so satisfaction recalculates
     run_checked(&mut universe, segment_id, 1);
 
-    let sat_a = universe.power_satisfaction(net_a);
-    let sat_b = universe.power_satisfaction(net_b);
+    let sat_a = universe
+        .world(net_a.world)
+        .map(|w| w.power_satisfaction(net_a))
+        .unwrap_or(0);
+    let sat_b = universe
+        .world(net_b.world)
+        .map(|w| w.power_satisfaction(net_b))
+        .unwrap_or(0);
     assert_eq!(
         sat_a, POWER_SCALE,
         "Node A side should have 100% (has generator)"
@@ -111,13 +138,30 @@ fn split_transfers_online_consumption_correctly() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 300);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(300);
 
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Factory 0: consumer on node_a (100W), factory 1: consumer on node_b (150W)
     let segment = SegmentBuilder::new()
@@ -159,7 +203,11 @@ fn split_transfers_online_consumption_correctly() {
     }
 
     // Split
-    let result = universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
     assert!(result.disconnection.did_split());
 
     // The affected factories should include the factory on node_b
@@ -173,7 +221,10 @@ fn split_transfers_online_consumption_correctly() {
 
     // Network A: 300W gen, 100W consumption → 100%
     let net_a = universe.network_for_node(node_a).unwrap();
-    let sat_a = universe.power_satisfaction(net_a);
+    let sat_a = universe
+        .world(net_a.world)
+        .map(|w| w.power_satisfaction(net_a))
+        .unwrap_or(0);
     assert_eq!(
         sat_a, POWER_SCALE,
         "Network A should have 100% satisfaction"
@@ -181,7 +232,10 @@ fn split_transfers_online_consumption_correctly() {
 
     // Network B: 0W gen, 150W consumption → 0%
     let net_b = universe.network_for_node(node_b).unwrap();
-    let sat_b = universe.power_satisfaction(net_b);
+    let sat_b = universe
+        .world(net_b.world)
+        .map(|w| w.power_satisfaction(net_b))
+        .unwrap_or(0);
     assert_eq!(
         sat_b, 0,
         "Network B should have 0% satisfaction (no generator)"
@@ -195,13 +249,30 @@ fn split_mid_cycle_factory_stalls_without_power() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100);
 
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Long-cycle consumer on node_b
     let segment = SegmentBuilder::new()
@@ -228,7 +299,11 @@ fn split_mid_cycle_factory_stalls_without_power() {
     }
 
     // Split — consumer loses power
-    universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Run 200 more ticks — factory should never complete
     run_checked(&mut universe, segment_id, 200);
@@ -247,16 +322,44 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Triangle: A-B, B-C, C-A
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let node_c = universe.add_power_node(universe.sole_world().unwrap());
-    universe.connect_power_nodes(node_a, node_b).unwrap();
-    universe.connect_power_nodes(node_b, node_c).unwrap();
-    universe.connect_power_nodes(node_c, node_a).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_c = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .connect_power_nodes(node_b, node_c)
+        .unwrap();
+    universe
+        .world_mut(node_c.world)
+        .unwrap()
+        .connect_power_nodes(node_c, node_a)
+        .unwrap();
 
     let network = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Consumer on node_c
     let segment = SegmentBuilder::new()
@@ -278,11 +381,18 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     assert!(items_before > 0, "Factory should be producing");
 
     // Disconnect A-B (no split — still connected via C)
-    let result = universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
     assert!(!result.disconnection.did_split());
 
     // Satisfaction should be unchanged
-    let sat = universe.power_satisfaction(network);
+    let sat = universe
+        .world(network.world)
+        .map(|w| w.power_satisfaction(network))
+        .unwrap_or(0);
     assert_eq!(sat, POWER_SCALE, "Satisfaction should remain 100%");
 
     // Run more ticks — factory should keep producing at the same rate
@@ -313,15 +423,35 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
 
     // Create node_b FIRST so it gets the lower PowerNetworkId.
     // Its network will survive the merge, preserving its 100W generator.
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
-    universe.attach_passive_generator(_gen, node_b).unwrap();
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100);
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_b)
+        .unwrap();
 
     // Node A: weak generator (50W), consumer needs 100W → 50% satisfaction
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let net_a = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Consumer with 100-tick cycle on node_a at 50% power
     let segment = SegmentBuilder::new()
@@ -341,19 +471,29 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
         checker.verify_world(&universe);
     }
 
-    let sat_before = universe.power_satisfaction(net_a);
+    let sat_before = universe
+        .world(net_a.world)
+        .map(|w| w.power_satisfaction(net_a))
+        .unwrap_or(0);
     assert_eq!(sat_before, POWER_SCALE / 2, "Should be at 50% before merge");
 
     // Merge networks: net_b (lower ID, 100W gen) absorbs net_a (higher ID, 50W gen transferred).
     // Surviving network has 150W gen, 100W consumption → 100%.
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Run one tick for satisfaction recalc
     universe.run();
     checker.verify_world(&universe);
 
     let merged_net = universe.network_for_node(node_a).unwrap();
-    let sat_after = universe.power_satisfaction(merged_net);
+    let sat_after = universe
+        .world(merged_net.world)
+        .map(|w| w.power_satisfaction(merged_net))
+        .unwrap_or(0);
     assert_eq!(sat_after, POWER_SCALE, "Should be at 100% after merge");
 
     // Count ticks to first production
@@ -395,12 +535,25 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Node A: 100W generator, 100W consumer → 100%
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100);
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Node B: no generator, 100W consumer → 0%
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
 
     // Factory 0 on node_a, factory 1 on node_b, each with storage
     let segment = SegmentBuilder::new()
@@ -430,13 +583,20 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 
     // Merge: 100W gen, 200W cons → 50%
     // Node A has lower ID, so net_a survives. Node B has no generator to lose.
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Run more ticks
     run_checked(&mut universe, segment_id, 50);
 
     let merged_net = universe.network_for_node(node_a).unwrap();
-    let sat = universe.power_satisfaction(merged_net);
+    let sat = universe
+        .world(merged_net.world)
+        .map(|w| w.power_satisfaction(merged_net))
+        .unwrap_or(0);
     assert_eq!(sat, POWER_SCALE / 2, "Merged network should be at 50%");
 
     // Factory B should now have produced items (woke from 0 → 50%)
@@ -469,14 +629,34 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: 200W gen, 100W consumer
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Network B: 200W gen, 100W consumer
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
-    universe.attach_passive_generator(_gen, node_b).unwrap();
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_b)
+        .unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(node_a, 100))
@@ -505,13 +685,20 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
 
     // Merge: net_a (lower ID) survives with 200W gen. net_b absorbed (200W gen transferred).
     // Result: 400W gen / 200W cons → still 100%.
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Run one tick
     run_checked(&mut universe, segment_id, 1);
 
     let merged_net = universe.network_for_node(node_a).unwrap();
-    let sat = universe.power_satisfaction(merged_net);
+    let sat = universe
+        .world(merged_net.world)
+        .map(|w| w.power_satisfaction(merged_net))
+        .unwrap_or(0);
     assert_eq!(sat, POWER_SCALE, "Merged network should remain at 100%");
 
     // Run more ticks — both should keep producing
@@ -547,9 +734,19 @@ fn remove_node_detaches_mid_cycle_factory() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
-    universe.attach_passive_generator(_gen, node).unwrap();
+    let node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
+    universe
+        .world_mut(node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node)
+        .unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(node, 100))
@@ -570,7 +767,11 @@ fn remove_node_detaches_mid_cycle_factory() {
     assert!(items_before > 0, "Factory should have produced items");
 
     // Remove the node — factory becomes detached, generator is also removed
-    universe.remove_power_node(node).unwrap();
+    universe
+        .world_mut(node.world)
+        .unwrap()
+        .remove_power_node(node)
+        .unwrap();
 
     // Run more ticks — the factory has stale network config but the network
     // now has 0 production (generator was removed with the node), so the
@@ -600,16 +801,40 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Chain: A - B - C. Generator only on A's side.
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    let node_c = universe.add_power_node(universe.sole_world().unwrap());
-    universe.connect_power_nodes(node_a, node_b).unwrap();
-    universe.connect_power_nodes(node_b, node_c).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_c = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .connect_power_nodes(node_b, node_c)
+        .unwrap();
 
     // Generator on the unified network (ends up on the original network,
     // which is node_a's since it has the lowest ID)
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Consumer on A and consumer on C
     let segment = SegmentBuilder::new()
@@ -640,7 +865,11 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     // Disconnect A-B: splits the network.
     // Node A's side keeps the original network (with generators).
     // Node B+C's side gets a new network with no generators.
-    let result = universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    let result = universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
     assert!(result.disconnection.did_split());
 
     // Run more ticks
@@ -654,14 +883,20 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     );
 
     // A side has generator → continues
-    let sat_a = universe.power_satisfaction(net_a_after);
+    let sat_a = universe
+        .world(net_a_after.world)
+        .map(|w| w.power_satisfaction(net_a_after))
+        .unwrap_or(0);
     assert_eq!(
         sat_a, POWER_SCALE,
         "A side should have 100% (has generator)"
     );
 
     // C side has no generator → stalls
-    let sat_c = universe.power_satisfaction(net_c_after);
+    let sat_c = universe
+        .world(net_c_after.world)
+        .map(|w| w.power_satisfaction(net_c_after))
+        .unwrap_or(0);
     assert_eq!(sat_c, 0, "C side should have 0% (no generator)");
 
     let items_a_after = universe
@@ -690,13 +925,30 @@ fn remove_node_surviving_network_inherits_generator() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     let network = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
-    universe.attach_passive_generator(_gen, node_b).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_b)
+        .unwrap();
 
     // Consumer on node_b
     let segment = SegmentBuilder::new()
@@ -718,7 +970,11 @@ fn remove_node_surviving_network_inherits_generator() {
     assert!(items_before > 0, "Factory should be producing");
 
     // Remove node_a → node_b's network keeps its generator
-    universe.remove_power_node(node_a).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .remove_power_node(node_a)
+        .unwrap();
 
     let net_b = universe.network_for_node(node_b).unwrap();
     assert_ne!(net_b, network, "Node B should be on a new network ID");
@@ -727,7 +983,10 @@ fn remove_node_surviving_network_inherits_generator() {
     run_checked(&mut universe, segment_id, 30);
 
     // The surviving network keeps the generator → full satisfaction
-    let sat_b = universe.power_satisfaction(net_b);
+    let sat_b = universe
+        .world(net_b.world)
+        .map(|w| w.power_satisfaction(net_b))
+        .unwrap_or(0);
     assert_eq!(sat_b, 1024, "Surviving network keeps its generator");
 
     // Factory continues producing
@@ -750,13 +1009,30 @@ fn split_affects_factories_across_segments() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 200);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(200);
 
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Segment 1: consumer on node_a
     let segment1 = SegmentBuilder::new()
@@ -792,7 +1068,11 @@ fn split_affects_factories_across_segments() {
     assert!(items_s2_before > 0, "Segment 2 factory should produce");
 
     // Split
-    universe.disconnect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .disconnect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Run more ticks
     run_checked_multi(&mut universe, &[seg1_id, seg2_id], 50);
@@ -843,8 +1123,14 @@ fn fuel_generator_merge_provides_power_to_consumer() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two disconnected power nodes
-    let node_a = universe.add_power_node(universe.sole_world().unwrap()); // generator's node
-    let node_b = universe.add_power_node(universe.sole_world().unwrap()); // consumer's node
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    }; // generator's node
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    }; // consumer's node
 
     let net_b = universe.network_for_node(node_b).unwrap();
 
@@ -892,13 +1178,20 @@ fn fuel_generator_merge_provides_power_to_consumer() {
         "Consumer should produce nothing without power connection"
     );
     assert_eq!(
-        universe.power_satisfaction(net_b),
+        universe
+            .world(net_b.world)
+            .map(|w| w.power_satisfaction(net_b))
+            .unwrap_or(0),
         0,
         "Consumer network should have 0% satisfaction"
     );
 
     // Connect the two nodes — merge networks
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Run 50 more ticks — consumer should now have power and produce items
     for _ in 0..50 {
@@ -907,7 +1200,10 @@ fn fuel_generator_merge_provides_power_to_consumer() {
     }
 
     let merged_net = universe.network_for_node(node_b).unwrap();
-    let sat_after = universe.power_satisfaction(merged_net);
+    let sat_after = universe
+        .world(merged_net.world)
+        .map(|w| w.power_satisfaction(merged_net))
+        .unwrap_or(0);
     assert_eq!(
         sat_after, POWER_SCALE,
         "Merged network should have 100% satisfaction"
@@ -937,8 +1233,14 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two disconnected power nodes
-    let node_a = universe.add_power_node(universe.sole_world().unwrap()); // generator's node
-    let node_b = universe.add_power_node(universe.sole_world().unwrap()); // consumer's node
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    }; // generator's node
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    }; // consumer's node
 
     // Segment with limited fuel (3 items = 3 generator cycles of 5 ticks each = 15 ticks of power)
     let segment = SegmentBuilder::new()
@@ -974,7 +1276,11 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
     }
 
     // Connect nodes
-    universe.connect_power_nodes(node_a, node_b).unwrap();
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .connect_power_nodes(node_a, node_b)
+        .unwrap();
 
     // Run enough ticks for fuel to deplete and power to stop.
     // 3 fuel items × 5 tick cycle = 15 ticks of generator operation.
@@ -986,7 +1292,10 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
 
     // After fuel depletion, satisfaction should be 0%
     let merged_net = universe.network_for_node(node_b).unwrap();
-    let final_sat = universe.power_satisfaction(merged_net);
+    let final_sat = universe
+        .world(merged_net.world)
+        .map(|w| w.power_satisfaction(merged_net))
+        .unwrap_or(0);
     assert_eq!(
         final_sat, 0,
         "Satisfaction should be 0% after fuel depletion (no phantom power)"
@@ -1030,7 +1339,10 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let node = universe.add_power_node(universe.sole_world().unwrap());
+    let node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network = universe.network_for_node(node).unwrap();
 
     // Segment: fuel storage → fuel generator (on node)
@@ -1062,7 +1374,10 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
     }
 
     assert_eq!(
-        universe.power_satisfaction(network),
+        universe
+            .world(network.world)
+            .map(|w| w.power_satisfaction(network))
+            .unwrap_or(0),
         POWER_SCALE,
         "Network should be at 100% satisfaction before detach"
     );
@@ -1070,10 +1385,9 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
     // Detach the running generator
     let gen_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     universe
-        .detach_from_power(
-            universe.sole_world().unwrap(),
-            PoweredEntityId::Factory(gen_ref),
-        )
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .detach_from_power(PoweredEntityId::Factory(gen_ref))
         .expect("detach should succeed");
 
     // Run a few ticks for satisfaction to recalculate
@@ -1082,7 +1396,10 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
         checker.verify_world(&universe);
     }
 
-    let sat_after = universe.power_satisfaction(network);
+    let sat_after = universe
+        .world(network.world)
+        .map(|w| w.power_satisfaction(network))
+        .unwrap_or(0);
     assert_eq!(
         sat_after, 0,
         "Satisfaction should be 0% after detaching generator (got {}, not u64::MAX underflow)",
@@ -1109,9 +1426,19 @@ fn disconnect_splits_network_with_running_fuel_generator() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two connected nodes — one network
-    let node_gen = universe.add_power_node(universe.sole_world().unwrap());
-    let node_con = universe.add_power_node(universe.sole_world().unwrap());
-    universe.connect_power_nodes(node_gen, node_con).unwrap();
+    let node_gen = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let node_con = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    universe
+        .world_mut(node_gen.world)
+        .unwrap()
+        .connect_power_nodes(node_gen, node_con)
+        .unwrap();
 
     // Segment: fuel storage → fuel generator (on node_gen)
     //          consumer (on node_con) → output storage
@@ -1143,13 +1470,20 @@ fn disconnect_splits_network_with_running_fuel_generator() {
 
     let merged_net = universe.network_for_node(node_con).unwrap();
     assert_eq!(
-        universe.power_satisfaction(merged_net),
+        universe
+            .world(merged_net.world)
+            .map(|w| w.power_satisfaction(merged_net))
+            .unwrap_or(0),
         POWER_SCALE,
         "Merged network should have 100% satisfaction before disconnect"
     );
 
     // Disconnect — splits generator and consumer into separate networks
-    universe.disconnect_power_nodes(node_gen, node_con).unwrap();
+    universe
+        .world_mut(node_gen.world)
+        .unwrap()
+        .disconnect_power_nodes(node_gen, node_con)
+        .unwrap();
 
     // Run a few ticks for satisfaction to recalculate
     for _ in 0..5 {
@@ -1159,7 +1493,10 @@ fn disconnect_splits_network_with_running_fuel_generator() {
 
     // Consumer's network (node_con) should have 0% — no generators
     let consumer_net = universe.network_for_node(node_con).unwrap();
-    let consumer_sat = universe.power_satisfaction(consumer_net);
+    let consumer_sat = universe
+        .world(consumer_net.world)
+        .map(|w| w.power_satisfaction(consumer_net))
+        .unwrap_or(0);
     assert_eq!(
         consumer_sat, 0,
         "Consumer network should be 0% after split (got {}, not u64::MAX underflow)",
@@ -1168,7 +1505,10 @@ fn disconnect_splits_network_with_running_fuel_generator() {
 
     // Generator's network (node_gen) should retain capacity
     let gen_net = universe.network_for_node(node_gen).unwrap();
-    let gen_sat = universe.power_satisfaction(gen_net);
+    let gen_sat = universe
+        .world(gen_net.world)
+        .map(|w| w.power_satisfaction(gen_net))
+        .unwrap_or(0);
     assert_eq!(
         gen_sat, POWER_SCALE,
         "Generator network should be at 100% (no consumers, fully satisfied)"

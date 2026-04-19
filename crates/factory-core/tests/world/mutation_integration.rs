@@ -27,9 +27,19 @@ fn extend_belt_mid_simulation_preserves_flow() {
     use factory_core::world::mutation::ConnectionTarget;
 
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -101,9 +111,19 @@ fn extend_belt_mid_simulation_preserves_flow() {
 #[test]
 fn shrink_belt_mid_simulation_resumes_flow() {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Use a longer belt so shrinking doesn't remove the whole thing
@@ -169,9 +189,19 @@ fn shrink_belt_mid_simulation_resumes_flow() {
 fn remove_factory_cleans_up_power_and_fluid() {
     let mut universe = Universe::new_sequential();
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -288,7 +318,10 @@ fn remove_factory_cleans_up_power_and_fluid() {
 fn remove_fuel_generator_reports_offline() {
     let mut universe = Universe::new_sequential();
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let power_network = universe.network_for_node(power_node).unwrap();
     // No passive generator — only the fuel generator supplies power
 

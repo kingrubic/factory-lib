@@ -529,14 +529,21 @@ fn main() {
     let mut power_nodes: Vec<PowerNodeRef> = Vec::new();
     let mut power_nets: Vec<PowerNetworkRef> = Vec::new();
     for _ in 0..8 {
-        let node = universe.add_power_node(universe.sole_world().unwrap());
+        let node = {
+            let __w = universe.sole_world().unwrap();
+            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+        };
         let net = universe.network_for_node(node).unwrap();
         // Generous power budget (factories run at full speed)
-        let pg = universe.add_passive_generator(
-            universe.sole_world().unwrap(),
-            ((n as u64) * ENERGY_PER_TICK * 20) as u32,
-        );
-        universe.attach_passive_generator(pg, node).unwrap();
+        let pg = universe
+            .world_mut(universe.sole_world().unwrap())
+            .unwrap()
+            .add_passive_generator(((n as u64) * ENERGY_PER_TICK * 20) as u32);
+        universe
+            .world_mut(node.world)
+            .unwrap()
+            .attach_passive_generator(pg, node)
+            .unwrap();
         power_nodes.push(node);
         power_nets.push(net);
     }

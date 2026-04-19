@@ -24,35 +24,41 @@
 //! `ActivePowerBufferId`, `PassiveGeneratorId`) route directly through the
 //! per-world arrays and cannot cross-pollinate.
 //!
-//! # Session scope
+//! # History
 //!
-//! Phase 4 Session 1 lands the struct definitions, segment + power methods,
-//! and every handle-taking read method. Phase 4 Session 2+ migrates the
-//! remaining fluid/storage/factory-buffer/station mutations and then deletes
-//! [`super::power_forwarding`] — the flat-shim layer this facade replaces.
+//! Phase 4 Session 1 added the struct definitions, segment + power methods,
+//! and every handle-taking read method. Session 2 added the remaining
+//! fluid/storage/factory-buffer/station mutations and deleted the
+//! `power_forwarding` flat-shim layer this facade replaced.
 
 use std::sync::{Arc, Mutex};
 
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId,
-    FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeRef, FluidVolume, GlobalPosition,
-    ItemType, PassiveConsumerId, PassiveGeneratorId, PowerNetworkId, PowerNetworkRef, PowerNodeId,
-    PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef,
-    TransportMode, WorldCoords, WorldId,
+    FactoryFluidPort, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
+    FluidRate, FluidTankId, FluidVolume, GlobalPosition, ItemType, PassiveConsumerId,
+    PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNetworkRef, PowerNodeId,
+    PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
+    StationSlotId, StorageRef, TransportMode, WorldCoords, WorldId,
 };
 
 use super::mutation::{CommitResult, MutationError, SegmentMutation};
-use super::orchestrator::{AddSegmentError, InsertError, Universe, World};
+use super::orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
 use super::segment::Segment;
-use crate::drone::StationInfo;
-use crate::fluid::FluidNetworkStats;
-use crate::logistics::{ObservedStorageState, RouterInfo};
+use crate::drone::{DroneError, StationInfo};
+use crate::fluid::{
+    FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidFlushResult,
+    FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
+    PassiveFluidSourceError,
+};
+use crate::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack, StorageMode};
 use crate::power::{
     ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
     NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PassiveGeneratorError,
     PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError,
 };
+use crate::production::factory::FactoryBufferPort;
 use crate::production::{FactoryBufferInfo, FactoryStatus};
 
 // =============================================================================
@@ -61,10 +67,9 @@ use crate::production::{FactoryBufferInfo, FactoryStatus};
 
 /// Immutable, world-scoped view of [`Universe`] state.
 ///
-/// Constructed via [`Universe::world_view`] (Session 1) / [`Universe::world`]
-/// (post-Session-2). Methods that take a cross-segment reference
-/// (`FactoryRef`, `BeltRef`, …) return `None` on world-mismatch instead of
-/// silently routing to a different world's data.
+/// Constructed via [`Universe::world`]. Methods that take a cross-segment
+/// reference (`FactoryRef`, `BeltRef`, …) return `None` on world-mismatch
+/// instead of silently routing to a different world's data.
 pub struct WorldRef<'a> {
     universe: &'a Universe,
     world_id: WorldId,
@@ -72,9 +77,9 @@ pub struct WorldRef<'a> {
 }
 
 impl<'a> WorldRef<'a> {
-    /// Crate-private constructor. External callers use [`Universe::world_view`].
+    /// Crate-private constructor. External callers use [`Universe::world`].
     pub(super) fn new(universe: &'a Universe, world_id: WorldId) -> Option<Self> {
-        let world = universe.world(world_id)?;
+        let world = universe.world_data(world_id)?;
         Some(Self {
             universe,
             world_id,
@@ -98,9 +103,6 @@ impl<'a> WorldRef<'a> {
     /// inside `factory-core` that need direct access to `&World` methods not
     /// yet re-exposed through the facade. External callers should extend the
     /// facade surface instead of using this.
-    ///
-    /// Unused in Session 1 (additive); Session 2 call-site migration wires
-    /// this up where internal code currently uses `Universe::world(id)?`.
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn world_data(&self) -> &'a World {
@@ -325,6 +327,30 @@ impl<'a> WorldRef<'a> {
         self.world.power_satisfaction(network.local)
     }
 
+    /// Current power production for a network (J/tick).
+    pub fn production(&self, network: PowerNetworkRef) -> Option<factory_types::Power> {
+        if network.world != self.world_id {
+            return None;
+        }
+        self.world.production(network.local)
+    }
+
+    /// Total power consumption for a network (J/tick).
+    pub fn consumption(&self, network: PowerNetworkRef) -> Option<factory_types::Power> {
+        if network.world != self.world_id {
+            return None;
+        }
+        self.world.consumption(network.local)
+    }
+
+    /// Theoretical maximum capacity for a network (J/tick).
+    pub fn capacity(&self, network: PowerNetworkRef) -> Option<factory_types::Power> {
+        if network.world != self.world_id {
+            return None;
+        }
+        self.world.capacity(network.local)
+    }
+
     pub fn network_stats(&self, network: PowerNetworkRef) -> Option<NetworkStats> {
         if network.world != self.world_id {
             return None;
@@ -491,12 +517,11 @@ pub struct WorldMut<'a> {
 }
 
 impl<'a> WorldMut<'a> {
-    /// Crate-private constructor. External callers use
-    /// [`Universe::world_view_mut`].
+    /// Crate-private constructor. External callers use [`Universe::world_mut`].
     pub(super) fn new(universe: &'a mut Universe, world_id: WorldId) -> Option<Self> {
         // Liveness check; a missing world id is a caller bug we want to catch
         // at construction time so downstream methods can elide re-checks.
-        universe.world(world_id)?;
+        universe.world_data(world_id)?;
         Some(Self { universe, world_id })
     }
 
@@ -517,15 +542,13 @@ impl<'a> WorldMut<'a> {
     #[inline]
     pub(crate) fn world_data_mut(&mut self) -> &mut World {
         self.universe
-            .world_mut(self.world_id)
+            .world_data_mut(self.world_id)
             .expect("world missing under &mut WorldMut")
     }
 
     /// Crate-private escape hatch — returns `&mut Universe`. Used by helpers
     /// that must reach universe-level state (`segment_to_world`,
     /// `next_segment`, cross-segment locks).
-    ///
-    /// Unused in Session 1 (additive); Session 2+ wires this up.
     #[allow(dead_code)]
     #[inline]
     pub(crate) fn universe_mut(&mut self) -> &mut Universe {
@@ -585,8 +608,16 @@ impl<'a> WorldMut<'a> {
         id: PowerNetworkId,
         network: PowerNetwork,
     ) -> Result<(), InsertError<PowerNetworkId>> {
-        self.universe
-            .insert_power_network(self.world_id, id, network)
+        self.world_data_mut().insert_power_network(id, network)
+    }
+
+    /// Returns a mutable reference to a power network in this world. Returns
+    /// `None` if the ref's world doesn't match this facade.
+    pub fn power_network_mut(&mut self, network: PowerNetworkRef) -> Option<&mut PowerNetwork> {
+        if network.world != self.world_id {
+            return None;
+        }
+        self.world_data_mut().power_network_mut(network.local)
     }
 
     // -------------------------------------------------------------------------
@@ -851,30 +882,413 @@ impl<'a> WorldMut<'a> {
     ) -> Result<(crate::power::cycle::PowerCycleId, CompactPower), PowerNodeError> {
         self.world_data_mut().remove_cyclic_generator(id)
     }
+
+    // -------------------------------------------------------------------------
+    // Fluid mutations. `FluidNetworkRef` / `FluidNodeRef` are segment-scoped;
+    // validate the segment belongs to this world before delegating.
+    // -------------------------------------------------------------------------
+
+    pub fn flush_fluid_network(
+        &mut self,
+        network: FluidNetworkRef,
+    ) -> Result<FluidFlushResult, FluidNetworkError> {
+        if !self.contains_segment(network.segment) {
+            return Err(FluidNetworkError::SegmentNotFound);
+        }
+        self.universe.flush_fluid_network(network)
+    }
+
+    pub fn add_fluid_node(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
+        if !self.contains_segment(segment_id) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.add_fluid_node(segment_id)
+    }
+
+    pub fn remove_fluid_node(
+        &mut self,
+        node: FluidNodeRef,
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        if !self.contains_segment(node.segment) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.remove_fluid_node(node)
+    }
+
+    pub fn connect_fluid_nodes(
+        &mut self,
+        a: FluidNodeRef,
+        b: FluidNodeRef,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        if !self.contains_segment(a.segment) || !self.contains_segment(b.segment) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.connect_fluid_nodes(a, b)
+    }
+
+    pub fn disconnect_fluid_nodes(
+        &mut self,
+        a: FluidNodeRef,
+        b: FluidNodeRef,
+    ) -> Result<FluidDisconnectionMutationResult, FluidNodeError> {
+        if !self.contains_segment(a.segment) || !self.contains_segment(b.segment) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.disconnect_fluid_nodes(a, b)
+    }
+
+    pub fn add_tank(
+        &mut self,
+        node: FluidNodeRef,
+        capacity: FluidVolume,
+    ) -> Result<FluidTankId, FluidNodeError> {
+        if !self.contains_segment(node.segment) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.add_tank(node, capacity)
+    }
+
+    pub fn remove_tank(
+        &mut self,
+        segment_id: SegmentId,
+        tank_id: FluidTankId,
+    ) -> Result<FluidVolume, FluidNodeError> {
+        if !self.contains_segment(segment_id) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.remove_tank(segment_id, tank_id)
+    }
+
+    pub fn add_passive_fluid_source(
+        &mut self,
+        segment_id: SegmentId,
+        rate: FluidRate,
+    ) -> Result<PassiveFluidSourceId, FluidNodeError> {
+        if !self.contains_segment(segment_id) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.add_passive_fluid_source(segment_id, rate)
+    }
+
+    pub fn remove_passive_fluid_source(
+        &mut self,
+        segment_id: SegmentId,
+        source_id: PassiveFluidSourceId,
+    ) -> Result<FluidRate, PassiveFluidSourceError> {
+        if !self.contains_segment(segment_id) {
+            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
+        }
+        self.universe
+            .remove_passive_fluid_source(segment_id, source_id)
+    }
+
+    pub fn attach_passive_fluid_source(
+        &mut self,
+        segment_id: SegmentId,
+        source_id: PassiveFluidSourceId,
+        node: FluidNodeId,
+    ) -> Result<(), FluidNodeError> {
+        if !self.contains_segment(segment_id) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe
+            .attach_passive_fluid_source(segment_id, source_id, node)
+    }
+
+    pub fn detach_passive_fluid_source(
+        &mut self,
+        segment_id: SegmentId,
+        source_id: PassiveFluidSourceId,
+    ) -> Result<(), PassiveFluidSourceError> {
+        if !self.contains_segment(segment_id) {
+            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
+        }
+        self.universe
+            .detach_passive_fluid_source(segment_id, source_id)
+    }
+
+    pub fn connect_fluid_input(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+        junction: FluidNodeRef,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        if !self.contains_segment(factory.segment) || !self.contains_segment(junction.segment) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe
+            .connect_fluid_input(factory, input_index, junction)
+    }
+
+    pub fn disconnect_fluid_input(
+        &mut self,
+        factory: FactoryRef,
+        input_index: usize,
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        if !self.contains_segment(factory.segment) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.disconnect_fluid_input(factory, input_index)
+    }
+
+    pub fn connect_fluid_output(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+        junction: FluidNodeRef,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        if !self.contains_segment(factory.segment) || !self.contains_segment(junction.segment) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe
+            .connect_fluid_output(factory, output_index, junction)
+    }
+
+    pub fn disconnect_fluid_output(
+        &mut self,
+        factory: FactoryRef,
+        output_index: usize,
+    ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        if !self.contains_segment(factory.segment) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.disconnect_fluid_output(factory, output_index)
+    }
+
+    pub fn connect_factory_fluid_ports(
+        &mut self,
+        port_a: FactoryFluidPort,
+        port_b: FactoryFluidPort,
+    ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        if !self.contains_segment(port_a.segment()) || !self.contains_segment(port_b.segment()) {
+            return Err(FluidNodeError::SegmentNotFound);
+        }
+        self.universe.connect_factory_fluid_ports(port_a, port_b)
+    }
+
+    // -------------------------------------------------------------------------
+    // Storage mutations.
+    // -------------------------------------------------------------------------
+
+    pub fn storage_set_slot(
+        &mut self,
+        storage: StorageRef,
+        index: usize,
+        stack: Stack,
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        if !self.contains_segment(storage.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+        }
+        self.universe.storage_set_slot(storage, index, stack)
+    }
+
+    pub fn storage_take_slot(
+        &mut self,
+        storage: StorageRef,
+        index: usize,
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        if !self.contains_segment(storage.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+        }
+        self.universe.storage_take_slot(storage, index)
+    }
+
+    pub fn storage_move_stack(
+        &mut self,
+        storage: StorageRef,
+        from: usize,
+        to: usize,
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        if !self.contains_segment(storage.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+        }
+        self.universe.storage_move_stack(storage, from, to)
+    }
+
+    pub fn storage_split_stack(
+        &mut self,
+        storage: StorageRef,
+        from: usize,
+        count: u16,
+        to: usize,
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        if !self.contains_segment(storage.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+        }
+        self.universe.storage_split_stack(storage, from, count, to)
+    }
+
+    pub fn storage_push_stacks(
+        &mut self,
+        storage: StorageRef,
+        stacks: &[Stack],
+    ) -> Result<Vec<Stack>, SegmentEntityError> {
+        if !self.contains_segment(storage.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+        }
+        self.universe.storage_push_stacks(storage, stacks)
+    }
+
+    pub fn storage_pull(
+        &mut self,
+        storage: StorageRef,
+        max_stacks: u32,
+        stack_size: u16,
+    ) -> Result<Vec<MultiStack>, SegmentEntityError> {
+        if !self.contains_segment(storage.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+        }
+        self.universe.storage_pull(storage, max_stacks, stack_size)
+    }
+
+    pub fn set_storage_mode(
+        &mut self,
+        storage: StorageRef,
+        mode: StorageMode,
+    ) -> Result<(), SegmentEntityError> {
+        if !self.contains_segment(storage.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+        }
+        self.universe.set_storage_mode(storage, mode)
+    }
+
+    pub fn set_storage_slot_limit_config_id(
+        &mut self,
+        storage: StorageRef,
+        config_id: SlotLimitConfigId,
+    ) -> Result<(), SegmentEntityError> {
+        if !self.contains_segment(storage.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+        }
+        self.universe
+            .set_storage_slot_limit_config_id(storage, config_id)
+    }
+
+    // -------------------------------------------------------------------------
+    // Factory buffer mutations. `Universe::factory_buffer_*` take `&self`, but
+    // we expose them on `WorldMut` for symmetry with other mutations.
+    // -------------------------------------------------------------------------
+
+    pub fn factory_buffer_push(
+        &mut self,
+        factory: FactoryRef,
+        port: FactoryBufferPort,
+        stack: Stack,
+    ) -> Result<u16, SegmentEntityError> {
+        if !self.contains_segment(factory.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(factory.segment));
+        }
+        self.universe.factory_buffer_push(factory, port, stack)
+    }
+
+    pub fn factory_buffer_pull(
+        &mut self,
+        factory: FactoryRef,
+        port: FactoryBufferPort,
+        count: u16,
+    ) -> Result<Option<Stack>, SegmentEntityError> {
+        if !self.contains_segment(factory.segment) {
+            return Err(SegmentEntityError::SegmentNotFound(factory.segment));
+        }
+        self.universe.factory_buffer_pull(factory, port, count)
+    }
+
+    // -------------------------------------------------------------------------
+    // Station mutations.
+    // -------------------------------------------------------------------------
+
+    /// Sets station coordinates. Silently no-ops when the segment is not in
+    /// this world (matches `Universe::set_station_coords`'s no-op-on-missing
+    /// segment behavior).
+    pub fn set_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
+        if !self.contains_segment(station.segment) {
+            return;
+        }
+        self.universe.set_station_coords(station, coords);
+    }
+
+    pub fn set_station_drone_count(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> Result<u16, DroneError> {
+        if !self.contains_segment(station.segment) {
+            return Err(DroneError::StationNotFound);
+        }
+        self.universe.set_station_drone_count(station, mode, count)
+    }
+
+    pub fn station_slot_add_items(
+        &mut self,
+        station: StationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        if !self.contains_segment(station.segment) {
+            return None;
+        }
+        self.universe
+            .station_slot_add_items(station, slot, quantity)
+    }
+
+    pub fn station_slot_remove_items(
+        &mut self,
+        station: StationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        if !self.contains_segment(station.segment) {
+            return None;
+        }
+        self.universe
+            .station_slot_remove_items(station, slot, quantity)
+    }
+
+    pub fn add_station_drones(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> Option<u16> {
+        if !self.contains_segment(station.segment) {
+            return None;
+        }
+        self.universe.add_station_drones(station, mode, count)
+    }
+
+    pub fn remove_station_drones(
+        &mut self,
+        station: StationRef,
+        mode: TransportMode,
+        count: u16,
+    ) -> Result<u16, DroneError> {
+        if !self.contains_segment(station.segment) {
+            return Err(DroneError::StationNotFound);
+        }
+        self.universe.remove_station_drones(station, mode, count)
+    }
 }
 
 // =============================================================================
-// Universe accessors — Session 1 uses `world_view` / `world_view_mut` names to
-// avoid colliding with the existing `world(id) -> Option<&World>` accessors.
-// Session 2 renames these to `world` / `world_mut` (breaking) once the old
-// accessors are removed and `power_forwarding` is deleted.
+// Universe accessors. The pre-Phase-4 `Universe::world` / `world_mut`
+// returning `Option<&World>` / `Option<&mut World>` were renamed to
+// `world_data` / `world_data_mut` (now `pub(crate)`) so these names belong to
+// the facade.
 // =============================================================================
 
 impl Universe {
     /// Returns a world-scoped read view, or `None` if the world id is unknown.
-    ///
-    /// Session 1 additive API. In Session 2 this replaces the current
-    /// [`Universe::world`] which returns `Option<&World>`.
-    pub fn world_view(&self, id: WorldId) -> Option<WorldRef<'_>> {
+    pub fn world(&self, id: WorldId) -> Option<WorldRef<'_>> {
         WorldRef::new(self, id)
     }
 
     /// Returns a world-scoped mutation view, or `None` if the world id is
     /// unknown.
-    ///
-    /// Session 1 additive API. In Session 2 this replaces the current
-    /// [`Universe::world_mut`] which returns `Option<&mut World>`.
-    pub fn world_view_mut(&mut self, id: WorldId) -> Option<WorldMut<'_>> {
+    pub fn world_mut(&mut self, id: WorldId) -> Option<WorldMut<'_>> {
         WorldMut::new(self, id)
     }
 }
@@ -884,10 +1298,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn world_view_returns_facade_for_live_world() {
+    fn world_returns_facade_for_live_world() {
         let universe = Universe::new_sequential();
         let sole = universe.sole_world().expect("single-world test");
-        let view = universe.world_view(sole).expect("world view");
+        let view = universe.world(sole).expect("world view");
         assert_eq!(view.id(), sole);
         assert_eq!(view.segment_count(), 0);
         assert_eq!(view.power_network_count(), 0);
@@ -899,7 +1313,7 @@ mod tests {
         let world_a = universe.sole_world().unwrap();
         let _world_b = universe.add_world(WorldCoords::default());
 
-        let view_a = universe.world_view(world_a).unwrap();
+        let view_a = universe.world(world_a).unwrap();
         // A SegmentId that belongs to neither world should be rejected.
         let fake_seg = SegmentId::new(u16::MAX - 1, 0);
         assert_eq!(view_a.factory_count(fake_seg), None);

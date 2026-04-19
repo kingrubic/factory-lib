@@ -734,7 +734,7 @@ fn handle_assign_client_impl(
         .flat_map(|&world_id| {
             universe
                 .world(world_id)
-                .map(|w| w.segment_ids().iter().copied().collect::<Vec<_>>())
+                .map(|w| w.segments().collect::<Vec<_>>())
                 .unwrap_or_default()
         })
         .collect();
@@ -1523,10 +1523,20 @@ mod tests {
 
     fn setup_with_segment() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
         let mut universe = Universe::new();
-        let power_node = universe.add_power_node(universe.sole_world().unwrap());
+        let power_node = {
+            let __w = universe.sole_world().unwrap();
+            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+        };
         let _network = universe.network_for_node(power_node).unwrap();
-        let pg = universe.add_passive_generator(universe.sole_world().unwrap(), 10000);
-        universe.attach_passive_generator(pg, power_node).unwrap();
+        let pg = universe
+            .world_mut(universe.sole_world().unwrap())
+            .unwrap()
+            .add_passive_generator(10000);
+        universe
+            .world_mut(power_node.world)
+            .unwrap()
+            .attach_passive_generator(pg, power_node)
+            .unwrap();
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()

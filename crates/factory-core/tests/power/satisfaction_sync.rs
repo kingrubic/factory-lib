@@ -21,12 +21,22 @@ fn satisfaction_increase_populates_changed_factories() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 50% power
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
@@ -45,16 +55,35 @@ fn satisfaction_increase_populates_changed_factories() {
         universe.run();
         checker.verify_world(&universe);
     }
-    assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
+    assert_eq!(
+        universe
+            .world(network.world)
+            .map(|w| w.power_satisfaction(network))
+            .unwrap_or(0),
+        POWER_SCALE / 2
+    );
 
     // Add more power → satisfaction jumps to 100%
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     universe.run();
     checker.verify_world(&universe);
 
-    assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
+    assert_eq!(
+        universe
+            .world(network.world)
+            .map(|w| w.power_satisfaction(network))
+            .unwrap_or(0),
+        POWER_SCALE
+    );
 
     let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
@@ -71,14 +100,29 @@ fn satisfaction_decrease_populates_changed_factories() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 100% power (two 50W generators so we can remove one)
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
-    let gen_to_remove = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
     universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
+    let gen_to_remove = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
         .attach_passive_generator(gen_to_remove, power_node)
         .unwrap();
 
@@ -99,17 +143,31 @@ fn satisfaction_decrease_populates_changed_factories() {
         universe.run();
         checker.verify_world(&universe);
     }
-    assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
+    assert_eq!(
+        universe
+            .world(network.world)
+            .map(|w| w.power_satisfaction(network))
+            .unwrap_or(0),
+        POWER_SCALE
+    );
 
     // Remove half the power → satisfaction drops to 50%
     universe
-        .remove_passive_generator(universe.sole_world().unwrap(), gen_to_remove)
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .remove_passive_generator(gen_to_remove)
         .unwrap();
 
     universe.run();
     checker.verify_world(&universe);
 
-    assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
+    assert_eq!(
+        universe
+            .world(network.world)
+            .map(|w| w.power_satisfaction(network))
+            .unwrap_or(0),
+        POWER_SCALE / 2
+    );
 
     let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
@@ -126,9 +184,19 @@ fn stable_satisfaction_has_empty_changed_factories() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
@@ -166,19 +234,44 @@ fn multi_network_mixed_changes_populates_both() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: starts at 50%, will increase to 100%
-    let node_a = universe.add_power_node(universe.sole_world().unwrap());
+    let node_a = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_a = universe.network_for_node(node_a).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
+    universe
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
 
     // Network B: starts at 100%, will decrease to 50%
     // (two 50W generators so we can remove one)
-    let node_b = universe.add_power_node(universe.sole_world().unwrap());
+    let node_b = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_b = universe.network_for_node(node_b).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, node_b).unwrap();
-    let gen_b_to_remove = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
     universe
+        .world_mut(node_b.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_b)
+        .unwrap();
+    let gen_b_to_remove = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
+    universe
+        .world_mut(node_b.world)
+        .unwrap()
         .attach_passive_generator(gen_b_to_remove, node_b)
         .unwrap();
 
@@ -206,17 +299,38 @@ fn multi_network_mixed_changes_populates_both() {
 
     // Network A: add power (50% → 100%)
     // Network B: remove power (100% → 50%)
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, node_a).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
     universe
-        .remove_passive_generator(universe.sole_world().unwrap(), gen_b_to_remove)
+        .world_mut(node_a.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node_a)
+        .unwrap();
+    universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .remove_passive_generator(gen_b_to_remove)
         .unwrap();
 
     universe.run();
     checker.verify_world(&universe);
 
-    assert_eq!(universe.power_satisfaction(network_a), POWER_SCALE);
-    assert_eq!(universe.power_satisfaction(network_b), POWER_SCALE / 2);
+    assert_eq!(
+        universe
+            .world(network_a.world)
+            .map(|w| w.power_satisfaction(network_a))
+            .unwrap_or(0),
+        POWER_SCALE
+    );
+    assert_eq!(
+        universe
+            .world(network_b.world)
+            .map(|w| w.power_satisfaction(network_b))
+            .unwrap_or(0),
+        POWER_SCALE / 2
+    );
 
     let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
@@ -237,12 +351,22 @@ fn non_consumer_factories_excluded_from_changed() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 50% satisfaction for the consumer
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Factory 0: consumer on the power network
     // Factory 1: no power role (unpowered, runs freely)
@@ -267,16 +391,35 @@ fn non_consumer_factories_excluded_from_changed() {
         universe.run();
         checker.verify_world(&universe);
     }
-    assert_eq!(universe.power_satisfaction(network), POWER_SCALE / 2);
+    assert_eq!(
+        universe
+            .world(network.world)
+            .map(|w| w.power_satisfaction(network))
+            .unwrap_or(0),
+        POWER_SCALE / 2
+    );
 
     // Increase satisfaction to 100%
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     universe.run();
     checker.verify_world(&universe);
 
-    assert_eq!(universe.power_satisfaction(network), POWER_SCALE);
+    assert_eq!(
+        universe
+            .world(network.world)
+            .map(|w| w.power_satisfaction(network))
+            .unwrap_or(0),
+        POWER_SCALE
+    );
 
     let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();

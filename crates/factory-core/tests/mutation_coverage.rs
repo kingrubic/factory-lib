@@ -1537,10 +1537,20 @@ fn remove_factory_cascade_then_continue_execution() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 1000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(1000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Two sources feeding the same storage
     let segment = SegmentBuilder::new()
@@ -1597,10 +1607,20 @@ fn remove_storage_cascade_then_continue_execution() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 1000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(1000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Two sources, each feeding a separate storage
     let segment = SegmentBuilder::new()
@@ -1658,10 +1678,20 @@ fn remove_router_cascade_then_continue_execution() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 1000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(1000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Source → Router (splitter) → [Storage A, Storage B]
     let segment = SegmentBuilder::new()
@@ -1734,10 +1764,20 @@ fn add_factory_to_running_segment_integrates_into_execution() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 2000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(2000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Start with an empty segment, add one source → storage via mutation
     let segment = empty_segment();
@@ -1839,10 +1879,20 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 1000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(1000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let segment = empty_segment();
     let segment_id = universe
@@ -1951,10 +2001,20 @@ fn remove_one_router_output_branch_other_continues() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 1000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(1000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Source → Router (splitter) → [Storage A (belt 1), Storage B (belt 2)]
     // Belt 0: source → router, Belt 1: router → storage 0, Belt 2: router → storage 1
@@ -2030,10 +2090,20 @@ fn lifecycle_add_run_remove_run() {
 
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 2000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(2000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let segment = empty_segment();
     let segment_id = universe

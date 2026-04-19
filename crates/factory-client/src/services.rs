@@ -271,7 +271,10 @@ impl ClientServices {
         for id in observed {
             let mut found = false;
             for (world_id, _) in universe.worlds_iter() {
-                if let Some(info) = universe.active_power_buffer_info(world_id, id) {
+                if let Some(info) = universe
+                    .world(world_id)
+                    .and_then(|w| w.active_power_buffer_info(id))
+                {
                     let entry = self.active_power_buffer_cache.get_or_create(id);
                     entry.sync(
                         info.capacity,
@@ -303,9 +306,11 @@ impl ClientServices {
             return;
         }
         // Same scan-all-worlds caveat as `sync_active_power_buffers`.
-        let info_opt = universe
-            .worlds_iter()
-            .find_map(|(world_id, _)| universe.active_power_buffer_info(world_id, id));
+        let info_opt = universe.worlds_iter().find_map(|(world_id, _)| {
+            universe
+                .world(world_id)
+                .and_then(|w| w.active_power_buffer_info(id))
+        });
         if let Some(info) = info_opt {
             let entry = self.active_power_buffer_cache.get_or_create(id);
             entry.sync(

@@ -27,10 +27,20 @@ impl TestHarness {
     /// Creates a harness with one server segment and N clients assigned to it.
     fn new(num_clients: usize) -> Self {
         let mut universe = Universe::new();
-        let power_node = universe.add_power_node(universe.sole_world().unwrap());
+        let power_node = {
+            let __w = universe.sole_world().unwrap();
+            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+        };
         let _network = universe.network_for_node(power_node).unwrap();
-        let pg = universe.add_passive_generator(universe.sole_world().unwrap(), 10000);
-        universe.attach_passive_generator(pg, power_node).unwrap();
+        let pg = universe
+            .world_mut(universe.sole_world().unwrap())
+            .unwrap()
+            .add_passive_generator(10000);
+        universe
+            .world_mut(power_node.world)
+            .unwrap()
+            .attach_passive_generator(pg, power_node)
+            .unwrap();
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let segment = SegmentBuilder::new()
@@ -377,10 +387,20 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 /// Helper to create a server with a production chain that produces items.
 fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let pg = universe.add_passive_generator(universe.sole_world().unwrap(), 100_000);
-    universe.attach_passive_generator(pg, power_node).unwrap();
+    let pg = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(pg, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let item_a = 1u16;
@@ -639,10 +659,20 @@ fn snapshot_replaces_load_segment_flow() {
 #[test]
 fn multiple_segments_snapshot_sync() {
     let mut universe = Universe::new();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let pg = universe.add_passive_generator(universe.sole_world().unwrap(), 100_000);
-    universe.attach_passive_generator(pg, power_node).unwrap();
+    let pg = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(pg, power_node)
+        .unwrap();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let item_a = 1u16;

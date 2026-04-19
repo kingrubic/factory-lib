@@ -17,10 +17,20 @@ const ITEM_B: ItemType = 2;
 /// Creates a universe with power and a drone network.
 fn setup_world() -> (Universe, PowerNodeRef, SlotLimitConfigId) {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     universe.add_drone_network();
     let cfg = universe.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
     (universe, power_node, cfg)

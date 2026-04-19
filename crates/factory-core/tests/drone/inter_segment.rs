@@ -97,12 +97,20 @@ fn add_processor_factory(
 /// Creates a power node and network for a single segment's factories and drones.
 /// Returns (PowerNodeId, PowerNetworkId).
 fn create_segment_power_network(universe: &mut Universe) -> (PowerNodeRef, PowerNetworkRef) {
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 500);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(500);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("power node should exist");
     (power_node_id, network_id)
@@ -426,12 +434,18 @@ fn drone_transfers_items_between_segments() {
 
     // Verify power networks are healthy
     assert_eq!(
-        universe.power_satisfaction(power_net_0),
+        universe
+            .world(power_net_0.world)
+            .map(|w| w.power_satisfaction(power_net_0))
+            .unwrap_or(0),
         POWER_SCALE,
         "Power network 0 should have 100% satisfaction"
     );
     assert_eq!(
-        universe.power_satisfaction(power_net_1),
+        universe
+            .world(power_net_1.world)
+            .map(|w| w.power_satisfaction(power_net_1))
+            .unwrap_or(0),
         POWER_SCALE,
         "Power network 1 should have 100% satisfaction"
     );
@@ -1271,12 +1285,20 @@ fn energy_depletion_mid_operation() {
     let mut universe = Universe::new();
 
     // Create a low-power network (limited generation)
-    let power_node_0 = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_0 = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let power_net_0 = universe
         .network_for_node(power_node_0)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 150);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(150);
     universe
+        .world_mut(power_node_0.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_0)
         .expect("power node should exist"); // Just enough for ~1-2 trips
 
@@ -1741,12 +1763,20 @@ fn power_satisfaction_impact_on_drone_operations() {
     let mut universe = Universe::new();
 
     // Create a power network with higher consumption than generation (50% satisfaction)
-    let power_node_0 = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_0 = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let power_net_0 = universe
         .network_for_node(power_node_0)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 250);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(250);
     universe
+        .world_mut(power_node_0.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_0)
         .expect("power node should exist"); // Lower generation
 
@@ -1816,7 +1846,10 @@ fn power_satisfaction_impact_on_drone_operations() {
     );
 
     // Verify power network is at reduced satisfaction
-    let _satisfaction = universe.power_satisfaction(power_net_0);
+    let _satisfaction = universe
+        .world(power_net_0.world)
+        .map(|w| w.power_satisfaction(power_net_0))
+        .unwrap_or(0);
     // Note: actual satisfaction depends on consumption patterns
     // Just verify transfers occurred under potentially constrained power
 }
@@ -2141,12 +2174,20 @@ fn no_global_fallback_for_local_trips() {
     let mut universe = Universe::new();
 
     // Create a low-power network
-    let power_node_0 = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_0 = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let power_net_0 = universe
         .network_for_node(power_node_0)
         .expect("power node should have network");
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100);
     universe
+        .world_mut(power_node_0.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_0)
         .expect("power node should exist"); // very low power
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);

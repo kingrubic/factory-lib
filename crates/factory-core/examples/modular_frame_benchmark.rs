@@ -519,7 +519,10 @@ fn main() {
     let mut universe = Universe::new_with_threads(config.thread_count);
 
     // Create power node and generator
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -527,8 +530,13 @@ fn main() {
     // Assume average 1.5x energy per factory (some are 2x for assemblers)
     let required_power = (total_factories as u64) * ENERGY_PER_TICK * 3 / 2;
     let with_headroom = (required_power as f64 * 1.2) as u64;
-    let pg = universe.add_passive_generator(universe.sole_world().unwrap(), with_headroom as u32);
+    let pg = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(with_headroom as u32);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(pg, power_node_id)
         .expect("node should exist");
 

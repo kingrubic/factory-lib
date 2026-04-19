@@ -48,7 +48,10 @@ fn production_chain_produces_items() {
 
     // Verify power satisfaction
     assert_eq!(
-        universe.power_satisfaction(network_id),
+        universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0),
         POWER_SCALE,
         "Power network should have 100% satisfaction"
     );

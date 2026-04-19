@@ -1102,7 +1102,7 @@ impl SegmentBuilder {
     /// ```ignore
     /// let mut universe = Universe::new();
     /// let world = universe.sole_world().unwrap();
-    /// let power_node = universe.add_power_node(world);
+    /// let power_node = { let __w = world; factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node()) };
     ///
     /// let segment = SegmentBuilder::new()
     ///     .factory(FactoryBuilder::source(1, 1, 5)
@@ -1114,7 +1114,7 @@ impl SegmentBuilder {
     pub fn build_for_world(self, universe: &Universe, world: factory_types::WorldId) -> Segment {
         let mut segment = self.build_with_registry(universe.slot_limit_registry());
 
-        let world_ref = universe.world(world).expect("world not found");
+        let world_ref = universe.world_data(world).expect("world not found");
         for idx in 0..segment.factory_count() {
             let factory_id = FactoryId::new(idx as u16);
             if let Some(config) = segment.factory_arrays().config(factory_id)

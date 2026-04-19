@@ -117,7 +117,10 @@ fn segment_determinism_with_power_and_routers() {
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     // Create a universe with a power node
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -125,11 +128,13 @@ fn segment_determinism_with_power_and_routers() {
     // Configure the power network with sufficient generation capacity.
     // The segment has multiple consumers each needing FACTORY_ENERGY_PER_TICK (50) power.
     // We add a passive generator providing GENERATOR_POWER_OUTPUT (1000) power.
-    let _gen = universe.add_passive_generator(
-        universe.sole_world().unwrap(),
-        GENERATOR_POWER_OUTPUT as u32,
-    );
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
 
@@ -149,12 +154,17 @@ fn segment_determinism_with_power_and_routers() {
 
         // Update the power network to track power delivery over time
         universe
+            .world_mut(network_id.world)
+            .unwrap()
             .power_network_mut(network_id)
             .expect("network should exist")
             .update(tick, &[]);
 
         // Get power network reference
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
 
         // Run both segments
         segment_a.prepare_sync_bitmaps();
@@ -191,7 +201,10 @@ fn segment_determinism_simple_fuel_bootstrap() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -199,11 +212,13 @@ fn segment_determinism_simple_fuel_bootstrap() {
     // Configure the power network with sufficient generation capacity.
     // The consumer needs FACTORY_ENERGY_PER_TICK (50) power per tick.
     // We add a passive generator providing 1000 power (more than enough).
-    let _gen = universe.add_passive_generator(
-        universe.sole_world().unwrap(),
-        GENERATOR_POWER_OUTPUT as u32,
-    );
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
     let build_segment = |segment_id: SegmentId| {
@@ -237,11 +252,16 @@ fn segment_determinism_simple_fuel_bootstrap() {
 
         // Update the power network to track power delivery over time
         universe
+            .world_mut(network_id.world)
+            .unwrap()
             .power_network_mut(network_id)
             .expect("network should exist")
             .update(tick, &[]);
 
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment_a.prepare_sync_bitmaps();
         segment_a.run(&[network_ref], &config, &registry);
         segment_b.prepare_sync_bitmaps();
@@ -265,17 +285,22 @@ fn segment_determinism_router_distribution() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Configure the power network with sufficient generation capacity.
-    let _gen = universe.add_passive_generator(
-        universe.sole_world().unwrap(),
-        GENERATOR_POWER_OUTPUT as u32,
-    );
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("should add passive generator");
     let build_segment = |segment_id: SegmentId| {
@@ -317,11 +342,16 @@ fn segment_determinism_router_distribution() {
 
         // Update the power network to track power delivery over time
         universe
+            .world_mut(network_id.world)
+            .unwrap()
             .power_network_mut(network_id)
             .expect("network should exist")
             .update(tick, &[]);
 
-        let network_ref = universe.power_network(network_id).unwrap();
+        let network_ref = universe
+            .world(network_id.world)
+            .and_then(|w| w.power_network(network_id))
+            .unwrap();
         segment_a.prepare_sync_bitmaps();
         segment_a.run(&[network_ref], &config, &registry);
         segment_b.prepare_sync_bitmaps();
@@ -349,12 +379,17 @@ fn build_world_for_hash_test(thread_count: usize) -> Universe {
     let mut universe = Universe::new_with_threads(thread_count);
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
 
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
-    let generator = universe.add_passive_generator(
-        universe.sole_world().unwrap(),
-        GENERATOR_POWER_OUTPUT as u32,
-    );
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let generator = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(generator, power_node_id)
         .expect("should add passive generator");
 
@@ -446,7 +481,10 @@ fn factory_satisfaction_uses_network_id_from_builder() {
 
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");

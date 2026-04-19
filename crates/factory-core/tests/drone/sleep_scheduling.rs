@@ -24,10 +24,20 @@ const ITEM_C: ItemType = 3;
 /// Creates a universe with power, a drone network, and a slot limit config.
 fn setup_world() -> (Universe, PowerNodeRef, PowerNetworkRef, SlotLimitConfigId) {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network = universe.network_for_node(power_node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
     universe.add_drone_network();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     (universe, power_node, network, cfg)
@@ -35,10 +45,20 @@ fn setup_world() -> (Universe, PowerNodeRef, PowerNetworkRef, SlotLimitConfigId)
 
 /// Creates a second power node + network in the same universe for a second segment.
 fn add_second_power(universe: &mut Universe) -> (PowerNodeRef, PowerNetworkRef) {
-    let node = universe.add_power_node(universe.sole_world().unwrap());
+    let node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let net = universe.network_for_node(node).unwrap();
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50_000);
-    universe.attach_passive_generator(_gen, node).unwrap();
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50_000);
+    universe
+        .world_mut(node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, node)
+        .unwrap();
     (node, net)
 }
 

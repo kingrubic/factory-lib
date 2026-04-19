@@ -7322,10 +7322,20 @@ mod tests {
         let mut universe = Universe::new_sequential();
 
         // Power setup
-        let power_node = universe.add_power_node(universe.sole_world().unwrap());
+        let power_node = {
+            let __w = universe.sole_world().unwrap();
+            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+        };
         let _network = universe.network_for_node(power_node).unwrap();
-        let pg = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-        universe.attach_passive_generator(pg, power_node).unwrap();
+        let pg = universe
+            .world_mut(universe.sole_world().unwrap())
+            .unwrap()
+            .add_passive_generator(10_000);
+        universe
+            .world_mut(power_node.world)
+            .unwrap()
+            .attach_passive_generator(pg, power_node)
+            .unwrap();
 
         // Create a source factory, storage, and a dangling belt
         let mut segment = empty_segment();

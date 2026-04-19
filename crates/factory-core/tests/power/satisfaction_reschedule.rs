@@ -28,14 +28,22 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with initial 50% capacity
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Start with 50% power (generator provides 50, consumer needs 100)
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
@@ -58,7 +66,10 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     }
 
     // Verify we're at 50% satisfaction
-    let satisfaction = universe.power_satisfaction(network_id);
+    let satisfaction = universe
+        .world(network_id.world)
+        .map(|w| w.power_satisfaction(network_id))
+        .unwrap_or(0);
     assert_eq!(
         satisfaction,
         POWER_SCALE / 2,
@@ -67,8 +78,13 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     );
 
     // Add more power -> satisfaction jumps to 100%
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
@@ -76,7 +92,10 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     universe.run();
     checker.verify_world(&universe);
 
-    let new_satisfaction = universe.power_satisfaction(network_id);
+    let new_satisfaction = universe
+        .world(network_id.world)
+        .map(|w| w.power_satisfaction(network_id))
+        .unwrap_or(0);
     assert_eq!(
         new_satisfaction, POWER_SCALE,
         "Should be at 100% satisfaction after adding generator"
@@ -126,14 +145,22 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
 
     // Start with 25% power
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 25);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(25);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
 
@@ -156,16 +183,33 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     }
 
     // Verify 25% satisfaction
-    assert_eq!(universe.power_satisfaction(network_id), POWER_SCALE / 4);
+    assert_eq!(
+        universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0),
+        POWER_SCALE / 4
+    );
 
     // Jump to 50%
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 25);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(25);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
     universe.run();
     checker.verify_world(&universe);
-    assert_eq!(universe.power_satisfaction(network_id), POWER_SCALE / 2);
+    assert_eq!(
+        universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0),
+        POWER_SCALE / 2
+    );
 
     // Run a bit more
     for _ in 0..10 {
@@ -174,13 +218,24 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     }
 
     // Jump to 100%
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 50);
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(50);
     universe
+        .world_mut(power_node_id.world)
+        .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
     universe.run();
     checker.verify_world(&universe);
-    assert_eq!(universe.power_satisfaction(network_id), POWER_SCALE);
+    assert_eq!(
+        universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0),
+        POWER_SCALE
+    );
 
     // Count ticks until first production
     let mut total_ticks = 17; // Already ran 17 ticks

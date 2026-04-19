@@ -117,14 +117,17 @@ pub fn add_power_network_in(
     world_id: WorldId,
     power: Power,
 ) -> (PowerNodeRef, PowerNetworkRef) {
-    let node_ref = universe.add_power_node(world_id);
+    let node_ref = {
+        let __w = world_id;
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let net_ref = universe
         .network_for_node(node_ref)
         .expect("power node should have network");
-    let world = universe.world_mut(world_id).expect("world should exist");
+    let mut world = universe.world_mut(world_id).expect("world should exist");
     let generator = world.add_passive_generator(power as CompactPower);
     world
-        .attach_passive_generator(generator, node_ref.local)
+        .attach_passive_generator(generator, node_ref)
         .expect("node should exist");
     (node_ref, net_ref)
 }

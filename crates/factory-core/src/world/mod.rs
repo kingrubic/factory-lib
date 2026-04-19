@@ -11,7 +11,6 @@ pub mod graph;
 pub mod mutation;
 mod orchestrator;
 mod power_api;
-mod power_forwarding;
 mod ref_validation;
 pub mod segment;
 pub mod snapshot;

@@ -706,9 +706,19 @@ fn world_with_fluid_input_factory() -> (
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power (required for factory to run)
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Create factory segment first
     let tpc = 10u16;
@@ -901,9 +911,19 @@ fn nway_split_updates_buffer_network_ids() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Create factory segment first (fluid nodes must be on same segment)
     let segment = SegmentBuilder::new()
@@ -1038,9 +1058,19 @@ fn entities_visibility_apis() {
 fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
     let mut universe = Universe::new_sequential();
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1120,9 +1150,19 @@ fn world_with_producer_and_consumer() -> (Universe, FactoryRef, FactoryRef, fact
     let mut universe = Universe::new_sequential();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let tpc = 10u16;
     let segment = SegmentBuilder::new()
@@ -1184,9 +1224,19 @@ fn factory_to_factory_input_to_input() {
     // Actually, factory 0 has an output, factory 1 has an input.
     // Create a third factory with a fluid input for this test.
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let segment2 = SegmentBuilder::new()
         .factory(
@@ -1229,9 +1279,19 @@ fn factory_to_factory_output_to_output() {
     let cfg_world = || {
         let mut universe = Universe::new_sequential();
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-        let power_node = universe.add_power_node(universe.sole_world().unwrap());
-        let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100_000);
-        universe.attach_passive_generator(_gen, power_node).unwrap();
+        let power_node = {
+            let __w = universe.sole_world().unwrap();
+            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+        };
+        let _gen = universe
+            .world_mut(universe.sole_world().unwrap())
+            .unwrap()
+            .add_passive_generator(100_000);
+        universe
+            .world_mut(power_node.world)
+            .unwrap()
+            .attach_passive_generator(_gen, power_node)
+            .unwrap();
 
         let segment = SegmentBuilder::new()
             .factory(
@@ -1276,9 +1336,19 @@ fn factory_to_factory_output_to_output() {
 fn factory_to_factory_type_mismatch_rolls_back() {
     let mut universe = Universe::new_sequential();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -1430,9 +1500,19 @@ fn factory_to_factory_fluid_flows() {
 fn factory_to_factory_cross_segment_rejected() {
     let mut universe = Universe::new_sequential();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 100_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(100_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     // Segment 1: factory with fluid output
     let seg1 = SegmentBuilder::new()

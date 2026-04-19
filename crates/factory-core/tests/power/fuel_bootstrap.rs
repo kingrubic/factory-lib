@@ -41,7 +41,10 @@ fn fuel_generator_enables_powered_factories() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -78,7 +81,10 @@ fn fuel_generator_enables_powered_factories() {
     let mut saw_full_satisfaction = false;
 
     // Initial state: no power yet
-    let initial_satisfaction = universe.power_satisfaction(network_id);
+    let initial_satisfaction = universe
+        .world(network_id.world)
+        .map(|w| w.power_satisfaction(network_id))
+        .unwrap_or(0);
     if initial_satisfaction == 0 {
         saw_zero_satisfaction = true;
     }
@@ -88,7 +94,10 @@ fn fuel_generator_enables_powered_factories() {
     for tick in 0..100 {
         universe.run();
         checker.verify_world(&universe);
-        let satisfaction = universe.power_satisfaction(network_id);
+        let satisfaction = universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0);
 
         if tick < 5 && satisfaction == 0 {
             saw_zero_satisfaction = true;
@@ -109,7 +118,10 @@ fn fuel_generator_enables_powered_factories() {
     );
 
     // Verify final state
-    let final_satisfaction = universe.power_satisfaction(network_id);
+    let final_satisfaction = universe
+        .world(network_id.world)
+        .map(|w| w.power_satisfaction(network_id))
+        .unwrap_or(0);
     assert_eq!(
         final_satisfaction, POWER_SCALE,
         "Final satisfaction should be 100%"
@@ -138,7 +150,10 @@ fn no_power_without_fuel() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with NO passive generators
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -176,7 +191,10 @@ fn no_power_without_fuel() {
         checker.verify_world(&universe);
 
         // Satisfaction should always be 0 (no fuel = no power)
-        let satisfaction = universe.power_satisfaction(network_id);
+        let satisfaction = universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0);
         assert_eq!(satisfaction, 0, "Satisfaction should remain 0 without fuel");
     }
 
@@ -205,7 +223,10 @@ fn consumer_on_empty_network_remains_idle() {
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node - network has zero generation capacity
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -234,7 +255,10 @@ fn consumer_on_empty_network_remains_idle() {
         checker.verify_world(&universe);
 
         // Satisfaction should always be 0 (no generators at all)
-        let satisfaction = universe.power_satisfaction(network_id);
+        let satisfaction = universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0);
         assert_eq!(
             satisfaction, 0,
             "Satisfaction should remain 0 with no generators"
@@ -266,7 +290,10 @@ fn fuel_depletion_stops_consumer_production() {
     let mut universe = Universe::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let power_node_id = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_id = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
@@ -305,7 +332,10 @@ fn fuel_depletion_stops_consumer_production() {
     for _ in 0..100 {
         universe.run();
         checker.verify_world(&universe);
-        let satisfaction = universe.power_satisfaction(network_id);
+        let satisfaction = universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0);
 
         if satisfaction == POWER_SCALE {
             saw_full_satisfaction = true;
@@ -339,7 +369,10 @@ fn fuel_depletion_stops_consumer_production() {
 
     // Final satisfaction must be 0
     assert_eq!(
-        universe.power_satisfaction(network_id),
+        universe
+            .world(network_id.world)
+            .map(|w| w.power_satisfaction(network_id))
+            .unwrap_or(0),
         0,
         "Satisfaction should be 0% after fuel depletion"
     );

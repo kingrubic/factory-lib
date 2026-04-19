@@ -423,9 +423,19 @@ fn emission_pending_survives_roundtrip() {
 fn fluid_network_roundtrip() {
     let mut universe = Universe::new_sequential();
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
@@ -541,9 +551,19 @@ fn fluid_network_generation_sidecar_roundtrip() {
 fn fluid_brownout_roundtrip() {
     let mut universe = Universe::new_sequential();
 
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
-    let _gen = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
-    universe.attach_passive_generator(_gen, power_node).unwrap();
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
+    let _gen = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
+    universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
 
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
@@ -678,8 +698,13 @@ fn energy_buffer_roundtrip() {
     let (mut universe, power_node, _network) = setup_powered_world(10_000);
 
     // Add an energy buffer with large capacity, attach to power node.
-    let buffer_id = universe.add_energy_buffer(universe.sole_world().unwrap(), 50_000);
+    let buffer_id = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_energy_buffer(50_000);
     universe
+        .world_mut(power_node.world)
+        .unwrap()
         .attach_energy_buffer(buffer_id, power_node)
         .unwrap();
 
@@ -702,16 +727,21 @@ fn energy_buffer_roundtrip() {
     }
 
     let charge_before = universe
-        .energy_buffer_charge(universe.sole_world().unwrap(), buffer_id)
+        .world(universe.sole_world().unwrap())
+        .and_then(|w| w.energy_buffer_charge(buffer_id))
         .unwrap();
     assert!(charge_before > 0, "buffer should have charged");
 
     // Roundtrip.
     let mut restored = snapshot_roundtrip(&universe);
 
-    let charge_restored = restored
-        .energy_buffer_charge(restored.sole_world().unwrap(), buffer_id)
-        .unwrap();
+    let charge_restored = {
+        let w = restored.sole_world().unwrap();
+        restored
+            .world(w)
+            .and_then(|w| w.energy_buffer_charge(buffer_id))
+            .unwrap()
+    };
     assert_eq!(
         charge_before, charge_restored,
         "buffer charge should match after roundtrip"
@@ -724,11 +754,16 @@ fn energy_buffer_roundtrip() {
     }
 
     let orig_charge = universe
-        .energy_buffer_charge(universe.sole_world().unwrap(), buffer_id)
+        .world(universe.sole_world().unwrap())
+        .and_then(|w| w.energy_buffer_charge(buffer_id))
         .unwrap();
-    let rest_charge = restored
-        .energy_buffer_charge(restored.sole_world().unwrap(), buffer_id)
-        .unwrap();
+    let rest_charge = {
+        let w = restored.sole_world().unwrap();
+        restored
+            .world(w)
+            .and_then(|w| w.energy_buffer_charge(buffer_id))
+            .unwrap()
+    };
     assert_eq!(
         orig_charge, rest_charge,
         "buffer charge should track identically"
@@ -743,7 +778,10 @@ fn energy_buffer_roundtrip() {
 #[test]
 fn cyclic_generator_roundtrip() {
     let mut universe = Universe::new_sequential();
-    let power_node = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let _network = universe.network_for_node(power_node).unwrap();
 
     // Day/night cycle: 100 ticks, ramp at 10-20 and 80-90.
@@ -752,6 +790,8 @@ fn cyclic_generator_roundtrip() {
 
     // Add cyclic generator (peak 5000).
     universe
+        .world_mut(power_node.world)
+        .unwrap()
         .add_cyclic_generator(power_node, cycle_id, 5000)
         .unwrap();
 
@@ -806,8 +846,13 @@ fn active_power_buffer_roundtrip() {
     let (mut universe, power_node, _network) = setup_powered_world(10_000);
 
     // Active buffer: capacity=10000, charge_rate=100.
-    let buffer_id = universe.add_active_power_buffer(universe.sole_world().unwrap(), 10_000, 100);
+    let buffer_id = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_active_power_buffer(10_000, 100);
     universe
+        .world_mut(power_node.world)
+        .unwrap()
         .attach_active_power_buffer(buffer_id, power_node)
         .unwrap();
 
@@ -829,16 +874,21 @@ fn active_power_buffer_roundtrip() {
     }
 
     let charge_before = universe
-        .active_power_buffer_charge(universe.sole_world().unwrap(), buffer_id)
+        .world(universe.sole_world().unwrap())
+        .and_then(|w| w.active_power_buffer_charge(buffer_id))
         .unwrap();
     assert!(charge_before > 0, "active buffer should have charged");
 
     // Roundtrip.
     let mut restored = snapshot_roundtrip(&universe);
 
-    let charge_restored = restored
-        .active_power_buffer_charge(restored.sole_world().unwrap(), buffer_id)
-        .unwrap();
+    let charge_restored = {
+        let w = restored.sole_world().unwrap();
+        restored
+            .world(w)
+            .and_then(|w| w.active_power_buffer_charge(buffer_id))
+            .unwrap()
+    };
     assert_eq!(
         charge_before, charge_restored,
         "active buffer charge should match"
@@ -851,11 +901,16 @@ fn active_power_buffer_roundtrip() {
     }
 
     let orig = universe
-        .active_power_buffer_charge(universe.sole_world().unwrap(), buffer_id)
+        .world(universe.sole_world().unwrap())
+        .and_then(|w| w.active_power_buffer_charge(buffer_id))
         .unwrap();
-    let rest = restored
-        .active_power_buffer_charge(restored.sole_world().unwrap(), buffer_id)
-        .unwrap();
+    let rest = {
+        let w = restored.sole_world().unwrap();
+        restored
+            .world(w)
+            .and_then(|w| w.active_power_buffer_charge(buffer_id))
+            .unwrap()
+    };
     assert_eq!(
         orig, rest,
         "active buffer should charge identically after restore"
@@ -872,8 +927,13 @@ fn passive_consumer_roundtrip() {
     let (mut universe, power_node, _network) = setup_powered_world(10_000);
 
     // Passive consumer draining 5000 from a 10000 generator → 50% satisfaction.
-    let consumer_id = universe.add_passive_consumer(universe.sole_world().unwrap(), 5_000);
+    let consumer_id = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_consumer(5_000);
     universe
+        .world_mut(power_node.world)
+        .unwrap()
         .attach_passive_consumer(consumer_id, power_node)
         .unwrap();
 
@@ -1128,17 +1188,33 @@ fn build_rich_drone_world() -> Universe {
 
     // Independent power network per segment (matches the drone/snapshot.rs
     // layout used by drone_mid_flight_roundtrip).
-    let power_node_0 = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_0 = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let power_net_0 = universe.network_for_node(power_node_0).unwrap();
-    let gen_0 = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
+    let gen_0 = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
     universe
+        .world_mut(power_node_0.world)
+        .unwrap()
         .attach_passive_generator(gen_0, power_node_0)
         .unwrap();
 
-    let power_node_1 = universe.add_power_node(universe.sole_world().unwrap());
+    let power_node_1 = {
+        let __w = universe.sole_world().unwrap();
+        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    };
     let power_net_1 = universe.network_for_node(power_node_1).unwrap();
-    let gen_1 = universe.add_passive_generator(universe.sole_world().unwrap(), 10_000);
+    let gen_1 = universe
+        .world_mut(universe.sole_world().unwrap())
+        .unwrap()
+        .add_passive_generator(10_000);
     universe
+        .world_mut(power_node_1.world)
+        .unwrap()
         .attach_passive_generator(gen_1, power_node_1)
         .unwrap();
 
