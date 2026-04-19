@@ -119,16 +119,6 @@ impl<'a> WorldRef<'a> {
         self.world.coords()
     }
 
-    /// Crate-private escape hatch — returns the backing [`World`] for callers
-    /// inside `factory-core` that need direct access to `&World` methods not
-    /// yet re-exposed through the facade. External callers should extend the
-    /// facade surface instead of using this.
-    #[allow(dead_code)]
-    #[inline]
-    pub(crate) fn world_data(&self) -> &'a World {
-        self.world
-    }
-
     /// Iterates segment IDs in this world (deterministic order).
     pub fn segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
         self.world.segment_ids().iter().copied()
@@ -560,8 +550,12 @@ impl<'a> WorldMut<'a> {
         self.world_id
     }
 
-    /// Reborrows as a [`WorldRef`] for read-only access.
-    pub fn as_ref(&self) -> WorldRef<'_> {
+    /// Reborrows as a read-only [`WorldRef`].
+    ///
+    /// Named `view` rather than `as_ref` to avoid shadowing the
+    /// [`std::convert::AsRef`] trait — `WorldMut` is not an `AsRef` impl, and
+    /// the inherent name would silently win out over a future trait impl.
+    pub fn view(&self) -> WorldRef<'_> {
         // Safe: world liveness was established at construction; Universe is
         // not removable and world removal is not supported in Phase 4.
         WorldRef::new(self.universe, self.world_id).expect("world missing under &mut WorldMut")
@@ -655,6 +649,19 @@ impl<'a> WorldMut<'a> {
         }
     }
 
+    /// Validates `node` belongs to this world, returning the local
+    /// [`PowerNodeId`] for delegation to `World`-level methods.
+    fn check_node(&self, node: PowerNodeRef) -> Result<PowerNodeId, PowerNodeError> {
+        if node.world != self.world_id {
+            Err(PowerNodeError::CrossWorldConnection {
+                a: node.world,
+                b: self.world_id,
+            })
+        } else {
+            Ok(node.local)
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Segment lifecycle.
     // -------------------------------------------------------------------------
@@ -726,13 +733,8 @@ impl<'a> WorldMut<'a> {
     }
 
     pub fn remove_power_node(&mut self, node: PowerNodeRef) -> Result<(), PowerNodeError> {
-        if node.world != self.world_id {
-            return Err(PowerNodeError::CrossWorldConnection {
-                a: node.world,
-                b: self.world_id,
-            });
-        }
-        self.world_data_mut().remove_power_node(node.local)
+        let local = self.check_node(node)?;
+        self.world_data_mut().remove_power_node(local)
     }
 
     pub fn connect_power_nodes(
@@ -740,6 +742,9 @@ impl<'a> WorldMut<'a> {
         a: PowerNodeRef,
         b: PowerNodeRef,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
+        // Two-node form keeps its original error shape (a.world vs b.world)
+        // so the message names *both* worlds at issue rather than just one
+        // node-vs-facade pair. `check_node` is the single-node helper.
         if a.world != self.world_id || b.world != self.world_id {
             return Err(PowerNodeError::CrossWorldConnection {
                 a: a.world,
@@ -769,12 +774,7 @@ impl<'a> WorldMut<'a> {
         entity: PoweredEntityId,
         node: PowerNodeRef,
     ) -> Result<PowerAttachResult, PowerNodeError> {
-        if node.world != self.world_id {
-            return Err(PowerNodeError::CrossWorldConnection {
-                a: node.world,
-                b: self.world_id,
-            });
-        }
+        let node_local = self.check_node(node)?;
         // Reject only if the entity's segment belongs to a *different* world.
         // Dangling-segment refs (segment not in any world) fall through and
         // are handled by the underlying `World::attach_to_power_node`'s
@@ -790,7 +790,7 @@ impl<'a> WorldMut<'a> {
             });
         }
         self.world_data_mut()
-            .attach_to_power_node(entity, node.local)
+            .attach_to_power_node(entity, node_local)
     }
 
     pub fn detach_from_power(
@@ -831,14 +831,8 @@ impl<'a> WorldMut<'a> {
         id: PassiveGeneratorId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        if node.world != self.world_id {
-            return Err(PowerNodeError::CrossWorldConnection {
-                a: node.world,
-                b: self.world_id,
-            });
-        }
-        self.world_data_mut()
-            .attach_passive_generator(id, node.local)
+        let local = self.check_node(node)?;
+        self.world_data_mut().attach_passive_generator(id, local)
     }
 
     pub fn detach_passive_generator(
@@ -874,6 +868,9 @@ impl<'a> WorldMut<'a> {
                 facade_world: self.world_id,
             });
         }
+        // Note: EnergyBufferError doesn't share PowerNodeError's shape so the
+        // `check_node` helper isn't applicable here; the inline check is the
+        // only call site for `EnergyBufferError::CrossWorld`.
         self.world_data_mut().attach_energy_buffer(id, node.local)
     }
 
@@ -904,14 +901,8 @@ impl<'a> WorldMut<'a> {
         id: PassiveConsumerId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        if node.world != self.world_id {
-            return Err(PowerNodeError::CrossWorldConnection {
-                a: node.world,
-                b: self.world_id,
-            });
-        }
-        self.world_data_mut()
-            .attach_passive_consumer(id, node.local)
+        let local = self.check_node(node)?;
+        self.world_data_mut().attach_passive_consumer(id, local)
     }
 
     pub fn detach_passive_consumer(
@@ -954,14 +945,8 @@ impl<'a> WorldMut<'a> {
         id: ActivePowerBufferId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        if node.world != self.world_id {
-            return Err(PowerNodeError::CrossWorldConnection {
-                a: node.world,
-                b: self.world_id,
-            });
-        }
-        self.world_data_mut()
-            .attach_active_power_buffer(id, node.local)
+        let local = self.check_node(node)?;
+        self.world_data_mut().attach_active_power_buffer(id, local)
     }
 
     pub fn detach_active_power_buffer(
@@ -989,14 +974,9 @@ impl<'a> WorldMut<'a> {
         cycle_id: crate::power::cycle::PowerCycleId,
         peak_power: CompactPower,
     ) -> Result<CyclicGeneratorId, PowerNodeError> {
-        if node.world != self.world_id {
-            return Err(PowerNodeError::CrossWorldConnection {
-                a: node.world,
-                b: self.world_id,
-            });
-        }
+        let local = self.check_node(node)?;
         self.world_data_mut()
-            .add_cyclic_generator(node.local, cycle_id, peak_power)
+            .add_cyclic_generator(local, cycle_id, peak_power)
     }
 
     pub fn remove_cyclic_generator(

@@ -196,16 +196,12 @@ impl<'a> ClientWorldMut<'a> {
         self.core.id()
     }
 
-    /// Downgrade to a `ClientWorldRef<'_>`. Useful for passing to code that
-    /// only reads.
-    pub fn as_ref(&self) -> ClientWorldRef<'_> {
-        ClientWorldRef::new(self.core.as_ref(), self.services)
-    }
-
-    /// Mutable escape hatch to the core facade — use sparingly; callers that
-    /// reach through it bypass cache sync.
-    pub fn core_mut(&mut self) -> &mut WorldMut<'a> {
-        &mut self.core
+    /// Reborrow as a read-only [`ClientWorldRef`].
+    ///
+    /// Named `view` rather than `as_ref` to avoid silently shadowing
+    /// [`std::convert::AsRef`].
+    pub fn view(&self) -> ClientWorldRef<'_> {
+        ClientWorldRef::new(self.core.view(), self.services)
     }
 
     // -------------------------------------------------------------------------
@@ -963,7 +959,10 @@ impl<'a> ObservationMut<'a> {
     }
 
     /// Reborrow as a read-only observation facade.
-    pub fn as_ref(&self) -> ObservationRef<'_> {
+    ///
+    /// Named `view` rather than `as_ref` to avoid silently shadowing
+    /// [`std::convert::AsRef`].
+    pub fn view(&self) -> ObservationRef<'_> {
         ObservationRef::new(self.services, self.universe, self.world_id)
     }
 

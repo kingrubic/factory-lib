@@ -82,7 +82,8 @@ use factory_client::factory_core::world::mutation::{CommitResult, MutationError,
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, Universe, WorldCountError};
 use factory_client::{
-    ActivePowerBufferCacheEntry, ClientView, EntityCache, LocalBeltCache, NetworkedClient,
+    ActivePowerBufferCacheEntry, ClientView, ClientWorldMut, EntityCache, LocalBeltCache,
+    NetworkedClient,
 };
 use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationRequest};
 use factory_server::{
@@ -216,6 +217,26 @@ impl ListenHost {
     /// Returns a mutable reference to the embedded [`NetworkedClient`].
     pub fn client_mut(&mut self) -> &mut NetworkedClient {
         &mut self.client
+    }
+
+    /// Returns a mutable world facade for `world_id`, panicking if the world
+    /// doesn't exist. Used by the host's flat forwarders, where the caller
+    /// either passed `sole_world()` or just received the id from a successful
+    /// `add_world` — a missing id at that point is a caller bug.
+    fn world_mut_unchecked(&mut self, world_id: WorldId) -> ClientWorldMut<'_> {
+        self.client
+            .world_mut(world_id)
+            .expect("ListenHost::world_mut_unchecked: world id not present")
+    }
+
+    /// Same as [`Self::world_mut_unchecked`] but for the observation facade.
+    fn observation_mut_unchecked(
+        &mut self,
+        world_id: WorldId,
+    ) -> factory_client::ObservationMut<'_> {
+        self.client
+            .observation_mut(world_id)
+            .expect("ListenHost::observation_mut_unchecked: world id not present")
     }
 
     /// Returns a reference to the bare server sidecar.
@@ -406,18 +427,14 @@ impl ListenHost {
     /// Adds a factory to the observation set for a segment.
     pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
         let world = self.client.sole_world().expect("listen-host single world");
-        self.client
-            .observation_mut(world)
-            .expect("world missing")
+        self.observation_mut_unchecked(world)
             .observe_factory(segment, id);
     }
 
     /// Replaces the observed factory set for a segment.
     pub fn set_observed_factories(&mut self, segment: SegmentId, ids: &[FactoryId]) {
         let world = self.client.sole_world().expect("listen-host single world");
-        self.client
-            .observation_mut(world)
-            .expect("world missing")
+        self.observation_mut_unchecked(world)
             .set_observed_factories(segment, ids);
     }
 
@@ -438,11 +455,7 @@ impl ListenHost {
         world_id: WorldId,
         segment: Segment,
     ) -> Result<SegmentId, AddSegmentError> {
-        let id = self
-            .client
-            .world_mut(world_id)
-            .expect("world missing")
-            .add_segment(segment)?;
+        let id = self.world_mut_unchecked(world_id).add_segment(segment)?;
         self.server
             .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
         Ok(id)
@@ -457,9 +470,7 @@ impl ListenHost {
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        self.client
-            .world_mut(world_id)
-            .expect("world missing")
+        self.world_mut_unchecked(world_id)
             .insert_segment(id, segment)?;
         self.server
             .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
@@ -477,9 +488,7 @@ impl ListenHost {
             return false;
         };
         if !self
-            .client
-            .world_mut(world_id)
-            .expect("world missing")
+            .world_mut_unchecked(world_id)
             .remove_segment(segment_id)
         {
             return false;
@@ -501,9 +510,7 @@ impl ListenHost {
         F: FnOnce(&mut SegmentMutation<'_>),
     {
         let world_id = self.client.universe().world_for_segment(segment_id)?;
-        self.client
-            .world_mut(world_id)
-            .expect("world missing")
+        self.world_mut_unchecked(world_id)
             .mutate_segment(segment_id, f)
     }
 
@@ -521,11 +528,7 @@ impl ListenHost {
 
     /// Creates a new (empty) power node in the specified world.
     pub fn add_power_node(&mut self, world: WorldId) -> PowerNodeRef {
-        let local = self
-            .client
-            .world_mut(world)
-            .expect("world missing")
-            .add_power_node();
+        let local = self.world_mut_unchecked(world).add_power_node();
         PowerNodeRef::new(world, local)
     }
 
@@ -535,9 +538,7 @@ impl ListenHost {
         world: WorldId,
         output_per_tick: CompactPower,
     ) -> PassiveGeneratorId {
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .add_passive_generator(output_per_tick)
     }
 
@@ -547,10 +548,7 @@ impl ListenHost {
         world: WorldId,
         id: PassiveGeneratorId,
     ) -> Result<CompactPower, PassiveGeneratorError> {
-        self.client
-            .world_mut(world)
-            .expect("world missing")
-            .remove_passive_generator(id)
+        self.world_mut_unchecked(world).remove_passive_generator(id)
     }
 
     /// Attaches a passive generator to a power node.
@@ -559,9 +557,7 @@ impl ListenHost {
         id: PassiveGeneratorId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        self.client
-            .world_mut(node.world)
-            .expect("world missing")
+        self.world_mut_unchecked(node.world)
             .attach_passive_generator(id, node)
     }
 
@@ -571,9 +567,7 @@ impl ListenHost {
         entity: PoweredEntityId,
         node: PowerNodeRef,
     ) -> Result<PowerAttachResult, PowerNodeError> {
-        self.client
-            .world_mut(node.world)
-            .expect("world missing")
+        self.world_mut_unchecked(node.world)
             .attach_to_power_node(entity, node)
     }
 
@@ -583,10 +577,7 @@ impl ListenHost {
         world: WorldId,
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
-        self.client
-            .world_mut(world)
-            .expect("world missing")
-            .detach_from_power(entity)
+        self.world_mut_unchecked(world).detach_from_power(entity)
     }
 
     /// Connects two power nodes into the same network.
@@ -595,10 +586,7 @@ impl ListenHost {
         a: PowerNodeRef,
         b: PowerNodeRef,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
-        self.client
-            .world_mut(a.world)
-            .expect("world missing")
-            .connect_power_nodes(a, b)
+        self.world_mut_unchecked(a.world).connect_power_nodes(a, b)
     }
 
     /// Disconnects two power nodes.
@@ -607,9 +595,7 @@ impl ListenHost {
         a: PowerNodeRef,
         b: PowerNodeRef,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
-        self.client
-            .world_mut(a.world)
-            .expect("world missing")
+        self.world_mut_unchecked(a.world)
             .disconnect_power_nodes(a, b)
     }
 
@@ -620,9 +606,7 @@ impl ListenHost {
         capacity: CompactEnergy,
         charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .add_active_power_buffer(capacity, charge_rate)
     }
 
@@ -632,9 +616,7 @@ impl ListenHost {
         world: WorldId,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .remove_active_power_buffer(id)
     }
 
@@ -644,9 +626,7 @@ impl ListenHost {
         id: ActivePowerBufferId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        self.client
-            .world_mut(node.world)
-            .expect("world missing")
+        self.world_mut_unchecked(node.world)
             .attach_active_power_buffer(id, node)
     }
 
@@ -657,9 +637,7 @@ impl ListenHost {
         id: ActivePowerBufferId,
         amount: CompactEnergy,
     ) -> Result<(), ActivePowerBufferError> {
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .drain_active_power_buffer(id, amount)
     }
 
@@ -710,10 +688,7 @@ impl ListenHost {
             .universe()
             .world_for_segment(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
-        self.client
-            .world_mut(world)
-            .expect("world missing")
-            .add_fluid_node(segment_id)
+        self.world_mut_unchecked(world).add_fluid_node(segment_id)
     }
 
     /// Connects two fluid nodes.
@@ -727,10 +702,7 @@ impl ListenHost {
             .universe()
             .world_for_segment(a.segment)
             .ok_or(FluidNodeError::SegmentNotFound)?;
-        self.client
-            .world_mut(world)
-            .expect("world missing")
-            .connect_fluid_nodes(a, b)
+        self.world_mut_unchecked(world).connect_fluid_nodes(a, b)
     }
 
     /// Adds a tank to a fluid node.
@@ -744,10 +716,7 @@ impl ListenHost {
             .universe()
             .world_for_segment(node.segment)
             .ok_or(FluidNodeError::SegmentNotFound)?;
-        self.client
-            .world_mut(world)
-            .expect("world missing")
-            .add_tank(node, capacity)
+        self.world_mut_unchecked(world).add_tank(node, capacity)
     }
 
     /// Creates a new passive fluid source.
@@ -761,9 +730,7 @@ impl ListenHost {
             .universe()
             .world_for_segment(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .add_passive_fluid_source(segment_id, rate)
     }
 
@@ -779,9 +746,7 @@ impl ListenHost {
             .universe()
             .world_for_segment(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .attach_passive_fluid_source(segment_id, source_id, node)
     }
 
@@ -797,9 +762,7 @@ impl ListenHost {
             .universe()
             .world_for_segment(factory.segment)
             .ok_or(FluidNodeError::SegmentNotFound)?;
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .connect_fluid_input(factory, input_index, junction)
     }
 
@@ -843,9 +806,7 @@ impl ListenHost {
             .ok_or(factory_client::SegmentEntityError::SegmentNotFound(
                 factory.segment,
             ))?;
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .factory_buffer_push(factory, port, stack)
     }
 
@@ -863,9 +824,7 @@ impl ListenHost {
             .ok_or(factory_client::SegmentEntityError::SegmentNotFound(
                 factory.segment,
             ))?;
-        self.client
-            .world_mut(world)
-            .expect("world missing")
+        self.world_mut_unchecked(world)
             .factory_buffer_pull(factory, port, count)
     }
 
