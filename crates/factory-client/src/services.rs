@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{
-    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, SegmentId, Ticks, WorldId,
+    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, SegmentId, Ticks, WorldId,
 };
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
@@ -21,6 +21,7 @@ use crate::buffer_cache::SegmentBufferCache;
 use crate::entity_cache::EntityCache;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
+use crate::fluid_network_cache::FluidNetworkPoolCache;
 
 /// Client-side rendering and observation services.
 ///
@@ -63,6 +64,15 @@ pub struct ClientServices {
     /// and `.tmp/api-design-refactor.md` Phase 4 notes).
     active_power_buffer_caches:
         HashMap<WorldId, EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>>,
+    /// Per-world fluid network pool caches.
+    ///
+    /// Observation is tank-keyed ([`FluidTankRef`]) but cache entries are
+    /// keyed by the tank's currently-resolved network. Tanks → networks
+    /// re-resolve on every sync so pipe splits/merges don't strand
+    /// observation on stale network refs. Sibling tanks on the same network
+    /// share one entry; unobserving one tank prunes the entry only if no
+    /// other observed tank still resolves to it.
+    fluid_network_pool_caches: HashMap<WorldId, FluidNetworkPoolCache>,
 }
 
 impl ClientServices {
@@ -469,6 +479,108 @@ impl ClientServices {
             cache.remove(id);
             cache.unobserve(id);
         }
+    }
+
+    // === Fluid Network Pool Cache Operations (Phase 5.5) ===
+
+    /// Returns the fluid network pool cache for a world, or `None` if none
+    /// has been created (lazy creation — a world with no observed tanks
+    /// returns `None`).
+    pub fn fluid_network_pool_cache(&self, world_id: WorldId) -> Option<&FluidNetworkPoolCache> {
+        self.fluid_network_pool_caches.get(&world_id)
+    }
+
+    /// Returns a mutable reference to the fluid network pool cache, creating
+    /// it if absent.
+    pub fn fluid_network_pool_cache_mut(
+        &mut self,
+        world_id: WorldId,
+    ) -> &mut FluidNetworkPoolCache {
+        self.fluid_network_pool_caches.entry(world_id).or_default()
+    }
+
+    /// Returns a mutable reference without creating a new partition.
+    pub fn fluid_network_pool_cache_opt_mut(
+        &mut self,
+        world_id: WorldId,
+    ) -> Option<&mut FluidNetworkPoolCache> {
+        self.fluid_network_pool_caches.get_mut(&world_id)
+    }
+
+    /// Replaces the observed tanks for a world.
+    pub fn set_observed_fluid_tanks(&mut self, world_id: WorldId, tanks: &[FluidTankRef]) {
+        self.fluid_network_pool_caches
+            .entry(world_id)
+            .or_default()
+            .set_observed(tanks);
+    }
+
+    /// Adds a tank to the world's observation set.
+    pub fn observe_fluid_tank(&mut self, world_id: WorldId, tank: FluidTankRef) {
+        self.fluid_network_pool_caches
+            .entry(world_id)
+            .or_default()
+            .observe(tank);
+    }
+
+    /// Removes a tank from the world's observation set.
+    pub fn unobserve_fluid_tank(&mut self, world_id: WorldId, tank: FluidTankRef) {
+        if let Some(cache) = self.fluid_network_pool_caches.get_mut(&world_id) {
+            cache.unobserve(tank);
+        }
+    }
+
+    /// Returns the sorted list of observed tank refs for a world.
+    pub fn observed_fluid_tanks(&self, world_id: WorldId) -> Option<&[FluidTankRef]> {
+        self.fluid_network_pool_caches
+            .get(&world_id)
+            .map(|c| c.observed_tanks())
+    }
+
+    /// Syncs observed fluid network pool caches for a world from universe
+    /// state. Resolves each observed tank → current network, collects the
+    /// unique set of networks, updates one cache entry per unique network,
+    /// and prunes entries whose networks no longer have any observed tank.
+    ///
+    /// Unresolvable tanks (removed or mid-structural-op) are silently
+    /// skipped — they stay in the observed set for next tick.
+    pub fn sync_fluid_network_pools(
+        &mut self,
+        universe: &Universe,
+        world_id: WorldId,
+        tick: Ticks,
+    ) {
+        let Some(cache) = self.fluid_network_pool_caches.get_mut(&world_id) else {
+            return;
+        };
+        let Some(world) = universe.world(world_id) else {
+            return;
+        };
+        let tanks: Vec<FluidTankRef> = cache.observed_tanks().to_vec();
+        let mut retained = std::collections::HashSet::new();
+        for tank in tanks {
+            let Some(network) = world.fluid_tank_network(tank) else {
+                continue;
+            };
+            if retained.insert(network) {
+                // First tank resolving to this network this tick — sync once.
+                let (Some(stats), Some(rate)) = (
+                    world.fluid_network_stats(network),
+                    world.fluid_pool_rate_per_tick(network),
+                ) else {
+                    continue;
+                };
+                let entry = cache.get_or_create(network);
+                entry.sync(
+                    stats.pool_level,
+                    stats.pool_capacity,
+                    rate,
+                    stats.satisfaction,
+                    tick,
+                );
+            }
+        }
+        cache.prune_missing(&retained);
     }
 
     // === Combined Sync ===

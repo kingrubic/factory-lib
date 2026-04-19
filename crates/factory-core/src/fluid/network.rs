@@ -493,6 +493,33 @@ impl FluidNetwork {
         self.online_consumption.saturating_sub(production)
     }
 
+    /// Returns the signed per-tick pool level delta in mB (positive = filling,
+    /// negative = draining). Used by client-side cache interpolation to smooth
+    /// tank fill animations between ticks.
+    ///
+    /// Accounts for both passive-source fill and consumer drain, throttled by
+    /// the current satisfaction ratio — consumers in a brownout only withdraw
+    /// `satisfaction / FLUID_SCALE` of their nominal rate, so a network in
+    /// steady-state brownout shows a smaller drain than `online_consumption`
+    /// would suggest.
+    ///
+    /// Neither [`pool_net_drain_rate`](Self::pool_net_drain_rate) (drain-only)
+    /// nor [`passive_surplus_per_tick`](Self::passive_surplus_per_tick)
+    /// (fill-only) alone captures actual pool motion — using either for
+    /// interpolation freezes tank visualization in the opposite regime. This
+    /// accessor is the correct interpolation rate.
+    pub fn pool_rate_per_tick(&self) -> i64 {
+        let production = (self.passive_production + self.online_production) as i64;
+        // Satisfaction throttles effective consumption. satisfaction is scaled
+        // by FLUID_SCALE (1024 = 100%); for surplus networks it may exceed
+        // FLUID_SCALE, but effective consumption can never exceed the requested
+        // rate, so clamp.
+        let sat = self.current_satisfaction.min(FLUID_SCALE) as i64;
+        let effective_consumption =
+            (self.online_consumption as i64).saturating_mul(sat) / FLUID_SCALE as i64;
+        (production - effective_consumption) / FLUID_SCALE as i64
+    }
+
     // === Online Production Reporting (for producer factories) ===
 
     /// Called by producer factories when they start a cycle.
@@ -1642,5 +1669,83 @@ mod tests {
 
         let stats = network.stats();
         assert!(stats.passive_stalled);
+    }
+
+    // =========================================================================
+    // pool_rate_per_tick parity tests (Phase 5.5)
+    //
+    // Used by client-side tank cache interpolation. The rate must match actual
+    // observable pool-level motion across a tick, summing passive production,
+    // online production deposits, and throttled consumer withdrawals.
+    // =========================================================================
+
+    /// Passive-fill-only network: pool rises by passive_production/tick.
+    #[test]
+    fn pool_rate_per_tick_matches_passive_fill() {
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(10_000);
+        network.add_passive_source(100);
+        // Prime satisfaction by running one tick.
+        network.update(1);
+
+        let rate = network.pool_rate_per_tick();
+        assert_eq!(rate, 100, "passive-fill rate matches passive source rate");
+
+        let before = network.pool_level();
+        network.update(2);
+        let after = network.pool_level();
+        assert_eq!(
+            (after as i64 - before as i64),
+            rate,
+            "pool level delta matches pool_rate_per_tick"
+        );
+    }
+
+    /// Drain-dominated network with pool > 0: pool falls by
+    /// (online_consumption * satisfaction - production)/tick.
+    #[test]
+    fn pool_rate_per_tick_matches_drain_satisfied() {
+        let mut network = FluidNetwork::new();
+        network.add_tank_capacity(10_000);
+        network.add_fluid(5_000);
+        network.add_passive_source(50);
+        network.report_consumption_online(100 * FLUID_SCALE);
+        network.update(1);
+
+        // production=50, effective_consumption=100 (fully satisfied from pool).
+        // net = 50 - 100 = -50 mB/tick.
+        let rate = network.pool_rate_per_tick();
+        assert_eq!(rate, -50);
+
+        // Simulate a tick: update_pool adds passive (+50), consumer drains 100 (satisfied).
+        let before = network.pool_level();
+        let withdrew = network.withdraw(100);
+        network.update(2);
+        let after = network.pool_level();
+        assert_eq!(withdrew, 100);
+        assert_eq!(
+            (after as i64 - before as i64),
+            rate,
+            "pool level delta (passive_fill - consumer_withdraw) matches pool_rate_per_tick"
+        );
+    }
+
+    /// Brownout: consumer requests more than production and pool is empty.
+    /// satisfaction drops below 1.0, effective_consumption equals production,
+    /// pool stays at zero.
+    #[test]
+    fn pool_rate_per_tick_brownout_balances_at_zero() {
+        let mut network = FluidNetwork::new();
+        network.add_passive_source(50);
+        network.report_consumption_online(100 * FLUID_SCALE);
+        network.update(1);
+
+        // satisfaction=50% (50/100), effective_consumption = 100 * 0.5 = 50.
+        // net = (50 passive + 0 online) - 50 effective = 0.
+        let rate = network.pool_rate_per_tick();
+        assert_eq!(
+            rate, 0,
+            "brownout balances production against throttled draw"
+        );
     }
 }

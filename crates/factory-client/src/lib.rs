@@ -86,6 +86,7 @@ mod buffer_cache;
 mod entity_cache;
 mod factory_cache;
 mod fluid_buffer_cache;
+mod fluid_network_cache;
 mod render_tick;
 mod services;
 pub mod world;
@@ -95,6 +96,7 @@ pub use belt_cache::{BeltCacheEntry, LocalBeltCache};
 pub use entity_cache::EntityCache;
 pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
+pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry};
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
@@ -1091,6 +1093,9 @@ impl<'a> ClientView<'a> {
             self.client
                 .services
                 .sync_active_power_buffers(self.universe, world_id, tick);
+            self.client
+                .services
+                .sync_fluid_network_pools(self.universe, world_id, tick);
         }
         sync_span.exit();
     }

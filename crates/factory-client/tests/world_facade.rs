@@ -1284,3 +1284,241 @@ fn clear_observation_drops_belts() {
             .is_none()
     );
 }
+
+// =============================================================================
+// Phase 5.5 — fluid tank observation.
+// =============================================================================
+
+/// Helper: build a standalone client with one segment containing one fluid
+/// network with two tanks on the same node and a passive source filling them.
+/// Returns (client, world, seg, t_a, t_b) where both tanks live on the same
+/// network.
+fn single_world_shared_network_with_tanks() -> (
+    NetworkedClient,
+    WorldId,
+    SegmentId,
+    factory_types::FluidTankRef,
+    factory_types::FluidTankRef,
+) {
+    use factory_client::factory_core::utils::builders::SegmentBuilder;
+    use factory_types::FluidTankRef;
+
+    let mut client = NetworkedClient::new_standalone();
+    let world = client.sole_world().unwrap();
+
+    let seg = SegmentBuilder::new().build_for_world(client.universe(), world);
+    let seg_id = client.world_mut(world).unwrap().add_segment(seg).unwrap();
+
+    // Build topology: one node with two tanks, passive source attached so the
+    // pool fills every tick.
+    let (node, _network) = client
+        .world_mut(world)
+        .unwrap()
+        .add_fluid_node(seg_id)
+        .unwrap();
+    let t_a = client
+        .world_mut(world)
+        .unwrap()
+        .add_tank(node, 10_000)
+        .unwrap();
+    let t_b = client
+        .world_mut(world)
+        .unwrap()
+        .add_tank(node, 10_000)
+        .unwrap();
+    let source = client
+        .world_mut(world)
+        .unwrap()
+        .add_passive_fluid_source(seg_id, 100)
+        .unwrap();
+    client
+        .world_mut(world)
+        .unwrap()
+        .attach_passive_fluid_source(seg_id, source, node.local)
+        .unwrap();
+
+    (
+        client,
+        world,
+        seg_id,
+        FluidTankRef::new(seg_id, t_a),
+        FluidTankRef::new(seg_id, t_b),
+    )
+}
+
+#[test]
+fn fluid_tank_observation_cross_world_rejected() {
+    use factory_types::{FluidTankId, FluidTankRef};
+    let (mut client, _world_a, world_b, seg_a, _seg_b) = two_world_client();
+    let t_a = FluidTankRef::new(seg_a, FluidTankId::new(0));
+
+    // Observe through world_b's facade — cross-world ref must be silently
+    // skipped (no cache materialized).
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .observe_fluid_tank(t_a);
+    assert!(
+        client
+            .observation(world_b)
+            .unwrap()
+            .observed_fluid_tanks()
+            .is_none(),
+        "world_b should not have tank observation for a world_a tank"
+    );
+
+    // set_observation with a cross-world tank must also skip silently.
+    let set = ObservationSet::with_fluid_tanks(vec![t_a]);
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .set_observation(&set);
+    // After set_observation, world_b may have a cache partition but with no
+    // observed tanks.
+    let observed = client
+        .observation(world_b)
+        .unwrap()
+        .observed_fluid_tanks()
+        .map(|t| t.to_vec())
+        .unwrap_or_default();
+    assert!(
+        observed.is_empty(),
+        "world_b observation must not contain world_a tank"
+    );
+}
+
+#[test]
+fn fluid_tank_observation_populates_cache() {
+    let (mut client, world, _seg, t_a, _t_b) = single_world_shared_network_with_tanks();
+
+    // Run a couple of ticks so the network has non-zero pool level.
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_fluid_tank(t_a);
+
+    let obs = client.observation(world).unwrap();
+    let cache = obs
+        .fluid_network_pool_cache()
+        .expect("cache exists after observe");
+    // One entry for the tank's resolved network.
+    assert_eq!(cache.entries().count(), 1);
+}
+
+#[test]
+fn fluid_tanks_on_same_network_share_cache() {
+    let (mut client, world, _seg, t_a, t_b) = single_world_shared_network_with_tanks();
+
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    let set = ObservationSet::with_fluid_tanks(vec![t_a, t_b]);
+    client.observation_mut(world).unwrap().set_observation(&set);
+
+    let obs = client.observation(world).unwrap();
+    let cache = obs.fluid_network_pool_cache().unwrap();
+    assert_eq!(
+        cache.entries().count(),
+        1,
+        "sibling tanks on the same network share one cache entry"
+    );
+}
+
+#[test]
+fn unobserve_one_sibling_keeps_other_updating() {
+    // Regression for the adversarial-review sibling-unobserve bug: removing
+    // one of two tanks on the same network must not prune the network cache
+    // entry while the other tank is still observed.
+    let (mut client, world, _seg, t_a, t_b) = single_world_shared_network_with_tanks();
+
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::with_fluid_tanks(vec![t_a, t_b]));
+
+    // Unobserve t_a; t_b still observes the network.
+    client
+        .observation_mut(world)
+        .unwrap()
+        .unobserve_fluid_tank(t_a);
+
+    let obs = client.observation(world).unwrap();
+    let cache = obs.fluid_network_pool_cache().unwrap();
+    assert_eq!(
+        cache.entries().count(),
+        1,
+        "network cache entry stays live while any observed tank resolves to it"
+    );
+    assert_eq!(
+        cache.observed_tanks(),
+        &[t_b],
+        "only t_b remains in the observed set"
+    );
+}
+
+#[test]
+fn fluid_network_pool_interpolates_fill() {
+    // Passive-fill network: pool rises at passive_production / FLUID_SCALE
+    // mB per tick. Interpolation at sync_tick + 0.5 must show the correct
+    // mid-tick level. This is the regression guard for the adversarial-review
+    // "fill case frozen" blocker — using only pool_net_drain_rate freezes here.
+    use factory_client::RenderTick;
+
+    let (mut client, world, _seg, t_a, _t_b) = single_world_shared_network_with_tanks();
+
+    // Tick until the pool has room and the network is in steady fill state.
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_fluid_tank(t_a);
+
+    let network = client
+        .world(world)
+        .unwrap()
+        .fluid_tank_network(t_a)
+        .expect("tank resolves to network");
+    let obs = client.observation(world).unwrap();
+    let cache = obs.fluid_network_pool_cache().unwrap();
+    let entry = cache.get(network).expect("network has cache entry");
+    let sync_tick = entry.sync_tick();
+    let level_at_sync = entry.interpolated_level(RenderTick::at_tick(sync_tick));
+    let level_half_tick = entry.interpolated_level(RenderTick::new(sync_tick, 0.5));
+    // Rate is +100 mB/tick; half-tick ahead expects level_at_sync + 50.
+    let delta = level_half_tick - level_at_sync;
+    assert!(
+        (delta - 50.0).abs() < 1.0,
+        "fill interpolation delta expected ≈50, got {delta}"
+    );
+}
+
+#[test]
+fn clear_observation_drops_fluid_tanks() {
+    let (mut client, world, _seg, t_a, _t_b) = single_world_shared_network_with_tanks();
+    for _ in 0..5 {
+        client.tick();
+    }
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_fluid_tank(t_a);
+    client.observation_mut(world).unwrap().clear_observation();
+    let obs = client.observation(world).unwrap();
+    let observed = obs
+        .observed_fluid_tanks()
+        .map(|t| t.to_vec())
+        .unwrap_or_default();
+    assert!(observed.is_empty());
+}

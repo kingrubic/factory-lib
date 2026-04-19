@@ -56,7 +56,7 @@ use std::sync::{Arc, Mutex};
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId,
     FactoryFluidPort, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
-    FluidRate, FluidTankId, FluidVolume, GlobalPosition, ItemType, PassiveConsumerId,
+    FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition, ItemType, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNetworkRef, PowerNodeId,
     PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
     StationSlotId, StorageRef, TransportMode, WorldCoords, WorldId,
@@ -492,6 +492,25 @@ impl<'a> WorldRef<'a> {
             return None;
         }
         self.universe.fluid_network_stats(network)
+    }
+
+    /// Signed per-tick pool level delta in mB (positive = filling,
+    /// negative = draining). Used by client-side tank cache interpolation.
+    pub fn fluid_pool_rate_per_tick(&self, network: FluidNetworkRef) -> Option<i64> {
+        if !self.contains_segment(network.segment) {
+            return None;
+        }
+        self.universe.fluid_pool_rate_per_tick(network)
+    }
+
+    /// Resolves a tank ref to the fluid network its node currently belongs to.
+    /// Returns `None` for cross-world tanks, removed tanks, or tanks on nodes
+    /// not attached to any network.
+    pub fn fluid_tank_network(&self, tank: FluidTankRef) -> Option<FluidNetworkRef> {
+        if !self.contains_segment(tank.segment) {
+            return None;
+        }
+        self.universe.fluid_tank_network(tank)
     }
 
     pub fn fluid_nodes_in_network(&self, network: FluidNetworkRef) -> Vec<FluidNodeRef> {

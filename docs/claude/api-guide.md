@@ -203,6 +203,26 @@ if let Some(cache) = obs.active_power_buffer_cache()
 }
 ```
 
+**Fluid Network Pool Cache** - For animating tank fill levels. Observation is keyed by **tank refs** (what renderers hold), but the cache is keyed by the **network** each tank resolves to — sibling tanks on the same network share one entry. The tank→network lookup happens on every sync tick, so pipe splits/merges that reassign a tank's network don't strand observation:
+```rust
+// Register which tanks the camera is looking at (after frustum culling)
+client.observation_mut(world).unwrap()
+      .set_observed_fluid_tanks(&[tank_a, tank_b]);
+
+// Query interpolated tank fill. Resolve tank → network, then look up the
+// cache entry and scale by this tank's capacity.
+let network = client.world(world).unwrap().fluid_tank_network(tank_a).unwrap();
+let obs = client.observation(world).unwrap();
+if let Some(cache) = obs.fluid_network_pool_cache()
+    && let Some(entry) = cache.get(network)
+{
+    let tank_capacity = 10_000;                            // FluidVolume
+    let fill_mb = entry.tank_fill(render_tick, tank_capacity);  // f32 mB
+    let satisfaction = entry.satisfaction();               // 1.0 = 100%
+}
+```
+The pool rate is signed (positive = filling, negative = draining), sourced from `FluidNetwork::pool_rate_per_tick`, so passive-fill and consumer-drain both interpolate smoothly without freezing in the opposite regime.
+
 **Declarative observation (Phase 5).** Instead of per-segment `set_observed_factories(seg, ids)` calls, you can hand the library a full [`ObservationSet`](../../crates/factory-client/src/world.rs) every frame and it diffs against the current state:
 ```rust
 use factory_client::ObservationSet;
@@ -211,6 +231,7 @@ let mut set = ObservationSet::new();
 set.factories.extend(visible_factories);          // Vec<FactoryRef>
 set.belts.extend(visible_belts);                  // Vec<BeltRef>
 set.active_power_buffers.extend(visible_apbs);    // Vec<ActivePowerBufferId>
+set.fluid_tanks.extend(visible_tanks);            // Vec<FluidTankRef>
 client.observation_mut(world).unwrap().set_observation(&set);
 
 // Add-only update (keeps previously observed entries):
@@ -219,11 +240,11 @@ client.observation_mut(world).unwrap().extend_observation(&delta_set);
 // Drop every observation in this world:
 client.observation_mut(world).unwrap().clear_observation();
 ```
-`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_belts()` / `with_active_power_buffers()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention from Phase 4).
+`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_belts()` / `with_active_power_buffers()` / `with_fluid_tanks()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention from Phase 4).
 
-**Important:** Caches are synced automatically during `tick()`. Belt caches sync for the intersection of executed belts and observed belts (segments with no observed belts skip belt sync entirely); factory caches sync for executed factories and those with power/fluid satisfaction changes (observed only). Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches sync for all observed buffers every tick, per world.
+**Important:** Caches are synced automatically during `tick()`. Belt caches sync for the intersection of executed belts and observed belts (segments with no observed belts skip belt sync entirely); factory caches sync for executed factories and those with power/fluid satisfaction changes (observed only). Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches and fluid network pool caches sync per world, for all observed entries every tick.
 
-**Per-kind observation decisions**: factories, belts, and active power buffers have per-entity observation caches. Routers, storages, and stations do not — they have no sub-tick animated state (router routing is atomic at tick boundary; storage slot counts and station drone counts are discrete integers). Add per-kind observation only when a concrete consumer needs it.
+**Per-kind observation decisions**: factories, belts, active power buffers, and fluid tanks (via network) have per-entity observation caches. Routers, storages, and stations do not — they have no sub-tick animated state (router routing is atomic at tick boundary; storage slot counts and station drone counts are discrete integers). Add per-kind observation only when a concrete consumer needs it.
 
 ## Universe Usage (Direct Simulation)
 
@@ -574,6 +595,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Observe belts (per segment) | factory-client | `client.observation_mut(world).unwrap().observe_segment_belts(seg)` (all) or `.observe_belt(seg, id)` |
 | Observe by declarative set | factory-client | `client.observation_mut(world).unwrap().set_observation(&set)` where `set: ObservationSet` |
 | Observe active buffers (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_active_power_buffers(&[id])` |
+| Observe fluid tanks (per world, cached per network) | factory-client | `client.observation_mut(world).unwrap().observe_fluid_tank(tank_ref)` |
 | Render active buffers (per world) | factory-client | `client.observation(world).unwrap().active_power_buffer_cache()?.get(id)` |
 | **Testing** | | |
 | Build test segment | factory-core | `SegmentBuilder::new()...build_for_world(&universe, world)` |

@@ -2495,6 +2495,33 @@ impl Universe {
         Some(net.stats())
     }
 
+    /// Returns the signed pool-level delta per tick in mB (positive = filling,
+    /// negative = draining) for a fluid network. Used by client-side tank
+    /// cache interpolation.
+    ///
+    /// Returns `None` if the network doesn't exist.
+    pub fn fluid_pool_rate_per_tick(&self, network: FluidNetworkRef) -> Option<i64> {
+        let segment_arc = self.segment_arc(network.segment)?;
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let net = segment.fluid_network(network.local)?;
+        Some(net.pool_rate_per_tick())
+    }
+
+    /// Resolves a tank reference to the fluid network the tank's node belongs
+    /// to. Returns `None` if the tank doesn't exist or its node isn't
+    /// attached to any network.
+    ///
+    /// Used by client-side tank observation to re-resolve tank → network on
+    /// every sync tick (tank node→network membership can change under pipe
+    /// splits/merges).
+    pub fn fluid_tank_network(&self, tank: FluidTankRef) -> Option<FluidNetworkRef> {
+        let segment_arc = self.segment_arc(tank.segment)?;
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let node = segment.fluid_tanks().node(tank.local)?;
+        let net_id = segment.fluid_node_graph.network_for_node(node)?;
+        Some(FluidNetworkRef::new(tank.segment, net_id))
+    }
+
     /// Returns whether passive sources on a fluid network are stalled.
     ///
     /// Passive sources stall when the pool is at capacity and passive production

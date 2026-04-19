@@ -37,9 +37,9 @@ use factory_core::world::{
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, CompactEnergy, CompactPower, EnergyBufferId,
     FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidRate,
-    FluidTankId, FluidVolume, GlobalPosition, PassiveConsumerId, PassiveFluidSourceId,
-    PassiveGeneratorId, PowerNetworkId, PowerNodeRef, PoweredEntityId, SegmentId,
-    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, TransportMode, WorldId,
+    FluidTankId, FluidTankRef, FluidVolume, GlobalPosition, PassiveConsumerId,
+    PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNodeRef, PoweredEntityId,
+    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, TransportMode, WorldId,
 };
 
 use std::collections::HashMap;
@@ -49,6 +49,7 @@ use crate::belt_cache::LocalBeltCache;
 use crate::entity_cache::EntityCache;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
+use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::services::ClientServices;
 
 // =============================================================================
@@ -908,6 +909,13 @@ pub struct ObservationSet {
     /// Active power buffers to observe this frame. Scoped to the
     /// [`ObservationMut`]'s world.
     pub active_power_buffers: Vec<ActivePowerBufferId>,
+    /// Fluid tanks to observe this frame. Observation is stored verbatim
+    /// (not pre-resolved to a fluid network) so pipe splits/merges that
+    /// reassign a tank's network don't strand the observation — the tank
+    /// → network lookup happens on each sync tick. Cache entries are
+    /// keyed by network, so sibling tanks on the same network share one
+    /// entry.
+    pub fluid_tanks: Vec<FluidTankRef>,
 }
 
 impl ObservationSet {
@@ -940,16 +948,28 @@ impl ObservationSet {
         }
     }
 
+    /// Creates a set containing only the given fluid tanks.
+    pub fn with_fluid_tanks(fluid_tanks: Vec<FluidTankRef>) -> Self {
+        Self {
+            fluid_tanks,
+            ..Self::default()
+        }
+    }
+
     /// Clears all entries.
     pub fn clear(&mut self) {
         self.factories.clear();
         self.belts.clear();
         self.active_power_buffers.clear();
+        self.fluid_tanks.clear();
     }
 
     /// Returns `true` if every kind in the set is empty.
     pub fn is_empty(&self) -> bool {
-        self.factories.is_empty() && self.belts.is_empty() && self.active_power_buffers.is_empty()
+        self.factories.is_empty()
+            && self.belts.is_empty()
+            && self.active_power_buffers.is_empty()
+            && self.fluid_tanks.is_empty()
     }
 }
 
@@ -1052,6 +1072,18 @@ impl<'a> ObservationRef<'a> {
         self.services
             .active_power_buffer_cache(self.world_id)
             .map(|c| c.observed())
+    }
+
+    /// Returns the fluid network pool cache for this world, or `None` if no
+    /// tank has been observed in this world yet.
+    pub fn fluid_network_pool_cache(&self) -> Option<&FluidNetworkPoolCache> {
+        self.services.fluid_network_pool_cache(self.world_id)
+    }
+
+    /// Returns the list of observed fluid tank refs for this world, or
+    /// `None` if no tank cache has been created for this world yet.
+    pub fn observed_fluid_tanks(&self) -> Option<&[FluidTankRef]> {
+        self.services.observed_fluid_tanks(self.world_id)
     }
 }
 
@@ -1275,6 +1307,55 @@ impl<'a> ObservationMut<'a> {
     }
 
     // -------------------------------------------------------------------------
+    // Fluid tank observation (Phase 5.5).
+    //
+    // Observation is keyed by FluidTankRef (authoritative game handle); the
+    // cache is keyed by the tank's currently-resolved FluidNetworkRef.
+    // Re-resolution happens on every sync tick so pipe splits/merges don't
+    // strand stale observations. Sibling tanks on the same network share
+    // one cache entry — unobserving one tank prunes the entry only if no
+    // other observed tank still resolves to it.
+    // -------------------------------------------------------------------------
+
+    /// Replaces this world's observed-tank set and immediately syncs the
+    /// resulting unique-network set from universe state.
+    pub fn set_observed_fluid_tanks(&mut self, tanks: &[FluidTankRef]) {
+        // Filter cross-world tanks silently.
+        let filtered: Vec<FluidTankRef> = tanks
+            .iter()
+            .copied()
+            .filter(|t| self.contains_segment(t.segment))
+            .collect();
+        self.services
+            .set_observed_fluid_tanks(self.world_id, &filtered);
+        let tick = self.universe.current_tick();
+        self.services
+            .sync_fluid_network_pools(self.universe, self.world_id, tick);
+    }
+
+    /// Adds a tank to this world's observation set and immediately syncs the
+    /// cache entry for the tank's network. Silently no-ops on cross-world.
+    pub fn observe_fluid_tank(&mut self, tank: FluidTankRef) {
+        if !self.contains_segment(tank.segment) {
+            return;
+        }
+        self.services.observe_fluid_tank(self.world_id, tank);
+        let tick = self.universe.current_tick();
+        self.services
+            .sync_fluid_network_pools(self.universe, self.world_id, tick);
+    }
+
+    /// Removes a tank from this world's observation set. The tank's network
+    /// cache entry is pruned only if no other observed tank resolves to it.
+    pub fn unobserve_fluid_tank(&mut self, tank: FluidTankRef) {
+        self.services.unobserve_fluid_tank(self.world_id, tank);
+        // Immediately resync so the pruned-network set is up to date.
+        let tick = self.universe.current_tick();
+        self.services
+            .sync_fluid_network_pools(self.universe, self.world_id, tick);
+    }
+
+    // -------------------------------------------------------------------------
     // Declarative observation (Phase 5).
     //
     // `set_observation` does a full replace: every segment in this world whose
@@ -1289,6 +1370,13 @@ impl<'a> ObservationMut<'a> {
     fn has_apb_cache(&self) -> bool {
         self.services
             .active_power_buffer_cache(self.world_id)
+            .is_some()
+    }
+
+    /// Returns `true` if this world already has a fluid network pool cache.
+    fn has_fluid_network_pool_cache(&self) -> bool {
+        self.services
+            .fluid_network_pool_cache(self.world_id)
             .is_some()
     }
 
@@ -1359,6 +1447,11 @@ impl<'a> ObservationMut<'a> {
         if !set.active_power_buffers.is_empty() || self.has_apb_cache() {
             self.set_observed_active_power_buffers(&set.active_power_buffers);
         }
+
+        // Fluid tanks. Same empty-partition guard as APBs.
+        if !set.fluid_tanks.is_empty() || self.has_fluid_network_pool_cache() {
+            self.set_observed_fluid_tanks(&set.fluid_tanks);
+        }
     }
 
     /// Adds the entries in `set` to this world's observation state without
@@ -1376,6 +1469,9 @@ impl<'a> ObservationMut<'a> {
         }
         for &apb_id in &set.active_power_buffers {
             self.observe_active_power_buffer(apb_id);
+        }
+        for &tank in &set.fluid_tanks {
+            self.observe_fluid_tank(tank);
         }
     }
 
@@ -1403,6 +1499,13 @@ impl<'a> ObservationMut<'a> {
         if self.has_apb_cache() {
             self.services
                 .set_observed_active_power_buffers(self.world_id, &[]);
+        }
+        // Same guard for the fluid tank cache.
+        if self.has_fluid_network_pool_cache() {
+            self.services.set_observed_fluid_tanks(self.world_id, &[]);
+            let tick = self.universe.current_tick();
+            self.services
+                .sync_fluid_network_pools(self.universe, self.world_id, tick);
         }
     }
 }
