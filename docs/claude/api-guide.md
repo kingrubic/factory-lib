@@ -15,27 +15,27 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
    Segment (factory-core)         ← Self-contained simulation unit (factories, belts, fluid, ...)
 ```
 
-**Universe owns Worlds.** A `World` is a power-closed segment group. Cross-World power connections are a type error. Each `Universe::new()` creates a default world at `WorldId(0)`; additional worlds come from `Universe::add_world(coords)`. Most public APIs on Universe forward to the default world for backward-compatible single-World code.
+**Universe owns Worlds.** A `World` is a power-closed segment group. Cross-World power connections are a type error. `Universe::new()` creates one default world at `WorldId(0)`; additional worlds come from `Universe::add_world(coords)`. Per-world state (power graphs, segment membership, fluid topology) is reached through the [`WorldRef`/`WorldMut` facade](#layer-selection-guide) returned from `Universe::world(id)` / `Universe::world_mut(id)`. For single-world setups, `client.sole_world()` returns the lone `WorldId` (errors on 0 or multi-world universes — replaces the old `default_world_id`).
 
 ## Layer Selection Guide
 
-**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. All mutations should go through `ClientSubsystem`, which keeps render caches in sync. Use `client.universe()` for read-only queries only.
+**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. Use `NetworkedClient` (or its single-process wrapper `ListenHost`) for all mutations — both keep render caches in sync. World-scoped operations route through `client.world(w)` / `client.world_mut(w)` (a `ClientWorldRef` / `ClientWorldMut`); observation lives on its own facade reached via `client.observation(w)` / `client.observation_mut(w)`. Use `client.universe()` only for read-only queries that don't have a per-world facade method.
 
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
-| Single-process / game engine integration | `factory-host` | `ListenHost::new()`, `tick(inputs)`, `belt_cache_mut()` |
-| All mutations (game client) | `ClientSubsystem` | `mutate_segment()`, `add_power_node()`, `add_segment()` |
-| Add/remove segments | `ClientSubsystem` | `add_segment()`, `insert_segment()`, `remove_segment()` |
-| Power infrastructure | `ClientSubsystem` | `add_power_node()`, `add_passive_generator()`, `attach_passive_generator()` |
-| Fluid networks | `ClientSubsystem` | `add_fluid_node(segment_id)`, `connect_fluid_nodes(a, b)`, `add_tank(node, capacity)` |
-| Drone networks | `ClientSubsystem` | `add_drone_network()`, `set_station_coords()` |
-| Energy buffers | `ClientSubsystem` | `add_energy_buffer()`, `attach_energy_buffer()` |
-| Research accumulation | `ClientSubsystem` | `drain_research()`, `research_points()` |
-| Research caps | `ClientSubsystem` | `set_research_cap()`, `remove_research_cap()`, `is_research_capped()` |
-| Query entity counts | `ClientSubsystem` | `factory_count()`, `belt_count()`, `storage_count()` |
-| Query via universe (read-only) | `client.universe()` | `segment_count()`, `segment_ids()` |
-| Add entities at runtime | `ClientSubsystem` | `mutate_segment()` → `SegmentMutation` |
-| Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()` |
+| Single-process / game engine integration | `factory-host` | `ListenHost::new()`, `tick(inputs)`, `services_mut().belt_cache_mut(seg)` |
+| All mutations (game client) | `NetworkedClient` | `client.world_mut(w)?.mutate_segment(...)`, `client.world_mut(w)?.add_power_node()`, `client.world_mut(w)?.add_segment(seg)` |
+| Add/remove segments | `NetworkedClient` | `client.world_mut(w)?.add_segment(seg)`, `client.world_mut(w)?.insert_segment(id, seg)`, `client.world_mut(w)?.remove_segment(id)` |
+| Power infrastructure | `NetworkedClient` | `client.world_mut(w)?.add_power_node()`, `client.world_mut(w)?.add_passive_generator(...)`, `client.world_mut(w)?.attach_passive_generator(...)` |
+| Fluid networks | `NetworkedClient` | `client.world_mut(w)?.add_fluid_node(seg, ...)`, `client.world_mut(w)?.connect_fluid_nodes(a, b)`, `client.world_mut(w)?.add_tank(node, cap)` |
+| Drone networks | `NetworkedClient` | `client.add_drone_network()` (session-scoped), `client.world_mut(w)?.set_station_coords(...)` |
+| Energy buffers | `NetworkedClient` | `client.world_mut(w)?.add_energy_buffer(cap)`, `client.world_mut(w)?.attach_energy_buffer(id, node)` |
+| Research accumulation | `NetworkedClient` | `client.drain_research()`, `client.research_points(rt)` (session-scoped, flat) |
+| Research caps | `NetworkedClient` | `client.set_research_cap(rt, n)`, `client.remove_research_cap(rt)`, `client.is_research_capped(rt)` (session-scoped, flat) |
+| Query entity counts | `NetworkedClient` | `client.world(w)?.factory_count(seg)`, `client.world(w)?.belt_count(seg)`, `client.world(w)?.storage_count(seg)` |
+| Query via universe (read-only) | `client.universe()` | `segment_count()`, raw `Universe` accessors not on the facade |
+| Observation (renderer culling targets) | `NetworkedClient` | `client.observation_mut(w)?.set_observed_factories(seg, &ids)` |
+| Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()`, `build_for_world(&universe, world)` |
 
 ## Do NOT Access Internal Arrays Directly
 
@@ -52,8 +52,9 @@ let progress = segment.factory_arrays.remaining_ticks_in_cycle[factory_id.0 as u
 
 **Good:**
 ```rust
-// Use Universe query API
-let stats = universe.factory_network_stats(FactoryRef::new(segment_id, factory_id))?;
+// Use the WorldRef query API (world-scoped facade returned by `Universe::world`).
+let stats = universe.world(world).unwrap()
+    .factory_network_stats(FactoryRef::new(segment_id, factory_id))?;
 ```
 
 ## ListenHost Usage (Single-Player / Game Engines)
@@ -65,15 +66,16 @@ use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 
 // Create a listen-host game.
 let mut client = ListenHost::new();
+let world = client.sole_world().unwrap();
 
 // Setup-time: build the initial shared universe (segments, power, fluid, …).
 // These are direct forwarders — they mutate the shared `Universe` before any
 // gameplay starts. For gameplay mutations (the player placing a factory),
 // use `LocalClientRequest::Mutation` via `tick` instead.
-let segment_id = client.add_segment(segment)?;
-let power_node = client.add_power_node();
-let generator = client.add_passive_generator(10_000);
-client.attach_passive_generator(generator, power_node)?;
+let segment_id = client.add_segment(world, segment)?;
+let power_node = client.add_power_node(world);                    // PowerNodeRef carries world
+let generator = client.add_passive_generator(world, 10_000);
+client.attach_passive_generator(generator, power_node)?;          // world inferred from node
 
 // Game loop
 loop {
@@ -141,10 +143,13 @@ if let Some(cache) = services.belt_cache_mut(segment_id) {
 
 **Factory Cache** - For animating factory progress bars:
 ```rust
-// Register which factories to observe (culling)
-services.set_observed_factories(segment_id, &visible_factory_ids);
+// Register which factories to observe (culling). Observation lives on its
+// own facade — distinct from world(w) / world_mut(w) — so renderer code
+// signals "what's on screen" without a path into mutation.
+client.observation_mut(world).unwrap().set_observed_factories(segment_id, &visible_factory_ids);
 
 // Query factory state for rendering
+let services = client.services();
 if let Some(cache) = services.factory_cache(segment_id) {
     if let Some(entry) = cache.get(factory_id) {
         let status = entry.status();                    // FactoryStatus enum
@@ -158,8 +163,9 @@ if let Some(cache) = services.factory_cache(segment_id) {
 **Fluid Buffer Cache** - For animating fluid buffer fill bars:
 ```rust
 // Fluid buffer caches share the factory observation set
-services.set_observed_factories(segment_id, &visible_factory_ids);
+client.observation_mut(world).unwrap().set_observed_factories(segment_id, &visible_factory_ids);
 
+let services = client.services();
 if let Some(cache) = services.fluid_buffer_cache(segment_id) {
     if let Some(entry) = cache.get(factory_id) {
         // Consumer buffers interpolate fill based on network satisfaction
@@ -193,36 +199,44 @@ if let Some(entry) = client.active_power_buffer_cache().get(buffer_id) {
 
 ```rust
 let mut universe = Universe::new_sequential();
+let world = universe.sole_world().unwrap();
 
-// Power setup
-let power_node = universe.add_power_node();
-let network_id = universe.network_for_node(power_node).unwrap();
-let pg = universe.add_passive_generator(1000);
-universe.attach_passive_generator(pg, power_node)?;
+// Power setup — power lives per-world; route through WorldMut.
+let power_node_local = universe.world_mut(world).unwrap().add_power_node();
+let power_node = PowerNodeRef::new(world, power_node_local);
+let network = universe.world(world).unwrap().network_for_node(power_node).unwrap();
+let pg = universe.world_mut(world).unwrap().add_passive_generator(1000);
+universe.world_mut(world).unwrap().attach_passive_generator(pg, power_node)?;
 
-// Add segment
-let segment_id = universe.add_segment(segment)?;
+// Add segment — segments are owned by a world.
+let segment_id = universe.add_segment(world, segment)?;
 
 // Run simulation
 for _ in 0..100 {
     let woken = universe.run();  // One tick
 }
 
-// Query state via Universe APIs
-let items = universe.storage_item_count(StorageRef::new(segment_id, storage_id))?;
-let satisfaction = universe.power_satisfaction(network_id)?;  // 0-1024 (1024 = 100%)
+// Query state via the WorldRef facade.
+let items = universe.world(world).unwrap()
+    .storage_item_count(StorageRef::new(segment_id, storage_id))?;
+let satisfaction = universe.world(world).unwrap()
+    .power_satisfaction(network);   // u64, 0-1024 (1024 = 100%)
 ```
 
 ## Segment Mutation (Runtime Changes)
 
 **Preferred for gameplay mutations (listen-host):** submit a `LocalClientRequest::Mutation(MutationRequest { ... })` through `ListenHost::tick`. Routes the mutation through the authoritative server pipeline, produces `MutationAccepted`/`MutationApplied`/`MutationRejected` events at the local-client boundary, and exercises the same code path networked clients use. See [networking.md](networking.md) for the full listen-host loopback semantics.
 
-**Preferred for setup-time fixture construction:** `ListenHost::mutate_segment()` / `NetworkedClient::mutate_segment()` closure form. Mutates the shared universe directly and prunes render caches for removed entities. Appropriate for building the initial universe before gameplay starts or for tests that need a specific starting state. Using `Universe::mutate_segment()` directly (via a raw `&mut Universe`) bypasses cache invalidation and should only appear in factory-core internals.
+**Preferred for setup-time fixture construction:** `ListenHost::mutate_segment(segment, |m| ...)` (host-side, infers world) or `NetworkedClient::world_mut(world).unwrap().mutate_segment(segment, |m| ...)` (raw client-side). Both forms mutate the shared universe directly and prune render caches for removed entities. Appropriate for building the initial universe before gameplay starts or for tests that need a specific starting state. Using `Universe::mutate_segment()` directly (via a raw `&mut Universe`) bypasses cache invalidation and should only appear in factory-core internals.
 
 ```rust
 // Setup-time / test fixture: direct closure form (keeps caches in sync).
 // For gameplay, prefer LocalClientRequest::Mutation via ListenHost::tick.
-client.mutate_segment(segment_id, |mutation| {
+//
+// On a ListenHost the segment-id alone is enough; on a raw NetworkedClient
+// route through the per-world facade:
+//   client.world_mut(world).unwrap().mutate_segment(segment_id, |mutation| { ... });
+host.mutate_segment(segment_id, |mutation| {
     // Add factory
     let factory = mutation.add_factory(FactorySpec {
         ticks_per_cycle: 60,
@@ -332,16 +346,22 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 #[test]
 fn production_chain() {
     let mut universe = Universe::new_sequential();
+    let world = universe.sole_world().unwrap();
 
-    // Power
-    let power_node = universe.add_power_node();
-    let pg = universe.add_passive_generator(1000);
-    universe.attach_passive_generator(pg, power_node).unwrap();
+    // Power — power lives per-world, route through the WorldMut facade.
+    let power_node = {
+        let mut w = universe.world_mut(world).unwrap();
+        let local = w.add_power_node();
+        let pg = w.add_passive_generator(1000);
+        w.attach_passive_generator(pg, PowerNodeRef::new(world, local)).unwrap();
+        PowerNodeRef::new(world, local)
+    };
 
-    // Slot limit config for storages
+    // Slot limit config for storages (session-scoped, still flat).
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    // Build segment with builder pattern
+    // Build segment with builder pattern. `build_for_world` snapshots
+    // the world's coordinate space so cross-world drone routing works.
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 60)
             .with_power_consumer(power_node, 100))
@@ -353,16 +373,19 @@ fn production_chain() {
         .storage(1000, cfg)
         .connect_factories(0, 0, 1, 0)  // factory 0 output 0 → factory 1 input 0
         .connect_factory_to_storage(1, 0)  // factory 1 → storage 0
-        .build_with_world(&universe);
+        .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run and verify
     for _ in 0..200 {
         universe.run();
     }
 
-    assert!(universe.storage_item_count(StorageRef::new(segment_id, StorageId::new(0))).unwrap() > 0);
+    let count = universe.world(world).unwrap()
+        .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
+        .unwrap();
+    assert!(count > 0);
 }
 ```
 
@@ -393,7 +416,15 @@ SegmentBuilder::new()
 
 ## Quick Reference: Common Operations
 
-Game clients should use `ClientSubsystem` for all mutations. Use `client.universe()` for read-only queries.
+Game clients use `NetworkedClient` (or its single-process wrapper `ListenHost`) for all mutations. On a raw `NetworkedClient` every world-scoped operation routes through one of three per-world facades reached from the top-level entry points:
+
+- `client.world(w).unwrap().foo(...)` — read-only world-scoped queries (`ClientWorldRef`, derefs to core `WorldRef`).
+- `client.world_mut(w).unwrap().foo(...)` — world-scoped mutations with automatic render-cache invalidation (`ClientWorldMut`).
+- `client.observation(w).unwrap().foo(...)` / `client.observation_mut(w).unwrap().foo(...)` — observation reads/writes (`ObservationRef` / `ObservationMut`); deliberately decoupled from mutation.
+
+The handful of session-scoped APIs that are not world-scoped (research, drone-network registry, slot-limit / stack-size configs, APB cache + observation) stay flat on `NetworkedClient`. APB observation will fold into per-world observation in Phase 5.
+
+`ListenHost` exposes flat forwarders that take `world: WorldId` as the first argument (or infer it from a `*Ref` parameter); internally each forwarder routes through `client.world_mut(world)`. Use the listen-host form in single-process / single-player code; use the raw-`NetworkedClient` form in tests and in networked-client code.
 
 | Operation | Crate | API |
 |-----------|-------|-----|
@@ -401,55 +432,56 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.univers
 | Run one tick | factory-host | `client.tick(vec![])` (or with `LocalClientRequest`s) |
 | Run one tick (direct) | factory-core | `universe.run()` |
 | Get current tick | both | `client.current_tick()` / `universe.current_tick()` |
-| Add segment (auto-ID) | factory-client | `client.add_segment(seg)` |
-| Insert segment (fixed ID) | factory-client | `client.insert_segment(id, seg)` |
-| Remove segment | factory-client | `client.remove_segment(id)` |
-| Add power node | factory-client | `client.add_power_node()` |
-| Remove power node | factory-client | `client.remove_power_node(id)` |
-| Add generator | factory-client | `client.add_passive_generator(output_per_tick)` |
-| Attach generator | factory-client | `client.attach_passive_generator(id, node)` |
-| Detach generator | factory-client | `client.detach_passive_generator(id)` |
-| Remove generator | factory-client | `client.remove_passive_generator(id)` |
+| Sole world (single-world setups) | factory-client | `client.sole_world()?` (errors if 0 or >1 worlds) |
+| Add segment (auto-ID) | factory-client | `client.world_mut(world).unwrap().add_segment(seg)` |
+| Insert segment (fixed ID) | factory-client | `client.world_mut(world).unwrap().insert_segment(id, seg)` |
+| Remove segment | factory-client | `client.world_mut(world).unwrap().remove_segment(id)` |
+| Add power node | factory-client | `client.world_mut(world).unwrap().add_power_node()` → `PowerNodeId` |
+| Remove power node | factory-client | `client.world_mut(world).unwrap().remove_power_node(node)` |
+| Add generator | factory-client | `client.world_mut(world).unwrap().add_passive_generator(output_per_tick)` |
+| Attach generator | factory-client | `client.world_mut(node.world).unwrap().attach_passive_generator(id, node)` |
+| Detach generator | factory-client | `client.world_mut(world).unwrap().detach_passive_generator(id)` |
+| Remove generator | factory-client | `client.world_mut(world).unwrap().remove_passive_generator(id)` |
 | Add power cycle | factory-core | `universe.add_power_cycle(cycle)` |
-| Add cyclic generator | factory-core | `universe.add_cyclic_generator(node, cycle_id, peak_power)` |
-| Remove cyclic generator | factory-core | `universe.remove_cyclic_generator(id)` |
-| Add consumer | factory-client | `client.add_passive_consumer(power)` |
-| Remove consumer | factory-client | `client.remove_passive_consumer(id)` |
-| Mutate segment | factory-client | `client.mutate_segment(id, \|m\| { ... })` |
-| Attach to power | factory-client | `client.attach_to_power_node(entity, node)` |
-| Connect power nodes | factory-client | `client.connect_power_nodes(a, b)` |
-| Query power satisfaction | factory-client | `client.power_satisfaction(network_id)` |
-| Query network stats | factory-client | `client.network_stats(network_id)` |
-| Query node stats | factory-client | `client.power_node_stats(node_id)` |
-| Find network for node | factory-client | `client.network_for_node(node_id)` |
-| Find network for entity | factory-client | `client.network_for_entity(entity)` |
-| List nodes in network | factory-client | `client.nodes_in_network(network_id)` |
-| List entities on node | factory-client | `client.entities_on_node(node_id)` |
-| Query factory status | factory-client | `client.factory_status(FactoryRef)` |
-| Query factory power | factory-client | `client.factory_satisfaction(FactoryRef)` |
-| Query factory network stats | factory-client | `client.factory_network_stats(FactoryRef)` |
-| Query factory power delivered | factory-client | `client.factory_power_delivered(FactoryRef)` |
-| Query factory count | factory-client | `client.factory_count(SegmentId)` |
-| Query belt count | factory-client | `client.belt_count(SegmentId)` |
-| Query storage count (entities) | factory-client | `client.storage_count(SegmentId)` |
-| Query router count | factory-client | `client.router_count(SegmentId)` |
-| Query storage items | factory-client | `client.storage_item_count(StorageRef)` |
-| Query storage info | factory-client | `client.storage_info(StorageRef)` |
-| Set storage slot | factory-client | `client.storage_set_slot(StorageRef, index, Stack)` |
-| Take storage slot | factory-client | `client.storage_take_slot(StorageRef, index)` |
-| Push stacks to storage | factory-client | `client.storage_push_stacks(StorageRef, &[Stack])` |
-| Pull from storage | factory-client | `client.storage_pull(StorageRef, max_stacks, stack_size)` |
-| Query factory buffers | factory-client | `client.factory_buffer_info(FactoryRef)` |
-| Query fluid buffers (cached) | factory-client | `FluidBufferCacheEntry` via `client.fluid_buffer_cache(segment)` |
-| Push to factory buffer | factory-client | `client.factory_buffer_push(FactoryRef, ConnectionBufferId, Stack)` |
-| Pull from factory buffer | factory-client | `client.factory_buffer_pull(FactoryRef, ConnectionBufferId, count)` |
-| Set storage mode | factory-client | `client.set_storage_mode(StorageRef, mode)` |
-| Get slot limit config ID | factory-client | `client.storage_slot_limit_config_id(StorageRef)` |
-| Set slot limit config ID | factory-client | `client.set_storage_slot_limit_config_id(StorageRef, SlotLimitConfigId)` |
-| Add slot limit config | factory-client | `client.add_slot_limit_config(SlotLimitConfig)` |
-| Get stack size config | factory-client | `client.stack_size_config()` / `client.stack_size_config_mut()` |
-| Query router topology | factory-client | `client.router_info(RouterRef)` |
-| **Research** | | |
+| Add cyclic generator | factory-client | `client.world_mut(world).unwrap().add_cyclic_generator(node, cycle_id, peak_power)` |
+| Remove cyclic generator | factory-client | `client.world_mut(world).unwrap().remove_cyclic_generator(id)` |
+| Add consumer | factory-client | `client.world_mut(world).unwrap().add_passive_consumer(power)` |
+| Remove consumer | factory-client | `client.world_mut(world).unwrap().remove_passive_consumer(id)` |
+| Mutate segment | factory-client | `client.world_mut(world).unwrap().mutate_segment(id, \|m\| { ... })` |
+| Attach to power | factory-client | `client.world_mut(node.world).unwrap().attach_to_power_node(entity, node)` |
+| Connect power nodes | factory-client | `client.world_mut(a.world).unwrap().connect_power_nodes(a, b)` |
+| Query power satisfaction | factory-client | `client.world(world).unwrap().power_satisfaction(network)` |
+| Query network stats | factory-client | `client.world(world).unwrap().network_stats(network)` |
+| Query node stats | factory-client | `client.world(node.world).unwrap().power_node_stats(node)` |
+| Find network for node | factory-client | `client.world(node.world).unwrap().network_for_node(node)` |
+| Find network for entity | factory-client | `client.world(world).unwrap().network_for_entity(entity)` |
+| List nodes in network | factory-client | `client.world(network.world).unwrap().nodes_in_network(network)` |
+| List entities on node | factory-client | `client.world(node.world).unwrap().entities_on_node(node)` |
+| Query factory status | factory-client | `client.world(world).unwrap().factory_status(f)` |
+| Query factory power | factory-client | `client.world(world).unwrap().factory_satisfaction(f)` |
+| Query factory network stats | factory-client | `client.world(world).unwrap().factory_network_stats(f)` |
+| Query factory power delivered | factory-client | `client.world(world).unwrap().factory_power_delivered(f)` |
+| Query factory count | factory-client | `client.world(world).unwrap().factory_count(SegmentId)` |
+| Query belt count | factory-client | `client.world(world).unwrap().belt_count(SegmentId)` |
+| Query storage count (entities) | factory-client | `client.world(world).unwrap().storage_count(SegmentId)` |
+| Query router count | factory-client | `client.world(world).unwrap().router_count(SegmentId)` |
+| Query storage items | factory-client | `client.world(world).unwrap().storage_item_count(s)` |
+| Query storage info | factory-client | `client.world(world).unwrap().storage_info(s)` |
+| Set storage slot | factory-client | `client.world_mut(world).unwrap().storage_set_slot(s, index, Stack)` |
+| Take storage slot | factory-client | `client.world_mut(world).unwrap().storage_take_slot(s, index)` |
+| Push stacks to storage | factory-client | `client.world_mut(world).unwrap().storage_push_stacks(s, &[Stack])` |
+| Pull from storage | factory-client | `client.world_mut(world).unwrap().storage_pull(s, max_stacks, stack_size)` |
+| Query factory buffers | factory-client | `client.world(world).unwrap().factory_buffer_info(f)` |
+| Query fluid buffers (cached) | factory-client | `FluidBufferCacheEntry` via `client.world(world).unwrap().fluid_buffer_cache(segment)` |
+| Push to factory buffer | factory-client | `client.world_mut(world).unwrap().factory_buffer_push(f, ConnectionBufferId, Stack)` |
+| Pull from factory buffer | factory-client | `client.world_mut(world).unwrap().factory_buffer_pull(f, ConnectionBufferId, count)` |
+| Set storage mode | factory-client | `client.world_mut(world).unwrap().set_storage_mode(s, mode)` |
+| Get slot limit config ID | factory-client | `client.world(world).unwrap().storage_slot_limit_config_id(s)` |
+| Set slot limit config ID | factory-client | `client.world_mut(world).unwrap().set_storage_slot_limit_config_id(s, cfg)` |
+| Add slot limit config | factory-client | `client.add_slot_limit_config(SlotLimitConfig)` (session-scoped, stays flat) |
+| Get stack size config | factory-client | `client.stack_size_config()` / `client.stack_size_config_mut()` (session-scoped) |
+| Query router topology | factory-client | `client.world(world).unwrap().router_info(r)` |
+| **Research** (session-scoped — flat) | | |
 | Drain research | factory-client | `client.drain_research()` |
 | Query research | factory-client | `client.research_points(ResearchTypeId)` |
 | Set research cap | factory-client | `client.set_research_cap(ResearchTypeId, u64)` |
@@ -458,60 +490,58 @@ Game clients should use `ClientSubsystem` for all mutations. Use `client.univers
 | Query all research caps | factory-client | `client.research_caps()` |
 | Check if capped | factory-client | `client.is_research_capped(ResearchTypeId)` |
 | **Fluid Networks** | | |
-| List fluid networks | factory-client | `client.fluid_network_ids()` → `Vec<FluidNetworkRef>` |
-| Fluid satisfaction | factory-client | `client.fluid_satisfaction(network: FluidNetworkRef)` |
-| Fluid pool level | factory-client | `client.fluid_pool_level(network: FluidNetworkRef)` |
-| Fluid network stats | factory-client | `client.fluid_network_stats(network: FluidNetworkRef)` |
-| Flush fluid network | factory-client | `client.flush_fluid_network(network: FluidNetworkRef)` |
+| List fluid networks | factory-client | `client.world(world).unwrap().fluid_network_ids()` → `Vec<FluidNetworkRef>` |
+| Fluid satisfaction | factory-client | `client.world(world).unwrap().fluid_satisfaction(network)` |
+| Fluid pool level | factory-client | `client.world(world).unwrap().fluid_pool_level(network)` |
+| Fluid network stats | factory-client | `client.world(world).unwrap().fluid_network_stats(network)` |
+| Flush fluid network | factory-client | `client.world_mut(world).unwrap().flush_fluid_network(network)` |
 | **Fluid Nodes** | | |
-| Add fluid node | factory-client | `client.add_fluid_node(segment_id)` → `(FluidNodeRef, FluidNetworkRef)` |
-| Remove fluid node | factory-client | `client.remove_fluid_node(node: FluidNodeRef)` |
-| Connect fluid nodes | factory-client | `client.connect_fluid_nodes(a: FluidNodeRef, b: FluidNodeRef)` |
-| Disconnect fluid nodes | factory-client | `client.disconnect_fluid_nodes(a: FluidNodeRef, b: FluidNodeRef)` |
-| Find network for node | factory-client | `client.network_for_fluid_node(node: FluidNodeRef)` → `Option<FluidNetworkRef>` |
-| List nodes in network | factory-client | `client.fluid_nodes_in_network(network: FluidNetworkRef)` |
-| List entities on node | factory-client | `client.entities_on_fluid_node(node: FluidNodeRef)` |
-| List entities in network | factory-client | `client.entities_in_fluid_network(network: FluidNetworkRef)` |
+| Add fluid node | factory-client | `client.world_mut(world).unwrap().add_fluid_node(segment_id, spec, entity)` → `FluidNodeRef` |
+| Remove fluid node | factory-client | `client.world_mut(world).unwrap().remove_fluid_node(node)` |
+| Connect fluid nodes | factory-client | `client.world_mut(world).unwrap().connect_fluid_nodes(a, b)` |
+| Disconnect fluid nodes | factory-client | `client.world_mut(world).unwrap().disconnect_fluid_nodes(a, b)` |
+| List nodes in network | factory-client | `client.world(world).unwrap().fluid_nodes_in_network(network)` |
+| List entities on node | factory-client | `client.world(world).unwrap().entities_on_fluid_node(node)` |
+| List entities in network | factory-client | `client.world(world).unwrap().entities_in_fluid_network(network)` |
 | **Fluid Tanks** | | |
-| Add tank | factory-client | `client.add_tank(node: FluidNodeRef, capacity)` |
-| Remove tank | factory-client | `client.remove_tank(segment_id, tank_id)` |
-| Query tank capacity | factory-client | `client.tank_capacity(segment_id, tank_id)` |
-| Query tank node | factory-client | `client.tank_node(segment_id, tank_id)` |
+| Add tank | factory-client | `client.world_mut(world).unwrap().add_tank(node, capacity)` |
+| Remove tank | factory-client | `client.world_mut(world).unwrap().remove_tank(segment_id, tank_id)` |
 | **Fluid Sources** | | |
-| Add passive source | factory-client | `client.add_passive_fluid_source(segment_id, rate)` |
-| Attach passive source | factory-client | `client.attach_passive_fluid_source(segment_id, source_id, node)` |
-| Detach passive source | factory-client | `client.detach_passive_fluid_source(segment_id, source_id)` |
-| Remove passive source | factory-client | `client.remove_passive_fluid_source(segment_id, source_id)` |
-| Query source rate | factory-client | `client.passive_source_rate(segment_id, source_id)` |
+| Add passive source | factory-client | `client.world_mut(world).unwrap().add_passive_fluid_source(segment_id, rate)` |
+| Attach passive source | factory-client | `client.world_mut(world).unwrap().attach_passive_fluid_source(segment_id, source_id, node)` |
+| Detach passive source | factory-client | `client.world_mut(world).unwrap().detach_passive_fluid_source(segment_id, source_id)` |
+| Remove passive source | factory-client | `client.world_mut(world).unwrap().remove_passive_fluid_source(segment_id, source_id)` |
 | **Fluid Factory Ports** | | |
-| Connect fluid input to junction | factory-client | `client.connect_fluid_input(factory, idx, junction)` |
-| Connect fluid output to junction | factory-client | `client.connect_fluid_output(factory, idx, junction)` |
-| Connect factory port to factory port | factory-client | `client.connect_factory_fluid_ports(port_a, port_b)` |
-| Disconnect fluid input | factory-client | `client.disconnect_fluid_input(factory, idx)` |
-| Disconnect fluid output | factory-client | `client.disconnect_fluid_output(factory, idx)` |
-| Query fluid buffers (cached) | factory-client | `FluidBufferCacheEntry` via `client.fluid_buffer_cache(segment)` |
-| **Drone Networks** | | |
+| Connect fluid input | factory-client | `client.world_mut(world).unwrap().connect_fluid_input(factory, port, source)` |
+| Connect fluid output | factory-client | `client.world_mut(world).unwrap().connect_fluid_output(factory, port, tank)` |
+| Connect factory fluid ports | factory-client | `client.world_mut(world).unwrap().connect_factory_fluid_ports(factory, tank, port_map)` |
+| Disconnect fluid input | factory-client | `client.world_mut(world).unwrap().disconnect_fluid_input(factory, port)` |
+| Disconnect fluid output | factory-client | `client.world_mut(world).unwrap().disconnect_fluid_output(factory, port)` |
+| Query fluid buffers (cached) | factory-client | `FluidBufferCacheEntry` via `client.world(world).unwrap().fluid_buffer_cache(segment)` |
+| **Drone Networks** (session-scoped — flat) | | |
 | Add drone network | factory-client | `client.add_drone_network()` |
 | Add drone network (with config) | factory-client | `client.add_drone_network_with_config(config_id)` |
 | Drone network count | factory-client | `client.drone_network_count()` |
 | Add transport cost config | factory-client | `client.add_transport_cost_config(config)` |
 | Set transport cost config | factory-client | `client.set_transport_cost_config(id, config)` |
 | Set network transport config | factory-client | `client.set_drone_network_transport_cost_config(net, cfg)` |
-| Set station coords | factory-client | `client.set_station_coords(station, coords)` |
-| Get station coords | factory-client | `client.station_coords(station)` |
-| Set drone count | factory-client | `client.set_station_drone_count(station, mode, count)` |
+| **Stations** (world-scoped) | | |
+| Set station coords | factory-client | `client.world_mut(world).unwrap().set_station_coords(station, coords)` |
+| Get station coords | factory-client | `client.world(world).unwrap().station_coords(station)` |
+| Set drone count | factory-client | `client.world_mut(world).unwrap().set_station_drone_count(station, mode, count)` |
 | **Energy Buffers** | | |
-| Add energy buffer | factory-client | `client.add_energy_buffer(capacity)` |
-| Remove energy buffer | factory-client | `client.remove_energy_buffer(id)` |
-| Attach energy buffer | factory-client | `client.attach_energy_buffer(id, node)` |
-| Detach energy buffer | factory-client | `client.detach_energy_buffer(id)` |
-| Query buffer info | factory-client | `client.energy_buffer_info(id)` |
-| Query buffer charge | factory-client | `client.energy_buffer_charge(id)` |
+| Add energy buffer | factory-client | `client.world_mut(world).unwrap().add_energy_buffer(capacity)` |
+| Remove energy buffer | factory-client | `client.world_mut(world).unwrap().remove_energy_buffer(id)` |
+| Attach energy buffer | factory-client | `client.world_mut(world).unwrap().attach_energy_buffer(id, node)` |
+| Detach energy buffer | factory-client | `client.world_mut(world).unwrap().detach_energy_buffer(id)` |
+| Query buffer info | factory-client | `client.world(world).unwrap().energy_buffer_info(id)` |
+| Query buffer charge | factory-client | `client.world(world).unwrap().energy_buffer_charge(id)` |
 | **Rendering** | | |
-| Render belt items | factory-client | `client.belt_cache_mut(seg)` |
-| Render factories | factory-client | `client.factory_cache_mut(seg)` |
-| Render fluid buffers | factory-client | `client.fluid_buffer_cache(seg)` |
-| Observe active buffers | factory-client | `client.set_observed_active_power_buffers(&[id])` |
+| Render belt items | factory-client | `client.services_mut().belt_cache_mut(seg)` |
+| Render factories | factory-client | `client.services_mut().factory_cache_mut(seg)` |
+| Render fluid buffers | factory-client | `client.services().fluid_buffer_cache(seg)` |
+| Observe factories (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_factories(seg, &ids)` |
+| Observe active buffers | factory-client | `client.set_observed_active_power_buffers(&[id])` (Phase 5 reshape) |
 | Render active buffers | factory-client | `client.active_power_buffer_cache().get(id)` |
 | **Testing** | | |
-| Build test segment | factory-core | `SegmentBuilder::new()...build_with_world(&universe)` |
+| Build test segment | factory-core | `SegmentBuilder::new()...build_for_world(&universe, world)` |
