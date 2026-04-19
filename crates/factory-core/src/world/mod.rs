@@ -16,6 +16,7 @@ mod ref_validation;
 pub mod segment;
 pub mod snapshot;
 pub mod validation;
+mod view;
 pub mod wire_ops;
 
 pub use compiled_state::{
@@ -41,6 +42,7 @@ pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,
 };
+pub use view::{WorldMut, WorldRef};
 pub use wire_ops::{
     MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError, apply_ops_to_mutation,
     collect_wire_validation_failures, validate_wire_ops,
