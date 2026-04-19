@@ -97,7 +97,7 @@ pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
-pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef};
+pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
 
 // Full crate re-exports — game clients should depend only on factory-client
 pub use factory_core;
@@ -141,8 +141,7 @@ use factory_protocol::mutation::{
     MutationScheduled,
 };
 use factory_types::{
-    ActivePowerBufferId, DroneNetworkId, FactoryId, SegmentId, SlotLimitConfigId, Ticks,
-    TransportCostConfigId, WorldId,
+    DroneNetworkId, FactoryId, SegmentId, SlotLimitConfigId, Ticks, TransportCostConfigId, WorldId,
 };
 use tracing::{info, warn};
 
@@ -264,6 +263,11 @@ pub struct ClientSubsystem {
     /// `handle_world_snapshot`). Rate-limit fallback so a persistent
     /// desync can't spam the server.
     awaiting_resync: bool,
+    /// Scratch buffer reused by [`ClientView::post_tick_sync_impl`] to
+    /// iterate worlds for APB sync without allocating a fresh `Vec` each
+    /// tick. Lives here (not on `ClientView`) because `ClientView` is a
+    /// per-call transient bundle.
+    world_sync_scratch: Vec<WorldId>,
 }
 
 /// Owns a `SimHost` plus a `ClientSubsystem` sidecar. Top-level container
@@ -303,6 +307,7 @@ impl NetworkedClient {
                 scheduled_mutations: BTreeMap::new(),
                 next_request_id: 0,
                 awaiting_resync: false,
+                world_sync_scratch: Vec::new(),
             },
         }
     }
@@ -327,6 +332,7 @@ impl NetworkedClient {
                 scheduled_mutations: BTreeMap::new(),
                 next_request_id: 0,
                 awaiting_resync: false,
+                world_sync_scratch: Vec::new(),
             },
         }
     }
@@ -648,51 +654,6 @@ impl NetworkedClient {
     // =========================================================================
     // Active Power Buffer Management
     // =========================================================================
-
-    // === Active Power Buffer Cache ===
-
-    /// Returns a reference to the active power buffer cache.
-    ///
-    /// Query entries with [`RenderTick`] for sub-tick charge interpolation:
-    /// ```ignore
-    /// if let Some(entry) = client.active_power_buffer_cache().get(buffer_id) {
-    ///     let fill = entry.fill_ratio(render_tick);  // Option<f32>, 0.0-1.0
-    ///     let charge = entry.charge(render_tick);     // f32, Joules
-    /// }
-    /// ```
-    pub fn active_power_buffer_cache(
-        &self,
-    ) -> &EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry> {
-        self.client.services.active_power_buffer_cache()
-    }
-
-    /// Sets the active power buffers to observe (replaces current set).
-    ///
-    /// Immediately syncs cache entries for all observed buffers.
-    pub fn set_observed_active_power_buffers(&mut self, ids: &[ActivePowerBufferId]) {
-        self.client.services.set_observed_active_power_buffers(ids);
-        let tick = self.host.universe().current_tick();
-        self.client
-            .services
-            .sync_active_power_buffers(self.host.universe(), tick);
-    }
-
-    /// Adds an active power buffer to the observation set.
-    ///
-    /// Immediately syncs the cache entry.
-    pub fn observe_active_power_buffer(&mut self, id: ActivePowerBufferId) {
-        self.client.services.observe_active_power_buffer(id);
-        self.client.services.sync_single_active_power_buffer(
-            id,
-            self.host.universe(),
-            self.host.universe().current_tick(),
-        );
-    }
-
-    /// Removes an active power buffer from the observation set.
-    pub fn unobserve_active_power_buffer(&mut self, id: ActivePowerBufferId) {
-        self.client.services.unobserve_active_power_buffer(id);
-    }
 
     // === Render Cache Access ===
 
@@ -1118,9 +1079,19 @@ impl<'a> ClientView<'a> {
                     .sync_entities(&segment, segment.current_tick());
             }
         }
+        let tick = self.universe.current_tick();
+        // Reuse the scratch buffer so this hot path allocates zero per tick.
+        // `world_sync_scratch` is a disjoint field from `services`; the
+        // borrow checker sees them as independent mut borrows.
+        self.client.world_sync_scratch.clear();
         self.client
-            .services
-            .sync_active_power_buffers(self.universe, self.universe.current_tick());
+            .world_sync_scratch
+            .extend(self.universe.worlds_iter().map(|(id, _)| id));
+        for &world_id in &self.client.world_sync_scratch {
+            self.client
+                .services
+                .sync_active_power_buffers(self.universe, world_id, tick);
+        }
         sync_span.exit();
     }
 }

@@ -31,7 +31,7 @@
 
 use factory_client::factory_core::power::PowerNodeError;
 use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_client::{NetworkedClient, ObservationMut};
+use factory_client::{NetworkedClient, ObservationMut, ObservationSet};
 use factory_types::{
     FactoryId, FactoryRef, FluidNetworkId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PoweredEntityId, RouterId,
@@ -543,7 +543,10 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
         .unwrap();
 
     // Observe the buffer so the cache populates.
-    client.observe_active_power_buffer(buf);
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_active_power_buffer(buf);
 
     // Run a few ticks so the buffer accumulates real charge.
     for _ in 0..5 {
@@ -553,7 +556,10 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
     // Sanity: cache reports a non-zero charge after charging.
     let sync_tick = client.current_tick();
     let charge_at_sync = client
+        .observation(world)
+        .unwrap()
         .active_power_buffer_cache()
+        .expect("APB cache should exist after observing")
         .get(buf)
         .expect("cache entry should exist after observing")
         .charge(RenderTick::new(sync_tick, 0.0));
@@ -573,8 +579,11 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
     // After detach + cache resync, fill_rate should be 0 (no satisfaction
     // because the buffer is offline). Charge interpolated 100 ticks forward
     // must equal the charge at the sync tick.
-    let entry_after = client
+    let observation = client.observation(world).unwrap();
+    let cache_after = observation
         .active_power_buffer_cache()
+        .expect("APB cache should exist after detach");
+    let entry_after = cache_after
         .get(buf)
         .expect("cache entry should still exist after detach");
     let charge_after_sync = entry_after.charge(RenderTick::new(sync_tick, 0.0));
@@ -584,4 +593,465 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
         "detached APB cache must not extrapolate forward: \
          sync={charge_after_sync} future+100={charge_far_future}"
     );
+}
+
+// =============================================================================
+// 4. Phase 5 — declarative ObservationSet + APB-per-world.
+//
+// Phase 5 layers `ObservationSet` + `set_observation` / `extend_observation` /
+// `clear_observation` on `ObservationMut`, reshapes the APB cache to
+// `HashMap<WorldId, EntityCache<...>>`, and folds APB observation onto
+// `ObservationMut` (deleting the flat `NetworkedClient` APB methods).
+// =============================================================================
+
+/// Builds a single-world client with two segments, each containing two
+/// factories — i.e. four factories total, reachable as `FactoryRef::new(seg_X,
+/// FactoryId::new(i))` for `i in 0..2`. Used for the declarative-set tests
+/// that need to exercise the per-segment grouping path.
+fn single_world_two_segments_two_factories() -> (NetworkedClient, WorldId, SegmentId, SegmentId) {
+    let mut client = NetworkedClient::new_standalone();
+    let world = client.sole_world().unwrap();
+
+    let seg0_segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 30))
+        .factory(FactoryBuilder::source(1, 1, 30))
+        .build_for_world(client.universe(), world);
+    let seg0 = client
+        .world_mut(world)
+        .unwrap()
+        .add_segment(seg0_segment)
+        .unwrap();
+
+    let seg1_segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 30))
+        .factory(FactoryBuilder::source(1, 1, 30))
+        .build_for_world(client.universe(), world);
+    let seg1 = client
+        .world_mut(world)
+        .unwrap()
+        .add_segment(seg1_segment)
+        .unwrap();
+
+    (client, world, seg0, seg1)
+}
+
+#[test]
+fn set_observation_replaces_prior_set() {
+    // Observe [A, B] imperatively, then set_observation({[B, C]}):
+    //   A must be unobserved, C newly observed.
+    let (mut client, world, seg, seg1) = single_world_two_segments_two_factories();
+    let f_a = FactoryRef::new(seg, FactoryId::new(0));
+    let f_b = FactoryRef::new(seg, FactoryId::new(1));
+    // Third factory in seg1 to act as "C" — single_world_two_segments_two_factories
+    // gives us two factories per segment already.
+    let f_c = FactoryRef::new(seg1, FactoryId::new(0));
+
+    // Imperative set-up: observe A + B in seg, and also observe C in seg1
+    // to populate seg1's factory cache. Then imperatively remove C so the
+    // "prior frame state" is just [A, B] across both segments.
+    {
+        let mut obs = client.observation_mut(world).unwrap();
+        obs.observe_factory(seg, f_a.local);
+        obs.observe_factory(seg, f_b.local);
+        obs.observe_factory(seg1, f_c.local);
+        obs.unobserve_factory(seg1, f_c.local);
+    }
+
+    // Now set_observation({B, C}) — replaces prior set.
+    let new_set = ObservationSet::with_factories(vec![f_b, f_c]);
+    client
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&new_set);
+
+    let obs = client.observation(world).unwrap();
+    let seg_observed = obs.observed_factories(seg).unwrap_or(&[]);
+    let seg1_observed = obs.observed_factories(seg1).unwrap_or(&[]);
+    assert!(
+        !seg_observed.contains(&f_a.local),
+        "A must be unobserved after set_observation replace; got {seg_observed:?}"
+    );
+    assert!(
+        seg_observed.contains(&f_b.local),
+        "B must remain observed; got {seg_observed:?}"
+    );
+    assert!(
+        seg1_observed.contains(&f_c.local),
+        "C must be newly observed in seg1; got {seg1_observed:?}"
+    );
+}
+
+#[test]
+fn set_observation_groups_by_segment() {
+    let (mut client, world, seg0, seg1) = single_world_two_segments_two_factories();
+    let set = ObservationSet::with_factories(vec![
+        FactoryRef::new(seg0, FactoryId::new(0)),
+        FactoryRef::new(seg0, FactoryId::new(1)),
+        FactoryRef::new(seg1, FactoryId::new(0)),
+    ]);
+    client.observation_mut(world).unwrap().set_observation(&set);
+
+    let obs = client.observation(world).unwrap();
+    let seg0_observed: Vec<FactoryId> = obs.observed_factories(seg0).unwrap_or(&[]).to_vec();
+    let seg1_observed: Vec<FactoryId> = obs.observed_factories(seg1).unwrap_or(&[]).to_vec();
+    assert_eq!(
+        seg0_observed,
+        vec![FactoryId::new(0), FactoryId::new(1)],
+        "seg0 should hold both factory ids (sorted)"
+    );
+    assert_eq!(
+        seg1_observed,
+        vec![FactoryId::new(0)],
+        "seg1 should hold exactly the single factory id from the set"
+    );
+}
+
+#[test]
+fn set_observation_skips_cross_world_refs() {
+    let (mut client, world_a, world_b, seg_a, _seg_b, factory_a) =
+        two_world_client_with_factory_in_a();
+    // Add a factory to world B so we have something to legitimately observe.
+    let seg_b2_segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 30))
+        .build_for_world(client.universe(), world_b);
+    let seg_b2 = client
+        .world_mut(world_b)
+        .unwrap()
+        .add_segment(seg_b2_segment)
+        .unwrap();
+    let factory_b = FactoryRef::new(seg_b2, FactoryId::new(0));
+
+    // Mix cross-world factory_a (in world A's seg_a) with factory_b (in world B).
+    let set = ObservationSet::with_factories(vec![factory_a, factory_b]);
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .set_observation(&set);
+
+    // World B sees factory_b only; seg_a has no cache in world B (cross-world
+    // skip).
+    let obs_b = client.observation(world_b).unwrap();
+    let seg_b2_observed = obs_b.observed_factories(seg_b2).unwrap_or(&[]);
+    assert_eq!(
+        seg_b2_observed,
+        &[factory_b.local],
+        "world B should have observed factory_b"
+    );
+    assert!(
+        obs_b.observed_factories(seg_a).is_none(),
+        "world B facade must not create a cache for world A's segment"
+    );
+
+    // World A's observation state is untouched by a set_observation on world B.
+    assert!(
+        client
+            .observation(world_a)
+            .unwrap()
+            .observed_factories(seg_a)
+            .map(|s| s.is_empty())
+            .unwrap_or(true),
+        "world A's factory must NOT have been observed via world B's facade"
+    );
+}
+
+#[test]
+fn extend_observation_adds_without_removing() {
+    let (mut client, world, seg, seg1) = single_world_two_segments_two_factories();
+    let f_a = FactoryRef::new(seg, FactoryId::new(0));
+    let f_b = FactoryRef::new(seg, FactoryId::new(1));
+    let f_c = FactoryRef::new(seg1, FactoryId::new(0));
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::with_factories(vec![f_a, f_b]));
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .extend_observation(&ObservationSet::with_factories(vec![f_b, f_c]));
+
+    let obs = client.observation(world).unwrap();
+    let seg_observed = obs.observed_factories(seg).unwrap();
+    let seg1_observed = obs.observed_factories(seg1).unwrap();
+    assert!(
+        seg_observed.contains(&f_a.local),
+        "A must remain observed after extend"
+    );
+    assert!(
+        seg_observed.contains(&f_b.local),
+        "B must remain observed after extend"
+    );
+    assert!(
+        seg1_observed.contains(&f_c.local),
+        "C must be added by extend"
+    );
+}
+
+#[test]
+fn clear_observation_empties_all_segments() {
+    let (mut client, world, seg0, seg1) = single_world_two_segments_two_factories();
+    let f_a = FactoryRef::new(seg0, FactoryId::new(0));
+    let f_c = FactoryRef::new(seg1, FactoryId::new(0));
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::with_factories(vec![f_a, f_c]));
+
+    client.observation_mut(world).unwrap().clear_observation();
+
+    let obs = client.observation(world).unwrap();
+    assert_eq!(
+        obs.observed_factories(seg0).unwrap_or(&[]),
+        &[] as &[FactoryId]
+    );
+    assert_eq!(
+        obs.observed_factories(seg1).unwrap_or(&[]),
+        &[] as &[FactoryId]
+    );
+}
+
+#[test]
+fn set_observation_empty_is_clear() {
+    let (mut client, world, seg0, seg1) = single_world_two_segments_two_factories();
+    let f_a = FactoryRef::new(seg0, FactoryId::new(0));
+    let f_c = FactoryRef::new(seg1, FactoryId::new(0));
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::with_factories(vec![f_a, f_c]));
+
+    // Empty set must behave identically to clear_observation.
+    client
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::new());
+
+    let obs = client.observation(world).unwrap();
+    assert_eq!(
+        obs.observed_factories(seg0).unwrap_or(&[]),
+        &[] as &[FactoryId]
+    );
+    assert_eq!(
+        obs.observed_factories(seg1).unwrap_or(&[]),
+        &[] as &[FactoryId]
+    );
+}
+
+// -----------------------------------------------------------------------------
+// APB observation — Phase 5 per-world cache reshape + fold onto ObservationMut.
+// -----------------------------------------------------------------------------
+
+/// Builds a two-world client. World A gets TWO APBs (capacities 10_000 and
+/// 30_000), world B gets ONE APB (capacity 20_000). Because APB id space is
+/// per-world, this asymmetry lets tests observe an id through the "wrong"
+/// world's facade and prove the cache is genuinely scoped: IDs valid in
+/// world A's second APB slot are not valid in world B. Returns
+/// `(client, world_a, world_b, apb_a0, apb_a1, apb_b)`.
+fn two_world_client_with_apb_each() -> (
+    NetworkedClient,
+    WorldId,
+    WorldId,
+    factory_types::ActivePowerBufferId,
+    factory_types::ActivePowerBufferId,
+    factory_types::ActivePowerBufferId,
+) {
+    use factory_types::ActivePowerBufferId;
+    let mut client = NetworkedClient::new_standalone();
+    let world_a = client.sole_world().unwrap();
+    let world_b = client
+        .host_mut()
+        .universe_mut()
+        .add_world(WorldCoords::new(1, 0, 0));
+
+    // World A infra: two APBs so world A's id space extends past world B's.
+    let node_a_local = client.world_mut(world_a).unwrap().add_power_node();
+    let node_a = PowerNodeRef::new(world_a, node_a_local);
+    let pg_a = client
+        .world_mut(world_a)
+        .unwrap()
+        .add_passive_generator(5000);
+    client
+        .world_mut(world_a)
+        .unwrap()
+        .attach_passive_generator(pg_a, node_a)
+        .unwrap();
+    let apb_a0: ActivePowerBufferId = client
+        .world_mut(world_a)
+        .unwrap()
+        .add_active_power_buffer(10_000, 200);
+    client
+        .world_mut(world_a)
+        .unwrap()
+        .attach_active_power_buffer(apb_a0, node_a)
+        .unwrap();
+    let apb_a1: ActivePowerBufferId = client
+        .world_mut(world_a)
+        .unwrap()
+        .add_active_power_buffer(30_000, 500);
+    client
+        .world_mut(world_a)
+        .unwrap()
+        .attach_active_power_buffer(apb_a1, node_a)
+        .unwrap();
+
+    // World B infra: single APB at capacity 20_000 (distinct from world A's).
+    let node_b_local = client.world_mut(world_b).unwrap().add_power_node();
+    let node_b = PowerNodeRef::new(world_b, node_b_local);
+    let pg_b = client
+        .world_mut(world_b)
+        .unwrap()
+        .add_passive_generator(1000);
+    client
+        .world_mut(world_b)
+        .unwrap()
+        .attach_passive_generator(pg_b, node_b)
+        .unwrap();
+    let apb_b: ActivePowerBufferId = client
+        .world_mut(world_b)
+        .unwrap()
+        .add_active_power_buffer(20_000, 400);
+    client
+        .world_mut(world_b)
+        .unwrap()
+        .attach_active_power_buffer(apb_b, node_b)
+        .unwrap();
+
+    (client, world_a, world_b, apb_a0, apb_a1, apb_b)
+}
+
+#[test]
+fn apb_observation_cross_world_leak_closed() {
+    // Pre-Phase-5: the APB cache was a single universe-wide map, and
+    // `sync_active_power_buffers` scanned every world looking for each
+    // observed id — so observing an id through world B's facade would
+    // pick up whichever world claimed it first. With per-world partitioning,
+    // observing an id unknown to world B yields no cache entry at all.
+    //
+    // World A has TWO APBs (apb_a0, apb_a1). World B has ONE (apb_b). Because
+    // APB id space is per-world, world A's apb_a1 has a numeric id outside
+    // world B's valid range. Observing apb_a1 through world B's facade must
+    // NOT produce a synced entry.
+    let (mut client, world_a, world_b, _apb_a0, apb_a1, _apb_b) = two_world_client_with_apb_each();
+
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .observe_active_power_buffer(apb_a1);
+
+    let obs_b = client.observation(world_b).unwrap();
+    let cache_b = obs_b
+        .active_power_buffer_cache()
+        .expect("world B cache should exist: observe_active_power_buffer creates the partition");
+    assert!(
+        cache_b.get(apb_a1).is_none(),
+        "world B must not hold a cache entry for an APB id unknown to world B"
+    );
+    // World A's partition does not exist (nobody observed in world A).
+    assert!(
+        client
+            .observation(world_a)
+            .unwrap()
+            .active_power_buffer_cache()
+            .is_none(),
+        "world A should have no APB cache until someone observes there"
+    );
+}
+
+#[test]
+fn apb_cache_per_world_isolation() {
+    // Observe each world's APB through its own facade; prove each world's
+    // cache entry reflects THAT world's capacity. APB ids can numerically
+    // overlap between worlds (per-world allocation), so the signal of
+    // isolation is the capacity value, not entry presence at a numeric id.
+    let (mut client, world_a, world_b, apb_a0, _apb_a1, apb_b) = two_world_client_with_apb_each();
+
+    client
+        .observation_mut(world_a)
+        .unwrap()
+        .observe_active_power_buffer(apb_a0);
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .observe_active_power_buffer(apb_b);
+
+    let capacity_a = client
+        .observation(world_a)
+        .unwrap()
+        .active_power_buffer_cache()
+        .and_then(|c| c.get(apb_a0))
+        .expect("world A should have apb_a0 in its cache")
+        .capacity();
+    assert_eq!(
+        capacity_a, 10_000,
+        "world A's cache entry must reflect world A's apb_a0 capacity, not world B's"
+    );
+
+    let obs_b = client.observation(world_b).unwrap();
+    let entry_b = obs_b
+        .active_power_buffer_cache()
+        .and_then(|c| c.get(apb_b))
+        .expect("world B should have apb_b in its cache");
+    assert_eq!(
+        entry_b.capacity(),
+        20_000,
+        "world B's cache entry must reflect world B's apb_b capacity, not world A's"
+    );
+}
+
+#[test]
+fn apb_observation_via_set_observation() {
+    use factory_client::RenderTick;
+    let (mut client, world_a, _world_b, apb_a0, _apb_a1, _apb_b) = two_world_client_with_apb_each();
+
+    // Tick once so the APB accumulates some charge before observation.
+    // set_observation syncs immediately on registration, so the cache
+    // reflects current state.
+    client.tick();
+
+    let set = ObservationSet::with_active_power_buffers(vec![apb_a0]);
+    client
+        .observation_mut(world_a)
+        .unwrap()
+        .set_observation(&set);
+
+    let tick = client.current_tick();
+    let obs = client.observation(world_a).unwrap();
+    let cache = obs
+        .active_power_buffer_cache()
+        .expect("world A should have APB cache after set_observation");
+    let entry = cache.get(apb_a0).expect("apb_a0 entry should exist");
+    assert_eq!(entry.capacity(), 10_000);
+    // Can read charge at current tick (interpolation harness works).
+    let _charge = entry.charge(RenderTick::at_tick(tick));
+}
+
+#[test]
+fn observed_active_power_buffers_lists_current_set() {
+    let (mut client, world_a, _world_b, apb_a0, _apb_a1, _apb_b) = two_world_client_with_apb_each();
+
+    // Before any observation: None.
+    assert!(
+        client
+            .observation(world_a)
+            .unwrap()
+            .observed_active_power_buffers()
+            .is_none(),
+        "observed_active_power_buffers is None before any observation"
+    );
+
+    client
+        .observation_mut(world_a)
+        .unwrap()
+        .observe_active_power_buffer(apb_a0);
+
+    let observed = client
+        .observation(world_a)
+        .unwrap()
+        .observed_active_power_buffers()
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    assert_eq!(observed, vec![apb_a0]);
 }

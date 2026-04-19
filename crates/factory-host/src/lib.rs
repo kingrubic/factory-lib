@@ -641,21 +641,30 @@ impl ListenHost {
             .drain_active_power_buffer(id, amount)
     }
 
-    /// Observation set for active power buffers.
+    /// Observation cache for the listen-host's sole world's active power buffers.
+    ///
+    /// Returns `None` if no APB has been observed yet (the cache is created
+    /// lazily on first observe). For multi-world setups, reach the cache via
+    /// `client().observation(world_id)?.active_power_buffer_cache()`.
     pub fn active_power_buffer_cache(
         &self,
-    ) -> &EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry> {
-        self.client.active_power_buffer_cache()
+    ) -> Option<&EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>> {
+        let world = self.client.sole_world().expect("listen-host single world");
+        self.client.services().active_power_buffer_cache(world)
     }
 
     /// Replaces the observed active power buffer set.
     pub fn set_observed_active_power_buffers(&mut self, ids: &[ActivePowerBufferId]) {
-        self.client.set_observed_active_power_buffers(ids)
+        let world = self.client.sole_world().expect("listen-host single world");
+        self.observation_mut_unchecked(world)
+            .set_observed_active_power_buffers(ids);
     }
 
     /// Adds a single active power buffer to the observation set.
     pub fn observe_active_power_buffer(&mut self, id: ActivePowerBufferId) {
-        self.client.observe_active_power_buffer(id)
+        let world = self.client.sole_world().expect("listen-host single world");
+        self.observation_mut_unchecked(world)
+            .observe_active_power_buffer(id);
     }
 
     /// Returns the current satisfaction ratio for a power network.

@@ -1155,7 +1155,7 @@ fn observe_active_buffer_populates_cache() {
     // Observe — should immediately sync
     client.observe_active_power_buffer(buf);
 
-    let cache = client.active_power_buffer_cache();
+    let cache = client.active_power_buffer_cache().unwrap();
     let entry = cache.get(buf).unwrap();
     assert_eq!(entry.capacity(), 10240);
     // Before any tick runs, charge is 0
@@ -1177,7 +1177,7 @@ fn active_buffer_cache_syncs_on_tick() {
     // Run one tick — buffer charges
     client.tick(vec![]);
 
-    let cache = client.active_power_buffer_cache();
+    let cache = client.active_power_buffer_cache().unwrap();
     let entry = cache.get(buf).unwrap();
     let charge = entry.charge(RenderTick::at_tick(client.current_tick()));
     assert!(charge > 0.0, "Buffer should have charged after one tick");
@@ -1198,7 +1198,7 @@ fn active_buffer_cache_interpolates_between_ticks() {
     client.tick(vec![]);
 
     let tick = client.current_tick();
-    let cache = client.active_power_buffer_cache();
+    let cache = client.active_power_buffer_cache().unwrap();
     let entry = cache.get(buf).unwrap();
 
     let at_tick = entry.charge(RenderTick::at_tick(tick));
@@ -1231,6 +1231,7 @@ fn drain_resyncs_active_buffer_cache() {
     let tick = client.current_tick();
     let charge_before = client
         .active_power_buffer_cache()
+        .unwrap()
         .get(buf)
         .unwrap()
         .charge(RenderTick::at_tick(tick));
@@ -1247,6 +1248,7 @@ fn drain_resyncs_active_buffer_cache() {
     // Cache should immediately reflect the lower charge
     let charge_after = client
         .active_power_buffer_cache()
+        .unwrap()
         .get(buf)
         .unwrap()
         .charge(RenderTick::at_tick(tick));
@@ -1263,14 +1265,21 @@ fn remove_active_buffer_cleans_up_cache() {
     let buf = client.add_active_power_buffer(client.sole_world().unwrap(), 10240, 100);
     client.observe_active_power_buffer(buf);
 
-    assert!(client.active_power_buffer_cache().get(buf).is_some());
+    assert!(
+        client
+            .active_power_buffer_cache()
+            .unwrap()
+            .get(buf)
+            .is_some()
+    );
 
     client
         .remove_active_power_buffer(client.sole_world().unwrap(), buf)
         .unwrap();
 
-    assert!(client.active_power_buffer_cache().get(buf).is_none());
-    assert!(!client.active_power_buffer_cache().is_observed(buf));
+    let cache = client.active_power_buffer_cache().unwrap();
+    assert!(cache.get(buf).is_none());
+    assert!(!cache.is_observed(buf));
 }
 
 #[test]
@@ -1288,8 +1297,14 @@ fn unobserved_buffer_not_in_cache() {
     client.tick(vec![]);
     client.tick(vec![]);
 
-    // Cache should have no entry for this buffer
-    assert!(client.active_power_buffer_cache().get(buf).is_none());
+    // Cache should have no entry for this buffer — unobserved APBs create
+    // no per-world cache entry, so `active_power_buffer_cache()` may return
+    // None or a cache without this buf.
+    assert!(
+        client
+            .active_power_buffer_cache()
+            .is_none_or(|c| c.get(buf).is_none())
+    );
 }
 
 #[test]
@@ -1300,13 +1315,19 @@ fn set_observed_replaces_observation_set() {
     let buf_b = client.add_active_power_buffer(client.sole_world().unwrap(), 2000, 20);
 
     client.set_observed_active_power_buffers(&[buf_a, buf_b]);
-    assert!(client.active_power_buffer_cache().is_observed(buf_a));
-    assert!(client.active_power_buffer_cache().is_observed(buf_b));
+    {
+        let cache = client.active_power_buffer_cache().unwrap();
+        assert!(cache.is_observed(buf_a));
+        assert!(cache.is_observed(buf_b));
+    }
 
     // Replace with only buf_b
     client.set_observed_active_power_buffers(&[buf_b]);
-    assert!(!client.active_power_buffer_cache().is_observed(buf_a));
-    assert!(client.active_power_buffer_cache().is_observed(buf_b));
+    {
+        let cache = client.active_power_buffer_cache().unwrap();
+        assert!(!cache.is_observed(buf_a));
+        assert!(cache.is_observed(buf_b));
+    }
 }
 
 // =========================================================================

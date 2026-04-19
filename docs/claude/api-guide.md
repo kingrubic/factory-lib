@@ -180,20 +180,42 @@ if let Some(cache) = services.fluid_buffer_cache(segment_id) {
 
 **Note on fluid fill rate pulsing:** In surplus networks (production > consumption), consumer fill rates oscillate with producer activity. When a producer factory is actively cycling, satisfaction exceeds 100% and consumers fill faster than their nominal rate. When the producer goes idle (between cycles or output-blocked), satisfaction drops to ~100% and consumers fill at their nominal rate. This "pulsing" is expected — consumers are never starved, but the surplus delivery concentrates during active periods. If rendering fluid gauges, consider smoothing the displayed fill rate to avoid visible jitter.
 
-**Active Power Buffer Cache** - For animating charge bars on turrets and similar entities:
+**Active Power Buffer Cache** - For animating charge bars on turrets and similar entities. APB observation is world-scoped — reach it through `observation_mut(world)?`:
 ```rust
 // Register which active power buffers to observe (after frustum culling)
-client.set_observed_active_power_buffers(&[buffer_id]);
+client.observation_mut(world).unwrap()
+      .set_observed_active_power_buffers(&[buffer_id]);
 
-// Query interpolated charge for rendering
-if let Some(entry) = client.active_power_buffer_cache().get(buffer_id) {
+// Query interpolated charge for rendering; active_power_buffer_cache() is
+// None for a world with no APB observations yet (lazy creation).
+let obs = client.observation(world).unwrap();
+if let Some(cache) = obs.active_power_buffer_cache()
+    && let Some(entry) = cache.get(buffer_id)
+{
     let fill = entry.fill_ratio(render_tick);     // Option<f32>, 0.0-1.0
     let charge = entry.charge(render_tick);       // f32, Joules
     let capacity = entry.capacity();              // Energy
 }
 ```
 
-**Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts; factory caches sync for executed factories and those with power/fluid satisfaction changes. Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches sync for all observed buffers every tick.
+**Declarative observation (Phase 5).** Instead of per-segment `set_observed_factories(seg, ids)` calls, you can hand the library a full [`ObservationSet`](../../crates/factory-client/src/world.rs) every frame and it diffs against the current state:
+```rust
+use factory_client::ObservationSet;
+
+let mut set = ObservationSet::new();
+set.factories.extend(visible_factories);          // Vec<FactoryRef>
+set.active_power_buffers.extend(visible_apbs);    // Vec<ActivePowerBufferId>
+client.observation_mut(world).unwrap().set_observation(&set);
+
+// Add-only update (keeps previously observed entries):
+client.observation_mut(world).unwrap().extend_observation(&delta_set);
+
+// Drop every observation in this world:
+client.observation_mut(world).unwrap().clear_observation();
+```
+`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_active_power_buffers()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention from Phase 4).
+
+**Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts (no per-belt observation — all belts in any loaded segment stay smooth); factory caches sync for executed factories and those with power/fluid satisfaction changes (observed only). Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches sync for all observed buffers every tick, per world.
 
 ## Universe Usage (Direct Simulation)
 
@@ -541,7 +563,8 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Render factories | factory-client | `client.services_mut().factory_cache_mut(seg)` |
 | Render fluid buffers | factory-client | `client.services().fluid_buffer_cache(seg)` |
 | Observe factories (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_factories(seg, &ids)` |
-| Observe active buffers | factory-client | `client.set_observed_active_power_buffers(&[id])` (Phase 5 reshape) |
-| Render active buffers | factory-client | `client.active_power_buffer_cache().get(id)` |
+| Observe by declarative set | factory-client | `client.observation_mut(world).unwrap().set_observation(&set)` where `set: ObservationSet` |
+| Observe active buffers (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_active_power_buffers(&[id])` |
+| Render active buffers (per world) | factory-client | `client.observation(world).unwrap().active_power_buffer_cache()?.get(id)` |
 | **Testing** | | |
 | Build test segment | factory-core | `SegmentBuilder::new()...build_for_world(&universe, world)` |
