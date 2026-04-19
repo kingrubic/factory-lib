@@ -11,7 +11,7 @@ use std::collections::HashMap;
 
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
-use factory_types::{ActivePowerBufferId, FactoryId, SegmentId, Ticks};
+use factory_types::{ActivePowerBufferId, FactoryId, FactoryRef, SegmentId, Ticks, WorldId};
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
@@ -416,6 +416,110 @@ impl ClientServices {
         {
             let entry = fluid_cache.get_or_create(factory_id);
             entry.sync(factory_id, segment, tick);
+        }
+    }
+
+    /// Syncs a single factory's render caches from its segment.
+    ///
+    /// Equivalent to `sync_factory` but also populates the buffer-id cache and
+    /// tolerates unobserved factories for the factory + fluid-buffer caches
+    /// (no-op if not observed). Used after observing a factory, so even
+    /// factories that never wake (e.g. no-recipe) get correct initial state.
+    pub fn sync_single_factory(
+        &mut self,
+        universe: &mut Universe,
+        segment_id: SegmentId,
+        factory_id: FactoryId,
+    ) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let tick = segment.current_tick();
+
+        if let Some(cache) = self.factory_cache_mut(segment_id) {
+            let entry = cache.get_or_create(factory_id);
+            entry.sync(factory_id, &segment, tick);
+        }
+        if let Some(cache) = self.fluid_buffer_cache_mut(segment_id)
+            && cache.is_observed(factory_id)
+        {
+            let entry = cache.get_or_create(factory_id);
+            entry.sync(factory_id, &segment, tick);
+        }
+
+        self.populate_buffer_cache(segment_id, factory_id, &segment);
+    }
+
+    /// Syncs all observed factory cache entries for a segment from segment state.
+    ///
+    /// Used after `set_observed_factories` so newly-observed factories that
+    /// never wake still get populated entries.
+    pub fn sync_observed_factories(&mut self, universe: &mut Universe, segment_id: SegmentId) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let tick = segment.current_tick();
+
+        let observed: Vec<FactoryId> = self
+            .factory_cache(segment_id)
+            .map(|c| c.observed().to_vec())
+            .unwrap_or_default();
+
+        if let Some(cache) = self.factory_cache_mut(segment_id) {
+            for &id in &observed {
+                let entry = cache.get_or_create(id);
+                entry.sync(id, &segment, tick);
+            }
+        }
+        if let Some(cache) = self.fluid_buffer_cache_mut(segment_id) {
+            for &id in &observed {
+                if cache.is_observed(id) {
+                    let entry = cache.get_or_create(id);
+                    entry.sync(id, &segment, tick);
+                }
+            }
+        }
+
+        for &id in &observed {
+            self.populate_buffer_cache(segment_id, id, &segment);
+        }
+    }
+
+    /// Syncs a batch of factory cache entries after a power/fluid mutation.
+    ///
+    /// Collects network satisfactions once for `world_id`, groups the
+    /// factories by segment, and locks each segment at most once. No-op when
+    /// `factories` is empty.
+    pub fn sync_factory_caches_batch(
+        &mut self,
+        universe: &mut Universe,
+        world_id: WorldId,
+        factories: &[FactoryRef],
+    ) {
+        if factories.is_empty() {
+            return;
+        }
+
+        let power_satisfactions = universe.collect_network_satisfactions(world_id);
+
+        let mut by_segment: HashMap<SegmentId, Vec<FactoryId>> = HashMap::new();
+        for &factory_ref in factories {
+            by_segment
+                .entry(factory_ref.segment)
+                .or_default()
+                .push(factory_ref.local);
+        }
+
+        for (segment_id, factory_ids) in by_segment {
+            if let Some(segment_arc) = universe.segment(segment_id) {
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                segment.set_network_satisfactions(&power_satisfactions);
+                for &factory_id in &factory_ids {
+                    self.sync_factory(factory_id, segment_id, &segment, segment.current_tick());
+                }
+            }
         }
     }
 

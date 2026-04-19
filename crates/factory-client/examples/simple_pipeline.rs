@@ -149,15 +149,17 @@ fn main() {
 
 /// Prints statistics about the current state of the pipeline using NetworkedClient APIs.
 fn print_stats(client: &NetworkedClient, segment_id: SegmentId, tick: u32) {
-    let factory_count = client.factory_count(segment_id).unwrap_or(0);
-    let belt_count = client.belt_count(segment_id).unwrap_or(0);
+    let world = client.sole_world().unwrap();
+    let w = client.world(world).unwrap();
+    let factory_count = w.factory_count(segment_id).unwrap_or(0);
+    let belt_count = w.belt_count(segment_id).unwrap_or(0);
 
     // Check factory states via client API
     let mut in_cycle = 0u32;
     let mut waiting = 0u32;
     for i in 0..FACTORY_COUNT {
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i));
-        if let Some(status) = client.factory_status(factory_ref) {
+        if let Some(status) = w.factory_status(factory_ref) {
             match status {
                 FactoryStatus::InCycle => in_cycle += 1,
                 FactoryStatus::WaitingForInputs | FactoryStatus::OutputsFull => waiting += 1,

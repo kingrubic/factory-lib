@@ -70,8 +70,11 @@ impl TestHarness {
             let client_segment = SegmentBuilder::new()
                 .storage(100, cfg)
                 .build_for_world(client.universe(), client.universe().sole_world().unwrap());
+            let world = client.sole_world().unwrap();
             client
-                .insert_segment(client.sole_world().unwrap(), segment_id, client_segment)
+                .world_mut(world)
+                .unwrap()
+                .insert_segment(segment_id, client_segment)
                 .unwrap();
 
             clients.push((handle, client));
@@ -192,8 +195,11 @@ impl TestHarness {
 
     /// Get storage count for a client's view of the segment.
     fn client_storage_count(&self, client_index: usize) -> usize {
-        self.clients[client_index]
-            .1
+        let client = &self.clients[client_index].1;
+        let world = client.sole_world().unwrap();
+        client
+            .world(world)
+            .unwrap()
             .storage_count(self.segment_id)
             .unwrap()
     }
@@ -488,6 +494,8 @@ fn late_join_client_receives_snapshot_and_matches_server() {
 
     // Client should have same item count as server
     let client_items = client_b
+        .world(client_b.sole_world().unwrap())
+        .unwrap()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert_eq!(
@@ -529,9 +537,13 @@ fn late_join_client_runs_in_sync_after_snapshot() {
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_a_items = client_a
+        .world(client_a.sole_world().unwrap())
+        .unwrap()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_b_items = client_b
+        .world(client_b.sole_world().unwrap())
+        .unwrap()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
 
@@ -597,8 +609,22 @@ fn snapshot_includes_pending_mutations() {
 
     // All three should have the new storage
     assert_eq!(server.universe().storage_count(segment_id).unwrap(), 2);
-    assert_eq!(client_a.storage_count(segment_id).unwrap(), 2);
-    assert_eq!(client_b.storage_count(segment_id).unwrap(), 2);
+    assert_eq!(
+        client_a
+            .world(client_a.sole_world().unwrap())
+            .unwrap()
+            .storage_count(segment_id)
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        client_b
+            .world(client_b.sole_world().unwrap())
+            .unwrap()
+            .storage_count(segment_id)
+            .unwrap(),
+        2
+    );
 }
 
 #[test]
@@ -653,7 +679,13 @@ fn snapshot_replaces_load_segment_flow() {
     assert_eq!(client.state(), factory_client::ClientState::Running);
 
     // Client should have the segment
-    assert!(client.storage_count(segment_id).is_some());
+    assert!(
+        client
+            .world(client.sole_world().unwrap())
+            .unwrap()
+            .storage_count(segment_id)
+            .is_some()
+    );
 }
 
 #[test]
@@ -750,12 +782,16 @@ fn multiple_segments_snapshot_sync() {
 
     assert_eq!(
         client
+            .world(client.sole_world().unwrap())
+            .unwrap()
             .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
             .unwrap(),
         s1_server
     );
     assert_eq!(
         client
+            .world(client.sole_world().unwrap())
+            .unwrap()
             .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
             .unwrap(),
         s2_server
@@ -779,12 +815,16 @@ fn multiple_segments_snapshot_sync() {
 
     assert_eq!(
         client
+            .world(client.sole_world().unwrap())
+            .unwrap()
             .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
             .unwrap(),
         s1_after
     );
     assert_eq!(
         client
+            .world(client.sole_world().unwrap())
+            .unwrap()
             .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
             .unwrap(),
         s2_after
@@ -835,7 +875,14 @@ fn snapshot_sync_after_mutations_applied() {
     let client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
 
     // Client B should see 4 storages from the snapshot
-    assert_eq!(client_b.storage_count(segment_id).unwrap(), 4);
+    assert_eq!(
+        client_b
+            .world(client_b.sole_world().unwrap())
+            .unwrap()
+            .storage_count(segment_id)
+            .unwrap(),
+        4
+    );
 }
 
 /// Dispatch server outputs to a single client WITHOUT forwarding acks (simulates
@@ -1180,6 +1227,8 @@ fn resync_state_correctness_after_recovery() {
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_items = client
+        .world(client.sole_world().unwrap())
+        .unwrap()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     assert_eq!(

@@ -392,7 +392,7 @@ impl ListenHost {
 
     /// Returns the render cache for a segment's belts.
     pub fn belt_cache_mut(&mut self, segment: SegmentId) -> Option<&mut LocalBeltCache> {
-        self.client.belt_cache_mut(segment)
+        self.client.services_mut().belt_cache_mut(segment)
     }
 
     /// Returns the factory cache for a segment.
@@ -400,17 +400,25 @@ impl ListenHost {
         &self,
         segment: SegmentId,
     ) -> Option<&EntityCache<FactoryId, factory_client::FactoryCacheEntry>> {
-        self.client.factory_cache(segment)
+        self.client.services().factory_cache(segment)
     }
 
     /// Adds a factory to the observation set for a segment.
     pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
-        self.client.observe_factory(segment, id)
+        let world = self.client.sole_world().expect("listen-host single world");
+        self.client
+            .observation_mut(world)
+            .expect("world missing")
+            .observe_factory(segment, id);
     }
 
     /// Replaces the observed factory set for a segment.
     pub fn set_observed_factories(&mut self, segment: SegmentId, ids: &[FactoryId]) {
-        self.client.set_observed_factories(segment, ids)
+        let world = self.client.sole_world().expect("listen-host single world");
+        self.client
+            .observation_mut(world)
+            .expect("world missing")
+            .set_observed_factories(segment, ids);
     }
 
     // --- Direct universe-setup mutators -----------------------------------------
@@ -430,7 +438,11 @@ impl ListenHost {
         world_id: WorldId,
         segment: Segment,
     ) -> Result<SegmentId, AddSegmentError> {
-        let id = self.client.add_segment(world_id, segment)?;
+        let id = self
+            .client
+            .world_mut(world_id)
+            .expect("world missing")
+            .add_segment(segment)?;
         self.server
             .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
         Ok(id)
@@ -445,7 +457,10 @@ impl ListenHost {
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        self.client.insert_segment(world_id, id, segment)?;
+        self.client
+            .world_mut(world_id)
+            .expect("world missing")
+            .insert_segment(id, segment)?;
         self.server
             .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
         Ok(())
@@ -458,7 +473,15 @@ impl ListenHost {
     /// Returns `true` if the segment existed and was removed, `false` if
     /// it did not exist.
     pub fn remove_segment(&mut self, segment_id: SegmentId) -> bool {
-        if !self.client.remove_segment(segment_id) {
+        let Some(world_id) = self.client.universe().world_for_segment(segment_id) else {
+            return false;
+        };
+        if !self
+            .client
+            .world_mut(world_id)
+            .expect("world missing")
+            .remove_segment(segment_id)
+        {
             return false;
         }
         self.server
@@ -477,12 +500,16 @@ impl ListenHost {
     where
         F: FnOnce(&mut SegmentMutation<'_>),
     {
-        self.client.mutate_segment(segment_id, f)
+        let world_id = self.client.universe().world_for_segment(segment_id)?;
+        self.client
+            .world_mut(world_id)
+            .expect("world missing")
+            .mutate_segment(segment_id, f)
     }
 
     /// Returns an Arc handle to a segment for locking.
     pub fn segment(&self, id: SegmentId) -> Option<Arc<Mutex<Segment>>> {
-        self.client.segment(id)
+        self.client.universe().segment(id)
     }
 
     /// Registers a new slot-limit config.
@@ -494,7 +521,12 @@ impl ListenHost {
 
     /// Creates a new (empty) power node in the specified world.
     pub fn add_power_node(&mut self, world: WorldId) -> PowerNodeRef {
-        self.client.add_power_node(world)
+        let local = self
+            .client
+            .world_mut(world)
+            .expect("world missing")
+            .add_power_node();
+        PowerNodeRef::new(world, local)
     }
 
     /// Creates a new passive generator in the specified world.
@@ -503,7 +535,10 @@ impl ListenHost {
         world: WorldId,
         output_per_tick: CompactPower,
     ) -> PassiveGeneratorId {
-        self.client.add_passive_generator(world, output_per_tick)
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .add_passive_generator(output_per_tick)
     }
 
     /// Removes a passive generator, returning its previous output.
@@ -512,7 +547,10 @@ impl ListenHost {
         world: WorldId,
         id: PassiveGeneratorId,
     ) -> Result<CompactPower, PassiveGeneratorError> {
-        self.client.remove_passive_generator(world, id)
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .remove_passive_generator(id)
     }
 
     /// Attaches a passive generator to a power node.
@@ -521,7 +559,10 @@ impl ListenHost {
         id: PassiveGeneratorId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        self.client.attach_passive_generator(id, node)
+        self.client
+            .world_mut(node.world)
+            .expect("world missing")
+            .attach_passive_generator(id, node)
     }
 
     /// Attaches a powered entity to a node.
@@ -530,7 +571,10 @@ impl ListenHost {
         entity: PoweredEntityId,
         node: PowerNodeRef,
     ) -> Result<PowerAttachResult, PowerNodeError> {
-        self.client.attach_to_power_node(entity, node)
+        self.client
+            .world_mut(node.world)
+            .expect("world missing")
+            .attach_to_power_node(entity, node)
     }
 
     /// Detaches a powered entity from its power node.
@@ -539,7 +583,10 @@ impl ListenHost {
         world: WorldId,
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
-        self.client.detach_from_power(world, entity)
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .detach_from_power(entity)
     }
 
     /// Connects two power nodes into the same network.
@@ -548,7 +595,10 @@ impl ListenHost {
         a: PowerNodeRef,
         b: PowerNodeRef,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
-        self.client.connect_power_nodes(a, b)
+        self.client
+            .world_mut(a.world)
+            .expect("world missing")
+            .connect_power_nodes(a, b)
     }
 
     /// Disconnects two power nodes.
@@ -557,7 +607,10 @@ impl ListenHost {
         a: PowerNodeRef,
         b: PowerNodeRef,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
-        self.client.disconnect_power_nodes(a, b)
+        self.client
+            .world_mut(a.world)
+            .expect("world missing")
+            .disconnect_power_nodes(a, b)
     }
 
     /// Creates a new active power buffer in the specified world.
@@ -568,7 +621,9 @@ impl ListenHost {
         charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
         self.client
-            .add_active_power_buffer(world, capacity, charge_rate)
+            .world_mut(world)
+            .expect("world missing")
+            .add_active_power_buffer(capacity, charge_rate)
     }
 
     /// Removes an active power buffer.
@@ -577,7 +632,10 @@ impl ListenHost {
         world: WorldId,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.client.remove_active_power_buffer(world, id)
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .remove_active_power_buffer(id)
     }
 
     /// Attaches an active power buffer to a power node.
@@ -586,7 +644,10 @@ impl ListenHost {
         id: ActivePowerBufferId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        self.client.attach_active_power_buffer(id, node)
+        self.client
+            .world_mut(node.world)
+            .expect("world missing")
+            .attach_active_power_buffer(id, node)
     }
 
     /// Drains energy from an active power buffer.
@@ -596,7 +657,10 @@ impl ListenHost {
         id: ActivePowerBufferId,
         amount: CompactEnergy,
     ) -> Result<(), ActivePowerBufferError> {
-        self.client.drain_active_power_buffer(world, id, amount)
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .drain_active_power_buffer(id, amount)
     }
 
     /// Observation set for active power buffers.
@@ -618,17 +682,20 @@ impl ListenHost {
 
     /// Returns the current satisfaction ratio for a power network.
     pub fn power_satisfaction(&self, network: PowerNetworkRef) -> u64 {
-        self.client.power_satisfaction(network)
+        self.client
+            .world(network.world)
+            .map(|w| w.power_satisfaction(network))
+            .unwrap_or(0)
     }
 
     /// Returns network stats for the network containing `node`.
     pub fn power_node_stats(&self, node: PowerNodeRef) -> Option<NetworkStats> {
-        self.client.power_node_stats(node)
+        self.client.world(node.world)?.power_node_stats(node)
     }
 
     /// Returns the network ref a power node is part of.
     pub fn network_for_node(&self, node: PowerNodeRef) -> Option<PowerNetworkRef> {
-        self.client.network_for_node(node)
+        self.client.world(node.world)?.network_for_node(node)
     }
 
     // --- Fluids ------------------------------------------------------------
@@ -638,7 +705,15 @@ impl ListenHost {
         &mut self,
         segment_id: SegmentId,
     ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
-        self.client.add_fluid_node(segment_id)
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(segment_id)
+            .ok_or(FluidNodeError::SegmentNotFound)?;
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .add_fluid_node(segment_id)
     }
 
     /// Connects two fluid nodes.
@@ -647,7 +722,15 @@ impl ListenHost {
         a: FluidNodeRef,
         b: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        self.client.connect_fluid_nodes(a, b)
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(a.segment)
+            .ok_or(FluidNodeError::SegmentNotFound)?;
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .connect_fluid_nodes(a, b)
     }
 
     /// Adds a tank to a fluid node.
@@ -656,7 +739,15 @@ impl ListenHost {
         node: FluidNodeRef,
         capacity: FluidVolume,
     ) -> Result<FluidTankId, FluidNodeError> {
-        self.client.add_tank(node, capacity)
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(node.segment)
+            .ok_or(FluidNodeError::SegmentNotFound)?;
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .add_tank(node, capacity)
     }
 
     /// Creates a new passive fluid source.
@@ -665,7 +756,15 @@ impl ListenHost {
         segment_id: SegmentId,
         rate: FluidRate,
     ) -> Result<PassiveFluidSourceId, FluidNodeError> {
-        self.client.add_passive_fluid_source(segment_id, rate)
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(segment_id)
+            .ok_or(FluidNodeError::SegmentNotFound)?;
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .add_passive_fluid_source(segment_id, rate)
     }
 
     /// Attaches a passive fluid source to a node.
@@ -675,7 +774,14 @@ impl ListenHost {
         source_id: PassiveFluidSourceId,
         node: FluidNodeId,
     ) -> Result<(), FluidNodeError> {
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(segment_id)
+            .ok_or(FluidNodeError::SegmentNotFound)?;
         self.client
+            .world_mut(world)
+            .expect("world missing")
             .attach_passive_fluid_source(segment_id, source_id, node)
     }
 
@@ -686,7 +792,14 @@ impl ListenHost {
         input_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(factory.segment)
+            .ok_or(FluidNodeError::SegmentNotFound)?;
         self.client
+            .world_mut(world)
+            .expect("world missing")
             .connect_fluid_input(factory, input_index, junction)
     }
 
@@ -694,22 +807,26 @@ impl ListenHost {
 
     /// Returns the number of alive storages in a segment.
     pub fn storage_count(&self, segment: SegmentId) -> Option<usize> {
-        self.client.storage_count(segment)
+        let world = self.client.universe().world_for_segment(segment)?;
+        self.client.world(world)?.storage_count(segment)
     }
 
     /// Returns the total item count in a storage.
     pub fn storage_item_count(&self, storage: StorageRef) -> Option<u32> {
-        self.client.storage_item_count(storage)
+        let world = self.client.universe().world_for_segment(storage.segment)?;
+        self.client.world(world)?.storage_item_count(storage)
     }
 
     /// Returns connection buffer info for a factory.
     pub fn factory_buffer_info(&self, factory: FactoryRef) -> Option<FactoryBufferInfo> {
-        self.client.factory_buffer_info(factory)
+        let world = self.client.universe().world_for_segment(factory.segment)?;
+        self.client.world(world)?.factory_buffer_info(factory)
     }
 
     /// Returns (input_count, output_count) for a factory's buffers.
     pub fn factory_buffer_port_count(&self, factory: FactoryRef) -> Option<(usize, usize)> {
-        self.client.factory_buffer_port_count(factory)
+        let world = self.client.universe().world_for_segment(factory.segment)?;
+        self.client.world(world)?.factory_buffer_port_count(factory)
     }
 
     /// Pushes a stack into a factory's connection buffer.
@@ -719,7 +836,17 @@ impl ListenHost {
         port: FactoryBufferPort,
         stack: Stack,
     ) -> Result<u16, factory_client::SegmentEntityError> {
-        self.client.factory_buffer_push(factory, port, stack)
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(factory.segment)
+            .ok_or(factory_client::SegmentEntityError::SegmentNotFound(
+                factory.segment,
+            ))?;
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .factory_buffer_push(factory, port, stack)
     }
 
     /// Pulls up to `count` items from a factory's connection buffer.
@@ -729,7 +856,17 @@ impl ListenHost {
         port: FactoryBufferPort,
         count: u16,
     ) -> Result<Option<Stack>, factory_client::SegmentEntityError> {
-        self.client.factory_buffer_pull(factory, port, count)
+        let world = self
+            .client
+            .universe()
+            .world_for_segment(factory.segment)
+            .ok_or(factory_client::SegmentEntityError::SegmentNotFound(
+                factory.segment,
+            ))?;
+        self.client
+            .world_mut(world)
+            .expect("world missing")
+            .factory_buffer_pull(factory, port, count)
     }
 
     /// Returns info about a single slot of a factory's connection buffer.
@@ -738,12 +875,15 @@ impl ListenHost {
         factory: FactoryRef,
         port: FactoryBufferPort,
     ) -> Option<factory_client::BufferSlotInfo> {
-        self.client.factory_buffer_slot_info(factory, port)
+        let world = self.client.universe().world_for_segment(factory.segment)?;
+        self.client
+            .world(world)?
+            .factory_buffer_slot_info(factory, port)
     }
 
     /// Returns full stats for a power network.
     pub fn network_stats(&self, network: PowerNetworkRef) -> Option<NetworkStats> {
-        self.client.network_stats(network)
+        self.client.world(network.world)?.network_stats(network)
     }
 }
 

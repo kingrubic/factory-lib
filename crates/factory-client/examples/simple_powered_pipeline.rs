@@ -165,19 +165,21 @@ fn print_stats(
     power_network_id: PowerNetworkRef,
     tick: u64,
 ) {
+    let world = client.sole_world().unwrap();
+    let w = client.world(world).unwrap();
     // Power satisfaction via client API (0-1024, where 1024 = 100%)
-    let satisfaction = client.power_satisfaction(power_network_id);
+    let satisfaction = w.power_satisfaction(power_network_id);
     let satisfaction_pct = (satisfaction * 100) / factory_client::factory_core::power::POWER_SCALE;
 
-    let factory_count = client.factory_count(segment_id).unwrap_or(0);
-    let belt_count = client.belt_count(segment_id).unwrap_or(0);
+    let factory_count = w.factory_count(segment_id).unwrap_or(0);
+    let belt_count = w.belt_count(segment_id).unwrap_or(0);
 
     // Check factory states and power via client API
     let mut in_cycle = 0u32;
     let mut waiting = 0u32;
     for i in 0..FACTORY_COUNT {
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i));
-        if let Some(status) = client.factory_status(factory_ref) {
+        if let Some(status) = w.factory_status(factory_ref) {
             match status {
                 FactoryStatus::InCycle => in_cycle += 1,
                 FactoryStatus::WaitingForInputs | FactoryStatus::OutputsFull => waiting += 1,

@@ -546,12 +546,13 @@ impl<'a> WorldMut<'a> {
             .expect("world missing under &mut WorldMut")
     }
 
-    /// Crate-private escape hatch — returns `&mut Universe`. Used by helpers
-    /// that must reach universe-level state (`segment_to_world`,
-    /// `next_segment`, cross-segment locks).
-    #[allow(dead_code)]
+    /// Escape hatch — returns the enclosing `&mut Universe`. Used by cache
+    /// sync helpers in `factory-client` that must reach universe-level state
+    /// (segment mutex lookups, `collect_network_satisfactions`, current tick)
+    /// while holding a `WorldMut`. Callers reach *out* of world scope at
+    /// their own risk; prefer the scoped methods on `WorldMut` when possible.
     #[inline]
-    pub(crate) fn universe_mut(&mut self) -> &mut Universe {
+    pub fn universe_mut(&mut self) -> &mut Universe {
         self.universe
     }
 
