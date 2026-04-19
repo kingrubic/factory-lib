@@ -28,10 +28,12 @@ pub use node_graph::{
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, Energy, EnergyBufferId, FactoryRef,
     PassiveConsumerId, PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId, PoweredEntityId,
+    WorldId,
 };
 
 /// Error types for energy buffer operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum EnergyBufferError {
     /// The buffer ID does not exist.
     BufferNotFound(EnergyBufferId),
@@ -41,6 +43,13 @@ pub enum EnergyBufferError {
     AlreadyAttached,
     /// The buffer is not attached to any power node.
     NotAttached,
+    /// The supplied `PowerNodeRef` belongs to a different world than the
+    /// facade. Returned by world-scoped facade methods (`WorldMut`) when the
+    /// node's `world` field doesn't match.
+    CrossWorld {
+        handle_world: WorldId,
+        facade_world: WorldId,
+    },
 }
 
 impl std::fmt::Display for EnergyBufferError {
@@ -58,6 +67,14 @@ impl std::fmt::Display for EnergyBufferError {
             EnergyBufferError::NotAttached => {
                 write!(f, "energy buffer is not attached to any power node")
             }
+            EnergyBufferError::CrossWorld {
+                handle_world,
+                facade_world,
+            } => write!(
+                f,
+                "power node belongs to world {} but facade is scoped to world {}",
+                handle_world.0, facade_world.0
+            ),
         }
     }
 }

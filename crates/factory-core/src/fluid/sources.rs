@@ -152,6 +152,13 @@ pub enum PassiveFluidSourceError {
     SourceNotFound(PassiveFluidSourceId),
     /// The source is not attached to any fluid node.
     NotAttached,
+    /// Segment belongs to a different world than the facade. Returned by
+    /// world-scoped facade methods to distinguish cross-world from
+    /// "source unknown".
+    CrossWorld {
+        segment: factory_types::SegmentId,
+        facade_world: factory_types::WorldId,
+    },
     /// A shim's post-commit extraction expected a result and the apply
     /// helper silent-skipped instead. Unreachable from direct-path
     /// callers; see `FluidNodeError::ShimInvariantBroken`.
@@ -165,6 +172,14 @@ impl std::fmt::Display for PassiveFluidSourceError {
             Self::NotAttached => {
                 write!(f, "passive fluid source is not attached to any fluid node")
             }
+            Self::CrossWorld {
+                segment,
+                facade_world,
+            } => write!(
+                f,
+                "segment {:?} does not belong to world {}",
+                segment, facade_world.0
+            ),
             Self::ShimInvariantBroken => write!(f, "shim post-commit invariant broken"),
         }
     }

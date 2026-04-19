@@ -13,12 +13,32 @@
 //! Every method that takes a handle whose segment could in principle belong to
 //! a different world (`FactoryRef`, `BeltRef`, `RouterRef`, `StorageRef`,
 //! `StationRef`, `ConnectionBufferRef`, `FluidNetworkRef`, `FluidNodeRef`,
-//! `FluidTankRef`, `PassiveFluidSourceRef`) validates membership via
-//! [`Universe::world_for_segment`] before delegating. Read methods return
-//! `None` on mismatch; mutation methods return the closest existing
-//! `*NotFound`-style error variant in the relevant error enum.
+//! `FluidTankRef`, `PassiveFluidSourceRef`, `PoweredEntityId`) validates
+//! membership via [`Universe::world_for_segment`] before delegating.
 //! [`PowerNetworkRef`] and [`PowerNodeRef`] already carry `world` explicitly
 //! and the check is a straight field comparison.
+//!
+//! ## Cross-world error convention
+//!
+//! Read methods return `None` (or an empty `Vec`) on mismatch.
+//!
+//! Mutation methods distinguish two failure modes:
+//! - **`CrossWorld { segment | handle_world, facade_world }`** — segment /
+//!   node lives in a *different* world. The new variant on each error enum
+//!   (`PowerNodeError::EntityCrossWorld`, `EnergyBufferError::CrossWorld`,
+//!   `FluidNodeError::CrossWorld`, `FluidNetworkError::CrossWorld`,
+//!   `PassiveFluidSourceError::CrossWorld`, `SegmentEntityError::CrossWorld`,
+//!   `DroneError::CrossWorld`) makes the cause distinguishable from a
+//!   genuine "doesn't exist" miss.
+//! - **`*NotFound` (legacy)** — segment / handle is unknown to *any* world
+//!   (dangling ref, pre-`add_segment` bootstrap path, test fixture).
+//!   Preserved as the existing variants so callers that intentionally
+//!   pre-allocate handles before adding segments keep working.
+//!
+//! `attach_to_power_node` / `detach_from_power` follow the same split via
+//! `PowerNodeError::EntityCrossWorld` for the entity-side; the node-side
+//! still uses `PowerNodeError::CrossWorldConnection` (which existed
+//! pre-Phase-4).
 //!
 //! Per-world slot-index IDs (`EnergyBufferId`, `PassiveConsumerId`,
 //! `ActivePowerBufferId`, `PassiveGeneratorId`) route directly through the
@@ -570,6 +590,71 @@ impl<'a> WorldMut<'a> {
         self.universe.world_for_segment(segment) == Some(self.world_id)
     }
 
+    // Helpers that pick the right "this segment isn't usable from this
+    // facade" error variant: `CrossWorld` if the segment lives in a
+    // *different* world, otherwise the legacy `*NotFound` variant for
+    // dangling / unknown segments. Callers should invoke these only after
+    // `!self.contains_segment(seg)` has returned true.
+
+    fn fluid_node_segment_err(&self, segment: SegmentId) -> FluidNodeError {
+        if self.universe.world_for_segment(segment).is_some() {
+            FluidNodeError::CrossWorld {
+                segment,
+                facade_world: self.world_id,
+            }
+        } else {
+            FluidNodeError::SegmentNotFound
+        }
+    }
+
+    fn fluid_network_segment_err(&self, segment: SegmentId) -> FluidNetworkError {
+        if self.universe.world_for_segment(segment).is_some() {
+            FluidNetworkError::CrossWorld {
+                segment,
+                facade_world: self.world_id,
+            }
+        } else {
+            FluidNetworkError::SegmentNotFound
+        }
+    }
+
+    fn passive_fluid_source_segment_err(
+        &self,
+        segment: SegmentId,
+        source_id: PassiveFluidSourceId,
+    ) -> PassiveFluidSourceError {
+        if self.universe.world_for_segment(segment).is_some() {
+            PassiveFluidSourceError::CrossWorld {
+                segment,
+                facade_world: self.world_id,
+            }
+        } else {
+            PassiveFluidSourceError::SourceNotFound(source_id)
+        }
+    }
+
+    fn segment_entity_err(&self, segment: SegmentId) -> SegmentEntityError {
+        if self.universe.world_for_segment(segment).is_some() {
+            SegmentEntityError::CrossWorld {
+                segment,
+                facade_world: self.world_id,
+            }
+        } else {
+            SegmentEntityError::SegmentNotFound(segment)
+        }
+    }
+
+    fn drone_segment_err(&self, segment: SegmentId) -> DroneError {
+        if self.universe.world_for_segment(segment).is_some() {
+            DroneError::CrossWorld {
+                segment,
+                facade_world: self.world_id,
+            }
+        } else {
+            DroneError::StationNotFound
+        }
+    }
+
     // -------------------------------------------------------------------------
     // Segment lifecycle.
     // -------------------------------------------------------------------------
@@ -699,10 +784,10 @@ impl<'a> WorldMut<'a> {
         if let Some(entity_world) = self.universe.world_for_segment(factory_ref.segment)
             && entity_world != self.world_id
         {
-            // No entity-side cross-world error variant exists yet; return
-            // `EntityNotFound` (semantically correct — the entity isn't in
-            // this world) until D5 unifies the cross-world error shapes.
-            return Err(PowerNodeError::EntityNotFound);
+            return Err(PowerNodeError::EntityCrossWorld {
+                segment: factory_ref.segment,
+                facade_world: self.world_id,
+            });
         }
         self.world_data_mut()
             .attach_to_power_node(entity, node.local)
@@ -718,7 +803,10 @@ impl<'a> WorldMut<'a> {
         if let Some(entity_world) = self.universe.world_for_segment(factory_ref.segment)
             && entity_world != self.world_id
         {
-            return Err(PowerNodeError::EntityNotFound);
+            return Err(PowerNodeError::EntityCrossWorld {
+                segment: factory_ref.segment,
+                facade_world: self.world_id,
+            });
         }
         self.world_data_mut().detach_from_power(entity)
     }
@@ -781,7 +869,10 @@ impl<'a> WorldMut<'a> {
         node: PowerNodeRef,
     ) -> Result<(), EnergyBufferError> {
         if node.world != self.world_id {
-            return Err(EnergyBufferError::NodeNotFound(node.local));
+            return Err(EnergyBufferError::CrossWorld {
+                handle_world: node.world,
+                facade_world: self.world_id,
+            });
         }
         self.world_data_mut().attach_energy_buffer(id, node.local)
     }
@@ -925,7 +1016,7 @@ impl<'a> WorldMut<'a> {
         network: FluidNetworkRef,
     ) -> Result<FluidFlushResult, FluidNetworkError> {
         if !self.contains_segment(network.segment) {
-            return Err(FluidNetworkError::SegmentNotFound);
+            return Err(self.fluid_network_segment_err(network.segment));
         }
         self.universe.flush_fluid_network(network)
     }
@@ -935,7 +1026,7 @@ impl<'a> WorldMut<'a> {
         segment_id: SegmentId,
     ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
         if !self.contains_segment(segment_id) {
-            return Err(FluidNodeError::SegmentNotFound);
+            return Err(self.fluid_node_segment_err(segment_id));
         }
         self.universe.add_fluid_node(segment_id)
     }
@@ -945,7 +1036,7 @@ impl<'a> WorldMut<'a> {
         node: FluidNodeRef,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         if !self.contains_segment(node.segment) {
-            return Err(FluidNodeError::SegmentNotFound);
+            return Err(self.fluid_node_segment_err(node.segment));
         }
         self.universe.remove_fluid_node(node)
     }
@@ -955,8 +1046,11 @@ impl<'a> WorldMut<'a> {
         a: FluidNodeRef,
         b: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        if !self.contains_segment(a.segment) || !self.contains_segment(b.segment) {
-            return Err(FluidNodeError::SegmentNotFound);
+        if !self.contains_segment(a.segment) {
+            return Err(self.fluid_node_segment_err(a.segment));
+        }
+        if !self.contains_segment(b.segment) {
+            return Err(self.fluid_node_segment_err(b.segment));
         }
         self.universe.connect_fluid_nodes(a, b)
     }
@@ -966,8 +1060,11 @@ impl<'a> WorldMut<'a> {
         a: FluidNodeRef,
         b: FluidNodeRef,
     ) -> Result<FluidDisconnectionMutationResult, FluidNodeError> {
-        if !self.contains_segment(a.segment) || !self.contains_segment(b.segment) {
-            return Err(FluidNodeError::SegmentNotFound);
+        if !self.contains_segment(a.segment) {
+            return Err(self.fluid_node_segment_err(a.segment));
+        }
+        if !self.contains_segment(b.segment) {
+            return Err(self.fluid_node_segment_err(b.segment));
         }
         self.universe.disconnect_fluid_nodes(a, b)
     }
@@ -978,7 +1075,7 @@ impl<'a> WorldMut<'a> {
         capacity: FluidVolume,
     ) -> Result<FluidTankId, FluidNodeError> {
         if !self.contains_segment(node.segment) {
-            return Err(FluidNodeError::SegmentNotFound);
+            return Err(self.fluid_node_segment_err(node.segment));
         }
         self.universe.add_tank(node, capacity)
     }
@@ -989,7 +1086,7 @@ impl<'a> WorldMut<'a> {
         tank_id: FluidTankId,
     ) -> Result<FluidVolume, FluidNodeError> {
         if !self.contains_segment(segment_id) {
-            return Err(FluidNodeError::SegmentNotFound);
+            return Err(self.fluid_node_segment_err(segment_id));
         }
         self.universe.remove_tank(segment_id, tank_id)
     }
@@ -1000,7 +1097,7 @@ impl<'a> WorldMut<'a> {
         rate: FluidRate,
     ) -> Result<PassiveFluidSourceId, FluidNodeError> {
         if !self.contains_segment(segment_id) {
-            return Err(FluidNodeError::SegmentNotFound);
+            return Err(self.fluid_node_segment_err(segment_id));
         }
         self.universe.add_passive_fluid_source(segment_id, rate)
     }
@@ -1011,7 +1108,7 @@ impl<'a> WorldMut<'a> {
         source_id: PassiveFluidSourceId,
     ) -> Result<FluidRate, PassiveFluidSourceError> {
         if !self.contains_segment(segment_id) {
-            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
+            return Err(self.passive_fluid_source_segment_err(segment_id, source_id));
         }
         self.universe
             .remove_passive_fluid_source(segment_id, source_id)
@@ -1024,7 +1121,7 @@ impl<'a> WorldMut<'a> {
         node: FluidNodeId,
     ) -> Result<(), FluidNodeError> {
         if !self.contains_segment(segment_id) {
-            return Err(FluidNodeError::SegmentNotFound);
+            return Err(self.fluid_node_segment_err(segment_id));
         }
         self.universe
             .attach_passive_fluid_source(segment_id, source_id, node)
@@ -1036,7 +1133,7 @@ impl<'a> WorldMut<'a> {
         source_id: PassiveFluidSourceId,
     ) -> Result<(), PassiveFluidSourceError> {
         if !self.contains_segment(segment_id) {
-            return Err(PassiveFluidSourceError::SourceNotFound(source_id));
+            return Err(self.passive_fluid_source_segment_err(segment_id, source_id));
         }
         self.universe
             .detach_passive_fluid_source(segment_id, source_id)
@@ -1048,8 +1145,11 @@ impl<'a> WorldMut<'a> {
         input_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        if !self.contains_segment(factory.segment) || !self.contains_segment(junction.segment) {
-            return Err(FluidNodeError::SegmentNotFound);
+        if !self.contains_segment(factory.segment) {
+            return Err(self.fluid_node_segment_err(factory.segment));
+        }
+        if !self.contains_segment(junction.segment) {
+            return Err(self.fluid_node_segment_err(junction.segment));
         }
         self.universe
             .connect_fluid_input(factory, input_index, junction)
@@ -1061,7 +1161,7 @@ impl<'a> WorldMut<'a> {
         input_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         if !self.contains_segment(factory.segment) {
-            return Err(FluidNodeError::SegmentNotFound);
+            return Err(self.fluid_node_segment_err(factory.segment));
         }
         self.universe.disconnect_fluid_input(factory, input_index)
     }
@@ -1072,8 +1172,11 @@ impl<'a> WorldMut<'a> {
         output_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        if !self.contains_segment(factory.segment) || !self.contains_segment(junction.segment) {
-            return Err(FluidNodeError::SegmentNotFound);
+        if !self.contains_segment(factory.segment) {
+            return Err(self.fluid_node_segment_err(factory.segment));
+        }
+        if !self.contains_segment(junction.segment) {
+            return Err(self.fluid_node_segment_err(junction.segment));
         }
         self.universe
             .connect_fluid_output(factory, output_index, junction)
@@ -1085,7 +1188,7 @@ impl<'a> WorldMut<'a> {
         output_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         if !self.contains_segment(factory.segment) {
-            return Err(FluidNodeError::SegmentNotFound);
+            return Err(self.fluid_node_segment_err(factory.segment));
         }
         self.universe.disconnect_fluid_output(factory, output_index)
     }
@@ -1095,8 +1198,11 @@ impl<'a> WorldMut<'a> {
         port_a: FactoryFluidPort,
         port_b: FactoryFluidPort,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
-        if !self.contains_segment(port_a.segment()) || !self.contains_segment(port_b.segment()) {
-            return Err(FluidNodeError::SegmentNotFound);
+        if !self.contains_segment(port_a.segment()) {
+            return Err(self.fluid_node_segment_err(port_a.segment()));
+        }
+        if !self.contains_segment(port_b.segment()) {
+            return Err(self.fluid_node_segment_err(port_b.segment()));
         }
         self.universe.connect_factory_fluid_ports(port_a, port_b)
     }
@@ -1112,7 +1218,7 @@ impl<'a> WorldMut<'a> {
         stack: Stack,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         if !self.contains_segment(storage.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+            return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.storage_set_slot(storage, index, stack)
     }
@@ -1123,7 +1229,7 @@ impl<'a> WorldMut<'a> {
         index: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         if !self.contains_segment(storage.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+            return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.storage_take_slot(storage, index)
     }
@@ -1135,7 +1241,7 @@ impl<'a> WorldMut<'a> {
         to: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         if !self.contains_segment(storage.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+            return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.storage_move_stack(storage, from, to)
     }
@@ -1148,7 +1254,7 @@ impl<'a> WorldMut<'a> {
         to: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         if !self.contains_segment(storage.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+            return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.storage_split_stack(storage, from, count, to)
     }
@@ -1159,7 +1265,7 @@ impl<'a> WorldMut<'a> {
         stacks: &[Stack],
     ) -> Result<Vec<Stack>, SegmentEntityError> {
         if !self.contains_segment(storage.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+            return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.storage_push_stacks(storage, stacks)
     }
@@ -1171,7 +1277,7 @@ impl<'a> WorldMut<'a> {
         stack_size: u16,
     ) -> Result<Vec<MultiStack>, SegmentEntityError> {
         if !self.contains_segment(storage.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+            return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.storage_pull(storage, max_stacks, stack_size)
     }
@@ -1182,7 +1288,7 @@ impl<'a> WorldMut<'a> {
         mode: StorageMode,
     ) -> Result<(), SegmentEntityError> {
         if !self.contains_segment(storage.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+            return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.set_storage_mode(storage, mode)
     }
@@ -1193,7 +1299,7 @@ impl<'a> WorldMut<'a> {
         config_id: SlotLimitConfigId,
     ) -> Result<(), SegmentEntityError> {
         if !self.contains_segment(storage.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(storage.segment));
+            return Err(self.segment_entity_err(storage.segment));
         }
         self.universe
             .set_storage_slot_limit_config_id(storage, config_id)
@@ -1211,7 +1317,7 @@ impl<'a> WorldMut<'a> {
         stack: Stack,
     ) -> Result<u16, SegmentEntityError> {
         if !self.contains_segment(factory.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(factory.segment));
+            return Err(self.segment_entity_err(factory.segment));
         }
         self.universe.factory_buffer_push(factory, port, stack)
     }
@@ -1223,7 +1329,7 @@ impl<'a> WorldMut<'a> {
         count: u16,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         if !self.contains_segment(factory.segment) {
-            return Err(SegmentEntityError::SegmentNotFound(factory.segment));
+            return Err(self.segment_entity_err(factory.segment));
         }
         self.universe.factory_buffer_pull(factory, port, count)
     }
@@ -1249,7 +1355,7 @@ impl<'a> WorldMut<'a> {
         count: u16,
     ) -> Result<u16, DroneError> {
         if !self.contains_segment(station.segment) {
-            return Err(DroneError::StationNotFound);
+            return Err(self.drone_segment_err(station.segment));
         }
         self.universe.set_station_drone_count(station, mode, count)
     }
@@ -1299,7 +1405,7 @@ impl<'a> WorldMut<'a> {
         count: u16,
     ) -> Result<u16, DroneError> {
         if !self.contains_segment(station.segment) {
-            return Err(DroneError::StationNotFound);
+            return Err(self.drone_segment_err(station.segment));
         }
         self.universe.remove_station_drones(station, mode, count)
     }

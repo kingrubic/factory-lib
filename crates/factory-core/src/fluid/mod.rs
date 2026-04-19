@@ -34,8 +34,16 @@ use factory_types::{FactoryRef, FluidNetworkId, FluidType, FluidVolume, SegmentI
 
 /// Error types for fluid network operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FluidNetworkError {
     SegmentNotFound,
+    /// Segment belongs to a different world than the facade. Returned by
+    /// world-scoped facade methods to distinguish cross-world from
+    /// "segment unknown to the universe".
+    CrossWorld {
+        segment: SegmentId,
+        facade_world: factory_types::WorldId,
+    },
     /// Factory ID is invalid (tombstoned or out of range).
     FactoryNotFound,
     PortIndexOutOfRange,
@@ -62,6 +70,14 @@ impl std::fmt::Display for FluidNetworkError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::SegmentNotFound => write!(f, "segment not found"),
+            Self::CrossWorld {
+                segment,
+                facade_world,
+            } => write!(
+                f,
+                "segment {:?} does not belong to world {}",
+                segment, facade_world.0
+            ),
             Self::FactoryNotFound => write!(f, "factory not found"),
             Self::PortIndexOutOfRange => write!(f, "port index out of range"),
             Self::NetworkNotFound(id) => write!(f, "fluid network {:?} not found", id),

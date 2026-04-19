@@ -177,6 +177,13 @@ fn map_network_error(e: FluidNetworkError) -> FluidNodeError {
         FluidNetworkError::AlreadyAttached(id) => FluidNodeError::AlreadyAttached(id),
         FluidNetworkError::AlreadyDetached => FluidNodeError::AlreadyDetached,
         FluidNetworkError::NetworkInUse => FluidNodeError::NetworkInUse,
+        FluidNetworkError::CrossWorld {
+            segment,
+            facade_world,
+        } => FluidNodeError::CrossWorld {
+            segment,
+            facade_world,
+        },
     }
 }
 

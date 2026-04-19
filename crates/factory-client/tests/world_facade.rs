@@ -343,8 +343,8 @@ fn attach_to_power_node_cross_world_entity_returns_err() {
         .attach_to_power_node(PoweredEntityId::Factory(factory_a), node_b);
 
     assert!(
-        matches!(result, Err(PowerNodeError::EntityNotFound)),
-        "expected EntityNotFound for cross-world entity, got {:?}",
+        matches!(result, Err(PowerNodeError::EntityCrossWorld { .. })),
+        "expected EntityCrossWorld for cross-world entity, got {:?}",
         result
     );
 

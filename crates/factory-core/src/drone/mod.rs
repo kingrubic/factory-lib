@@ -103,6 +103,7 @@ pub use station::{StationInfo, StationSlotInfo};
 
 /// Error types for drone station operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DroneError {
     /// The station was not found.
     StationNotFound,
@@ -110,6 +111,11 @@ pub enum DroneError {
     InFlightDronesExceedCount { in_flight: u16, requested: u16 },
     /// Cannot remove more drones than are available (not in-flight).
     InsufficientAvailableDrones { available: u16, requested: u16 },
+    /// Station's segment belongs to a different world than the facade.
+    CrossWorld {
+        segment: SegmentId,
+        facade_world: factory_types::WorldId,
+    },
 }
 
 impl std::fmt::Display for DroneError {
@@ -129,6 +135,14 @@ impl std::fmt::Display for DroneError {
             } => write!(
                 f,
                 "cannot remove {requested} drones: only {available} available"
+            ),
+            Self::CrossWorld {
+                segment,
+                facade_world,
+            } => write!(
+                f,
+                "station's segment {:?} does not belong to world {}",
+                segment, facade_world.0
             ),
         }
     }

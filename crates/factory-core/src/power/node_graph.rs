@@ -86,6 +86,7 @@ pub(crate) fn bump_generation_on_allocate(generations: &mut Vec<u16>, idx: usize
 
 /// Error types for power node operations.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum PowerNodeError {
     NodeNotFound(PowerNodeId),
     /// The power network was not found.
@@ -102,6 +103,14 @@ pub enum PowerNodeError {
     CrossWorldConnection {
         a: factory_types::WorldId,
         b: factory_types::WorldId,
+    },
+    /// The entity (`PoweredEntityId`) belongs to a segment that is owned by
+    /// a different world than the facade. Returned by `WorldMut`'s
+    /// `attach_to_power_node` / `detach_from_power` to distinguish a true
+    /// cross-world handle from "entity not attached" or "entity unknown".
+    EntityCrossWorld {
+        segment: factory_types::SegmentId,
+        facade_world: factory_types::WorldId,
     },
 }
 
@@ -121,6 +130,14 @@ impl std::fmt::Display for PowerNodeError {
                 f,
                 "cannot connect power nodes across worlds: {} vs {}",
                 a.0, b.0
+            ),
+            Self::EntityCrossWorld {
+                segment,
+                facade_world,
+            } => write!(
+                f,
+                "powered entity's segment {:?} does not belong to world {}",
+                segment, facade_world.0
             ),
         }
     }

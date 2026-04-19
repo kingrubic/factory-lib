@@ -63,11 +63,17 @@ impl std::error::Error for WorldCountError {}
 
 /// Error for operations that address entities within segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SegmentEntityError {
     /// The segment ID was not found.
     SegmentNotFound(SegmentId),
     /// The entity within the segment was not found (storage, factory, etc.).
     EntityNotFound,
+    /// Segment belongs to a different world than the facade.
+    CrossWorld {
+        segment: SegmentId,
+        facade_world: WorldId,
+    },
 }
 
 impl std::fmt::Display for SegmentEntityError {
@@ -75,6 +81,14 @@ impl std::fmt::Display for SegmentEntityError {
         match self {
             Self::SegmentNotFound(id) => write!(f, "segment {:?} not found", id),
             Self::EntityNotFound => write!(f, "entity not found within segment"),
+            Self::CrossWorld {
+                segment,
+                facade_world,
+            } => write!(
+                f,
+                "segment {:?} does not belong to world {}",
+                segment, facade_world.0
+            ),
         }
     }
 }

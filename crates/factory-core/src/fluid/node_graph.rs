@@ -99,6 +99,13 @@ pub enum FluidNodeError {
     NetworkInUse,
     /// Segment referenced by the factory was not found.
     SegmentNotFound,
+    /// Segment belongs to a different world than the facade. Returned by
+    /// world-scoped facade methods (`WorldMut`) to distinguish a true
+    /// cross-world handle from "segment unknown to the universe".
+    CrossWorld {
+        segment: SegmentId,
+        facade_world: factory_types::WorldId,
+    },
     /// Factory referenced by the entity was not found.
     FactoryNotFound,
     /// Port index is out of range for the factory.
@@ -155,6 +162,14 @@ impl std::fmt::Display for FluidNodeError {
                 )
             }
             Self::SegmentNotFound => write!(f, "segment not found"),
+            Self::CrossWorld {
+                segment,
+                facade_world,
+            } => write!(
+                f,
+                "segment {:?} does not belong to world {}",
+                segment, facade_world.0
+            ),
             Self::FactoryNotFound => write!(f, "factory not found"),
             Self::PortIndexOutOfRange => write!(f, "port index out of range"),
             Self::AlreadyAttached(id) => {
