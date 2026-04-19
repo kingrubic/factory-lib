@@ -29,12 +29,13 @@
 //! trail and `.tmp/api-design-original.md` §A.2 for the observation-decoupling
 //! design rationale.
 
+use factory_client::factory_core::power::PowerNodeError;
 use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_client::{NetworkedClient, ObservationMut};
 use factory_types::{
     FactoryId, FactoryRef, FluidNetworkId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
-    PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, RouterId, RouterRef, SegmentId,
-    StationId, StationRef, StorageId, StorageRef, WorldCoords, WorldId,
+    PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PoweredEntityId, RouterId,
+    RouterRef, SegmentId, StationId, StationRef, StorageId, StorageRef, WorldCoords, WorldId,
 };
 
 /// Builds a standalone client with two worlds, each holding one empty
@@ -274,5 +275,232 @@ fn standalone_world_facade_roundtrip() {
     assert!(
         client.world(world).unwrap().factory_status(f).is_some(),
         "factory_status must round-trip through the world facade"
+    );
+}
+
+// =============================================================================
+// 3d. Phase 4 review follow-ups (commit 1).
+//
+// These cover the validation gaps surfaced by the post-Phase-4 review:
+//   - C1: WorldMut::attach_to_power_node entity-side cross-world rejection.
+//   - D1: ClientWorldRef::{factory,belt,fluid_buffer}_cache cross-world.
+//   - D2: ClientWorldRef::factory_buffer_port_count fast-path cross-world.
+//   - D3: ObservationRef/ObservationMut segment-keyed cross-world.
+// =============================================================================
+
+/// Builds a two-world client with a real factory in world A so the cache /
+/// observation tests have something to operate on. World A's segment ends up
+/// with `FactoryId::new(0)` populated; world B's segment is empty.
+fn two_world_client_with_factory_in_a() -> (
+    NetworkedClient,
+    WorldId,
+    WorldId,
+    SegmentId,
+    SegmentId,
+    FactoryRef,
+) {
+    let mut client = NetworkedClient::new_standalone();
+    let world_a = client.sole_world().unwrap();
+    let world_b = client
+        .host_mut()
+        .universe_mut()
+        .add_world(WorldCoords::new(1, 0, 0));
+
+    let seg_a_segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 30))
+        .build_for_world(client.universe(), world_a);
+    let seg_a = client
+        .world_mut(world_a)
+        .unwrap()
+        .add_segment(seg_a_segment)
+        .unwrap();
+
+    let seg_b_segment = SegmentBuilder::new().build_for_world(client.universe(), world_b);
+    let seg_b = client
+        .world_mut(world_b)
+        .unwrap()
+        .add_segment(seg_b_segment)
+        .unwrap();
+
+    let factory_a = FactoryRef::new(seg_a, FactoryId::new(0));
+    (client, world_a, world_b, seg_a, seg_b, factory_a)
+}
+
+#[test]
+fn attach_to_power_node_cross_world_entity_returns_err() {
+    // C1: a FactoryRef from world A passed to attach_to_power_node on
+    // world B's facade must be rejected before the underlying World::*
+    // call corrupts the power graph.
+    let (mut client, _world_a, world_b, _seg_a, _seg_b, factory_a) =
+        two_world_client_with_factory_in_a();
+
+    let node_b_local = client.world_mut(world_b).unwrap().add_power_node();
+    let node_b = PowerNodeRef::new(world_b, node_b_local);
+
+    let result = client
+        .world_mut(world_b)
+        .unwrap()
+        .attach_to_power_node(PoweredEntityId::Factory(factory_a), node_b);
+
+    assert!(
+        matches!(result, Err(PowerNodeError::EntityNotFound)),
+        "expected EntityNotFound for cross-world entity, got {:?}",
+        result
+    );
+
+    // World B's power graph must still report the node as having no entities.
+    assert!(
+        client
+            .world(world_b)
+            .unwrap()
+            .entities_on_node(node_b)
+            .is_empty(),
+        "world B's node must remain empty after cross-world attach attempt"
+    );
+}
+
+#[test]
+fn client_world_ref_caches_reject_cross_world_segment() {
+    // D1: cache accessors on ClientWorldRef must not return another world's
+    // cache entry. We populate world A's caches by observing a factory there,
+    // then ask through world B's facade.
+    let (mut client, world_a, world_b, seg_a, _seg_b, factory_a) =
+        two_world_client_with_factory_in_a();
+
+    // Populate world A's caches via the observation facade.
+    client
+        .observation_mut(world_a)
+        .unwrap()
+        .observe_factory(seg_a, factory_a.local);
+
+    // World A genuinely has the cache.
+    assert!(
+        client
+            .world(world_a)
+            .unwrap()
+            .factory_cache(seg_a)
+            .is_some(),
+        "world A should have the populated factory cache"
+    );
+
+    // World B's facade must reject the cross-world segment.
+    let world_b_view = client.world(world_b).unwrap();
+    assert!(
+        world_b_view.factory_cache(seg_a).is_none(),
+        "ClientWorldRef::factory_cache must reject cross-world segment"
+    );
+    assert!(
+        world_b_view.belt_cache(seg_a).is_none(),
+        "ClientWorldRef::belt_cache must reject cross-world segment"
+    );
+    assert!(
+        world_b_view.fluid_buffer_cache(seg_a).is_none(),
+        "ClientWorldRef::fluid_buffer_cache must reject cross-world segment"
+    );
+}
+
+#[test]
+fn factory_buffer_port_count_rejects_cross_world() {
+    // D2: factory_buffer_port_count's cached fast path used to return
+    // Some(...) for any segment with a populated buffer cache, ignoring the
+    // facade's world. The fix early-returns on a cross-world segment so both
+    // fast and slow paths agree.
+    let (mut client, world_a, world_b, seg_a, _seg_b, factory_a) =
+        two_world_client_with_factory_in_a();
+
+    // Populate world A's buffer cache by observing the factory.
+    client
+        .observation_mut(world_a)
+        .unwrap()
+        .observe_factory(seg_a, factory_a.local);
+
+    // Sanity: world A returns the (input, output) port counts.
+    assert!(
+        client
+            .world(world_a)
+            .unwrap()
+            .factory_buffer_port_count(factory_a)
+            .is_some(),
+        "world A should report port counts for its own factory"
+    );
+
+    // World B must reject the cross-world handle even on the cached fast path.
+    assert!(
+        client
+            .world(world_b)
+            .unwrap()
+            .factory_buffer_port_count(factory_a)
+            .is_none(),
+        "factory_buffer_port_count must reject cross-world factory handle"
+    );
+}
+
+#[test]
+fn observation_facade_rejects_cross_world_segment() {
+    // D3: ObservationRef/ObservationMut hold a world_id but pre-fix did not
+    // use it. Cross-world segments must read as None and must no-op on the
+    // mutators (matching the pre-Phase-4 "unknown segment" semantics).
+    let (mut client, world_a, world_b, seg_a, _seg_b, factory_a) =
+        two_world_client_with_factory_in_a();
+
+    // Populate world A's observation set so we have something to compare to.
+    client
+        .observation_mut(world_a)
+        .unwrap()
+        .observe_factory(seg_a, factory_a.local);
+
+    let observed_a_before: Vec<FactoryId> = client
+        .observation(world_a)
+        .unwrap()
+        .observed_factories(seg_a)
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    assert_eq!(
+        observed_a_before,
+        vec![factory_a.local],
+        "world A should record the observed factory"
+    );
+
+    // Read facade on world B must NOT return world A's observation set.
+    assert!(
+        client
+            .observation(world_b)
+            .unwrap()
+            .observed_factories(seg_a)
+            .is_none(),
+        "ObservationRef must reject cross-world segment on observed_factories"
+    );
+    assert!(
+        client
+            .observation(world_b)
+            .unwrap()
+            .factory_cache(seg_a)
+            .is_none(),
+        "ObservationRef::factory_cache must reject cross-world segment"
+    );
+
+    // Mutator on world B must no-op — world A's set stays unchanged.
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .observe_factory(seg_a, FactoryId::new(99));
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .unobserve_factory(seg_a, factory_a.local);
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .set_observed_factories(seg_a, &[]);
+
+    let observed_a_after: Vec<FactoryId> = client
+        .observation(world_a)
+        .unwrap()
+        .observed_factories(seg_a)
+        .map(|s| s.to_vec())
+        .unwrap_or_default();
+    assert_eq!(
+        observed_a_after, observed_a_before,
+        "world A's observation set must be unchanged after world B's no-op mutators"
     );
 }

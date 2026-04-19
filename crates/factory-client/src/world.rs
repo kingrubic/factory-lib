@@ -78,25 +78,35 @@ impl<'a> ClientWorldRef<'a> {
     }
 
     /// Returns the factory render cache for `segment`, or `None` if no cache
-    /// exists. The cache is populated lazily as factories are observed.
+    /// exists or the segment doesn't belong to this world.
     pub fn factory_cache(
         &self,
         segment: SegmentId,
     ) -> Option<&EntityCache<FactoryId, FactoryCacheEntry>> {
+        if !self.core.contains_segment(segment) {
+            return None;
+        }
         self.services.factory_cache(segment)
     }
 
     /// Returns the belt render cache for `segment`, or `None` if no cache
-    /// exists yet.
+    /// exists or the segment doesn't belong to this world.
     pub fn belt_cache(&self, segment: SegmentId) -> Option<&LocalBeltCache> {
+        if !self.core.contains_segment(segment) {
+            return None;
+        }
         self.services.belt_cache(segment)
     }
 
-    /// Returns the fluid buffer render cache for `segment`, or `None`.
+    /// Returns the fluid buffer render cache for `segment`, or `None` if no
+    /// cache exists or the segment doesn't belong to this world.
     pub fn fluid_buffer_cache(
         &self,
         segment: SegmentId,
     ) -> Option<&EntityCache<FactoryId, FluidBufferCacheEntry>> {
+        if !self.core.contains_segment(segment) {
+            return None;
+        }
         self.services.fluid_buffer_cache(segment)
     }
 
@@ -104,8 +114,12 @@ impl<'a> ClientWorldRef<'a> {
     /// ports. Uses the cached buffer-id mapping when populated
     /// (via `ObservationMut::observe_factory` /
     /// `ObservationMut::set_observed_factories`); otherwise falls back to a
-    /// segment lock.
+    /// segment lock. Returns `None` if the factory's segment doesn't belong
+    /// to this world.
     pub fn factory_buffer_port_count(&self, factory: FactoryRef) -> Option<(usize, usize)> {
+        if !self.core.contains_segment(factory.segment) {
+            return None;
+        }
         if let Some(cache) = self.services.buffer_cache(factory.segment)
             && let Some(cached) = cache.get(factory.local)
         {
@@ -119,13 +133,16 @@ impl<'a> ClientWorldRef<'a> {
     ///
     /// Uses the cached buffer-id mapping when populated, resolving only the
     /// requested buffer instead of building the full [`FactoryBufferInfo`].
-    /// Returns `None` if the factory doesn't exist or the port index is out
-    /// of range.
+    /// Returns `None` if the factory doesn't exist, the port index is out of
+    /// range, or the factory's segment doesn't belong to this world.
     pub fn factory_buffer_slot_info(
         &self,
         factory: FactoryRef,
         port: FactoryBufferPort,
     ) -> Option<BufferSlotInfo> {
+        if !self.core.contains_segment(factory.segment) {
+            return None;
+        }
         if let Some(cache) = self.services.buffer_cache(factory.segment)
             && let Some(cached) = cache.get(factory.local)
         {
@@ -831,24 +848,44 @@ impl<'a> ClientWorldMut<'a> {
 /// World-scoped observation reads. Surfaces the set of observed factories and
 /// segment-keyed cache accessors so render code can iterate the currently
 /// visible set without going through the mutation facade.
+///
+/// Every segment-keyed accessor validates that `segment` belongs to this
+/// world via [`Universe::world_for_segment`]. Cross-world segments return
+/// `None`.
 pub struct ObservationRef<'a> {
     services: &'a ClientServices,
-    #[allow(dead_code)]
+    universe: &'a Universe,
     world_id: WorldId,
 }
 
 impl<'a> ObservationRef<'a> {
-    pub(crate) fn new(services: &'a ClientServices, world_id: WorldId) -> Self {
-        Self { services, world_id }
+    pub(crate) fn new(
+        services: &'a ClientServices,
+        universe: &'a Universe,
+        world_id: WorldId,
+    ) -> Self {
+        Self {
+            services,
+            universe,
+            world_id,
+        }
     }
 
     pub fn id(&self) -> WorldId {
         self.world_id
     }
 
+    fn contains_segment(&self, segment: SegmentId) -> bool {
+        self.universe.world_for_segment(segment) == Some(self.world_id)
+    }
+
     /// Returns the list of observed factory ids for a segment, or `None` if
-    /// no factory cache has been created for that segment yet.
+    /// no factory cache has been created for that segment yet, or the segment
+    /// doesn't belong to this world.
     pub fn observed_factories(&self, segment: SegmentId) -> Option<&[FactoryId]> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
         self.services.observed_factories(segment)
     }
 
@@ -856,10 +893,16 @@ impl<'a> ObservationRef<'a> {
         &self,
         segment: SegmentId,
     ) -> Option<&EntityCache<FactoryId, FactoryCacheEntry>> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
         self.services.factory_cache(segment)
     }
 
     pub fn belt_cache(&self, segment: SegmentId) -> Option<&LocalBeltCache> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
         self.services.belt_cache(segment)
     }
 
@@ -867,6 +910,9 @@ impl<'a> ObservationRef<'a> {
         &self,
         segment: SegmentId,
     ) -> Option<&EntityCache<FactoryId, FluidBufferCacheEntry>> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
         self.services.fluid_buffer_cache(segment)
     }
 }
@@ -874,10 +920,14 @@ impl<'a> ObservationRef<'a> {
 /// World-scoped observation setters. Immediately syncs the observed caches
 /// from current universe state so newly-observed factories without pending
 /// wakeups still have populated entries.
+///
+/// Every segment-keyed method validates that `segment` belongs to this world.
+/// Cross-world segments are silently ignored on mutators (matching pre-Phase-4
+/// behavior where unknown segments were a no-op) and return `None` from
+/// `*_mut` accessors.
 pub struct ObservationMut<'a> {
     services: &'a mut ClientServices,
     universe: &'a mut Universe,
-    #[allow(dead_code)]
     world_id: WorldId,
 }
 
@@ -898,37 +948,56 @@ impl<'a> ObservationMut<'a> {
         self.world_id
     }
 
+    fn contains_segment(&self, segment: SegmentId) -> bool {
+        self.universe.world_for_segment(segment) == Some(self.world_id)
+    }
+
     /// Reborrow as a read-only observation facade.
     pub fn as_ref(&self) -> ObservationRef<'_> {
-        ObservationRef::new(self.services, self.world_id)
+        ObservationRef::new(self.services, self.universe, self.world_id)
     }
 
     /// Replaces the observed-factory set for `segment` and immediately syncs
-    /// cache entries for the new set.
+    /// cache entries for the new set. Silently no-ops if the segment doesn't
+    /// belong to this world.
     pub fn set_observed_factories(&mut self, segment: SegmentId, ids: &[FactoryId]) {
+        if !self.contains_segment(segment) {
+            return;
+        }
         self.services.set_observed_factories(segment, ids);
         self.services
             .sync_observed_factories(self.universe, segment);
     }
 
     /// Adds a single factory to the observation set and immediately syncs its
-    /// cache entry from segment state.
+    /// cache entry from segment state. Silently no-ops if the segment doesn't
+    /// belong to this world.
     pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
         self.services.observe_factory(segment, id);
         self.services
             .sync_single_factory(self.universe, segment, id);
     }
 
     /// Removes a factory from the observation set and drops its buffer cache
-    /// entry.
+    /// entry. Silently no-ops if the segment doesn't belong to this world.
     pub fn unobserve_factory(&mut self, segment: SegmentId, id: FactoryId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
         self.services.unobserve_factory(segment, id);
         self.services.invalidate_factory_buffer_cache(segment, id);
     }
 
     /// Cleans up stale cache entries for `segment`. Call periodically, not
-    /// every frame.
+    /// every frame. Silently no-ops if the segment doesn't belong to this
+    /// world.
     pub fn cleanup_factory_cache(&mut self, segment: SegmentId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
         self.services.cleanup_factory_cache(segment);
     }
 
@@ -936,10 +1005,16 @@ impl<'a> ObservationMut<'a> {
         &mut self,
         segment: SegmentId,
     ) -> Option<&mut EntityCache<FactoryId, FactoryCacheEntry>> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
         self.services.factory_cache_mut(segment)
     }
 
     pub fn belt_cache_mut(&mut self, segment: SegmentId) -> Option<&mut LocalBeltCache> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
         self.services.belt_cache_mut(segment)
     }
 
@@ -947,6 +1022,9 @@ impl<'a> ObservationMut<'a> {
         &mut self,
         segment: SegmentId,
     ) -> Option<&mut EntityCache<FactoryId, FluidBufferCacheEntry>> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
         self.services.fluid_buffer_cache_mut(segment)
     }
 }

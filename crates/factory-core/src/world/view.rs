@@ -375,6 +375,15 @@ impl<'a> WorldRef<'a> {
     }
 
     pub fn network_for_entity(&self, entity: PoweredEntityId) -> Option<PowerNetworkRef> {
+        // Reject only if the entity's segment lives in a different world.
+        // Dangling segments (not in any world) fall through; the underlying
+        // graph lookup returns `None` for them, which is the right answer.
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        if let Some(entity_world) = self.universe.world_for_segment(factory_ref.segment)
+            && entity_world != self.world_id
+        {
+            return None;
+        }
         self.world
             .network_for_entity(entity)
             .map(|local| PowerNetworkRef::new(self.world_id, local))
@@ -681,6 +690,20 @@ impl<'a> WorldMut<'a> {
                 b: self.world_id,
             });
         }
+        // Reject only if the entity's segment belongs to a *different* world.
+        // Dangling-segment refs (segment not in any world) fall through and
+        // are handled by the underlying `World::attach_to_power_node`'s
+        // intentional "allow attach when factory/segment doesn't exist"
+        // path — required for test fixtures and pre-segment-add bootstrap.
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        if let Some(entity_world) = self.universe.world_for_segment(factory_ref.segment)
+            && entity_world != self.world_id
+        {
+            // No entity-side cross-world error variant exists yet; return
+            // `EntityNotFound` (semantically correct — the entity isn't in
+            // this world) until D5 unifies the cross-world error shapes.
+            return Err(PowerNodeError::EntityNotFound);
+        }
         self.world_data_mut()
             .attach_to_power_node(entity, node.local)
     }
@@ -689,6 +712,14 @@ impl<'a> WorldMut<'a> {
         &mut self,
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
+        // Same semantics as `attach_to_power_node`: dangling-segment refs are
+        // allowed; cross-world refs are rejected.
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        if let Some(entity_world) = self.universe.world_for_segment(factory_ref.segment)
+            && entity_world != self.world_id
+        {
+            return Err(PowerNodeError::EntityNotFound);
+        }
         self.world_data_mut().detach_from_power(entity)
     }
 

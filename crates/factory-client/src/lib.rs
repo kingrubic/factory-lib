@@ -356,8 +356,9 @@ impl NetworkedClient {
     /// Returns a world-scoped observation read facade. Returns `None` if `id`
     /// is unknown.
     pub fn observation(&self, id: WorldId) -> Option<ObservationRef<'_>> {
-        self.host.universe().world(id)?;
-        Some(ObservationRef::new(&self.client.services, id))
+        let universe = self.host.universe();
+        universe.world(id)?;
+        Some(ObservationRef::new(&self.client.services, universe, id))
     }
 
     /// Returns a world-scoped observation mutation facade. Returns `None` if
