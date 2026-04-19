@@ -470,11 +470,21 @@ impl<'a> ClientWorldMut<'a> {
         self.core.attach_active_power_buffer(id, node)
     }
 
+    /// Detaches an active power buffer from its node and re-syncs the cache
+    /// so the entry reflects the new offline state (zero fill rate). Without
+    /// the resync, the cache would keep extrapolating `charge += fill_rate * dt`
+    /// from the pre-detach baseline.
     pub fn detach_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.core.detach_active_power_buffer(id)
+        let result = self.core.detach_active_power_buffer(id);
+        if result.is_ok() {
+            let tick = self.core.universe_mut().current_tick();
+            self.services
+                .sync_single_active_power_buffer(id, self.core.universe_mut(), tick);
+        }
+        result
     }
 
     /// Drains energy from an active power buffer and re-syncs the cache so

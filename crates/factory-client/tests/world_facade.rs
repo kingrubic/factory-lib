@@ -504,3 +504,84 @@ fn observation_facade_rejects_cross_world_segment() {
         "world A's observation set must be unchanged after world B's no-op mutators"
     );
 }
+
+// =============================================================================
+// 3e. Phase 4 review follow-up (commit 2): D4 -- APB detach cache resync.
+//
+// `ClientWorldMut::detach_active_power_buffer` previously skipped the cache
+// resync that `drain_active_power_buffer` and `remove_active_power_buffer`
+// both did. The cache would keep extrapolating `charge += fill_rate * dt`
+// from the pre-detach baseline, even though the buffer was offline.
+// =============================================================================
+
+#[test]
+fn detach_active_power_buffer_resyncs_cache_to_offline() {
+    use factory_client::RenderTick;
+    use factory_types::ActivePowerBufferId;
+
+    let mut client = NetworkedClient::new_standalone();
+    let world = client.sole_world().unwrap();
+
+    // Power infra: node + generator + APB (capacity 10000, charge_rate 200).
+    let node_local = client.world_mut(world).unwrap().add_power_node();
+    let node = PowerNodeRef::new(world, node_local);
+    let pg = client.world_mut(world).unwrap().add_passive_generator(1000);
+    client
+        .world_mut(world)
+        .unwrap()
+        .attach_passive_generator(pg, node)
+        .unwrap();
+
+    let buf: ActivePowerBufferId = client
+        .world_mut(world)
+        .unwrap()
+        .add_active_power_buffer(10_000, 200);
+    client
+        .world_mut(world)
+        .unwrap()
+        .attach_active_power_buffer(buf, node)
+        .unwrap();
+
+    // Observe the buffer so the cache populates.
+    client.observe_active_power_buffer(buf);
+
+    // Run a few ticks so the buffer accumulates real charge.
+    for _ in 0..5 {
+        client.tick();
+    }
+
+    // Sanity: cache reports a non-zero charge after charging.
+    let sync_tick = client.current_tick();
+    let charge_at_sync = client
+        .active_power_buffer_cache()
+        .get(buf)
+        .expect("cache entry should exist after observing")
+        .charge(RenderTick::new(sync_tick, 0.0));
+    assert!(
+        charge_at_sync > 0.0,
+        "buffer should have accumulated charge before detach (got {})",
+        charge_at_sync
+    );
+
+    // Detach -- this is the operation under test.
+    client
+        .world_mut(world)
+        .unwrap()
+        .detach_active_power_buffer(buf)
+        .expect("detach should succeed");
+
+    // After detach + cache resync, fill_rate should be 0 (no satisfaction
+    // because the buffer is offline). Charge interpolated 100 ticks forward
+    // must equal the charge at the sync tick.
+    let entry_after = client
+        .active_power_buffer_cache()
+        .get(buf)
+        .expect("cache entry should still exist after detach");
+    let charge_after_sync = entry_after.charge(RenderTick::new(sync_tick, 0.0));
+    let charge_far_future = entry_after.charge(RenderTick::new(sync_tick + 100, 0.0));
+    assert!(
+        (charge_after_sync - charge_far_future).abs() < 1.0,
+        "detached APB cache must not extrapolate forward: \
+         sync={charge_after_sync} future+100={charge_far_future}"
+    );
+}
