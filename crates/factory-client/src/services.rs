@@ -11,7 +11,9 @@ use std::collections::HashMap;
 
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
-use factory_types::{ActivePowerBufferId, FactoryId, FactoryRef, SegmentId, Ticks, WorldId};
+use factory_types::{
+    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, SegmentId, Ticks, WorldId,
+};
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
@@ -34,6 +36,13 @@ pub struct ClientServices {
     factory_caches: HashMap<SegmentId, EntityCache<FactoryId, FactoryCacheEntry>>,
     /// Per-segment_id belt position caches.
     belt_caches: HashMap<SegmentId, LocalBeltCache>,
+    /// Per-segment observed belt id sets (sorted + deduped), used to gate belt
+    /// sync and cache population.
+    ///
+    /// Belts are only cached for segments with a non-empty observed list; the
+    /// per-tick sync path iterates `executed_belts_bitmap ∩ observed`. Cleared
+    /// alongside `belt_caches` when a segment is removed.
+    belt_observations: HashMap<SegmentId, Vec<BeltId>>,
     /// Per-segment cached factory buffer ID mappings.
     ///
     /// Caches the [`ConnectionBufferId`] lists for observed factories, enabling
@@ -223,11 +232,100 @@ impl ClientServices {
 
     /// Syncs belt caches for executed belts after a tick runs.
     ///
-    /// Call this after `segment.run()` to update belt caches with the latest
-    /// positions for belts that changed this tick.
+    /// Only syncs belts that are both executed AND observed. No-op for segments
+    /// with an empty observed set (`set_observed_belts`/`observe_belt` must be
+    /// called first — typically via [`crate::ObservationMut::observe_segment_belts`]).
     pub fn sync_executed_belts(&mut self, segment: &Segment, tick: Ticks) {
+        let Some(observed) = self.belt_observations.get(&segment.id()) else {
+            return;
+        };
+        if observed.is_empty() {
+            return;
+        }
         let cache = self.belt_caches.entry(segment.id()).or_default();
-        cache.sync_executed_bitmap(segment, tick);
+        cache.sync_executed_bitmap_observed(segment, tick, observed);
+    }
+
+    // === Belt Observation Operations ===
+
+    /// Sets the belts to observe for a segment (replaces current set).
+    ///
+    /// The provided slice is sorted and deduped. Unobserved belts that already
+    /// have cache entries are dropped immediately — no renderer will read them
+    /// and we don't want the memory held.
+    pub fn set_observed_belts(&mut self, segment_id: SegmentId, ids: &[BeltId]) {
+        let mut sorted: Vec<BeltId> = ids.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+
+        // Drop cache entries for belts that are no longer observed.
+        if let Some(cache) = self.belt_caches.get_mut(&segment_id) {
+            let old = self.belt_observations.get(&segment_id);
+            if let Some(old) = old {
+                for &id in old {
+                    if sorted.binary_search(&id).is_err() {
+                        cache.remove(id);
+                    }
+                }
+            } else {
+                // No prior observation — drop everything the bitmap-sync may have
+                // populated in a pre-5.5 state. Shouldn't happen post-5.5 but is
+                // the safe default.
+                cache.clear();
+            }
+        }
+
+        if sorted.is_empty() {
+            self.belt_observations.remove(&segment_id);
+        } else {
+            self.belt_observations.insert(segment_id, sorted);
+        }
+    }
+
+    /// Adds a belt to the observation set for a segment. No-op if already observed.
+    pub fn observe_belt(&mut self, segment_id: SegmentId, id: BeltId) {
+        let list = self.belt_observations.entry(segment_id).or_default();
+        if let Err(pos) = list.binary_search(&id) {
+            list.insert(pos, id);
+        }
+    }
+
+    /// Removes a belt from the observation set and drops its cache entry.
+    pub fn unobserve_belt(&mut self, segment_id: SegmentId, id: BeltId) {
+        if let Some(list) = self.belt_observations.get_mut(&segment_id)
+            && let Ok(pos) = list.binary_search(&id)
+        {
+            list.remove(pos);
+            if list.is_empty() {
+                self.belt_observations.remove(&segment_id);
+            }
+        }
+        if let Some(cache) = self.belt_caches.get_mut(&segment_id) {
+            cache.remove(id);
+        }
+    }
+
+    /// Returns the observed belt IDs for a segment (sorted), or `None` if no
+    /// belts are observed.
+    pub fn observed_belts(&self, segment_id: SegmentId) -> Option<&[BeltId]> {
+        self.belt_observations
+            .get(&segment_id)
+            .map(|v| v.as_slice())
+    }
+
+    /// Returns whether a belt is being observed in a segment.
+    pub fn is_belt_observed(&self, segment_id: SegmentId, id: BeltId) -> bool {
+        self.belt_observations
+            .get(&segment_id)
+            .is_some_and(|v| v.binary_search(&id).is_ok())
+    }
+
+    /// Returns the segment ids that have a non-empty belt observation set.
+    ///
+    /// Used by [`crate::ObservationMut::set_observation`] to find segments
+    /// whose belt-observation set needs to be cleared or replaced.
+    pub fn belt_observation_segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
+        self.belt_observations.keys().copied()
     }
 
     // === Active Power Buffer Cache Operations ===
@@ -391,9 +489,15 @@ impl ClientServices {
     pub fn sync_entities(&mut self, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
 
-        // Sync belts from bitmap
-        let belt_cache = self.belt_caches.entry(segment_id).or_default();
-        belt_cache.sync_executed_bitmap(segment, tick);
+        // Sync belts from bitmap, gated on per-segment observation.
+        // Segments with no observed belts skip belt sync entirely — including
+        // cache creation, so unobserved segments never materialize a cache.
+        if let Some(observed) = self.belt_observations.get(&segment_id)
+            && !observed.is_empty()
+        {
+            let belt_cache = self.belt_caches.entry(segment_id).or_default();
+            belt_cache.sync_executed_bitmap_observed(segment, tick, observed);
+        }
 
         // Sync factories (only observed ones)
         let executed_bitmap = segment.executed_factories_bitmap();
@@ -598,6 +702,7 @@ impl ClientServices {
     pub fn remove_segment(&mut self, segment_id: SegmentId) {
         self.factory_caches.remove(&segment_id);
         self.belt_caches.remove(&segment_id);
+        self.belt_observations.remove(&segment_id);
         self.buffer_caches.remove(&segment_id);
         self.fluid_buffer_caches.remove(&segment_id);
     }

@@ -35,11 +35,11 @@ use factory_core::world::{
     AddSegmentError, InsertError, SegmentEntityError, Universe, WorldMut, WorldRef,
 };
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, CompactPower, EnergyBufferId, FactoryFluidPort, FactoryId,
-    FactoryRef, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidVolume,
-    GlobalPosition, PassiveConsumerId, PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId,
-    PowerNodeRef, PoweredEntityId, SegmentId, SlotLimitConfigId, StationRef, StationSlotId,
-    StorageRef, TransportMode, WorldId,
+    ActivePowerBufferId, BeltId, BeltRef, CompactEnergy, CompactPower, EnergyBufferId,
+    FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidRate,
+    FluidTankId, FluidVolume, GlobalPosition, PassiveConsumerId, PassiveFluidSourceId,
+    PassiveGeneratorId, PowerNetworkId, PowerNodeRef, PoweredEntityId, SegmentId,
+    SlotLimitConfigId, StationRef, StationSlotId, StorageRef, TransportMode, WorldId,
 };
 
 use std::collections::HashMap;
@@ -881,13 +881,13 @@ impl<'a> ClientWorldMut<'a> {
 /// the set; never removes). [`ObservationMut::clear_observation`] drops the
 /// full observation state.
 ///
-/// Kind coverage today: **factories** (per-segment observation caches) and
-/// **active power buffers** (per-world caches). Belts sync whole-segment via
-/// the execution bitmap and don't carry per-entity observation; storages,
-/// stations, routers, fluid nodes, and fluid tanks have no observation caches.
-/// The struct is `#[non_exhaustive]` so adding new kinds is backwards
-/// compatible — construct via `new()` / `with_factories()` / field updates on
-/// a mutable `ObservationSet`.
+/// Kind coverage today: **factories** (per-segment observation caches),
+/// **belts** (per-segment observed list gates sync + bounds cache growth), and
+/// **active power buffers** (per-world caches). Storages, stations, routers,
+/// and fluid nodes have no observation caches. The struct is
+/// `#[non_exhaustive]` so adding new kinds is backwards compatible —
+/// construct via `new()` / `with_factories()` / `with_belts()` / field updates
+/// on a mutable `ObservationSet`.
 ///
 /// Cross-world refs (factory refs whose segment belongs to a different world)
 /// are silently skipped by the facade, matching the convention documented on
@@ -901,6 +901,10 @@ pub struct ObservationSet {
     /// Factories to observe this frame. Refs whose segments belong to a
     /// different world are skipped silently.
     pub factories: Vec<FactoryRef>,
+    /// Belts to observe this frame. Refs whose segments belong to a different
+    /// world are skipped silently. Belt sync is gated on observation — belts
+    /// in segments with an empty observed list are not cached at all.
+    pub belts: Vec<BeltRef>,
     /// Active power buffers to observe this frame. Scoped to the
     /// [`ObservationMut`]'s world.
     pub active_power_buffers: Vec<ActivePowerBufferId>,
@@ -916,27 +920,36 @@ impl ObservationSet {
     pub fn with_factories(factories: Vec<FactoryRef>) -> Self {
         Self {
             factories,
-            active_power_buffers: Vec::new(),
+            ..Self::default()
+        }
+    }
+
+    /// Creates a set containing only the given belts.
+    pub fn with_belts(belts: Vec<BeltRef>) -> Self {
+        Self {
+            belts,
+            ..Self::default()
         }
     }
 
     /// Creates a set containing only the given active power buffers.
     pub fn with_active_power_buffers(active_power_buffers: Vec<ActivePowerBufferId>) -> Self {
         Self {
-            factories: Vec::new(),
             active_power_buffers,
+            ..Self::default()
         }
     }
 
     /// Clears all entries.
     pub fn clear(&mut self) {
         self.factories.clear();
+        self.belts.clear();
         self.active_power_buffers.clear();
     }
 
     /// Returns `true` if every kind in the set is empty.
     pub fn is_empty(&self) -> bool {
-        self.factories.is_empty() && self.active_power_buffers.is_empty()
+        self.factories.is_empty() && self.belts.is_empty() && self.active_power_buffers.is_empty()
     }
 }
 
@@ -986,6 +999,16 @@ impl<'a> ObservationRef<'a> {
             return None;
         }
         self.services.observed_factories(segment)
+    }
+
+    /// Returns the sorted list of observed belt ids for a segment, or `None`
+    /// if no belts are observed in that segment or the segment doesn't belong
+    /// to this world.
+    pub fn observed_belts(&self, segment: SegmentId) -> Option<&[BeltId]> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
+        self.services.observed_belts(segment)
     }
 
     pub fn factory_cache(
@@ -1119,6 +1142,69 @@ impl<'a> ObservationMut<'a> {
         self.services.cleanup_factory_cache(segment);
     }
 
+    // -------------------------------------------------------------------------
+    // Belt observation (per-segment).
+    //
+    // Belts sync via the segment's execution bitmap, but the per-tick sync path
+    // (`ClientServices::sync_entities`) intersects the bitmap with the observed
+    // set — segments with no observed belts skip the belt path entirely. This
+    // bounds cache growth to belts the renderer watches.
+    //
+    // To preserve the pre-Phase-5.5 "every belt in a loaded segment is cached
+    // automatically" default, call [`observe_segment_belts`] once at
+    // segment-load time.
+    // -------------------------------------------------------------------------
+
+    /// Replaces the observed-belt set for `segment`. Dropped belts have their
+    /// cache entries removed immediately. Silently no-ops if the segment
+    /// doesn't belong to this world.
+    pub fn set_observed_belts(&mut self, segment: SegmentId, ids: &[BeltId]) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.set_observed_belts(segment, ids);
+    }
+
+    /// Adds a single belt to the observation set. Silently no-ops if the
+    /// segment doesn't belong to this world.
+    pub fn observe_belt(&mut self, segment: SegmentId, id: BeltId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.observe_belt(segment, id);
+    }
+
+    /// Removes a belt from the observation set and drops its cache entry.
+    /// Silently no-ops if the segment doesn't belong to this world.
+    pub fn unobserve_belt(&mut self, segment: SegmentId, id: BeltId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.unobserve_belt(segment, id);
+    }
+
+    /// Observes every currently-alive belt in `segment`.
+    ///
+    /// Preserves the pre-Phase-5.5 "all belts in a loaded segment stay cached
+    /// for free" default — call once at segment-load time if the renderer
+    /// wants whole-segment smooth belts. Uses [`Segment::alive_belts`] to
+    /// enumerate correctly across tombstones (so deleted belt slots are
+    /// skipped and high-indexed alive slots aren't missed).
+    ///
+    /// Silently no-ops if the segment doesn't belong to this world.
+    pub fn observe_segment_belts(&mut self, segment: SegmentId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        let Some(segment_arc) = self.universe.segment(segment) else {
+            return;
+        };
+        let seg = segment_arc.lock().expect("segment lock poisoned");
+        let ids: Vec<BeltId> = seg.alive_belts().map(|(id, _)| id).collect();
+        drop(seg);
+        self.services.set_observed_belts(segment, &ids);
+    }
+
     pub fn factory_cache_mut(
         &mut self,
         segment: SegmentId,
@@ -1243,6 +1329,31 @@ impl<'a> ObservationMut<'a> {
             self.services.sync_observed_factories(self.universe, seg);
         }
 
+        // Belts — same per-segment diff pattern as factories but without the
+        // newly-entering-segment sync (belt sync happens on tick execution via
+        // sync_entities; we just set the observation list).
+        let mut belts_by_segment: HashMap<SegmentId, Vec<BeltId>> = HashMap::new();
+        for &bref in &set.belts {
+            if self.contains_segment(bref.segment) {
+                belts_by_segment
+                    .entry(bref.segment)
+                    .or_default()
+                    .push(bref.local);
+            }
+        }
+        let existing_belts: Vec<SegmentId> = self
+            .services
+            .belt_observation_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in existing_belts {
+            let new_ids = belts_by_segment.remove(&seg).unwrap_or_default();
+            self.services.set_observed_belts(seg, &new_ids);
+        }
+        for (seg, ids) in belts_by_segment {
+            self.services.set_observed_belts(seg, &ids);
+        }
+
         // APBs. Skip when the set is empty and no cache exists yet, so a
         // factories-only renderer doesn't materialize an empty APB partition.
         if !set.active_power_buffers.is_empty() || self.has_apb_cache() {
@@ -1260,6 +1371,9 @@ impl<'a> ObservationMut<'a> {
             // are symmetric here.
             self.observe_factory(fref.segment, fref.local);
         }
+        for &bref in &set.belts {
+            self.observe_belt(bref.segment, bref.local);
+        }
         for &apb_id in &set.active_power_buffers {
             self.observe_active_power_buffer(apb_id);
         }
@@ -1275,6 +1389,14 @@ impl<'a> ObservationMut<'a> {
             .collect();
         for seg in segments {
             self.services.set_observed_factories(seg, &[]);
+        }
+        let belt_segments: Vec<SegmentId> = self
+            .services
+            .belt_observation_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in belt_segments {
+            self.services.set_observed_belts(seg, &[]);
         }
         // Only touch the APB cache if one exists — don't materialize an
         // empty partition for worlds that never observed APBs.

@@ -108,12 +108,19 @@ fn offline_client_services_integration() {
     assert_eq!(client.services().belt_cache_count(), 0);
     assert_eq!(client.services().factory_cache_count(), 0);
 
-    // Run a tick - belt cache is created during sync_entities
+    // Run a tick — belt cache creation is now gated on belt observation;
+    // a segment with no observed belts gets no cache, avoiding unbounded
+    // growth in loaded-but-unwatched segments.
     client.tick(vec![]);
+    assert_eq!(client.services().belt_cache_count(), 0);
+    assert!(client.services().belt_cache(segment_id).is_none());
 
-    // Belt cache now exists (created during tick even if empty)
-    assert_eq!(client.services().belt_cache_count(), 1);
-    assert!(client.services().belt_cache(segment_id).is_some());
+    // Observing the segment's belts creates the cache infrastructure; with
+    // no belts in this segment the observed list is empty so the cache
+    // remains absent.
+    client.observe_segment_belts(segment_id);
+    client.tick(vec![]);
+    assert_eq!(client.services().belt_cache_count(), 0);
 
     // Manually create factory cache
     client
@@ -206,6 +213,7 @@ fn belt_observation_sees_items_moving() {
     client
         .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
+    client.observe_segment_belts(segment_id);
 
     let belt_id = BeltId::new(0);
 
@@ -357,6 +365,7 @@ fn belt_observation_shows_backup_when_full() {
     client
         .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
+    client.observe_segment_belts(segment_id);
 
     let belt_id = BeltId::new(0);
 
@@ -507,6 +516,7 @@ fn factory_stalls_when_belt_backed_up() {
     client
         .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
+    client.observe_segment_belts(segment_id);
 
     let belt_id = BeltId::new(0);
 
@@ -2020,6 +2030,9 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
 
     let storage_ref = factory_types::StorageRef::new(segment_id, storage_id);
 
+    // Observe the segment's belts so the cache is populated during sync.
+    client.observe_segment_belts(segment_id);
+
     // Phase 1 — prime the belt: first item arrives around tick 385-400.
     // Run 400 ticks to match the factory-core drain rate test timing.
     for _ in 0..400 {
@@ -2143,6 +2156,8 @@ fn belt_cache_reflects_drain_rate_full_speed() {
         .unwrap();
 
     let storage_ref = factory_types::StorageRef::new(segment_id, storage_id);
+
+    client.observe_segment_belts(segment_id);
 
     // Prime: 9 ticks for first item to traverse 10-slot belt.
     for _ in 0..12 {
@@ -2455,6 +2470,8 @@ fn belt_cache_after_belt_removal() {
         .belt(factory_core::world::mutation::PendingBeltId(0))
         .unwrap();
 
+    client.observe_segment_belts(segment_id);
+
     // Run 20 ticks to fill belt cache
     for _ in 0..20 {
         client.tick(vec![]);
@@ -2476,12 +2493,15 @@ fn belt_cache_after_belt_removal() {
         .unwrap()
         .unwrap();
 
-    // Belt cache entry should be pruned immediately by mutate_segment()
-    let cache = client.belt_cache_mut(segment_id).expect("cache exists");
-    assert!(
-        cache.get_mut(belt_id).is_none(),
-        "belt cache entry should be removed after mutation"
-    );
+    // Belt cache entry should be pruned immediately by mutate_segment().
+    // The cache partition may be gone entirely if the removed belt was the
+    // only observed one in the segment — either outcome is correct.
+    if let Some(cache) = client.belt_cache_mut(segment_id) {
+        assert!(
+            cache.get_mut(belt_id).is_none(),
+            "belt cache entry should be removed after mutation"
+        );
+    }
 
     // Tick after removal — should not panic
     client.tick(vec![]);
@@ -2627,6 +2647,8 @@ fn belt_cache_after_reconnect_edge() {
         .unwrap();
     let storage_a_ref = factory_types::StorageRef::new(segment_id, storage_a_id);
     let storage_b_ref = factory_types::StorageRef::new(segment_id, storage_b_id);
+
+    client.observe_segment_belts(segment_id);
 
     // Run 50 ticks — items flow to storage A
     for _ in 0..50 {
@@ -2877,6 +2899,8 @@ fn belt_cache_after_shrink_belt() {
     let belt_id = commit
         .belt(factory_core::world::mutation::PendingBeltId(0))
         .unwrap();
+
+    client.observe_segment_belts(segment_id);
 
     // Run 50 ticks to fill the belt
     for _ in 0..50 {

@@ -499,6 +499,33 @@ impl LocalBeltCache {
         }
     }
 
+    /// Syncs belts that are both executed AND present in the `observed` slice.
+    ///
+    /// `observed` must be sorted; binary-searched for each executed belt id. Use
+    /// this when the caller wants to bound cache growth to belts the renderer
+    /// is actually watching — the unconditional [`sync_executed_bitmap`] caches
+    /// every executed belt regardless of whether anything will read it.
+    pub fn sync_executed_bitmap_observed(
+        &mut self,
+        segment: &factory_core::world::segment::Segment,
+        tick: Ticks,
+        observed: &[BeltId],
+    ) {
+        if observed.is_empty() {
+            return;
+        }
+        let belts = segment.belts();
+        for idx in segment.executed_belts_bitmap().iter_set_bits() {
+            let belt_id = BeltId::new(idx as u16);
+            if observed.binary_search(&belt_id).is_err() {
+                continue;
+            }
+            if let Some(belt) = belts.get(idx) {
+                self.sync(belt_id, belt, tick);
+            }
+        }
+    }
+
     /// Get cached entry for a belt (immutable).
     pub fn get(&self, belt_id: BeltId) -> Option<&BeltCacheEntry> {
         self.belts.get(&belt_id)

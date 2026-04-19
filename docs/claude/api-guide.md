@@ -127,8 +127,12 @@ Mixing the two is allowed but intentional: setup-time mutators are for "build th
 
 The client provides caches for smooth rendering with sub-tick interpolation:
 
-**Belt Cache** - For animating items on belts:
+**Belt Cache** - For animating items on belts. Belt sync is **gated on per-belt observation** (Phase 5.5): only observed belts populate the cache, bounding memory in sessions with many loaded segments. To opt into the pre-5.5 "all belts in a loaded segment stay cached for free" default, call `observe_segment_belts(seg)` once at segment-load time:
 ```rust
+// Opt in at segment-load time — enumerates alive belts via
+// Segment::alive_belts() so tombstoned slots are skipped correctly.
+client.observation_mut(world).unwrap().observe_segment_belts(segment_id);
+
 let render_tick = RenderTick::new(client.current_tick(), frame_fraction);
 let services = client.services_mut();
 
@@ -140,6 +144,7 @@ if let Some(cache) = services.belt_cache_mut(segment_id) {
     }
 }
 ```
+For finer control (view-frustum culling), use `observe_belt(seg, id)` / `unobserve_belt(seg, id)` or pass a `Vec<BeltRef>` via `ObservationSet::belts`. Unobserved belts drop their cache entries immediately; unsegment segments skip the belt sync path entirely.
 
 **Factory Cache** - For animating factory progress bars:
 ```rust
@@ -204,6 +209,7 @@ use factory_client::ObservationSet;
 
 let mut set = ObservationSet::new();
 set.factories.extend(visible_factories);          // Vec<FactoryRef>
+set.belts.extend(visible_belts);                  // Vec<BeltRef>
 set.active_power_buffers.extend(visible_apbs);    // Vec<ActivePowerBufferId>
 client.observation_mut(world).unwrap().set_observation(&set);
 
@@ -213,9 +219,11 @@ client.observation_mut(world).unwrap().extend_observation(&delta_set);
 // Drop every observation in this world:
 client.observation_mut(world).unwrap().clear_observation();
 ```
-`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_active_power_buffers()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention from Phase 4).
+`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_belts()` / `with_active_power_buffers()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention from Phase 4).
 
-**Important:** Caches are synced automatically during `tick()`. Belt caches sync for executed belts (no per-belt observation — all belts in any loaded segment stay smooth); factory caches sync for executed factories and those with power/fluid satisfaction changes (observed only). Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches sync for all observed buffers every tick, per world.
+**Important:** Caches are synced automatically during `tick()`. Belt caches sync for the intersection of executed belts and observed belts (segments with no observed belts skip belt sync entirely); factory caches sync for executed factories and those with power/fluid satisfaction changes (observed only). Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches sync for all observed buffers every tick, per world.
+
+**Per-kind observation decisions**: factories, belts, and active power buffers have per-entity observation caches. Routers, storages, and stations do not — they have no sub-tick animated state (router routing is atomic at tick boundary; storage slot counts and station drone counts are discrete integers). Add per-kind observation only when a concrete consumer needs it.
 
 ## Universe Usage (Direct Simulation)
 
@@ -563,6 +571,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Render factories | factory-client | `client.services_mut().factory_cache_mut(seg)` |
 | Render fluid buffers | factory-client | `client.services().fluid_buffer_cache(seg)` |
 | Observe factories (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_factories(seg, &ids)` |
+| Observe belts (per segment) | factory-client | `client.observation_mut(world).unwrap().observe_segment_belts(seg)` (all) or `.observe_belt(seg, id)` |
 | Observe by declarative set | factory-client | `client.observation_mut(world).unwrap().set_observation(&set)` where `set: ObservationSet` |
 | Observe active buffers (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_active_power_buffers(&[id])` |
 | Render active buffers (per world) | factory-client | `client.observation(world).unwrap().active_power_buffer_cache()?.get(id)` |

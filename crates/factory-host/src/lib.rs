@@ -438,6 +438,15 @@ impl ListenHost {
             .set_observed_factories(segment, ids);
     }
 
+    /// Observes every currently-alive belt in the segment. Preserves the
+    /// pre-Phase-5.5 "all belts stay cached for free" default when called once
+    /// at segment-load time.
+    pub fn observe_segment_belts(&mut self, segment: SegmentId) {
+        let world = self.client.sole_world().expect("listen-host single world");
+        self.observation_mut_unchecked(world)
+            .observe_segment_belts(segment);
+    }
+
     // --- Direct universe-setup mutators -----------------------------------------
     //
     // These forward straight to `NetworkedClient`, which mutates the shared

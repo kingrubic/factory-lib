@@ -1055,3 +1055,232 @@ fn observed_active_power_buffers_lists_current_set() {
         .unwrap_or_default();
     assert_eq!(observed, vec![apb_a0]);
 }
+
+// =============================================================================
+// Phase 5.5 — belt observation.
+// =============================================================================
+
+/// Builds a client with one world containing one segment with a source
+/// factory, a storage, and a belt connecting them. Returns the belt id.
+fn single_segment_with_belt() -> (NetworkedClient, WorldId, SegmentId, factory_types::BeltId) {
+    use factory_client::SlotLimitConfig;
+    use factory_client::factory_core::utils::builders::EdgeSpec;
+    use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE};
+
+    let mut client = NetworkedClient::new_standalone();
+    let world = client.sole_world().unwrap();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 3))
+        .storage(100, cfg)
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
+        )
+        .build_for_world(client.universe(), world);
+    let seg_id = client.world_mut(world).unwrap().add_segment(seg).unwrap();
+
+    (client, world, seg_id, BeltId::new(0))
+}
+
+#[test]
+fn belt_observation_cross_world_rejected() {
+    use factory_types::{BeltId, BeltRef};
+    let (mut client, _world_a, world_b, seg_a, _seg_b) = two_world_client();
+    let b_a = BeltRef::new(seg_a, BeltId::new(0));
+
+    // Observe through world_b's facade — cross-world ref must be ignored.
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .observe_belt(seg_a, b_a.local);
+    assert!(
+        client
+            .observation(world_b)
+            .unwrap()
+            .observed_belts(seg_a)
+            .is_none(),
+        "world_b should not have belt observation for a seg_a belt"
+    );
+
+    // set_observation with a cross-world belt must also skip it silently.
+    let set = ObservationSet::with_belts(vec![b_a]);
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .set_observation(&set);
+    assert!(
+        client
+            .observation(world_b)
+            .unwrap()
+            .observed_belts(seg_a)
+            .is_none()
+    );
+}
+
+#[test]
+fn belt_observation_set_replaces_prior() {
+    use factory_client::SlotLimitConfig;
+    use factory_client::factory_core::utils::builders::EdgeSpec;
+    use factory_types::{BeltDistance, BeltId, BeltRef, BeltSpeed, ITEM_SIZE};
+
+    let mut client = NetworkedClient::new_standalone();
+    let world = client.sole_world().unwrap();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    // Build a segment with two factories, two storages, two belts.
+    let seg = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 3))
+        .factory(FactoryBuilder::source(2, 1, 3))
+        .storage(100, cfg)
+        .storage(100, cfg)
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
+        )
+        .edge(
+            EdgeSpec::factory_to_storage(1, 1)
+                .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
+        )
+        .build_for_world(client.universe(), world);
+    let seg_id = client.world_mut(world).unwrap().add_segment(seg).unwrap();
+
+    let b0 = BeltRef::new(seg_id, BeltId::new(0));
+    let b1 = BeltRef::new(seg_id, BeltId::new(1));
+
+    // Observe b0 first.
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_belt(seg_id, b0.local);
+    assert_eq!(
+        client
+            .observation(world)
+            .unwrap()
+            .observed_belts(seg_id)
+            .unwrap(),
+        &[b0.local]
+    );
+
+    // set_observation({ belts: [b1] }) — drops b0, adds b1.
+    let set = ObservationSet::with_belts(vec![b1]);
+    client.observation_mut(world).unwrap().set_observation(&set);
+    assert_eq!(
+        client
+            .observation(world)
+            .unwrap()
+            .observed_belts(seg_id)
+            .unwrap(),
+        &[b1.local]
+    );
+}
+
+#[test]
+fn belt_observation_gates_sync() {
+    // Only observed belts populate LocalBeltCache; unobserved belts do not.
+    let (mut client, world, seg, belt_id) = single_segment_with_belt();
+
+    // No observation yet — tick and confirm no belt cache materialized.
+    let _ = client.tick();
+    assert!(
+        client.world(world).unwrap().belt_cache(seg).is_none(),
+        "belt cache must not exist without observation"
+    );
+
+    // Observe the belt, tick, cache appears.
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_belt(seg, belt_id);
+    // Run a bunch of ticks so the belt executes at least once (source
+    // factory produces items every 3 ticks; belt wakes on back_added).
+    for _ in 0..20 {
+        client.tick();
+    }
+    assert!(
+        client
+            .world(world)
+            .unwrap()
+            .belt_cache(seg)
+            .unwrap()
+            .get(belt_id)
+            .is_some(),
+        "observed belt must have a cache entry after executing"
+    );
+}
+
+#[test]
+fn observe_segment_belts_covers_all_alive() {
+    // observe_segment_belts enumerates alive belts (via Segment::alive_belts),
+    // which is correct across tombstones — belts in segments with removed
+    // slots still observe every live id.
+    let (mut client, world, seg, belt_id) = single_segment_with_belt();
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_segment_belts(seg);
+    let obs = client.observation(world).unwrap();
+    let observed = obs.observed_belts(seg).map(|s| s.to_vec());
+    assert_eq!(observed, Some(vec![belt_id]));
+}
+
+#[test]
+fn unobserve_belt_drops_cache_entry() {
+    let (mut client, world, seg, belt_id) = single_segment_with_belt();
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_belt(seg, belt_id);
+    for _ in 0..20 {
+        client.tick();
+    }
+    assert!(
+        client
+            .world(world)
+            .unwrap()
+            .belt_cache(seg)
+            .unwrap()
+            .get(belt_id)
+            .is_some()
+    );
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .unobserve_belt(seg, belt_id);
+    // Cache partition may be retained (empty) or dropped entirely; the
+    // specific entry must be gone.
+    {
+        let world_ref = client.world(world).unwrap();
+        if let Some(cache) = world_ref.belt_cache(seg) {
+            assert!(
+                cache.get(belt_id).is_none(),
+                "unobserved belt must have its cache entry dropped"
+            );
+        }
+    }
+    // Observed list is now empty.
+    let obs = client.observation(world).unwrap();
+    assert!(obs.observed_belts(seg).is_none());
+}
+
+#[test]
+fn clear_observation_drops_belts() {
+    let (mut client, world, seg, belt_id) = single_segment_with_belt();
+
+    client
+        .observation_mut(world)
+        .unwrap()
+        .observe_belt(seg, belt_id);
+    client.observation_mut(world).unwrap().clear_observation();
+    assert!(
+        client
+            .observation(world)
+            .unwrap()
+            .observed_belts(seg)
+            .is_none()
+    );
+}
