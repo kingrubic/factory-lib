@@ -1,0 +1,142 @@
+# Multiplayer Design Decisions
+
+Architectural decisions captured during the listen-server refactor planning ([#69](https://github.com/richkcho/factory-lib/issues/69)) and the determinism audit. Mostly forward-looking — concrete protocol-level architecture lives in [networking.md](networking.md); this doc captures the *why* behind the decisions that shape that protocol, plus the open questions that aren't fully decided yet.
+
+## Replication model: server-authoritative deterministic state replication
+
+This is **not** classical lockstep (the kind where the server pauses each tick until every client's input has arrived). The actual model:
+
+- The **server** owns the authoritative `Universe` and ticks it forward at a fixed rate, independent of client state. Per [networking.md](networking.md) principle #1: "Server never waits on clients."
+- Every **client** holds a local copy of its assigned `World`(s) and ticks them forward independently using the same deterministic simulation.
+- All gameplay changes flow through **mutations**: clients submit `MutationRequest`, the server validates and assigns an `apply_at_tick` strictly in the future, and broadcasts `MutationScheduled` so every peer applies the same mutation at the same agreed tick.
+- Per-tick traffic the server streams is the payload a client cannot derive locally: cross-segment drone arrivals, mutation broadcasts, and periodic `world_checksums: Vec<(WorldId, u64)>` for desync detection (every `CHECKSUM_INTERVAL_TICKS`).
+- A client whose state diverges from the broadcast checksum emits `RequestResync` and the server ships a fresh `UniverseSnapshot`. A client that goes silent gets dropped by the liveness timeout.
+
+This is closer to "deterministic state replication with input ordering by an authoritative server" than to true lockstep. The factory simulation's determinism is a hard prerequisite (every peer must produce bit-identical state from the same input stream), but the server is *not* gated on client acks — it ticks at its own clock and clients are responsible for keeping up.
+
+The bandwidth payoff over per-tick state replication is huge for factories of any real size; the determinism is enforced by `Universe::state_hash()` plus the `world_state_hash_determinism_*` tests in `crates/factory-core/tests/execution/determinism.rs`.
+
+## The apply-at-tick latency budget
+
+Every accepted `MutationRequest` is assigned an `apply_at_tick` strictly greater than the tick at which the server validated it. The gap between *server-validated tick* and *apply-at tick* is the **latency budget**: the window during which the broadcast `MutationScheduled` has to reach every client before they all simultaneously apply the mutation.
+
+### Target window: ~200 ms
+
+Pick `apply_at_tick - validated_at_tick` so the wall-clock gap is around 200 ms — enough to absorb residential-RTT latency between the server and the most distant client in a typical session, without making placement feel laggy. At 32 TPS that's ~6 ticks; at 16 TPS that's ~3 ticks. The exact value will depend on the chosen factory tickrate (still TBD — see below).
+
+The latency budget is **independent of tick rate**. Lower tickrate doesn't shrink the input-delay budget the way it would in classical lockstep, because the server isn't waiting on per-tick acks before advancing — `apply_at_tick` is computed as a wall-clock-equivalent offset, not as a tick-count constant.
+
+### Why future-scheduled, not apply-immediately
+
+The future scheduling is what enables the **"constructing" animation pattern** that hides perceived latency:
+
+1. Player clicks "build factory" at local-tick T.
+2. Client immediately renders a *ghost* of the factory at the placement site (pure render-side; no simulation impact).
+3. Client submits `MutationRequest` to the server.
+4. Server validates at tick T+1 (or whenever it processes the request), assigns `apply_at_tick = T+1+delay`, broadcasts `MutationScheduled`.
+5. During the latency window, every peer (including the originator) renders a "constructing" animation on the ghost.
+6. At `apply_at_tick`, every peer deterministically applies the mutation; the ghost is replaced by the real entity.
+7. If `MutationRejected` arrives instead, the originator's ghost is rolled back with a placement-failure indicator. Other peers never knew about it.
+
+The "constructing" animation is the player-visible artifact of the latency window. By the time it finishes, the mutation has been broadcast and is about to apply.
+
+### Where does `apply_at_tick` get computed?
+
+**Open question.** Today, the server-side `set_apply_delay_fn(fn)` (on `DedicatedServer` / `ServerSubsystem`) is a static per-mutation function the game layer configures, defaulting to 1 tick. That works for single-player / local-host but is too coarse for real multiplayer where the right delay depends on the slowest healthy client's RTT.
+
+Candidates for who computes the delay:
+
+- **Server, statically**: current behavior; game layer configures `set_apply_delay_fn`.
+- **Server, dynamically based on observed RTT**: server tracks max-RTT-across-healthy-clients and floors `apply_at_tick` at `current_tick + max_rtt_in_ticks + game_layer_delay`. Most robust; requires per-client RTT measurement (the server already has tick-ack timing data).
+- **Networking layer**: the transport adapter computes its own delay floor based on QUIC RTT and hands it to the server.
+- **Game layer**: passes the delay explicitly with each `MutationRequest`. Most flexible; pushes the burden to the embedder.
+
+Lean is "server, dynamically based on observed RTT, with the game-layer `set_apply_delay_fn` providing a per-mutation *additional* delay on top." That keeps the latency-floor logic in one place and lets the game layer tune above it (e.g. extra delay for blueprint placement to give players time to cancel). Not blocking initial multiplayer; can land as a tightening pass once the static-delay mode hits its limits.
+
+### Rejections during the latency window
+
+The user-preferred policy: **schedule the mutation in the future, broadcast, all clients apply at the agreed tick. Rejections during the window are visible to the originator as a rollback of the constructing animation.**
+
+The alternative considered and rejected was: apply the mutation immediately on the server (build it as deactivated / ghost-only), have all peers see it, render it as not-yet-functional until some "activation" tick. That hides rejection (because nothing was speculatively scheduled) but it requires the simulation to have a notion of "scheduled-but-not-functional" entities, which leaks the prediction concept into the authoritative state. Worse trade-off.
+
+The chosen policy keeps the simulation clean: every entity in `Universe` is fully real and functional. Speculative state lives only in the renderer (the ghost / constructing animation). Rejections are a UX problem (animate the rollback gracefully), not a simulation problem.
+
+## Tick rate
+
+### Decided: factory simulation runs at a low TPS — exact value TBD
+
+Current default is **32 TPS**, but lower is better for several reasons that are now decoupled from network latency (since `apply_at_tick` handles that orthogonally):
+
+- **CPU cost**: factory simulation work scales linearly with tickrate. Halving TPS halves per-second sim cost, freeing cycles for combat / rendering / other game systems.
+- **Render granularity is unaffected**: the `*Cache` infrastructure already does sub-tick interpolation via `RenderTick`, so 16 TPS factory state looks identical to 32 TPS at render time.
+- **Drone-arrival granularity**: drone flights are scheduled in ticks; lower TPS means coarser arrival-time precision. Probably fine because flights are many seconds long, but worth testing at 8 TPS.
+- **Determinism cost is per-tick**: state-hash checksums and the parallel-tick-pool synchronization are per-tick costs; lower TPS reduces both.
+
+**Open**: pick the actual number. Probably 16 TPS, possibly 8 TPS. Needs a small experiment with a real Godot client to confirm visual smoothness at the lower rate. Not blocking for the multiplayer rollout, but should land before the first real multiplayer playtest so test data isn't recorded against a tickrate we'll change.
+
+### Decided: combat is a separate subsystem at higher TPS, outside the factory `World`
+
+Combat (turret firing, enemy AI, projectile motion) needs ~64 Hz responsiveness — way above what the factory tickrate can provide. So combat is **not** part of the factory simulation:
+
+- **Factory `World`**: deterministic, server-authoritative state replication, 16 TPS (target). Owns belts, factories, fluid, drones, power, stations.
+- **Combat subsystem** (separate, future): server-authoritative + client-prediction + reconciliation (standard FPS netcode). Runs at 64 Hz on a separate tick loop.
+- Combat results that affect the factory (enemy drops loot into a chest, a turret depletes ammunition) flow back into the factory through **discrete settlement events** that submit ordinary `MutationRequest`s. From the factory's perspective they look like any other player-initiated mutation.
+
+This split keeps the factory simulation's determinism contract intact while letting combat use the prediction-and-rollback architecture it actually needs. Cross-contamination is one-way: combat mutates the factory only via the same `MutationRequest` pipeline player actions use.
+
+### Decided: lagging clients catch up; the server does not wait
+
+The server ticks at its fixed rate regardless of client state. A client that falls behind has to catch up under its own steam (run extra simulation ticks until it reaches the server's current tick). The server tracks per-client tick acks and emits `DisconnectClient` when `current_tick - acked_tick > LIVENESS_TIMEOUT_TICKS`.
+
+This is the deliberate inverse of classical lockstep, where the slowest client pulls everyone down. Here:
+
+- The server is the heartbeat. It ticks on its own clock.
+- A client that's slightly behind catches up by simulating faster (it has more compute headroom because the simulation is the same code, just running on the local machine).
+- A client that's persistently behind enough to risk falling out of the broadcast window (`world_checksums` mismatch or liveness timeout) gets disconnected. Optionally a future enhancement: drop them to spectator first, give them a chance to recover.
+
+**Open**: liveness timeout values (`LIVENESS_TIMEOUT_TICKS`, `RESYNC_TIMEOUT_TICKS`) — currently arbitrary; should be calibrated against real-world residential RTT distributions before first multiplayer playtest. Also: spectator demotion as a softer fallback before outright disconnection. Not blocking initial multiplayer; can land as a hardening pass once the basic flow is shipping.
+
+## Client-side prediction
+
+### Decided: client-side prediction is a render-only overlay, not part of the factory simulation
+
+Factory mutations are not predicted in the simulation. The server is the input arbiter and every mutation has a deterministic `apply_at_tick` that's the same on all peers; predicting locally and applying-then-reverting would require the simulation to support rollback, which is expensive in a factory where state mutations cascade across belts / power networks / fluid.
+
+Instead (per the apply-at-tick latency-budget mechanism above):
+
+- Player clicks "build factory" → client renders a *ghost* immediately at the placement site (pure render-side, no simulation impact).
+- Same click submits a `MutationRequest` through the server pipeline.
+- When the server's `MutationScheduled` arrives with the same `request_id`, the ghost transitions to a "constructing" visual ("scheduled at tick N").
+- When `apply_at_tick` rolls around, every peer applies the mutation deterministically; the ghost is replaced by the real entity.
+- If `MutationRejected` arrives instead, the ghost is removed with a placement-failure indicator.
+
+This means **no predicted state ever lives inside `Universe`**. Predicted/ghost state is held separately by the client (probably in the engine layer, not in `factory-lib` itself) and discarded when reconciliation happens. Consistent with the "server is the authority" model.
+
+For combat (outside the factory `World`), prediction-and-rollback is the standard FPS approach and lives in the combat subsystem, not here.
+
+## Deployment modes
+
+Three target deployment shapes, all built on the same `Universe` ownership model (`SimHost` owns `Universe`; `ServerSubsystem` is bare and borrows transiently via `ServerView`):
+
+1. **Local-only single-player client** — `NetworkedClient::new_standalone()`. Test-only shim that ticks `tick_local` directly without going through a server pipeline. Real single-player should use `ListenHost` so the same-process server pipeline is exercised.
+2. **Standalone dedicated server** — `DedicatedServer` in `factory-server`. Owns `SimHost`, accepts `ServerInput::ClientMutation` from remote clients, broadcasts `ServerTick`. No client layer.
+3. **Listen-server (single-process host + local client + remote-client connections)** — `ListenHost` in `factory-host`. Bundles `client: NetworkedClient` (which owns `SimHost`) + `server: ServerSubsystem` (bare). The server borrows `&mut Universe` from the client's host transiently via `ServerView`; the client's local in-process input is routed through `LocalClientRequest` under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, exercising the exact same server pipeline a remote client would.
+
+The single shared `Universe` is the entire architectural payoff of the listen-host design. Earlier shapes that had the client and server each own their own `World` made the listen-host case awkward (either two parallel Worlds in one process — wasteful — or `Arc<RwLock<World>>` — lock contention every tick). The current design has compile-time enforcement that exactly one of `client_view()` / `server_view()` holds `&mut Universe` at any moment.
+
+## Determinism prerequisites
+
+Desync detection lives in `Universe::state_hash()` (see [`crates/factory-core/src/world/orchestrator.rs:2733`](../../crates/factory-core/src/world/orchestrator.rs#L2733)) — Phase 1 of [#67](https://github.com/richkcho/factory-lib/issues/67), the rkyv-then-xxhash MVP. It produces a 64-bit checksum of full universe state; clients and server compare per `CHECKSUM_INTERVAL_TICKS` and `RequestResync` on mismatch.
+
+Tests in [`crates/factory-core/tests/execution/determinism.rs`](../../crates/factory-core/tests/execution/determinism.rs) cover sequential and parallel-thread-pool variants. **Outstanding**: a drone-subsystem World-level determinism test ([#68](https://github.com/richkcho/factory-lib/issues/68)) — the orchestrator's cross-segment merge phases (drone collection, supplier cache lookups, multi-network coordination) need their own end-to-end determinism coverage. Open issue.
+
+Phase 2 of #67 (incremental cached hash with per-subsystem dirty tracking) is filed as a follow-up; not needed until the rkyv-then-xxhash MVP becomes a profiled bottleneck under multiplayer load.
+
+## Open questions
+
+1. **Factory tickrate**: 16 TPS or 8 TPS? Pick before first multiplayer playtest.
+2. **`apply_at_tick` computation**: stays static (current `set_apply_delay_fn`), goes RTT-aware on the server, lives in the networking layer, or gets passed by the game layer per request? Lean toward "server-side, RTT-aware, with `set_apply_delay_fn` as a per-mutation top-up." Not blocking initial multiplayer.
+3. **Liveness + resync timeout tuning**: current `LIVENESS_TIMEOUT_TICKS` / `RESYNC_TIMEOUT_TICKS` values are arbitrary. Calibrate against measured residential RTT distributions before first playtest.
+4. **Spectator demotion as a softer fallback before disconnect**: nice-to-have hardening pass.
+5. **Combat subsystem architecture**: not yet designed. Probably a sibling crate (`factory-combat`?) that owns its own state, ticks at 64 Hz, and uses the same `MutationRequest` channel to deliver settlement events into the factory `World`.
+6. **Pause / time controls in multiplayer**: server-authoritative, but UX needs thinking through (host-only? voted? paused-only-for-requestor?). Not blocking initial rollout.
