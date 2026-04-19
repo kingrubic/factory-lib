@@ -15,9 +15,10 @@
 //!    `cleanup_factory_cache`) lives only on `ObservationMut`, reached via
 //!    `NetworkedClient::observation_mut(world)`. A plain `ClientWorldMut`
 //!    (reached via `world_mut(world)`) deliberately does NOT expose
-//!    observation surface. The function-pointer assignments below are a
-//!    canary — if any of these four methods migrates off `ObservationMut`,
-//!    the architectural decoupling has been broken.
+//!    observation surface. The runtime canary below proves the four methods
+//!    are reachable through `ObservationMut`; the architectural negative
+//!    ("not on `ClientWorldMut`") is documented in
+//!    `crates/factory-client/src/world.rs` and in this design's §A.2.
 //!
 //! 3. **Standalone offline-path roundtrip** — `NetworkedClient::new_standalone()`
 //!    + `world_mut(sole).add_segment(seg)` + `world_mut(sole).mutate_segment(...)`
