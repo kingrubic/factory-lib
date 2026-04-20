@@ -404,10 +404,9 @@ impl ListenHost {
         // cache sink buffers `(segment_id, CommitResult)` pairs for segment
         // mutations; the power sink buffers `(world_id, Vec<FactoryRef>)`
         // pairs for power-topology apply-affected factories. Both are
-        // drained into the client cache layer in Step 4. The parallel
-        // sink closes Phase 7 f/u #5 — a power-topology attach/connect
-        // on the tick boundary now updates the observed factory cache
-        // in listen mode on the same tick as the apply.
+        // drained into the client cache layer in Step 4 so a power-topology
+        // attach/connect on the tick boundary updates the observed factory
+        // cache on the same tick as the apply.
         let mut buffered: Vec<(SegmentId, CommitResult)> = Vec::new();
         let mut power_buffered: Vec<(WorldId, Vec<FactoryRef>)> = Vec::new();
         {

@@ -77,7 +77,7 @@ ingress boundary, instead of silently indexing into an unrelated entity.
 | `DroneNetworkId` | `Universe.drone_network_generations` | `ValidatedDroneNetworkRef` |
 | `FactoryId` | `FactoryArrays.generations` | `ValidatedFactoryRef` (not wired at ingress) |
 | `StationId` | `SegmentStationArrays.generations` | `ValidatedStationRef` (not wired at ingress) |
-| `PowerNodeId` | not applicable | (covered by `PowerNodeRef`'s world scope) |
+| `PowerNodeId` | not applicable (monotonic allocation) | `PowerTopologyOp` ingress checks existence via `WorldRef::network_for_node` |
 
 `FactoryId` and `StationId` have the sidecar storage *and* a `Validated*Ref`
 type today, but no wire mutation handler consumes them yet — the ingress

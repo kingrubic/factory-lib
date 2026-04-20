@@ -580,10 +580,16 @@ impl NetworkedClient {
     /// power / fluid mutation performed via the core [`factory_core::world::WorldMut`]
     /// facade (e.g. from a listen-host forwarder).
     ///
-    /// Networked game clients submit power mutations via
-    /// `world_mut(w)?.mutations().request_power_topology(...)` and receive
-    /// auto cache-sync from the wire-apply pump; this helper exists for
-    /// single-process listen-host callers that mutate synchronously.
+    /// **Listen-host internal. Game clients must not call this directly.**
+    /// Calling it without a matching core-facade mutation populates cache
+    /// entries that disagree with universe state — a cache-consistency
+    /// hazard, not a determinism hazard (the caches are render-only and
+    /// don't feed back into the sim tick). Networked game clients submit
+    /// power mutations via `world_mut(w)?.mutations().request_power_topology(...)`
+    /// and receive auto cache-sync from the wire-apply pump; this helper
+    /// exists only for the single-process listen-host bridge, which
+    /// mutates synchronously and can't reach the pump.
+    #[doc(hidden)]
     pub fn sync_factory_caches_after_mutation(
         &mut self,
         world: WorldId,
@@ -597,8 +603,10 @@ impl NetworkedClient {
     }
 
     /// Re-syncs the active-power-buffer cache entry for `id` after a core
-    /// [`factory_core::world::WorldMut`] mutation (e.g. detach / drain). See
+    /// [`factory_core::world::WorldMut`] mutation (e.g. detach / drain).
+    /// **Listen-host internal.** See
     /// [`Self::sync_factory_caches_after_mutation`] for the rationale.
+    #[doc(hidden)]
     pub fn sync_apb_cache_after_mutation(&mut self, world: WorldId, id: ActivePowerBufferId) {
         let tick = self.host.universe().current_tick();
         self.client.services.sync_single_active_power_buffer(
@@ -610,8 +618,9 @@ impl NetworkedClient {
     }
 
     /// Drops the active-power-buffer cache entry for `id` after a core
-    /// [`factory_core::world::WorldMut`] removal. See
-    /// [`Self::sync_factory_caches_after_mutation`] for the rationale.
+    /// [`factory_core::world::WorldMut`] removal. **Listen-host internal.**
+    /// See [`Self::sync_factory_caches_after_mutation`] for the rationale.
+    #[doc(hidden)]
     pub fn drop_apb_cache_after_removal(&mut self, world: WorldId, id: ActivePowerBufferId) {
         self.client
             .services

@@ -289,10 +289,10 @@ impl<'a> ClientWorldMut<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Power mutations live on the core `WorldMut` facade (directly mutating)
-    // or on the wire surface (via `mutations().request_power_topology(...)`),
-    // not here — the client tier no longer exposes direct power mutation
-    // methods. See Phase 7 of the api-design-refactor and `PowerTopologyOp`.
+    // Power mutations are intentionally absent from the client tier —
+    // game clients submit via `mutations().request_power_topology(...)`
+    // (server-authoritative), and listen-host goes through the core
+    // `WorldMut` facade directly (see `PowerTopologyOp`).
     // -------------------------------------------------------------------------
 
     // -------------------------------------------------------------------------

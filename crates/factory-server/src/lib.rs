@@ -235,12 +235,12 @@ struct ScheduledMutation {
 
 /// A power-topology request that has been accepted and is waiting to be applied.
 ///
-/// Phase 7 currently drops apply-time failures into the broadcast
-/// [`AppliedPowerTopology::op_failures`] rather than routing them as a
-/// targeted `RejectPowerTopology` back to `originator` the way segment
-/// mutations do. `accepted_at_tick` / `apply_at_tick` / `commit_mode`
-/// are reshipped in `SendUniverseSnapshot.pending_power_topology` so a
-/// late-joining or resyncing client can rehydrate their scheduled queue
+/// Apply-time failures route back to `originator` as a targeted
+/// [`ServerOutput::RejectPowerTopology`] for atomic requests and into
+/// [`AppliedPowerTopology::op_failures`] for best-effort.
+/// `accepted_at_tick` / `apply_at_tick` / `commit_mode` are reshipped
+/// in [`ServerOutput::SendUniverseSnapshot`]'s `pending_power_topology`
+/// so a late-joining or resyncing client rehydrates its scheduled queue
 /// at the same apply tick as the server.
 struct ScheduledPowerTopology {
     request_id: u64,
@@ -1151,19 +1151,19 @@ fn handle_client_power_topology_impl(
 /// [`AppliedMutationsOutcome`] for the power-topology wire family: every
 /// successfully applied request (or best-effort request with per-op
 /// failures) is broadcast in `SendTick.power_topology_applied`; every
-/// *atomic* request whose apply produced failures is routed back to its
-/// submitter as a targeted [`ServerOutput::RejectPowerTopology`] instead.
+/// *atomic* request rejected by the pre-apply validator (multi-client
+/// race) routes back to its submitter as a targeted
+/// [`ServerOutput::RejectPowerTopology`] instead, leaving the world
+/// unmutated.
 ///
-/// Note: Phase 7 does not implement true atomic rollback ([follow-up #3]).
-/// Atomic apply-time failures leave the world in a partially-mutated state
-/// whose prefix of ops (those that succeeded before the failing op) has
-/// already committed. The rejection gives the originator a clear
-/// "your request was not fully applied" signal; a client-side "refetch
-/// world state" is the recovery path until rollback lands.
+/// Note: true transactional rollback is not implemented (see
+/// `docs/claude/api-refactor-deferred.md`). With the validator running
+/// at both ingress and apply time, atomic is truly atomic on the happy
+/// path; the residual edge case is a multi-client race whose handling
+/// is captured in the deferred doc.
 struct AppliedPowerTopologyOutcome {
     applied: Vec<AppliedPowerTopology>,
     rejections: Vec<ServerOutput>,
-    affected_factories: Vec<FactoryRef>,
 }
 
 /// Apply all power-topology requests scheduled for the current tick
@@ -1173,8 +1173,7 @@ struct AppliedPowerTopologyOutcome {
 /// `(world_id, &affected_factories)`. Listen-host wires this into its
 /// client-side factory-cache sync so an observed factory's
 /// `power_satisfaction` reflects the post-apply state on the same tick
-/// as the server (the cache-sink parallel surface mentioned in the
-/// Phase 7 handoff).
+/// as the server.
 fn apply_pending_power_topology_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
@@ -1188,14 +1187,12 @@ fn apply_pending_power_topology_impl(
             return AppliedPowerTopologyOutcome {
                 applied: vec![],
                 rejections: vec![],
-                affected_factories: vec![],
             };
         }
     };
 
     let mut applied = Vec::with_capacity(requests.len());
     let mut rejections: Vec<ServerOutput> = Vec::new();
-    let mut all_affected: Vec<FactoryRef> = Vec::new();
 
     for req in requests {
         // World may have been removed between schedule and apply (worlds
@@ -1243,7 +1240,6 @@ fn apply_pending_power_topology_impl(
         if !result.affected_factories.is_empty() {
             power_sink(req.world_id, &result.affected_factories);
         }
-        all_affected.extend(result.affected_factories.iter().copied());
 
         // Atomic apply-time failures (only reachable via multi-client
         // races inside a single tick, since `validate_power_topology_ops`
@@ -1287,7 +1283,6 @@ fn apply_pending_power_topology_impl(
     AppliedPowerTopologyOutcome {
         applied,
         rejections,
-        affected_factories: all_affected,
     }
 }
 
@@ -1315,7 +1310,6 @@ fn execute_tick_impl(
     let AppliedPowerTopologyOutcome {
         applied: power_topology_applied,
         rejections: power_topology_rejections,
-        affected_factories: _affected_factories,
     } = apply_pending_power_topology_impl(universe, server, power_sink);
 
     // Run the simulation

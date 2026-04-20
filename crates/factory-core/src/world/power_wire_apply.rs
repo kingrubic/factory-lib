@@ -168,8 +168,9 @@ pub fn apply_power_topology_ops(
                 let local = world.add_power_node();
                 let pending_index = pending_nodes.len() as u16;
                 pending_nodes.push(Some(local));
-                // Power-node generations: no sidecar today (#83 Part B), so
-                // the third tuple element is always 0.
+                // `PowerNodeId` is monotonically allocated (see
+                // `docs/claude/id-generation.md`) so no generation sidecar
+                // exists; the third tuple element is always 0.
                 result
                     .id_mappings
                     .power_nodes
