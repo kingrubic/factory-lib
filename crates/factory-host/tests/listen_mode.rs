@@ -366,19 +366,19 @@ fn power_topology_atomic_cross_world_connect_routes_rejection() {
         })
         .expect("expected PowerTopologyRejected for request_id=1");
 
+    // Pre-schedule validator catches this as a typed `CrossWorld`
+    // variant — it never makes it to apply time.
     match rejected {
-        factory_protocol::power_topology::PowerTopologyErrorKind::ApplyFailed {
+        factory_protocol::power_topology::PowerTopologyErrorKind::CrossWorld {
             op_index,
-            reason,
+            ref_world,
+            request_world,
         } => {
             assert_eq!(*op_index, 0);
-            assert!(
-                reason.contains("CrossWorldConnection"),
-                "expected CrossWorldConnection in reason, got {}",
-                reason,
-            );
+            assert_eq!(*ref_world, world_b);
+            assert_eq!(*request_world, world_a);
         }
-        other => panic!("expected ApplyFailed, got {:?}", other),
+        other => panic!("expected CrossWorld, got {:?}", other),
     }
 
     // Atomic-mode apply-time failures do NOT broadcast AppliedPowerTopology.

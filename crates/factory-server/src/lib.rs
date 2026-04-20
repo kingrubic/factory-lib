@@ -1078,7 +1078,7 @@ fn handle_client_power_topology_impl(
         return vec![];
     }
 
-    if universe.world(request.world_id).is_none() {
+    let Some(world_ref) = universe.world(request.world_id) else {
         return vec![ServerOutput::RejectPowerTopology {
             client,
             rejection: PowerTopologyRejected {
@@ -1088,12 +1088,29 @@ fn handle_client_power_topology_impl(
                 },
             },
         }];
-    }
+    };
 
-    // Per Phase 7 scope: no pre-schedule wire-ABA validation (the
-    // `generation` field on `*IdRef::Existing` is reserved for future
-    // use once #83 Part B lands power-id sidecars). World-scope validation
-    // happens at apply time via the underlying `WorldMut::*` methods.
+    // Atomic mode runs through the validator pre-schedule: cross-world,
+    // unresolved pending-in-batch, stale-ref / wire-ABA, and existence
+    // all fail here, before any op commits. BestEffort skips validation
+    // (its contract is "apply what works") so per-op failures still
+    // surface via `AppliedPowerTopology::op_failures`.
+    if request.commit_mode == CommitMode::Atomic
+        && let Err((_op_index, kind)) =
+            factory_core::world::validate_power_topology_ops(&world_ref, &request.ops)
+    {
+        debug!(
+            "Atomic power-topology request_id={} rejected pre-schedule: {:?}",
+            request.request_id, kind,
+        );
+        return vec![ServerOutput::RejectPowerTopology {
+            client,
+            rejection: PowerTopologyRejected {
+                request_id: request.request_id,
+                error: kind,
+            },
+        }];
+    }
     let current = universe.current_tick();
     let apply_at_tick = current + DEFAULT_APPLY_DELAY;
 
@@ -1185,14 +1202,42 @@ fn apply_pending_power_topology_impl(
         // are declared non-removable today, but the defensive check costs
         // nothing and protects against future world-removal without a
         // pipeline rewrite).
-        let Some(mut world_mut) = universe.world_mut(req.world_id) else {
+        if universe.world(req.world_id).is_none() {
             warn!(
                 "Power-topology request_id={} scheduled for missing world {:?} at tick {}",
                 req.request_id, req.world_id, apply_tick,
             );
             continue;
-        };
+        }
 
+        // Apply-time validator pass for Atomic requests: catches multi-
+        // client races where another request applied earlier this tick
+        // invalidated a ref that validated cleanly at ingress.
+        if req.commit_mode == CommitMode::Atomic {
+            let world_ref = universe
+                .world(req.world_id)
+                .expect("world liveness rechecked above");
+            if let Err((_op_index, kind)) =
+                factory_core::world::validate_power_topology_ops(&world_ref, &req.ops)
+            {
+                debug!(
+                    "Atomic power-topology request_id={} rejected pre-apply (race): {:?}",
+                    req.request_id, kind,
+                );
+                rejections.push(ServerOutput::RejectPowerTopology {
+                    client: req.originator,
+                    rejection: PowerTopologyRejected {
+                        request_id: req.request_id,
+                        error: kind,
+                    },
+                });
+                continue;
+            }
+        }
+
+        let mut world_mut = universe
+            .world_mut(req.world_id)
+            .expect("world liveness rechecked above");
         let result = apply_power_topology_ops(&mut world_mut, &req.ops);
         let op_failures = result.op_failures;
         if !result.affected_factories.is_empty() {
