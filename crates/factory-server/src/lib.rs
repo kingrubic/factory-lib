@@ -154,6 +154,10 @@ pub enum ServerOutput {
         /// Mutations scheduled but not yet applied. Client queues these
         /// for future application at their `apply_at_tick`.
         pending_mutations: Vec<MutationScheduled>,
+        /// Power-topology requests scheduled but not yet applied,
+        /// filtered to worlds the target client is assigned to. Sibling
+        /// of `pending_mutations` for the power-topology wire family.
+        pending_power_topology: Vec<PowerTopologyScheduled>,
     },
     /// Reject a mutation request (sent only to originating client).
     RejectMutation {
@@ -234,12 +238,10 @@ struct ScheduledMutation {
 /// Phase 7 currently drops apply-time failures into the broadcast
 /// [`AppliedPowerTopology::op_failures`] rather than routing them as a
 /// targeted `RejectPowerTopology` back to `originator` the way segment
-/// mutations do. The field is retained so a future tightening of
-/// atomic-rollback semantics can route failures correctly without
-/// plumbing. `accepted_at_tick` / `apply_at_tick` / `commit_mode` are
-/// read once snapshot propagation for the power-topology queue lands
-/// (mirror of `build_snapshot_and_pending_mutations`).
-#[allow(dead_code)]
+/// mutations do. `accepted_at_tick` / `apply_at_tick` / `commit_mode`
+/// are reshipped in `SendUniverseSnapshot.pending_power_topology` so a
+/// late-joining or resyncing client can rehydrate their scheduled queue
+/// at the same apply tick as the server.
 struct ScheduledPowerTopology {
     request_id: u64,
     world_id: WorldId,
@@ -738,12 +740,15 @@ fn build_snapshot_and_pending_mutations(
     universe: &Universe,
     server: &ServerSubsystem,
     segments: &[SegmentId],
+    worlds: &[WorldId],
 ) -> (
     factory_core::world::UniverseSnapshot,
     Vec<MutationScheduled>,
+    Vec<PowerTopologyScheduled>,
 ) {
     let snapshot = universe.snapshot();
     let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
+    let world_set: std::collections::HashSet<WorldId> = worlds.iter().copied().collect();
     let pending_mutations: Vec<MutationScheduled> = server
         .pending_mutations
         .iter()
@@ -759,7 +764,22 @@ fn build_snapshot_and_pending_mutations(
             commit_mode: m.commit_mode,
         })
         .collect();
-    (snapshot, pending_mutations)
+    let pending_power_topology: Vec<PowerTopologyScheduled> = server
+        .pending_power_topology
+        .iter()
+        .flat_map(|(_, reqs)| reqs.iter())
+        .filter(|r| world_set.contains(&r.world_id))
+        .map(|r| PowerTopologyScheduled {
+            request_id: r.request_id,
+            world_id: r.world_id,
+            ops: r.ops.clone(),
+            op_metadata: r.op_metadata.clone(),
+            accepted_at_tick: r.accepted_at_tick,
+            apply_at_tick: r.apply_at_tick,
+            commit_mode: r.commit_mode,
+        })
+        .collect();
+    (snapshot, pending_mutations, pending_power_topology)
 }
 
 /// Free-function helper: assign a client and produce the welcome + snapshot outputs.
@@ -812,8 +832,8 @@ fn handle_assign_client_impl(
         },
     );
 
-    let (snapshot, pending_mutations) =
-        build_snapshot_and_pending_mutations(universe, server, &segments);
+    let (snapshot, pending_mutations, pending_power_topology) =
+        build_snapshot_and_pending_mutations(universe, server, &segments, &worlds);
 
     vec![
         ServerOutput::SendWelcome {
@@ -825,6 +845,7 @@ fn handle_assign_client_impl(
             client,
             snapshot: Box::new(snapshot),
             pending_mutations,
+            pending_power_topology,
         },
     ]
 }
@@ -878,8 +899,14 @@ fn handle_client_request_resync_impl(
     }
 
     let assigned_segments = state.assigned_segments.clone();
-    let (snapshot, pending_mutations) =
-        build_snapshot_and_pending_mutations(universe, server, &assigned_segments);
+    let assigned_worlds = state.assigned_worlds.clone();
+    let (snapshot, pending_mutations, pending_power_topology) =
+        build_snapshot_and_pending_mutations(
+            universe,
+            server,
+            &assigned_segments,
+            &assigned_worlds,
+        );
 
     // Log after building the snapshot so we can hash the already-serialised
     // bytes cheaply, rather than calling state_hash() (which does a second
@@ -902,6 +929,7 @@ fn handle_client_request_resync_impl(
         client,
         snapshot: Box::new(snapshot),
         pending_mutations,
+        pending_power_topology,
     }]
 }
 
@@ -1869,10 +1897,12 @@ mod tests {
                 client,
                 snapshot,
                 pending_mutations,
+                pending_power_topology,
             } => {
                 assert_eq!(*client, ClientHandle(1));
                 assert_eq!(snapshot.current_tick, 0);
                 assert!(pending_mutations.is_empty());
+                assert!(pending_power_topology.is_empty());
             }
             _ => panic!("Expected SendUniverseSnapshot"),
         }

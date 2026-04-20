@@ -165,11 +165,13 @@ impl TestHarness {
                     client,
                     snapshot,
                     pending_mutations,
+                    pending_power_topology,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveUniverseSnapshot {
                             snapshot: snapshot.clone(),
                             pending_mutations: pending_mutations.clone(),
+                            pending_power_topology: pending_power_topology.clone(),
                         });
                         all_client_outputs.push((*handle, co));
                     }
@@ -454,11 +456,13 @@ fn join_client_via_snapshot(
             ServerOutput::SendUniverseSnapshot {
                 snapshot,
                 pending_mutations,
+                pending_power_topology,
                 ..
             } => {
                 let client_outputs = client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
+                    pending_power_topology: pending_power_topology.clone(),
                 });
                 // Should emit Ready
                 assert!(
@@ -634,6 +638,121 @@ fn snapshot_includes_pending_mutations() {
     );
 }
 
+/// A late-joining client must receive the pending power-topology queue
+/// in its snapshot, so scheduled requests apply at the same tick on the
+/// late joiner as on the server and earlier clients.
+///
+/// Power-topology uses a fixed 1-tick apply delay (no configurable
+/// `set_apply_delay` hook today), so this test exercises the same-tick
+/// window: submit the request, have the late client join the universe
+/// *before* the next tick fires, and verify the snapshot carries the
+/// scheduled request.
+#[test]
+fn snapshot_includes_pending_power_topology() {
+    use factory_protocol::power_topology::{PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest};
+
+    let (mut server, segment_id, _cfg) = setup_production_server();
+
+    // Client A joins.
+    let handle_a = ClientHandle(1);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+
+    // Submit a power-topology request (apply_at_tick = current + 1).
+    let request = PowerTopologyRequest {
+        request_id: 77,
+        world_id: server.universe().sole_world().unwrap(),
+        ops: vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ],
+        op_metadata: vec![None, None, None],
+        commit_mode: CommitMode::Atomic,
+    };
+    let outputs = server.process(ServerInput::ClientPowerTopology {
+        client: handle_a,
+        request,
+    });
+    for output in &outputs {
+        if let ServerOutput::BroadcastPowerTopologyScheduled(scheduled) = output {
+            client_a.process(ClientInput::ReceivePowerTopologyScheduled(
+                scheduled.clone(),
+            ));
+        }
+    }
+
+    // Client B joins BEFORE the next tick fires — the request is still
+    // in `pending_power_topology`. Its snapshot must rehydrate the
+    // scheduled request so client B applies it at the same tick as A.
+    let handle_b = ClientHandle(2);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+    let world_b = client_b.host().universe().sole_world().unwrap();
+    assert_eq!(
+        client_b
+            .world_mut(world_b)
+            .unwrap()
+            .mutations()
+            .scheduled_power_topology_count(),
+        1,
+        "client B's snapshot should have rehydrated the pending power-topology request",
+    );
+
+    // Run the apply tick and verify all three ended up with the same
+    // power-network state (both request-allocated nodes share one network).
+    let tick_outputs = server.force_tick();
+    // Intercept the SendTick to capture id_mappings from AppliedPowerTopology
+    // (handle_a's tick carries it; the applied envelope is broadcast).
+    let applied = tick_outputs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::SendTick {
+                power_topology_applied,
+                ..
+            } => power_topology_applied
+                .iter()
+                .find(|a| a.request_id == 77)
+                .cloned(),
+            _ => None,
+        })
+        .expect("expected AppliedPowerTopology for request_id=77");
+    assert!(applied.op_failures.is_empty(), "{:?}", applied.op_failures);
+    assert_eq!(applied.id_mappings.power_nodes.len(), 2);
+    dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
+
+    let world = server.universe().sole_world().unwrap();
+    let new_node_a = factory_types::PowerNodeRef::new(world, applied.id_mappings.power_nodes[0].1);
+    let new_node_b = factory_types::PowerNodeRef::new(world, applied.id_mappings.power_nodes[1].1);
+    let server_net_a = server
+        .universe()
+        .world(world)
+        .unwrap()
+        .network_for_node(new_node_a);
+    let server_net_b = server
+        .universe()
+        .world(world)
+        .unwrap()
+        .network_for_node(new_node_b);
+    assert!(
+        server_net_a.is_some(),
+        "post-apply server node_a must be in a network"
+    );
+    assert_eq!(
+        server_net_a, server_net_b,
+        "post-apply server nodes must share a network",
+    );
+    for (label, c) in [("client_a", &client_a), ("client_b", &client_b)] {
+        let w = c.host().universe().sole_world().unwrap();
+        let net_a = c.world(w).unwrap().network_for_node(new_node_a);
+        let net_b = c.world(w).unwrap().network_for_node(new_node_b);
+        assert_eq!(net_a, server_net_a, "{label}: node_a network mismatch");
+        assert_eq!(net_b, server_net_b, "{label}: node_b network mismatch");
+    }
+}
+
 #[test]
 fn snapshot_replaces_load_segment_flow() {
     let (mut server, segment_id, _cfg) = setup_production_server();
@@ -673,12 +792,14 @@ fn snapshot_replaces_load_segment_flow() {
         if let ServerOutput::SendUniverseSnapshot {
             snapshot,
             pending_mutations,
+            pending_power_topology,
             ..
         } = output
         {
             client.process(ClientInput::ReceiveUniverseSnapshot {
                 snapshot: snapshot.clone(),
                 pending_mutations: pending_mutations.clone(),
+                pending_power_topology: pending_power_topology.clone(),
             });
         }
     }
@@ -766,11 +887,13 @@ fn multiple_segments_snapshot_sync() {
             ServerOutput::SendUniverseSnapshot {
                 snapshot,
                 pending_mutations,
+                pending_power_topology,
                 ..
             } => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
+                    pending_power_topology: pending_power_topology.clone(),
                 });
             }
             _ => {}
@@ -924,10 +1047,12 @@ fn dispatch_to_client_no_ack(
                 client: c,
                 snapshot,
                 pending_mutations,
+                pending_power_topology,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
+                    pending_power_topology: pending_power_topology.clone(),
                 });
             }
             _ => {}
@@ -981,10 +1106,12 @@ fn dispatch_to_client(
                 client: c,
                 snapshot,
                 pending_mutations,
+                pending_power_topology,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
+                    pending_power_topology: pending_power_topology.clone(),
                 });
             }
             _ => {}

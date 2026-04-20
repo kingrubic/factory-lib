@@ -218,6 +218,10 @@ pub enum ClientInput {
         /// Mutations scheduled but not yet applied. Client queues these
         /// for future application at their `apply_at_tick`.
         pending_mutations: Vec<MutationScheduled>,
+        /// Power-topology requests scheduled but not yet applied,
+        /// filtered to this client's assigned worlds. Sibling of
+        /// `pending_mutations` for the power-topology wire family.
+        pending_power_topology: Vec<PowerTopologyScheduled>,
     },
     /// Server disconnected.
     Disconnected,
@@ -660,7 +664,8 @@ impl NetworkedClient {
             ClientInput::ReceiveUniverseSnapshot {
                 snapshot,
                 pending_mutations,
-            } => self.handle_world_snapshot(*snapshot, pending_mutations),
+                pending_power_topology,
+            } => self.handle_world_snapshot(*snapshot, pending_mutations, pending_power_topology),
             ClientInput::Disconnected => {
                 self.client.state = ClientState::Disconnected;
                 // Clear the in-flight resync flag so that a reconnected
@@ -880,6 +885,7 @@ impl NetworkedClient {
         &mut self,
         snapshot: UniverseSnapshot,
         pending_mutations: Vec<MutationScheduled>,
+        pending_power_topology: Vec<PowerTopologyScheduled>,
     ) -> Vec<ClientOutput> {
         info!(
             "Received universe snapshot at tick {} with {} segments",
@@ -899,12 +905,17 @@ impl NetworkedClient {
                 .or_default()
                 .push(mutation);
         }
-        // Phase 7 scope: snapshot does NOT currently propagate pending
-        // power-topology requests (server-side counterpart in
-        // `build_snapshot_and_pending_mutations` is a Phase 7 follow-up).
-        // Still clear the client-side queue so a post-snapshot client
-        // doesn't keep stale pre-snapshot requests around.
+        // Queue pending power-topology requests for future application,
+        // keyed by the server's `apply_at_tick` so client + server apply
+        // the same op batch at the same tick after resync.
         self.client.scheduled_power_topology.clear();
+        for req in pending_power_topology {
+            self.client
+                .scheduled_power_topology
+                .entry(req.apply_at_tick)
+                .or_default()
+                .push(req);
+        }
 
         // Clear in-flight requests (stale after snapshot)
         self.client.pending_requests.clear();
