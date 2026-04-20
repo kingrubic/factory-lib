@@ -12,7 +12,7 @@ use factory_client::SlotLimitConfig;
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::world::{FactorySpec, segment::Segment};
-use factory_client::factory_types::{FactoryId, PowerRole};
+use factory_client::factory_types::{FactoryId, PowerRole, WorldCoords};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
 use factory_protocol::power_topology::{PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest};
@@ -309,5 +309,191 @@ fn power_topology_request_add_add_connect_applied() {
         applied.op_failures.is_empty(),
         "expected no op failures, got {:?}",
         applied.op_failures,
+    );
+}
+
+/// A `ConnectPowerNodes` op whose two endpoints live in different worlds
+/// must be rejected at apply time with `PowerNodeError::CrossWorldConnection`
+/// and never mutate either world's power graph. Phase 7 does not pre-schedule
+/// cross-world validation (no wire-ABA yet — Phase 7 follow-up #4), so the
+/// failure surfaces in `AppliedPowerTopology::op_failures` rather than as a
+/// targeted `RejectPowerTopology` (follow-up #2 will tighten atomic-mode
+/// routing).
+#[test]
+fn power_topology_cross_world_connect_fails_in_op_failures() {
+    let mut listen = ListenHost::new();
+    let world_a = listen.sole_world().unwrap();
+    let world_b = listen
+        .client_mut()
+        .host_mut()
+        .universe_mut()
+        .add_world(WorldCoords::new(1, 0, 0));
+
+    // One power node per world via the synchronous fixture path.
+    let node_a = listen.add_power_node(world_a);
+    let node_b = listen.add_power_node(world_b);
+
+    // Cross-world connect targeted at world A (ref b belongs to world B).
+    let request = PowerTopologyRequest {
+        request_id: 1,
+        world_id: world_a,
+        ops: vec![PowerTopologyOp::ConnectPowerNodes {
+            a: PowerNodeIdRef::Existing {
+                node: node_a,
+                generation: 0,
+            },
+            b: PowerNodeIdRef::Existing {
+                node: node_b,
+                generation: 0,
+            },
+        }],
+        op_metadata: vec![None],
+        commit_mode: CommitMode::Atomic,
+    };
+
+    let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+
+    let applied = events
+        .iter()
+        .find_map(|e| match e {
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            _ => None,
+        })
+        .expect("expected PowerTopologyApplied for request_id=1");
+
+    assert_eq!(
+        applied.op_failures.len(),
+        1,
+        "expected exactly one op failure, got {:?}",
+        applied.op_failures,
+    );
+    let (op_index, info) = &applied.op_failures[0];
+    assert_eq!(*op_index, 0);
+    assert!(
+        info.reason.contains("CrossWorldConnection"),
+        "expected CrossWorldConnection in reason, got {}",
+        info.reason,
+    );
+
+    // Both worlds' power graphs must still show the node as unconnected: no
+    // connection was ever committed.
+    let universe = listen.client().universe();
+    assert!(
+        universe
+            .world(world_a)
+            .unwrap()
+            .entities_on_node(node_a)
+            .is_empty()
+    );
+    assert!(
+        universe
+            .world(world_b)
+            .unwrap()
+            .entities_on_node(node_b)
+            .is_empty()
+    );
+}
+
+/// Connect two power nodes, then disconnect them in a second request.
+/// Verifies the disconnect op is applied and the network splits — both
+/// applies produce an `AppliedPowerTopology` with zero op failures.
+#[test]
+fn power_topology_disconnect_roundtrip_splits_network() {
+    let mut listen = ListenHost::new();
+    let world_id = listen.sole_world().unwrap();
+    let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
+
+    // Setup: two nodes in one world, connect them via a single wire request.
+    let connect_req = PowerTopologyRequest {
+        request_id: 1,
+        world_id,
+        ops: vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ],
+        op_metadata: vec![None, None, None],
+        commit_mode: CommitMode::Atomic,
+    };
+    let connect_events = listen.tick(vec![LocalClientRequest::PowerTopology(connect_req)]);
+    let connect_applied = connect_events
+        .iter()
+        .find_map(|e| match e {
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            _ => None,
+        })
+        .expect("connect applied");
+    assert!(connect_applied.op_failures.is_empty());
+
+    // Resolve the real power-node ids from id_mappings.
+    let node_local_0 = connect_applied.id_mappings.power_nodes[0].1;
+    let node_local_1 = connect_applied.id_mappings.power_nodes[1].1;
+    let node_0 = factory_client::factory_types::PowerNodeRef::new(world_id, node_local_0);
+    let node_1 = factory_client::factory_types::PowerNodeRef::new(world_id, node_local_1);
+
+    // Both nodes should now live in the same network.
+    let net_before = {
+        let universe = listen.client().universe();
+        let world = universe.world(world_id).unwrap();
+        assert_eq!(
+            world.network_for_node(node_0),
+            world.network_for_node(node_1),
+            "nodes should share a network after connect",
+        );
+        world.network_for_node(node_0)
+    };
+
+    // Now disconnect via a second wire request.
+    let disconnect_req = PowerTopologyRequest {
+        request_id: 2,
+        world_id,
+        ops: vec![PowerTopologyOp::DisconnectPowerNodes {
+            a: PowerNodeIdRef::Existing {
+                node: node_0,
+                generation: 0,
+            },
+            b: PowerNodeIdRef::Existing {
+                node: node_1,
+                generation: 0,
+            },
+        }],
+        op_metadata: vec![None],
+        commit_mode: CommitMode::Atomic,
+    };
+    let disc_events = listen.tick(vec![LocalClientRequest::PowerTopology(disconnect_req)]);
+    let disc_applied = disc_events
+        .iter()
+        .find_map(|e| match e {
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 2 => Some(a),
+            _ => None,
+        })
+        .expect("disconnect applied");
+    assert!(
+        disc_applied.op_failures.is_empty(),
+        "disconnect op failures: {:?}",
+        disc_applied.op_failures,
+    );
+
+    // The two nodes now live in different networks. At least one of them
+    // must have been reallocated (the disconnect split produces a new
+    // singleton network for one side).
+    let universe = listen.client().universe();
+    let world = universe.world(world_id).unwrap();
+    let net_0_after = world.network_for_node(node_0);
+    let net_1_after = world.network_for_node(node_1);
+    assert_ne!(
+        net_0_after, net_1_after,
+        "networks must have split after disconnect",
+    );
+    assert!(
+        net_0_after == net_before || net_1_after == net_before,
+        "one of the post-disconnect networks should retain the original id, \
+         but before={:?} after0={:?} after1={:?}",
+        net_before,
+        net_0_after,
+        net_1_after,
     );
 }
