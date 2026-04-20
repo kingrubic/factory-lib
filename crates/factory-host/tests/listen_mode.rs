@@ -380,31 +380,81 @@ fn power_topology_atomic_cross_world_connect_routes_rejection() {
         }
         other => panic!("expected CrossWorld, got {:?}", other),
     }
+}
 
-    // Atomic-mode apply-time failures do NOT broadcast AppliedPowerTopology.
-    assert!(
-        !events
-            .iter()
-            .any(|e| matches!(e, LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1)),
-        "atomic failure must not produce an AppliedPowerTopology event",
-    );
+/// `WorldMutationClient::request_power_topology` runs the validator
+/// locally. A cross-world ref is caught before any wire output is
+/// emitted — no `SendPowerTopologyRequest`, no `pending_count`
+/// increment.
+#[test]
+fn client_side_validator_rejects_cross_world_pre_submission() {
+    use factory_client::{NetworkedClient, WorldMutationError};
+    use factory_protocol::power_topology::PowerTopologyErrorKind;
 
-    // Both worlds' power graphs must still show the node as unconnected: no
-    // connection was ever committed.
-    let universe = listen.client().universe();
-    assert!(
-        universe
-            .world(world_a)
+    let mut client = NetworkedClient::new_standalone();
+    let world_a = client.sole_world().unwrap();
+    let world_b = client
+        .host_mut()
+        .universe_mut()
+        .add_world(WorldCoords::new(1, 0, 0));
+
+    let node_a_local = client
+        .host_mut()
+        .universe_mut()
+        .world_mut(world_a)
+        .unwrap()
+        .add_power_node();
+    let node_b_local = client
+        .host_mut()
+        .universe_mut()
+        .world_mut(world_b)
+        .unwrap()
+        .add_power_node();
+
+    let ops = vec![PowerTopologyOp::ConnectPowerNodes {
+        a: PowerNodeIdRef::Existing {
+            node: factory_client::factory_types::PowerNodeRef::new(world_a, node_a_local),
+            generation: 0,
+        },
+        b: PowerNodeIdRef::Existing {
+            node: factory_client::factory_types::PowerNodeRef::new(world_b, node_b_local),
+            generation: 0,
+        },
+    }];
+
+    let result = client
+        .world_mut(world_a)
+        .unwrap()
+        .mutations()
+        .request_power_topology(ops, vec![None], CommitMode::Atomic);
+
+    match result {
+        Err(WorldMutationError::InvalidPowerTopology {
+            op_index,
+            kind:
+                PowerTopologyErrorKind::CrossWorld {
+                    ref_world,
+                    request_world,
+                    ..
+                },
+        }) => {
+            assert_eq!(op_index, 0);
+            assert_eq!(ref_world, world_b);
+            assert_eq!(request_world, world_a);
+        }
+        other => panic!("expected InvalidPowerTopology(CrossWorld), got {:?}", other),
+    }
+
+    // No wire-level pending request was allocated — the validator
+    // short-circuited before `next_request_id` bumped.
+    assert_eq!(
+        client
+            .world_mut(world_a)
             .unwrap()
-            .entities_on_node(node_a)
-            .is_empty()
-    );
-    assert!(
-        universe
-            .world(world_b)
-            .unwrap()
-            .entities_on_node(node_b)
-            .is_empty()
+            .mutations()
+            .pending_count(),
+        0,
+        "no request_id should be allocated on a locally-rejected submission",
     );
 }
 

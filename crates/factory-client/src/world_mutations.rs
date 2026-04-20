@@ -9,10 +9,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use factory_core::world::Universe;
+use factory_core::world::{Universe, validate_power_topology_ops};
 use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest, MutationScheduled};
 use factory_protocol::power_topology::{
-    PowerTopologyOp, PowerTopologyRequest, PowerTopologyScheduled,
+    PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRequest, PowerTopologyScheduled,
 };
 use factory_types::{SegmentId, Ticks, WorldId};
 
@@ -20,7 +20,8 @@ use crate::ClientOutput;
 
 /// Errors produced by [`WorldMutationClient`] during local-side request
 /// preparation (before the request hits the wire).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum WorldMutationError {
     /// `segment` is known to the universe but belongs to a different
     /// world than this submission surface.
@@ -31,6 +32,14 @@ pub enum WorldMutationError {
     },
     /// `segment` is not known to the universe at all.
     SegmentNotFound { segment: SegmentId },
+    /// A power-topology op failed the local validator before reaching
+    /// the wire. `op_index` is the position in the submitted `ops`;
+    /// `kind` is the exact server-side failure shape, so client code
+    /// can pattern-match without touching the wire response.
+    InvalidPowerTopology {
+        op_index: u32,
+        kind: PowerTopologyErrorKind,
+    },
 }
 
 /// World-scoped wire-submission facade.
@@ -114,16 +123,32 @@ impl<'a> WorldMutationClient<'a> {
 
     /// Submits a world-scoped [`PowerTopologyRequest`] to the server.
     ///
-    /// World-scope validation of individual ops happens server-side via
-    /// the underlying [`factory_core::world::WorldMut`] calls; cross-world
-    /// refs are rejected with `PowerNodeError::CrossWorldConnection` /
-    /// `EntityCrossWorld` on apply.
+    /// Runs the local validator before enqueueing so obvious errors
+    /// (cross-world refs, unresolved pending-in-batch, stale
+    /// generations, unknown entities) never hit the wire. Server-side
+    /// runs the same validator at ingress and again at apply time to
+    /// catch multi-client races.
     pub fn request_power_topology(
         &mut self,
         ops: Vec<PowerTopologyOp>,
         op_metadata: Vec<Option<Vec<u8>>>,
         commit_mode: CommitMode,
-    ) -> (u64, Vec<ClientOutput>) {
+    ) -> Result<(u64, Vec<ClientOutput>), WorldMutationError> {
+        // World existence is guaranteed by `ClientWorldMut` construction,
+        // but we re-check through `universe.world()` so the early-validator
+        // path is self-contained.
+        let Some(world_ref) = self.universe.world(self.world_id) else {
+            return Err(WorldMutationError::InvalidPowerTopology {
+                op_index: 0,
+                kind: PowerTopologyErrorKind::WorldNotFound {
+                    world_id: self.world_id,
+                },
+            });
+        };
+        if let Err((op_index, kind)) = validate_power_topology_ops(&world_ref, &ops) {
+            return Err(WorldMutationError::InvalidPowerTopology { op_index, kind });
+        }
+
         let request_id = *self.next_request_id;
         *self.next_request_id += 1;
         self.pending
@@ -136,10 +161,10 @@ impl<'a> WorldMutationClient<'a> {
             op_metadata,
             commit_mode,
         };
-        (
+        Ok((
             request_id,
             vec![ClientOutput::SendPowerTopologyRequest(request)],
-        )
+        ))
     }
 
     /// Total pending request count (both families share the `u64` id space).
