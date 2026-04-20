@@ -1,0 +1,777 @@
+//! Pre-apply validator for [`PowerTopologyOp`] batches.
+//!
+//! Runs before the apply executor mutates any state. For `Atomic`
+//! requests, the server runs this at ingress (pre-schedule) and again
+//! immediately before apply; a failure rejects the whole batch before
+//! any op commits, which is what gives atomic its "all-or-nothing"
+//! guarantee. Clients also run it locally before submitting so obvious
+//! errors never hit the wire.
+//!
+//! # Coverage
+//!
+//! The validator catches the failure classes that would otherwise leak
+//! partial state under apply:
+//!
+//! - **Cross-world refs**: every `*IdRef::Existing` naming an entity in
+//!   a world other than the request's `world_id`.
+//! - **Entity cross-world**: `AttachToPowerNode` / `DetachFromPower`
+//!   with an entity whose segment is not owned by the request's world.
+//! - **Unresolved pending-in-batch**: `PendingInBatch(n)` past the
+//!   number of preceding creation ops of that kind, or pointing at a
+//!   slot that was invalidated by an in-batch `Remove*`.
+//! - **Stale refs / wire-ABA**: `Existing { id, generation }` whose
+//!   claimed generation does not match the server's per-slot sidecar
+//!   (for `PowerNetwork`, `PassiveGenerator`, `EnergyBuffer`,
+//!   `PassiveConsumer`, `ActivePowerBuffer` — each has a real sidecar).
+//!   `PowerNodeId` uses a monotonic counter, so stale-node refs surface
+//!   as `NotFound` at existence check time (see
+//!   [`docs/claude/id-generation.md`](../../../../../docs/claude/id-generation.md)
+//!   for the rationale).
+//! - **Existence**: every `Existing` ref whose id is not currently live
+//!   (removed before the request arrived, or name slot out of range).
+//!
+//! # Not covered (tracked in `docs/claude/api-refactor-deferred.md`)
+//!
+//! - **Structural precondition projection** through the batch:
+//!   already-connected, not-currently-attached, etc. would require
+//!   modeling the network graph under batch evolution. Apply-time
+//!   catches these via `ApplyFailed`, so the atomic-reject pipeline
+//!   still does the right thing — the defense just runs one layer
+//!   deeper than the validator.
+
+use std::collections::HashMap;
+
+use crate::world::power_wire_ops::{
+    ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
+    PowerIdKind, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
+};
+use crate::world::ref_validation::StaleRefError;
+use crate::world::view::WorldRef;
+use factory_types::{
+    ActivePowerBufferId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId, PowerNodeId,
+    PoweredEntityId, WorldId,
+};
+
+/// Walks a [`PowerTopologyOp`] batch against the read-only world state
+/// and returns the first failure found, or `Ok(())` if the whole batch
+/// would apply cleanly.
+///
+/// See module docs for the specific checks performed.
+pub fn validate_power_topology_ops(
+    world: &WorldRef<'_>,
+    ops: &[PowerTopologyOp],
+) -> Result<(), (u32, PowerTopologyErrorKind)> {
+    let world_id = world.id();
+    let universe = world.universe();
+    let mut state = ProjectedState::default();
+
+    for (idx, op) in ops.iter().enumerate() {
+        let op_index = idx as u32;
+        validate_op(universe, world, world_id, op_index, op, &mut state)
+            .map_err(|kind| (op_index, kind))?;
+    }
+    Ok(())
+}
+
+/// Projected batch state: tracks creations (as `Option<Id>` slots) and
+/// removals so `PendingInBatch` resolution matches the apply executor
+/// exactly, including C1 (remove-in-batch invalidation).
+#[derive(Default)]
+struct ProjectedState {
+    pending_nodes: Vec<Option<PowerNodeId>>,
+    pending_gens: Vec<Option<PassiveGeneratorId>>,
+    pending_bufs: Vec<Option<EnergyBufferId>>,
+    pending_cons: Vec<Option<PassiveConsumerId>>,
+    pending_apbs: Vec<Option<ActivePowerBufferId>>,
+
+    // Track in-batch removals of `Existing` refs too — so a later op
+    // referencing the removed id surfaces as a projected-state failure
+    // rather than falling through to apply-time.
+    removed_nodes: HashMap<PowerNodeId, ()>,
+    removed_gens: HashMap<PassiveGeneratorId, ()>,
+    removed_bufs: HashMap<EnergyBufferId, ()>,
+    removed_cons: HashMap<PassiveConsumerId, ()>,
+    removed_apbs: HashMap<ActivePowerBufferId, ()>,
+}
+
+fn validate_op(
+    universe: &crate::world::Universe,
+    world: &WorldRef<'_>,
+    world_id: WorldId,
+    op_index: u32,
+    op: &PowerTopologyOp,
+    state: &mut ProjectedState,
+) -> Result<(), PowerTopologyErrorKind> {
+    match op {
+        // ---------- Power node lifecycle ----------
+        PowerTopologyOp::AddPowerNode => {
+            // Allocated at apply time; we mirror with a placeholder so
+            // downstream `PendingInBatch(n)` refs resolve to "this
+            // batch will create it" even though we don't know the id.
+            // Representing the placeholder as `Some(PowerNodeId(0))`
+            // would be misleading — use a sentinel `None` slot and
+            // reserve a fresh "unknown but live" marker in the pending
+            // table. Since we only need bounds checking + "was it
+            // removed?", a fresh sentinel is sufficient.
+            state.pending_nodes.push(Some(PowerNodeId(op_index)));
+            Ok(())
+        }
+        PowerTopologyOp::RemovePowerNode { node } => {
+            let (id, pending_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
+            check_node_exists(world, id, op_index, pending_idx)?;
+            if let Some(n) = pending_idx {
+                state.pending_nodes[n] = None;
+            } else {
+                state.removed_nodes.insert(id.local, ());
+            }
+            Ok(())
+        }
+        PowerTopologyOp::ConnectPowerNodes { a, b } => {
+            let (a_ref, a_idx) = resolve_node_with_index(world_id, a, state, op_index)?;
+            let (b_ref, b_idx) = resolve_node_with_index(world_id, b, state, op_index)?;
+            check_node_exists(world, a_ref, op_index, a_idx)?;
+            check_node_exists(world, b_ref, op_index, b_idx)?;
+            Ok(())
+        }
+        PowerTopologyOp::DisconnectPowerNodes { a, b } => {
+            let (a_ref, a_idx) = resolve_node_with_index(world_id, a, state, op_index)?;
+            let (b_ref, b_idx) = resolve_node_with_index(world_id, b, state, op_index)?;
+            check_node_exists(world, a_ref, op_index, a_idx)?;
+            check_node_exists(world, b_ref, op_index, b_idx)?;
+            Ok(())
+        }
+        PowerTopologyOp::AttachToPowerNode { entity, node } => {
+            let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
+            check_node_exists(world, node_ref, op_index, node_idx)?;
+            check_entity_world(universe, world_id, *entity, op_index)?;
+            Ok(())
+        }
+        PowerTopologyOp::DetachFromPower { entity } => {
+            check_entity_world(universe, world_id, *entity, op_index)?;
+            Ok(())
+        }
+
+        // ---------- Passive generator ----------
+        PowerTopologyOp::AddPassiveGenerator { .. } => {
+            state.pending_gens.push(Some(PassiveGeneratorId::new(0)));
+            Ok(())
+        }
+        PowerTopologyOp::RemovePassiveGenerator { id } => {
+            let (real_id, pending_idx) = resolve_gen(id, state, op_index)?;
+            check_gen_exists(universe, world_id, real_id, id, op_index, state)?;
+            if let Some(n) = pending_idx {
+                state.pending_gens[n] = None;
+            } else {
+                state.removed_gens.insert(real_id, ());
+            }
+            Ok(())
+        }
+        PowerTopologyOp::AttachPassiveGenerator { id, node } => {
+            let (real_id, _) = resolve_gen(id, state, op_index)?;
+            let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
+            check_gen_exists(universe, world_id, real_id, id, op_index, state)?;
+            check_node_exists(world, node_ref, op_index, node_idx)?;
+            Ok(())
+        }
+        PowerTopologyOp::DetachPassiveGenerator { id } => {
+            let (real_id, _) = resolve_gen(id, state, op_index)?;
+            check_gen_exists(universe, world_id, real_id, id, op_index, state)?;
+            Ok(())
+        }
+
+        // ---------- Energy buffer ----------
+        PowerTopologyOp::AddEnergyBuffer { .. } => {
+            state.pending_bufs.push(Some(EnergyBufferId::new(0)));
+            Ok(())
+        }
+        PowerTopologyOp::RemoveEnergyBuffer { id } => {
+            let (real_id, pending_idx) = resolve_buf(id, state, op_index)?;
+            check_buf_exists(universe, world_id, real_id, id, op_index, state)?;
+            if let Some(n) = pending_idx {
+                state.pending_bufs[n] = None;
+            } else {
+                state.removed_bufs.insert(real_id, ());
+            }
+            Ok(())
+        }
+        PowerTopologyOp::AttachEnergyBuffer { id, node } => {
+            let (real_id, _) = resolve_buf(id, state, op_index)?;
+            let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
+            check_buf_exists(universe, world_id, real_id, id, op_index, state)?;
+            check_node_exists(world, node_ref, op_index, node_idx)?;
+            Ok(())
+        }
+        PowerTopologyOp::DetachEnergyBuffer { id } => {
+            let (real_id, _) = resolve_buf(id, state, op_index)?;
+            check_buf_exists(universe, world_id, real_id, id, op_index, state)?;
+            Ok(())
+        }
+
+        // ---------- Passive consumer ----------
+        PowerTopologyOp::AddPassiveConsumer { .. } => {
+            state.pending_cons.push(Some(PassiveConsumerId::new(0)));
+            Ok(())
+        }
+        PowerTopologyOp::RemovePassiveConsumer { id } => {
+            let (real_id, pending_idx) = resolve_con(id, state, op_index)?;
+            check_con_exists(universe, world_id, real_id, id, op_index, state)?;
+            if let Some(n) = pending_idx {
+                state.pending_cons[n] = None;
+            } else {
+                state.removed_cons.insert(real_id, ());
+            }
+            Ok(())
+        }
+        PowerTopologyOp::AttachPassiveConsumer { id, node } => {
+            let (real_id, _) = resolve_con(id, state, op_index)?;
+            let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
+            check_con_exists(universe, world_id, real_id, id, op_index, state)?;
+            check_node_exists(world, node_ref, op_index, node_idx)?;
+            Ok(())
+        }
+        PowerTopologyOp::DetachPassiveConsumer { id } => {
+            let (real_id, _) = resolve_con(id, state, op_index)?;
+            check_con_exists(universe, world_id, real_id, id, op_index, state)?;
+            Ok(())
+        }
+        PowerTopologyOp::SetPassiveConsumerPower { id, .. } => {
+            let (real_id, _) = resolve_con(id, state, op_index)?;
+            check_con_exists(universe, world_id, real_id, id, op_index, state)?;
+            Ok(())
+        }
+
+        // ---------- Active power buffer ----------
+        PowerTopologyOp::AddActivePowerBuffer { .. } => {
+            state.pending_apbs.push(Some(ActivePowerBufferId::new(0)));
+            Ok(())
+        }
+        PowerTopologyOp::RemoveActivePowerBuffer { id } => {
+            let (real_id, pending_idx) = resolve_apb(id, state, op_index)?;
+            check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
+            if let Some(n) = pending_idx {
+                state.pending_apbs[n] = None;
+            } else {
+                state.removed_apbs.insert(real_id, ());
+            }
+            Ok(())
+        }
+        PowerTopologyOp::AttachActivePowerBuffer { id, node } => {
+            let (real_id, _) = resolve_apb(id, state, op_index)?;
+            let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
+            check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
+            check_node_exists(world, node_ref, op_index, node_idx)?;
+            Ok(())
+        }
+        PowerTopologyOp::DetachActivePowerBuffer { id } => {
+            let (real_id, _) = resolve_apb(id, state, op_index)?;
+            check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
+            Ok(())
+        }
+        PowerTopologyOp::DrainActivePowerBuffer { id, .. } => {
+            let (real_id, _) = resolve_apb(id, state, op_index)?;
+            check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
+            Ok(())
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ref resolution
+// ---------------------------------------------------------------------------
+
+fn resolve_node_with_index(
+    world_id: WorldId,
+    r: &PowerNodeIdRef,
+    state: &ProjectedState,
+    op_index: u32,
+) -> Result<(factory_types::PowerNodeRef, Option<usize>), PowerTopologyErrorKind> {
+    match *r {
+        PowerNodeIdRef::Existing { node, .. } => {
+            if node.world != world_id {
+                return Err(PowerTopologyErrorKind::CrossWorld {
+                    op_index,
+                    ref_world: node.world,
+                    request_world: world_id,
+                });
+            }
+            if state.removed_nodes.contains_key(&node.local) {
+                return Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                    op_index,
+                    kind: PowerIdKind::PowerNode,
+                });
+            }
+            Ok((node, None))
+        }
+        PowerNodeIdRef::PendingInBatch(n) => match state.pending_nodes.get(n as usize).copied() {
+            Some(Some(local)) => Ok((
+                factory_types::PowerNodeRef::new(world_id, local),
+                Some(n as usize),
+            )),
+            _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                op_index,
+                kind: PowerIdKind::PowerNode,
+            }),
+        },
+    }
+}
+
+macro_rules! resolver_for_world_scoped_kind {
+    ($fn_name:ident, $ref_ty:ident, $id_ty:ty, $kind:expr, $pending_field:ident, $removed_field:ident) => {
+        fn $fn_name(
+            r: &$ref_ty,
+            state: &ProjectedState,
+            op_index: u32,
+        ) -> Result<($id_ty, Option<usize>), PowerTopologyErrorKind> {
+            match *r {
+                $ref_ty::Existing { id, .. } => {
+                    if state.$removed_field.contains_key(&id) {
+                        return Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                            op_index,
+                            kind: $kind,
+                        });
+                    }
+                    Ok((id, None))
+                }
+                $ref_ty::PendingInBatch(n) => match state.$pending_field.get(n as usize).copied() {
+                    Some(Some(id)) => Ok((id, Some(n as usize))),
+                    _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                        op_index,
+                        kind: $kind,
+                    }),
+                },
+            }
+        }
+    };
+}
+
+resolver_for_world_scoped_kind!(
+    resolve_gen,
+    PassiveGeneratorIdRef,
+    PassiveGeneratorId,
+    PowerIdKind::PassiveGenerator,
+    pending_gens,
+    removed_gens
+);
+resolver_for_world_scoped_kind!(
+    resolve_buf,
+    EnergyBufferIdRef,
+    EnergyBufferId,
+    PowerIdKind::EnergyBuffer,
+    pending_bufs,
+    removed_bufs
+);
+resolver_for_world_scoped_kind!(
+    resolve_con,
+    PassiveConsumerIdRef,
+    PassiveConsumerId,
+    PowerIdKind::PassiveConsumer,
+    pending_cons,
+    removed_cons
+);
+resolver_for_world_scoped_kind!(
+    resolve_apb,
+    ActivePowerBufferIdRef,
+    ActivePowerBufferId,
+    PowerIdKind::ActivePowerBuffer,
+    pending_apbs,
+    removed_apbs
+);
+
+// ---------------------------------------------------------------------------
+// Existence / generation checks
+// ---------------------------------------------------------------------------
+
+/// `PowerNodeId` is allocated via a monotonic counter in `PowerNodeGraph`,
+/// so stale refs surface as "not in `PowerNodeGraph.nodes`". No
+/// generation sidecar exists for nodes by design (see
+/// `id-generation.md`): an out-of-range or freed id produces
+/// `PowerTopologyErrorKind::StaleReference { actual_gen: None }`.
+///
+/// Pending-in-batch refs skip the existence check — the node only
+/// materializes at apply time, and `resolve_node_with_index` has
+/// already verified the pending slot is populated.
+fn check_node_exists(
+    world: &WorldRef<'_>,
+    node: factory_types::PowerNodeRef,
+    op_index: u32,
+    pending_idx: Option<usize>,
+) -> Result<(), PowerTopologyErrorKind> {
+    if pending_idx.is_some() {
+        return Ok(());
+    }
+    if world.network_for_node(node).is_none() {
+        return Err(PowerTopologyErrorKind::StaleReference {
+            op_index,
+            kind: PowerIdKind::PowerNode,
+            claimed_gen: 0,
+            actual_gen: None,
+        });
+    }
+    Ok(())
+}
+
+fn check_gen_exists(
+    universe: &crate::world::Universe,
+    world_id: WorldId,
+    id: PassiveGeneratorId,
+    r: &PassiveGeneratorIdRef,
+    op_index: u32,
+    _state: &ProjectedState,
+) -> Result<(), PowerTopologyErrorKind> {
+    match *r {
+        PassiveGeneratorIdRef::PendingInBatch(_) => Ok(()),
+        PassiveGeneratorIdRef::Existing {
+            generation: claimed,
+            ..
+        } => match universe.validate_passive_generator_ref(world_id, id, claimed) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(stale_ref_kind(PowerIdKind::PassiveGenerator, op_index, &e)),
+        },
+    }
+}
+
+fn check_buf_exists(
+    universe: &crate::world::Universe,
+    world_id: WorldId,
+    id: EnergyBufferId,
+    r: &EnergyBufferIdRef,
+    op_index: u32,
+    _state: &ProjectedState,
+) -> Result<(), PowerTopologyErrorKind> {
+    match *r {
+        EnergyBufferIdRef::PendingInBatch(_) => Ok(()),
+        EnergyBufferIdRef::Existing {
+            generation: claimed,
+            ..
+        } => match universe.validate_energy_buffer_ref(world_id, id, claimed) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(stale_ref_kind(PowerIdKind::EnergyBuffer, op_index, &e)),
+        },
+    }
+}
+
+fn check_con_exists(
+    universe: &crate::world::Universe,
+    world_id: WorldId,
+    id: PassiveConsumerId,
+    r: &PassiveConsumerIdRef,
+    op_index: u32,
+    _state: &ProjectedState,
+) -> Result<(), PowerTopologyErrorKind> {
+    match *r {
+        PassiveConsumerIdRef::PendingInBatch(_) => Ok(()),
+        PassiveConsumerIdRef::Existing {
+            generation: claimed,
+            ..
+        } => match universe.validate_passive_consumer_ref(world_id, id, claimed) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(stale_ref_kind(PowerIdKind::PassiveConsumer, op_index, &e)),
+        },
+    }
+}
+
+fn check_apb_exists(
+    universe: &crate::world::Universe,
+    world_id: WorldId,
+    id: ActivePowerBufferId,
+    r: &ActivePowerBufferIdRef,
+    op_index: u32,
+    _state: &ProjectedState,
+) -> Result<(), PowerTopologyErrorKind> {
+    match *r {
+        ActivePowerBufferIdRef::PendingInBatch(_) => Ok(()),
+        ActivePowerBufferIdRef::Existing {
+            generation: claimed,
+            ..
+        } => match universe.validate_active_power_buffer_ref(world_id, id, claimed) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(stale_ref_kind(PowerIdKind::ActivePowerBuffer, op_index, &e)),
+        },
+    }
+}
+
+fn check_entity_world(
+    universe: &crate::world::Universe,
+    world_id: WorldId,
+    entity: PoweredEntityId,
+    op_index: u32,
+) -> Result<(), PowerTopologyErrorKind> {
+    let PoweredEntityId::Factory(factory) = entity;
+    match universe.world_for_segment(factory.segment) {
+        Some(w) if w == world_id => Ok(()),
+        Some(_) | None => Err(PowerTopologyErrorKind::EntityCrossWorld {
+            op_index,
+            segment: factory.segment,
+            request_world: world_id,
+        }),
+    }
+}
+
+fn stale_ref_kind<R: std::fmt::Debug>(
+    kind: PowerIdKind,
+    op_index: u32,
+    e: &StaleRefError<R>,
+) -> PowerTopologyErrorKind {
+    match *e {
+        StaleRefError::Mismatch {
+            claimed_generation,
+            current_generation,
+            ..
+        } => PowerTopologyErrorKind::StaleReference {
+            op_index,
+            kind,
+            claimed_gen: claimed_generation,
+            actual_gen: Some(current_generation),
+        },
+        StaleRefError::NotFound {
+            claimed_generation, ..
+        } => PowerTopologyErrorKind::StaleReference {
+            op_index,
+            kind,
+            claimed_gen: claimed_generation,
+            actual_gen: None,
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::Universe;
+    use factory_types::{FactoryId, FactoryRef, PowerNodeRef, WorldCoords};
+
+    fn fresh_universe_with_two_worlds() -> (Universe, WorldId, WorldId) {
+        let mut universe = Universe::new();
+        let world_a = universe.sole_world().unwrap();
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+        (universe, world_a, world_b)
+    }
+
+    #[test]
+    fn cross_world_connect_rejects() {
+        let (mut universe, world_a, world_b) = fresh_universe_with_two_worlds();
+        let node_a_local = universe.world_mut(world_a).unwrap().add_power_node();
+        let node_b_local = universe.world_mut(world_b).unwrap().add_power_node();
+        let world = universe.world(world_a).unwrap();
+
+        let ops = vec![PowerTopologyOp::ConnectPowerNodes {
+            a: PowerNodeIdRef::Existing {
+                node: PowerNodeRef::new(world_a, node_a_local),
+                generation: 0,
+            },
+            b: PowerNodeIdRef::Existing {
+                node: PowerNodeRef::new(world_b, node_b_local),
+                generation: 0,
+            },
+        }];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 0);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::CrossWorld {
+                ref_world,
+                request_world,
+                ..
+            } if ref_world == world_b && request_world == world_a,
+        ));
+    }
+
+    #[test]
+    fn unresolved_pending_node_rejects() {
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        // Attach to a node that's never added.
+        let ops = vec![PowerTopologyOp::ConnectPowerNodes {
+            a: PowerNodeIdRef::PendingInBatch(0),
+            b: PowerNodeIdRef::PendingInBatch(1),
+        }];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 0);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                kind: PowerIdKind::PowerNode,
+                ..
+            },
+        ));
+    }
+
+    #[test]
+    fn in_batch_remove_invalidates_pending_node() {
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        // [Add, Remove(Pending(0)), Connect(Pending(0), Pending(0))]
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::RemovePowerNode {
+                node: PowerNodeIdRef::PendingInBatch(0),
+            },
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(0),
+            },
+        ];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 2);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                kind: PowerIdKind::PowerNode,
+                ..
+            },
+        ));
+    }
+
+    #[test]
+    fn entity_cross_world_rejects() {
+        let (mut universe, world_a, world_b) = fresh_universe_with_two_worlds();
+        // Add a segment under world_b, build a FactoryRef pointing at it.
+        let segment =
+            crate::utils::builders::SegmentBuilder::new().build_for_world(&universe, world_b);
+        let seg_b = universe.add_segment(world_b, segment).unwrap();
+        let node_a_local = universe.world_mut(world_a).unwrap().add_power_node();
+        let world = universe.world(world_a).unwrap();
+
+        // Try to attach a world_b factory to a world_a node via a request
+        // targeted at world_a. Validator must catch the entity's
+        // cross-world segment.
+        let ops = vec![PowerTopologyOp::AttachToPowerNode {
+            entity: PoweredEntityId::Factory(FactoryRef::new(seg_b, FactoryId::new(0))),
+            node: PowerNodeIdRef::Existing {
+                node: PowerNodeRef::new(world_a, node_a_local),
+                generation: 0,
+            },
+        }];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 0);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::EntityCrossWorld {
+                segment,
+                request_world,
+                ..
+            } if segment == seg_b && request_world == world_a,
+        ));
+    }
+
+    #[test]
+    fn stale_passive_generator_rejects() {
+        let mut universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let gen_id = universe
+            .world_mut(world_id)
+            .unwrap()
+            .add_passive_generator(1000);
+        // Remove and re-add to bump the sidecar.
+        universe
+            .world_mut(world_id)
+            .unwrap()
+            .remove_passive_generator(gen_id)
+            .unwrap();
+        let _reused = universe
+            .world_mut(world_id)
+            .unwrap()
+            .add_passive_generator(2000);
+
+        let world = universe.world(world_id).unwrap();
+        // Client still holds generation=0 for the first allocation.
+        let ops = vec![PowerTopologyOp::DetachPassiveGenerator {
+            id: PassiveGeneratorIdRef::Existing {
+                id: gen_id,
+                generation: 0,
+            },
+        }];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 0);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::StaleReference {
+                kind: PowerIdKind::PassiveGenerator,
+                claimed_gen: 0,
+                ..
+            },
+        ));
+    }
+
+    #[test]
+    fn stale_node_existence_rejects() {
+        let mut universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let node_local = universe.world_mut(world_id).unwrap().add_power_node();
+        let node = PowerNodeRef::new(world_id, node_local);
+        universe
+            .world_mut(world_id)
+            .unwrap()
+            .remove_power_node(node)
+            .unwrap();
+
+        let world = universe.world(world_id).unwrap();
+        let ops = vec![PowerTopologyOp::RemovePowerNode {
+            node: PowerNodeIdRef::Existing {
+                node,
+                generation: 0,
+            },
+        }];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 0);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::StaleReference {
+                kind: PowerIdKind::PowerNode,
+                actual_gen: None,
+                ..
+            },
+        ));
+    }
+
+    #[test]
+    fn valid_atomic_batch_passes() {
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPassiveGenerator {
+                output_per_tick: 1000,
+            },
+            PowerTopologyOp::AttachPassiveGenerator {
+                id: PassiveGeneratorIdRef::PendingInBatch(0),
+                node: PowerNodeIdRef::PendingInBatch(0),
+            },
+        ];
+
+        validate_power_topology_ops(&world, &ops).unwrap();
+    }
+
+    #[test]
+    fn valid_creation_chain_passes() {
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ];
+        validate_power_topology_ops(&world, &ops).unwrap();
+    }
+}

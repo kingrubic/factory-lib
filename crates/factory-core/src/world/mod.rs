@@ -13,6 +13,7 @@ mod orchestrator;
 mod power_api;
 pub mod power_wire_apply;
 pub mod power_wire_ops;
+pub mod power_wire_validate;
 mod ref_validation;
 pub mod segment;
 pub mod snapshot;
@@ -41,6 +42,7 @@ pub use power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
     PowerIdKind, PowerIdMappings, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
 };
+pub use power_wire_validate::validate_power_topology_ops;
 pub use ref_validation::StaleRefError;
 pub use segment::Segment;
 pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseSnapshot};

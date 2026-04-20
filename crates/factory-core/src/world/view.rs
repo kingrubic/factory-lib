@@ -113,6 +113,16 @@ impl<'a> WorldRef<'a> {
         self.world_id
     }
 
+    /// Returns the enclosing `&Universe`. Escape hatch for callers that
+    /// need universe-level state while holding a `WorldRef` —
+    /// `power_wire_validate` uses this to reach
+    /// [`Universe::validate_*_ref`](Universe). Prefer the scoped
+    /// methods on `WorldRef` where possible.
+    #[inline]
+    pub fn universe(&self) -> &Universe {
+        self.universe
+    }
+
     /// Returns this world's position in Universe coordinate space.
     #[inline]
     pub fn coords(&self) -> WorldCoords {
