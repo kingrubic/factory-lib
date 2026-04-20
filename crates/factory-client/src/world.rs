@@ -229,7 +229,7 @@ impl<'a> ClientWorldMut<'a> {
         let world_id = self.core.id();
         WorldMutationClient::new(
             world_id,
-            &*self.core.universe_mut(),
+            self.core.universe(),
             self.pending_requests,
             self.next_request_id,
             self.scheduled_mutations,

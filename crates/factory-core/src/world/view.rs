@@ -598,6 +598,16 @@ impl<'a> WorldMut<'a> {
             .expect("world missing under &mut WorldMut")
     }
 
+    /// Escape hatch — returns the enclosing `&Universe` by shared reference.
+    /// Companion of [`Self::universe_mut`] for call sites that only need
+    /// read access (factory-client's `ClientWorldMut::mutations()` uses
+    /// this to hand a `&Universe` to `WorldMutationClient` without the
+    /// `&*…universe_mut()` reborrow trick).
+    #[inline]
+    pub fn universe(&self) -> &Universe {
+        self.universe
+    }
+
     /// Escape hatch — returns the enclosing `&mut Universe`. Used by cache
     /// sync helpers in `factory-client` that must reach universe-level state
     /// (segment mutex lookups, `collect_network_satisfactions`, current tick)
