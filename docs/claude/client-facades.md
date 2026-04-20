@@ -34,7 +34,8 @@ NetworkedClient                    (top-level; the one type GDExtension binds)
     ├── services: ClientServices   (render caches: factory/belt/buffer/fluid/APB)
     ├── state:    ClientState
     ├── pending_requests          ┐
-    ├── scheduled_mutations       ├─ back MutationClient<'_>
+    ├── scheduled_mutations       ├─ back WorldMutationClient<'_>
+    ├── scheduled_power_topology  │  (reached via ClientWorldMut::mutations)
     ├── next_request_id           ┘
     ├── pending_segments
     ├── awaiting_resync
@@ -56,10 +57,13 @@ NetworkedClient::
   observation(id)     -> Option<ObservationRef<'_>>       │
   observation_mut(id) -> Option<ObservationMut<'_>>       ┘
 
-  mutations()         -> MutationClient<'_>               ─ wire submit, universe-wide
-
   view_mut()          -> ClientView<'_>                   ─ pub(crate) internal
 ```
+
+`ClientWorldMut::mutations()` returns the `WorldMutationClient<'_>`
+wire-submission sub-view (see below) — the Phase 7 unified entry point
+for both segment and power-topology wire families, scoped to the
+enclosing world.
 
 ## Core tier vs client tier
 
@@ -74,13 +78,17 @@ WorldRef<'a> { &Universe, WorldId }  ◀── composed by ─── ClientWorld
 
 WorldMut<'a> { &mut Universe, WorldId } ◀ composed by ─── ClientWorldMut<'a>
                                                            { core: WorldMut<'a>,
-                                                             services: &'a mut ClientServices }
+                                                             services: &'a mut ClientServices,
+                                                             pending_requests: &'a mut ...,
+                                                             next_request_id:  &'a mut u64,
+                                                             scheduled_mutations: &'a ...,
+                                                             scheduled_power_topology: &'a ... }
                                                            no DerefMut; .view() downgrades
 
-                                                         ObservationRef<'a>     (client-only)
-                                                         ObservationMut<'a>     (client-only)
-                                                         MutationClient<'a>     (client-only)
-                                                         ClientView<'a>         (pub(crate), bundle)
+                                                         ObservationRef<'a>       (client-only)
+                                                         ObservationMut<'a>       (client-only)
+                                                         WorldMutationClient<'a>  (client-only, from ClientWorldMut::mutations)
+                                                         ClientView<'a>           (pub(crate), bundle)
 ```
 
 `factory-server` and `factory-host` consume `WorldRef`/`WorldMut` directly
@@ -88,22 +96,23 @@ WorldMut<'a> { &mut Universe, WorldId } ◀ composed by ─── ClientWorldMut
 
 ## Scope + borrows
 
-| View               | Tier   | Scope       | Borrows (conceptual)                                              |
-|--------------------|--------|-------------|--------------------------------------------------------------------|
-| `WorldRef<'a>`     | core   | one world   | `&Universe`                                                        |
-| `WorldMut<'a>`     | core   | one world   | `&mut Universe`                                                    |
-| `ClientWorldRef`   | client | one world   | `WorldRef` + `&ClientServices`                                     |
-| `ClientWorldMut`   | client | one world   | `WorldMut` + `&mut ClientServices`                                 |
-| `ObservationRef`   | client | one world   | `&Universe` + `&ClientServices`                                    |
-| `ObservationMut`   | client | one world   | `&mut Universe` + `&mut ClientServices`                            |
-| `MutationClient`   | client | universe    | `&Universe` + `&mut {pending, next_request_id}` + `&scheduled`     |
-| `ClientView`       | client | universe    | `&mut Universe` + `&mut ClientSubsystem` (disjoint-borrow bundle)  |
+| View                    | Tier   | Scope       | Borrows (conceptual)                                                                |
+|-------------------------|--------|-------------|--------------------------------------------------------------------------------------|
+| `WorldRef<'a>`          | core   | one world   | `&Universe`                                                                          |
+| `WorldMut<'a>`          | core   | one world   | `&mut Universe`                                                                      |
+| `ClientWorldRef`        | client | one world   | `WorldRef` + `&ClientServices`                                                       |
+| `ClientWorldMut`        | client | one world   | `WorldMut` + `&mut ClientServices` + `&mut {pending, next_request_id}` + `&{scheduled_mutations, scheduled_power_topology}` |
+| `ObservationRef`        | client | one world   | `&Universe` + `&ClientServices`                                                      |
+| `ObservationMut`        | client | one world   | `&mut Universe` + `&mut ClientServices`                                              |
+| `WorldMutationClient`   | client | one world   | `&Universe` + `&mut {pending, next_request_id}` + `&{scheduled_mutations, scheduled_power_topology}` |
+| `ClientView`            | client | universe    | `&mut Universe` + `&mut ClientSubsystem` (disjoint-borrow bundle)                    |
 
-`MutationClient` sits at the **universe** level, not per-world: a
-`MutationRequest` targets a segment (world-scoped), but the client's wire
-pipeline — request IDs, pending-ack table, scheduled queue — is a single
-process-global stream. It's a peer of `world()` / `observation()`, not
-nested under them.
+`WorldMutationClient` is reached via
+`ClientWorldMut::mutations()`. Both the segment-mutation and
+power-topology wire families share a single process-global `u64`
+`request_id` space (one `pending` table + one `next_request_id`), so the
+facade holds reborrows of those universe-wide fields while still scoping
+each submitted request to the enclosing world.
 
 `ClientView` is an internal `pub(crate)` disjoint-borrow bundle used by
 `NetworkedClient::process` and `factory-host::ListenHost` for the tick
@@ -117,7 +126,9 @@ pump. Game clients never construct it.
 | Mutate a segment in one world (with auto cache sync)       | `client.world_mut(w)?.*`             |
 | Tell the renderer which entities to keep warm              | `client.observation_mut(w)?.*`       |
 | Read observation state                                     | `client.observation(w)?.*`           |
-| Submit a mutation to the server / track pending ones       | `client.mutations().*`               |
+| Submit a segment mutation to the server                    | `client.world_mut(w)?.mutations().request_segment(...)` |
+| Submit a power-topology request to the server              | `client.world_mut(w)?.mutations().request_power_topology(...)` |
+| Track pending / scheduled wire requests                    | `client.world_mut(w)?.mutations().pending_count()` etc.  |
 | Configure universe-wide settings (stack size, slot limits) | `client` directly (flat methods)     |
 | Accumulate or cap research                                 | `client` directly (flat methods)     |
 | Manage drone networks / transport cost configs             | `client` directly (flat methods)     |
@@ -127,7 +138,7 @@ pump. Game clients never construct it.
 ## Maintenance convention
 
 Any change that **adds, renames, or alters the borrow shape** of a facade
-(`WorldRef`/`WorldMut`/`ClientWorld*`/`Observation*`/`MutationClient`/
+(`WorldRef`/`WorldMut`/`ClientWorld*`/`Observation*`/`WorldMutationClient`/
 `ClientView` — or new ones) must update this doc in the same commit.
 Diagrams, the scope+borrows table, and the "when to use which" table all
 drift silently if not updated alongside the code.

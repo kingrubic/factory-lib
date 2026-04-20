@@ -34,15 +34,18 @@ use factory_core::world::segment::Segment;
 use factory_core::world::{
     AddSegmentError, InsertError, SegmentEntityError, Universe, WorldMut, WorldRef,
 };
+use factory_protocol::mutation::MutationScheduled;
+use factory_protocol::power_topology::PowerTopologyScheduled;
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, CompactEnergy, CompactPower, EnergyBufferId,
     FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef, FluidNodeId, FluidNodeRef, FluidRate,
     FluidTankId, FluidTankRef, FluidVolume, GlobalPosition, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNodeRef, PoweredEntityId,
-    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, TransportMode, WorldId,
+    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, Ticks, TransportMode,
+    WorldId,
 };
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
@@ -51,6 +54,7 @@ use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::services::ClientServices;
+use crate::world_mutations::WorldMutationClient;
 
 // =============================================================================
 // ClientWorldRef — immutable client-side world view.
@@ -188,11 +192,29 @@ impl<'a> std::ops::Deref for ClientWorldRef<'a> {
 pub struct ClientWorldMut<'a> {
     core: WorldMut<'a>,
     services: &'a mut ClientServices,
+    pending_requests: &'a mut HashMap<u64, Ticks>,
+    next_request_id: &'a mut u64,
+    scheduled_mutations: &'a BTreeMap<Ticks, Vec<MutationScheduled>>,
+    scheduled_power_topology: &'a BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
 }
 
 impl<'a> ClientWorldMut<'a> {
-    pub(crate) fn new(core: WorldMut<'a>, services: &'a mut ClientServices) -> Self {
-        Self { core, services }
+    pub(crate) fn new(
+        core: WorldMut<'a>,
+        services: &'a mut ClientServices,
+        pending_requests: &'a mut HashMap<u64, Ticks>,
+        next_request_id: &'a mut u64,
+        scheduled_mutations: &'a BTreeMap<Ticks, Vec<MutationScheduled>>,
+        scheduled_power_topology: &'a BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+    ) -> Self {
+        Self {
+            core,
+            services,
+            pending_requests,
+            next_request_id,
+            scheduled_mutations,
+            scheduled_power_topology,
+        }
     }
 
     /// Returns this world's ID.
@@ -206,6 +228,22 @@ impl<'a> ClientWorldMut<'a> {
     /// [`std::convert::AsRef`].
     pub fn view(&self) -> ClientWorldRef<'_> {
         ClientWorldRef::new(self.core.view(), self.services)
+    }
+
+    /// World-scoped wire-submission sub-view for both segment mutations and
+    /// power-topology requests. The returned facade holds reborrows of the
+    /// request-bookkeeping fields so `ClientWorldMut` remains usable between
+    /// sub-view calls.
+    pub fn mutations(&mut self) -> WorldMutationClient<'_> {
+        let world_id = self.core.id();
+        WorldMutationClient::new(
+            world_id,
+            &*self.core.universe_mut(),
+            self.pending_requests,
+            self.next_request_id,
+            self.scheduled_mutations,
+            self.scheduled_power_topology,
+        )
     }
 
     // -------------------------------------------------------------------------

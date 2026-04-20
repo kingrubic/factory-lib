@@ -196,7 +196,7 @@ Alternative path via universe snapshot:
 
 ### Mutation Request Flow
 
-1. `client.mutations().request(segment_id, ops, metadata)` → allocates `request_id`, emits `SendMutationRequest`.
+1. `client.world_mut(world).unwrap().mutations().request_segment(segment_id, ops, metadata, commit_mode)` → allocates `request_id`, emits `SendMutationRequest`.
 2. `ReceiveMutationScheduled` → matches `request_id`, queues for `apply_at_tick`, emits `MutationAccepted`.
 3. At tick N: drain `scheduled_mutations`, apply to local universe, emit `MutationApplied` with `IdMappings`.
 

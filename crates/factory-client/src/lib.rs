@@ -88,7 +88,6 @@ mod factory_cache;
 mod fluid_buffer_cache;
 mod fluid_network_cache;
 mod mutation_pump;
-mod mutations;
 mod render_tick;
 mod services;
 pub mod world;
@@ -100,7 +99,6 @@ pub use entity_cache::EntityCache;
 pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
 pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry};
-pub use mutations::MutationClient;
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
@@ -394,23 +392,16 @@ impl NetworkedClient {
 
     /// Returns a world-scoped mutation facade. Returns `None` if `id` is
     /// unknown.
+    ///
+    /// The returned facade holds disjoint borrows of the client's
+    /// request-bookkeeping fields so `client.world_mut(id)?.mutations()`
+    /// can submit segment mutations and power-topology requests for this
+    /// world.
     pub fn world_mut(&mut self, id: WorldId) -> Option<ClientWorldMut<'_>> {
         let core = self.host.universe_mut().world_mut(id)?;
-        Some(ClientWorldMut::new(core, &mut self.client.services))
-    }
-
-    /// Returns a world-scoped wire-submission facade for both segment
-    /// mutations and power-topology requests. Returns `None` if `id` is
-    /// unknown.
-    ///
-    /// This is the Phase 7 unified submission surface — prefer it over
-    /// the legacy universe-scoped [`Self::mutations`]. See
-    /// [`WorldMutationClient`] module docs.
-    pub fn world_mutations(&mut self, id: WorldId) -> Option<WorldMutationClient<'_>> {
-        self.host.universe().world(id)?;
-        Some(WorldMutationClient::new(
-            id,
-            self.host.universe(),
+        Some(ClientWorldMut::new(
+            core,
+            &mut self.client.services,
             &mut self.client.pending_requests,
             &mut self.client.next_request_id,
             &self.client.scheduled_mutations,
@@ -641,21 +632,6 @@ impl NetworkedClient {
         }
 
         self.view_mut().tick_local(&[])
-    }
-
-    // -------------------------------------------------------------------------
-    // Mutation Requests (Networked Mode)
-    // -------------------------------------------------------------------------
-
-    /// Returns the wire-submission facade. See
-    /// [`crate::MutationClient`] for the full API.
-    pub fn mutations(&mut self) -> MutationClient<'_> {
-        MutationClient::new(
-            self.host.universe(),
-            &mut self.client.pending_requests,
-            &self.client.scheduled_mutations,
-            &mut self.client.next_request_id,
-        )
     }
 
     // === Direct Segment/Network Management (Offline Mode) ===

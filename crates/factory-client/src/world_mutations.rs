@@ -1,24 +1,11 @@
 //! World-scoped wire-submission sub-view.
 //!
-//! [`WorldMutationClient`] is the Phase 7 unified submission surface for
-//! both wire-mutation families (segment [`MutationRequest`] and world-scoped
+//! [`WorldMutationClient`] is the unified submission surface for both
+//! wire-mutation families (segment [`MutationRequest`] and world-scoped
 //! [`PowerTopologyRequest`]). Reached via
-//! [`NetworkedClient::world_mutations`](crate::NetworkedClient::world_mutations).
-//! Borrows the pending/next-id bookkeeping from the client subsystem so
-//! both families share a unified `request_id` space.
-//!
-//! # Scope note (Phase 7, partial Bundle D)
-//!
-//! The plan's Option B target shape is `client.world_mut(id)?.mutations()`.
-//! Reaching that form requires threading the pending/next-id borrows into
-//! [`ClientWorldMut`]; Phase 7's first landing exposes the same facade
-//! via a sibling top-level entry point on [`NetworkedClient`] instead.
-//! The `ClientWorldMut::mutations()` shape is a Phase 7 follow-up.
-//!
-//! The legacy universe-scoped [`crate::MutationClient`] (via
-//! `NetworkedClient::mutations()`) is retained for back-compat until
-//! callers migrate; it will be deleted in a Phase 7 follow-up alongside
-//! the `ClientWorldMut::mutations()` shape.
+//! [`ClientWorldMut::mutations`](crate::ClientWorldMut::mutations).
+//! Holds disjoint reborrows of the pending/next-id bookkeeping from the
+//! client subsystem so both families share a unified `request_id` space.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -49,8 +36,8 @@ pub enum WorldMutationError {
 /// World-scoped wire-submission facade.
 ///
 /// Holds direct field borrows from the [`crate::ClientSubsystem`] so the
-/// rest of the client stays usable. See module docs for the Phase 7
-/// exposure path (`NetworkedClient::world_mutations(id)`).
+/// rest of the client stays usable. Reached via
+/// [`ClientWorldMut::mutations`](crate::ClientWorldMut::mutations).
 pub struct WorldMutationClient<'a> {
     world_id: WorldId,
     universe: &'a Universe,

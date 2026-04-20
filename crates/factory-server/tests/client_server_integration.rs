@@ -596,8 +596,13 @@ fn snapshot_includes_pending_mutations() {
     let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
 
     // Verify pending mutation count on client B
+    let world_b = client_b.host().universe().sole_world().unwrap();
     assert_eq!(
-        client_b.mutations().scheduled_count(),
+        client_b
+            .world_mut(world_b)
+            .unwrap()
+            .mutations()
+            .scheduled_segment_count(),
         1,
         "client B should have received the pending mutation"
     );
