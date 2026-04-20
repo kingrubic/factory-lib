@@ -595,7 +595,7 @@ fn snapshot_includes_pending_mutations() {
 
     // Verify pending mutation count on client B
     assert_eq!(
-        client_b.scheduled_mutation_count(),
+        client_b.mutations().scheduled_count(),
         1,
         "client B should have received the pending mutation"
     );

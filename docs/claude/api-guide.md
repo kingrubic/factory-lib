@@ -19,7 +19,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 
 ## Layer Selection Guide
 
-**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. Use `NetworkedClient` (or its single-process wrapper `ListenHost`) for all mutations — both keep render caches in sync. World-scoped operations route through `client.world(w)` / `client.world_mut(w)` (a `ClientWorldRef` / `ClientWorldMut`); observation lives on its own facade reached via `client.observation(w)` / `client.observation_mut(w)`. Use `client.universe()` only for read-only queries that don't have a per-world facade method.
+**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. Use `NetworkedClient` (or its single-process wrapper `ListenHost`) for all mutations — both keep render caches in sync. World-scoped operations route through `client.world(w)` / `client.world_mut(w)` (a `ClientWorldRef` / `ClientWorldMut`); observation lives on its own facade reached via `client.observation(w)` / `client.observation_mut(w)`; wire mutation submission goes through `client.mutations()` (see [`client-facades.md`](client-facades.md) for the full facade map). Use `client.universe()` only for read-only queries that don't have a per-world facade method.
 
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|

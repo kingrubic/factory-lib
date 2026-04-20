@@ -249,7 +249,7 @@ impl<'a> ClientWorldMut<'a> {
     {
         let result = self.core.mutate_segment(segment, f);
         if let Some(Ok(ref commit)) = result {
-            crate::apply_commit_cache_effects_impl(
+            crate::mutation_pump::apply_commit_cache_effects_impl(
                 self.core.universe_mut(),
                 self.services,
                 segment,

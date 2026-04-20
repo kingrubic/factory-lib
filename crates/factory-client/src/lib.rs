@@ -87,6 +87,8 @@ mod entity_cache;
 mod factory_cache;
 mod fluid_buffer_cache;
 mod fluid_network_cache;
+mod mutation_pump;
+mod mutations;
 mod render_tick;
 mod services;
 pub mod world;
@@ -97,6 +99,7 @@ pub use entity_cache::EntityCache;
 pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
 pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry};
+pub use mutations::MutationClient;
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
@@ -139,11 +142,10 @@ use factory_core::world::segment::Segment;
 use factory_core::world::{Universe, UniverseSnapshot};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
-    AppliedMutation, CommitMode, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
-    MutationScheduled,
+    AppliedMutation, MutationErrorKind, MutationRejected, MutationRequest, MutationScheduled,
 };
 use factory_types::{
-    DroneNetworkId, FactoryId, SegmentId, SlotLimitConfigId, Ticks, TransportCostConfigId, WorldId,
+    DroneNetworkId, SegmentId, SlotLimitConfigId, Ticks, TransportCostConfigId, WorldId,
 };
 use tracing::{info, warn};
 
@@ -577,50 +579,15 @@ impl NetworkedClient {
     // Mutation Requests (Networked Mode)
     // -------------------------------------------------------------------------
 
-    /// Requests a mutation on a segment via the server.
-    ///
-    /// Returns the `request_id` assigned to this request. The request is NOT
-    /// applied locally — the client waits for `ReceiveMutationScheduled` from
-    /// the server. Emits `SendMutationRequest` output for the transport layer.
-    ///
-    /// The game frontend MAY show a ghost/placeholder visual, but that is
-    /// purely cosmetic and not managed by factory-lib.
-    pub fn request_mutation(
-        &mut self,
-        segment_id: SegmentId,
-        operations: Vec<MutationOp>,
-        metadata: Vec<Option<Vec<u8>>>,
-    ) -> (u64, Vec<ClientOutput>) {
-        let request_id = self.client.next_request_id;
-        self.client.next_request_id += 1;
-
-        self.client
-            .pending_requests
-            .insert(request_id, self.current_tick());
-
-        let request = MutationRequest {
-            request_id,
-            segment_id,
-            operations,
-            operation_metadata: metadata,
-            commit_mode: CommitMode::Atomic,
-        };
-
-        (request_id, vec![ClientOutput::SendMutationRequest(request)])
-    }
-
-    /// Returns the number of pending mutation requests awaiting server response.
-    pub fn pending_mutation_count(&self) -> usize {
-        self.client.pending_requests.len()
-    }
-
-    /// Returns the number of mutations scheduled for future ticks.
-    pub fn scheduled_mutation_count(&self) -> usize {
-        self.client
-            .scheduled_mutations
-            .values()
-            .map(|v| v.len())
-            .sum()
+    /// Returns the wire-submission facade. See
+    /// [`crate::MutationClient`] for the full API.
+    pub fn mutations(&mut self) -> MutationClient<'_> {
+        MutationClient::new(
+            self.host.universe(),
+            &mut self.client.pending_requests,
+            &self.client.scheduled_mutations,
+            &mut self.client.next_request_id,
+        )
     }
 
     // === Direct Segment/Network Management (Offline Mode) ===
@@ -935,75 +902,6 @@ impl Default for NetworkedClient {
     }
 }
 
-/// Apply a list of `MutationOp`s to a `SegmentMutation`.
-///
-/// Delegates to the shared [`factory_protocol::mutation::apply_ops_to_mutation`]
-/// executor so client and server replay wire ops through a single source of
-/// truth — the function lives in factory-protocol because that crate owns the
-/// `MutationOp` wire definition.
-use factory_protocol::mutation::apply_ops_to_mutation;
-
-/// Prune render caches in response to a `CommitResult`: removes cache entries
-/// for removed belts/factories and invalidates buffer caches for resized factories.
-///
-/// Free function so it can be called from `ClientView` methods that hold disjoint
-/// field borrows, without needing `&mut ClientSubsystem`.
-fn prune_commit_caches(
-    universe: &Universe,
-    services: &mut ClientServices,
-    segment_id: SegmentId,
-    commit: &CommitResult,
-) {
-    // Belts: route through `unobserve_belt` so `belt_observations` is cleaned
-    // alongside `belt_caches`. `BeltId` slots are reused by tombstoned SoA
-    // arrays; if a removed belt's id stays in the observation set, a reused
-    // slot's new belt would be silently observed.
-    for &belt_id in &commit.removed_belts {
-        services.unobserve_belt(segment_id, belt_id);
-    }
-    if !commit.removed_factories.is_empty() {
-        if let Some(cache) = services.factory_cache_mut(segment_id) {
-            for &factory_id in &commit.removed_factories {
-                cache.unobserve(factory_id);
-            }
-            cache.cleanup_stale();
-        }
-        if let Some(cache) = services.fluid_buffer_cache_mut(segment_id) {
-            for &factory_id in &commit.removed_factories {
-                cache.unobserve(factory_id);
-            }
-            cache.cleanup_stale();
-        }
-    }
-    for &factory_id in &commit.removed_factories {
-        services.invalidate_factory_buffer_cache(segment_id, factory_id);
-    }
-    // Fluid tanks: same slot-reuse concern as belts. `FluidTankId` is a
-    // tombstoned narrow index; a stale `FluidTankRef` in the per-world
-    // observed-tanks Vec would silently observe the next tank allocated in
-    // the freed slot. Route through `unobserve_fluid_tank` for the tank's
-    // owning world.
-    if !commit.removed_tanks.is_empty()
-        && let Some(world_id) = universe.world_for_segment(segment_id)
-    {
-        for &(tank_id, _) in &commit.removed_tanks {
-            let tank_ref = factory_types::FluidTankRef::new(segment_id, tank_id);
-            services.unobserve_fluid_tank(world_id, tank_ref);
-        }
-    }
-    for change in &commit.recipe_changes {
-        match change {
-            RecipeChangeInfo::BufferResize { factory, .. } => {
-                services.invalidate_factory_buffer_cache(segment_id, *factory);
-            }
-            RecipeChangeInfo::FluidBufferResize { factory, .. } => {
-                services.invalidate_factory_buffer_cache(segment_id, *factory);
-            }
-            _ => {}
-        }
-    }
-}
-
 impl<'a> ClientView<'a> {
     /// Constructs a `ClientView` from disjoint borrows. Used by
     /// `NetworkedClient::view_mut` and by `factory-host::ListenHost` to run
@@ -1025,7 +923,7 @@ impl<'a> ClientView<'a> {
         let result = self.universe.mutate_segment(segment_id, f);
 
         if let Some(Ok(ref commit)) = result {
-            apply_commit_cache_effects_impl(
+            mutation_pump::apply_commit_cache_effects_impl(
                 self.universe,
                 &mut self.client.services,
                 segment_id,
@@ -1040,7 +938,7 @@ impl<'a> ClientView<'a> {
     /// listen-host path can route server-originated commits back into the
     /// client cache without duplicating the logic here.
     pub fn apply_commit_cache_effects(&mut self, segment_id: SegmentId, commit: &CommitResult) {
-        apply_commit_cache_effects_impl(
+        mutation_pump::apply_commit_cache_effects_impl(
             self.universe,
             &mut self.client.services,
             segment_id,
@@ -1060,7 +958,7 @@ impl<'a> ClientView<'a> {
         // logic is not wired up yet. Not a Phase 2 regression.
         _incoming_flights: &[DroneFlightSchedule],
     ) -> Vec<ClientOutput> {
-        apply_scheduled_mutations_impl(
+        mutation_pump::apply_scheduled_mutations_impl(
             self.universe,
             &mut self.client.services,
             &mut self.client.scheduled_mutations,
@@ -1112,85 +1010,5 @@ impl<'a> ClientView<'a> {
                 .sync_fluid_network_pools(self.universe, world_id, tick);
         }
         sync_span.exit();
-    }
-}
-
-/// Disjoint-field helper so callers inside `ClientView` methods can invoke
-/// it without a coarse `&mut self` borrow.
-pub(crate) fn apply_commit_cache_effects_impl(
-    universe: &mut Universe,
-    services: &mut ClientServices,
-    segment_id: SegmentId,
-    commit: &CommitResult,
-) {
-    prune_commit_caches(universe, services, segment_id, commit);
-
-    let fluid_resized: Vec<FactoryId> = commit
-        .recipe_changes
-        .iter()
-        .filter_map(|change| match change {
-            RecipeChangeInfo::FluidBufferResize { factory, .. } => Some(*factory),
-            _ => None,
-        })
-        .collect();
-    if !fluid_resized.is_empty()
-        && let Some(segment_arc) = universe.segment(segment_id)
-    {
-        let segment = segment_arc.lock().expect("segment lock poisoned");
-        let tick = segment.current_tick();
-        if let Some(cache) = services.fluid_buffer_cache_mut(segment_id) {
-            for &factory_id in &fluid_resized {
-                if cache.is_observed(factory_id) {
-                    let entry = cache.get_or_create(factory_id);
-                    entry.sync(factory_id, &segment, tick);
-                }
-            }
-        }
-    }
-}
-
-/// Disjoint-field helper for applying scheduled mutations.
-fn apply_scheduled_mutations_impl(
-    universe: &mut Universe,
-    services: &mut ClientServices,
-    scheduled: &mut BTreeMap<Ticks, Vec<MutationScheduled>>,
-) {
-    let apply_tick = universe.current_tick() + 1;
-    let mutations = match scheduled.remove(&apply_tick) {
-        Some(m) => m,
-        None => return,
-    };
-
-    for mutation in &mutations {
-        let segment_id = mutation.segment_id;
-        let result = universe.mutate_segment(segment_id, |m| {
-            apply_ops_to_mutation(m, &mutation.operations);
-        });
-
-        match result {
-            Some(Ok(commit)) => {
-                tracing::debug!(
-                    "Client applied mutation request_id={} on segment {:?} at tick {}",
-                    mutation.request_id,
-                    segment_id,
-                    apply_tick,
-                );
-                apply_commit_cache_effects_impl(universe, services, segment_id, &commit);
-            }
-            Some(Err(e)) => {
-                tracing::warn!(
-                    "Client failed to apply mutation request_id={}: {:?}",
-                    mutation.request_id,
-                    e,
-                );
-            }
-            None => {
-                tracing::warn!(
-                    "Client mutation request_id={}: segment {:?} not found",
-                    mutation.request_id,
-                    segment_id,
-                );
-            }
-        }
     }
 }

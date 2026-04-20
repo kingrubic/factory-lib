@@ -1354,7 +1354,7 @@ fn setup_networked_client() -> (NetworkedClient, SegmentId) {
 fn request_mutation_emits_send_request() {
     let (mut client, segment_id) = setup_networked_client();
 
-    let (request_id, outputs) = client.request_mutation(
+    let (request_id, outputs) = client.mutations().request(
         segment_id,
         vec![MutationOp::AddStorage {
             spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
@@ -1368,28 +1368,28 @@ fn request_mutation_emits_send_request() {
         &outputs[0],
         ClientOutput::SendMutationRequest(req) if req.request_id == 0
     ));
-    assert_eq!(client.pending_mutation_count(), 1);
+    assert_eq!(client.mutations().pending_count(), 1);
 }
 
 #[test]
 fn request_mutation_increments_ids() {
     let (mut client, segment_id) = setup_networked_client();
 
-    let (id1, _) = client.request_mutation(segment_id, vec![], vec![]);
-    let (id2, _) = client.request_mutation(segment_id, vec![], vec![]);
-    let (id3, _) = client.request_mutation(segment_id, vec![], vec![]);
+    let (id1, _) = client.mutations().request(segment_id, vec![], vec![]);
+    let (id2, _) = client.mutations().request(segment_id, vec![], vec![]);
+    let (id3, _) = client.mutations().request(segment_id, vec![], vec![]);
 
     assert_eq!(id1, 0);
     assert_eq!(id2, 1);
     assert_eq!(id3, 2);
-    assert_eq!(client.pending_mutation_count(), 3);
+    assert_eq!(client.mutations().pending_count(), 3);
 }
 
 #[test]
 fn mutation_scheduled_emits_accepted_for_own_request() {
     let (mut client, segment_id) = setup_networked_client();
 
-    let (request_id, _) = client.request_mutation(segment_id, vec![], vec![]);
+    let (request_id, _) = client.mutations().request(segment_id, vec![], vec![]);
 
     let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
         request_id,
@@ -1408,8 +1408,8 @@ fn mutation_scheduled_emits_accepted_for_own_request() {
             apply_at_tick: 2,
         } if *rid == request_id
     )));
-    assert_eq!(client.pending_mutation_count(), 0);
-    assert_eq!(client.scheduled_mutation_count(), 1);
+    assert_eq!(client.mutations().pending_count(), 0);
+    assert_eq!(client.mutations().scheduled_count(), 1);
 }
 
 #[test]
@@ -1430,14 +1430,14 @@ fn mutation_scheduled_no_output_for_others_request() {
     // No MutationAccepted output since this isn't our request
     assert!(outputs.is_empty());
     // But still queued for application
-    assert_eq!(client.scheduled_mutation_count(), 1);
+    assert_eq!(client.mutations().scheduled_count(), 1);
 }
 
 #[test]
 fn mutation_rejected_emits_rejected_output() {
     let (mut client, segment_id) = setup_networked_client();
 
-    let (request_id, _) = client.request_mutation(segment_id, vec![], vec![]);
+    let (request_id, _) = client.mutations().request(segment_id, vec![], vec![]);
 
     let outputs = client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
         request_id,
@@ -1448,7 +1448,7 @@ fn mutation_rejected_emits_rejected_output() {
         o,
         ClientOutput::MutationRejected { request_id: rid, .. } if *rid == request_id
     )));
-    assert_eq!(client.pending_mutation_count(), 0);
+    assert_eq!(client.mutations().pending_count(), 0);
 }
 
 #[test]
