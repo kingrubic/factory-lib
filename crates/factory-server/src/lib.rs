@@ -426,14 +426,14 @@ impl DedicatedServer {
     /// Returns empty if not all clients have acknowledged the current tick.
     /// Returns `TickCompleted` and `SendTick` outputs on success.
     pub fn try_tick(&mut self) -> Vec<ServerOutput> {
-        self.view_mut().try_tick(&mut |_, _| {})
+        self.view_mut().try_tick(&mut |_, _| {}, &mut |_, _| {})
     }
 
     /// Forces a tick to advance regardless of client acknowledgments.
     ///
     /// Use this for single-player mode or when clients are considered optional.
     pub fn force_tick(&mut self) -> Vec<ServerOutput> {
-        self.view_mut().force_tick(&mut |_, _| {})
+        self.view_mut().force_tick(&mut |_, _| {}, &mut |_, _| {})
     }
 
     /// Returns whether all clients have acknowledged the current tick.
@@ -711,6 +711,7 @@ impl<'a> ServerView<'a> {
     pub fn try_tick(
         &mut self,
         cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
+        power_sink: &mut dyn FnMut(WorldId, &[FactoryRef]),
     ) -> Vec<ServerOutput> {
         if !self.server.all_clients_ready(self.universe) {
             debug!(
@@ -719,17 +720,22 @@ impl<'a> ServerView<'a> {
             );
             return vec![];
         }
-        execute_tick_impl(self.universe, self.server, cache_sink)
+        execute_tick_impl(self.universe, self.server, cache_sink, power_sink)
     }
 
     /// Forces a tick to advance regardless of client acknowledgments.
     ///
     /// See [`try_tick`](Self::try_tick) for `cache_sink` semantics.
+    /// `power_sink` is the parallel surface for power-topology apply
+    /// affected factories: it fires once per applied `PowerTopologyRequest`
+    /// with `(world_id, &affected_factories)`. `DedicatedServer` passes a
+    /// no-op; `ListenHost` routes this into client-side factory-cache sync.
     pub fn force_tick(
         &mut self,
         cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
+        power_sink: &mut dyn FnMut(WorldId, &[FactoryRef]),
     ) -> Vec<ServerOutput> {
-        execute_tick_impl(self.universe, self.server, cache_sink)
+        execute_tick_impl(self.universe, self.server, cache_sink, power_sink)
     }
 }
 
@@ -1145,9 +1151,17 @@ struct AppliedPowerTopologyOutcome {
 
 /// Apply all power-topology requests scheduled for the current tick
 /// (before `universe.run()`). Sibling to `apply_pending_mutations_impl`.
+///
+/// `power_sink` fires once per successfully-applied request with
+/// `(world_id, &affected_factories)`. Listen-host wires this into its
+/// client-side factory-cache sync so an observed factory's
+/// `power_satisfaction` reflects the post-apply state on the same tick
+/// as the server (the cache-sink parallel surface mentioned in the
+/// Phase 7 handoff).
 fn apply_pending_power_topology_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
+    power_sink: &mut dyn FnMut(WorldId, &[FactoryRef]),
 ) -> AppliedPowerTopologyOutcome {
     let apply_tick = universe.current_tick() + 1;
 
@@ -1193,6 +1207,9 @@ fn apply_pending_power_topology_impl(
                 )
             })
             .collect();
+        if !result.affected_factories.is_empty() {
+            power_sink(req.world_id, &result.affected_factories);
+        }
         all_affected.extend(result.affected_factories.iter().copied());
 
         // Atomic requests with any apply-time failure route back to the
@@ -1251,6 +1268,7 @@ fn execute_tick_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
+    power_sink: &mut dyn FnMut(WorldId, &[FactoryRef]),
 ) -> Vec<ServerOutput> {
     // Apply pending mutations before running the simulation
     let AppliedMutationsOutcome {
@@ -1267,7 +1285,7 @@ fn execute_tick_impl(
         applied: power_topology_applied,
         rejections: power_topology_rejections,
         affected_factories: _affected_factories,
-    } = apply_pending_power_topology_impl(universe, server);
+    } = apply_pending_power_topology_impl(universe, server, power_sink);
 
     // Run the simulation
     universe.run();
@@ -2270,7 +2288,7 @@ mod tests {
             // not just a pre-extraction subset.
             observed.push((sid, commit.storage_id_map.len()));
         };
-        let _outputs = subsystem.view_mut().force_tick(&mut sink);
+        let _outputs = subsystem.view_mut().force_tick(&mut sink, &mut |_, _| {});
 
         assert_eq!(
             observed.len(),
@@ -2292,7 +2310,7 @@ mod tests {
         let mut sink = |_: SegmentId, _: &CommitResult| {
             fire_count += 1;
         };
-        let _outputs = subsystem.view_mut().force_tick(&mut sink);
+        let _outputs = subsystem.view_mut().force_tick(&mut sink, &mut |_, _| {});
 
         assert_eq!(fire_count, 0);
     }

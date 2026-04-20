@@ -400,22 +400,39 @@ impl ListenHost {
             server_out.extend(input_outputs);
         }
 
-        // Step 3: run the authoritative tick with a capturing cache sink.
+        // Step 3: run the authoritative tick with capturing sinks. The
+        // cache sink buffers `(segment_id, CommitResult)` pairs for segment
+        // mutations; the power sink buffers `(world_id, Vec<FactoryRef>)`
+        // pairs for power-topology apply-affected factories. Both are
+        // drained into the client cache layer in Step 4. The parallel
+        // sink closes Phase 7 f/u #5 — a power-topology attach/connect
+        // on the tick boundary now updates the observed factory cache
+        // in listen mode on the same tick as the apply.
         let mut buffered: Vec<(SegmentId, CommitResult)> = Vec::new();
+        let mut power_buffered: Vec<(WorldId, Vec<FactoryRef>)> = Vec::new();
         {
             let mut view = ServerView::new(self.client.host_mut().universe_mut(), &mut self.server);
-            let tick_outputs = view.force_tick(&mut |segment_id, commit| {
-                buffered.push((segment_id, commit.clone()));
-            });
+            let tick_outputs = view.force_tick(
+                &mut |segment_id, commit| {
+                    buffered.push((segment_id, commit.clone()));
+                },
+                &mut |world_id, factories| {
+                    power_buffered.push((world_id, factories.to_vec()));
+                },
+            );
             server_out.extend(tick_outputs);
         }
 
-        // Step 4: drain captured commits into the client cache layer.
+        // Step 4: drain captured effects into the client cache layer.
         {
             let mut view = self.client.view_mut();
             for (segment_id, commit) in buffered.drain(..) {
                 view.apply_commit_cache_effects(segment_id, &commit);
             }
+        }
+        for (world_id, factories) in power_buffered.drain(..) {
+            self.client
+                .sync_factory_caches_after_mutation(world_id, &factories);
         }
 
         // Step 5: refresh render caches against the post-tick universe.
