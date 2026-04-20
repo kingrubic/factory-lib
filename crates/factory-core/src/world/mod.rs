@@ -39,7 +39,7 @@ pub use orchestrator::{
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops};
 pub use power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdMappings, PowerNodeIdRef, PowerTopologyOp,
+    PowerIdKind, PowerIdMappings, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
 };
 pub use ref_validation::StaleRefError;
 pub use segment::Segment;

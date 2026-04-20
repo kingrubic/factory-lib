@@ -7,25 +7,22 @@
 //!
 //! # Atomic vs BestEffort semantics
 //!
-//! Phase 7's apply executor does **not** implement transactional rollback.
-//! Both modes apply ops in order and collect per-op failures:
+//! This executor does not implement transactional rollback. Atomic mode
+//! relies on [`validate_power_topology_ops`](crate::world::power_wire_validate::validate_power_topology_ops)
+//! at ingress (pre-schedule) and at apply time (pre-mutation) to reject
+//! batches that would fail, so a successful apply is guaranteed to mean
+//! every op committed. `op_failures` is only populated under `BestEffort`,
+//! where per-op failure is the expected outcome.
 //!
-//! - **Atomic**: the server's pre-schedule validation is responsible for
-//!   rejecting batches that would fail. If a failure escapes validation
-//!   and surfaces at apply time, `op_failures` is returned non-empty and
-//!   the world is in a partially-applied state. The server's
-//!   `AppliedPowerTopology.op_failures` propagates this to clients;
-//!   recovery is a game-layer concern until true rollback lands.
-//! - **BestEffort**: same behavior, expected use — callers treat
-//!   `op_failures` as the per-op outcome.
-//!
-//! This mirrors the existing segment-mutation apply path loosely — the
-//! tighter atomic guarantee there comes from `SegmentMutation`'s internal
-//! commit abstraction, which has no analogue at the world level today.
+//! If an apply-time failure escapes validation (multi-client race within
+//! a single tick), `op_failures` is returned non-empty and the world is
+//! in a partially-applied state; callers route the first failure as a
+//! [`PowerTopologyErrorKind::ApplyFailed`] rejection back to the
+//! originating client.
 
 use crate::world::power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdMappings, PowerNodeIdRef, PowerTopologyOp,
+    PowerIdKind, PowerIdMappings, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
 };
 use crate::world::view::WorldMut;
 use factory_types::{
@@ -41,8 +38,8 @@ pub struct PowerTopologyApplyResult {
     /// Factories whose cached power state may be stale after apply;
     /// clients use this list to drive cache resyncs.
     pub affected_factories: Vec<FactoryRef>,
-    /// Per-op failures: `(op_index, reason)`. Empty on success.
-    pub op_failures: Vec<(u32, String)>,
+    /// Per-op failures, typed. Empty after a clean apply.
+    pub op_failures: Vec<(u32, PowerTopologyErrorKind)>,
 }
 
 /// Applies a sequence of [`PowerTopologyOp`]s against `world`.
@@ -68,73 +65,100 @@ pub fn apply_power_topology_ops(
     for (idx, op) in ops.iter().enumerate() {
         let op_index = idx as u32;
 
-        let resolve_node =
-            |r: &PowerNodeIdRef, pending: &[Option<PowerNodeId>]| -> Result<PowerNodeRef, String> {
-                match *r {
-                    PowerNodeIdRef::Existing { node, .. } => Ok(node),
-                    PowerNodeIdRef::PendingInBatch(n) => match pending.get(n as usize).copied() {
-                        Some(Some(local)) => Ok(PowerNodeRef::new(world_id, local)),
-                        _ => Err(format!("unresolved PendingInBatch({n}) for power node")),
-                    },
-                }
-            };
+        // Resolve helpers return a typed `PowerTopologyErrorKind::UnresolvedPendingInBatch`
+        // when a `PendingInBatch(n)` ref points at a creation op that either
+        // didn't happen or was in-batch-removed (see C1 invalidation on the
+        // Remove* arms below).
+        let resolve_node = |r: &PowerNodeIdRef,
+                            pending: &[Option<PowerNodeId>]|
+         -> Result<PowerNodeRef, PowerTopologyErrorKind> {
+            match *r {
+                PowerNodeIdRef::Existing { node, .. } => Ok(node),
+                PowerNodeIdRef::PendingInBatch(n) => match pending.get(n as usize).copied() {
+                    Some(Some(local)) => Ok(PowerNodeRef::new(world_id, local)),
+                    _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                        op_index,
+                        kind: PowerIdKind::PowerNode,
+                    }),
+                },
+            }
+        };
         let resolve_gen = |r: &PassiveGeneratorIdRef,
                            pending: &[Option<PassiveGeneratorId>]|
-         -> Result<PassiveGeneratorId, String> {
+         -> Result<PassiveGeneratorId, PowerTopologyErrorKind> {
             match *r {
                 PassiveGeneratorIdRef::Existing { id, .. } => Ok(id),
                 PassiveGeneratorIdRef::PendingInBatch(n) => {
                     match pending.get(n as usize).copied() {
                         Some(Some(id)) => Ok(id),
-                        _ => Err(format!(
-                            "unresolved PendingInBatch({n}) for passive generator"
-                        )),
+                        _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                            op_index,
+                            kind: PowerIdKind::PassiveGenerator,
+                        }),
                     }
                 }
             }
         };
         let resolve_buf = |r: &EnergyBufferIdRef,
                            pending: &[Option<EnergyBufferId>]|
-         -> Result<EnergyBufferId, String> {
+         -> Result<EnergyBufferId, PowerTopologyErrorKind> {
             match *r {
                 EnergyBufferIdRef::Existing { id, .. } => Ok(id),
                 EnergyBufferIdRef::PendingInBatch(n) => match pending.get(n as usize).copied() {
                     Some(Some(id)) => Ok(id),
-                    _ => Err(format!("unresolved PendingInBatch({n}) for energy buffer")),
+                    _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                        op_index,
+                        kind: PowerIdKind::EnergyBuffer,
+                    }),
                 },
             }
         };
         let resolve_con = |r: &PassiveConsumerIdRef,
                            pending: &[Option<PassiveConsumerId>]|
-         -> Result<PassiveConsumerId, String> {
+         -> Result<PassiveConsumerId, PowerTopologyErrorKind> {
             match *r {
                 PassiveConsumerIdRef::Existing { id, .. } => Ok(id),
                 PassiveConsumerIdRef::PendingInBatch(n) => match pending.get(n as usize).copied() {
                     Some(Some(id)) => Ok(id),
-                    _ => Err(format!(
-                        "unresolved PendingInBatch({n}) for passive consumer"
-                    )),
+                    _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                        op_index,
+                        kind: PowerIdKind::PassiveConsumer,
+                    }),
                 },
             }
         };
         let resolve_apb = |r: &ActivePowerBufferIdRef,
                            pending: &[Option<ActivePowerBufferId>]|
-         -> Result<ActivePowerBufferId, String> {
+         -> Result<ActivePowerBufferId, PowerTopologyErrorKind> {
             match *r {
                 ActivePowerBufferIdRef::Existing { id, .. } => Ok(id),
                 ActivePowerBufferIdRef::PendingInBatch(n) => match pending.get(n as usize).copied()
                 {
                     Some(Some(id)) => Ok(id),
-                    _ => Err(format!(
-                        "unresolved PendingInBatch({n}) for active power buffer"
-                    )),
+                    _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                        op_index,
+                        kind: PowerIdKind::ActivePowerBuffer,
+                    }),
                 },
             }
         };
 
+        // `apply_failed(e)` produces the typed `ApplyFailed` variant that
+        // carries the debug repr of the underlying `WorldMut` error. Only
+        // fires in BestEffort mode; Atomic mode never reaches apply-time
+        // failures because the validator rejects ingress-side.
+        let apply_failed = |e: &dyn std::fmt::Debug| PowerTopologyErrorKind::ApplyFailed {
+            op_index,
+            reason: format!("{e:?}"),
+        };
+        // Same shape for an in-batch pending lookup that failed at a
+        // Remove* arm (which doesn't go through `resolve_*`).
+        let unresolved =
+            |kind: PowerIdKind| PowerTopologyErrorKind::UnresolvedPendingInBatch { op_index, kind };
+
         macro_rules! fail {
-            ($reason:expr) => {{
-                result.op_failures.push((op_index, $reason));
+            ($kind:expr) => {{
+                result.op_failures.push((op_index, $kind));
                 continue;
             }};
         }
@@ -159,11 +183,11 @@ pub fn apply_power_topology_ops(
                         .copied()
                     {
                         Some(Some(local)) => (PowerNodeRef::new(world_id, local), Some(n as usize)),
-                        _ => fail!(format!("unresolved PendingInBatch({n}) for power node")),
+                        _ => fail!(unresolved(PowerIdKind::PowerNode)),
                     },
                 };
                 if let Err(e) = world.remove_power_node(node_ref) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
                 // Invalidate the in-batch slot so a subsequent Pending(n) ref
                 // surfaces UnresolvedPendingInBatch rather than resolving
@@ -183,7 +207,7 @@ pub fn apply_power_topology_ops(
                 };
                 match world.connect_power_nodes(a, b) {
                     Ok(conn) => result.affected_factories.extend(conn.affected_factories),
-                    Err(e) => fail!(format!("{e:?}")),
+                    Err(e) => fail!(apply_failed(&e)),
                 }
             }
             PowerTopologyOp::DisconnectPowerNodes { a, b } => {
@@ -197,7 +221,7 @@ pub fn apply_power_topology_ops(
                 };
                 match world.disconnect_power_nodes(a, b) {
                     Ok(disc) => result.affected_factories.extend(disc.affected_factories),
-                    Err(e) => fail!(format!("{e:?}")),
+                    Err(e) => fail!(apply_failed(&e)),
                 }
             }
             PowerTopologyOp::AttachToPowerNode { entity, node } => {
@@ -210,7 +234,7 @@ pub fn apply_power_topology_ops(
                         let factory_types::PoweredEntityId::Factory(f) = *entity;
                         result.affected_factories.push(f);
                     }
-                    Err(e) => fail!(format!("{e:?}")),
+                    Err(e) => fail!(apply_failed(&e)),
                 }
             }
             PowerTopologyOp::DetachFromPower { entity } => match world.detach_from_power(*entity) {
@@ -218,7 +242,7 @@ pub fn apply_power_topology_ops(
                     let factory_types::PoweredEntityId::Factory(f) = *entity;
                     result.affected_factories.push(f);
                 }
-                Err(e) => fail!(format!("{e:?}")),
+                Err(e) => fail!(apply_failed(&e)),
             },
             PowerTopologyOp::AddPassiveGenerator { output_per_tick } => {
                 let id = world.add_passive_generator(*output_per_tick);
@@ -235,14 +259,12 @@ pub fn apply_power_topology_ops(
                     PassiveGeneratorIdRef::PendingInBatch(n) => {
                         match pending_gens.get(n as usize).copied() {
                             Some(Some(id)) => (id, Some(n as usize)),
-                            _ => fail!(format!(
-                                "unresolved PendingInBatch({n}) for passive generator"
-                            )),
+                            _ => fail!(unresolved(PowerIdKind::PassiveGenerator)),
                         }
                     }
                 };
                 if let Err(e) = world.remove_passive_generator(gen_id) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
                 if let Some(n) = pending_idx {
                     pending_gens[n] = None;
@@ -258,7 +280,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.attach_passive_generator(id, node) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::DetachPassiveGenerator { id } => {
@@ -267,7 +289,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.detach_passive_generator(id) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::AddEnergyBuffer { capacity } => {
@@ -285,12 +307,12 @@ pub fn apply_power_topology_ops(
                     EnergyBufferIdRef::PendingInBatch(n) => {
                         match pending_bufs.get(n as usize).copied() {
                             Some(Some(id)) => (id, Some(n as usize)),
-                            _ => fail!(format!("unresolved PendingInBatch({n}) for energy buffer")),
+                            _ => fail!(unresolved(PowerIdKind::EnergyBuffer)),
                         }
                     }
                 };
                 if let Err(e) = world.remove_energy_buffer(buf_id) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
                 if let Some(n) = pending_idx {
                     pending_bufs[n] = None;
@@ -306,7 +328,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.attach_energy_buffer(id, node) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::DetachEnergyBuffer { id } => {
@@ -315,7 +337,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.detach_energy_buffer(id) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::AddPassiveConsumer { power } => {
@@ -333,14 +355,12 @@ pub fn apply_power_topology_ops(
                     PassiveConsumerIdRef::PendingInBatch(n) => {
                         match pending_cons.get(n as usize).copied() {
                             Some(Some(id)) => (id, Some(n as usize)),
-                            _ => fail!(format!(
-                                "unresolved PendingInBatch({n}) for passive consumer"
-                            )),
+                            _ => fail!(unresolved(PowerIdKind::PassiveConsumer)),
                         }
                     }
                 };
                 if let Err(e) = world.remove_passive_consumer(con_id) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
                 if let Some(n) = pending_idx {
                     pending_cons[n] = None;
@@ -356,7 +376,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.attach_passive_consumer(id, node) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::DetachPassiveConsumer { id } => {
@@ -365,7 +385,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.detach_passive_consumer(id) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::SetPassiveConsumerPower { id, power } => {
@@ -374,7 +394,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.set_passive_consumer_power(id, *power) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::AddActivePowerBuffer {
@@ -395,14 +415,12 @@ pub fn apply_power_topology_ops(
                     ActivePowerBufferIdRef::PendingInBatch(n) => {
                         match pending_apbs.get(n as usize).copied() {
                             Some(Some(id)) => (id, Some(n as usize)),
-                            _ => fail!(format!(
-                                "unresolved PendingInBatch({n}) for active power buffer"
-                            )),
+                            _ => fail!(unresolved(PowerIdKind::ActivePowerBuffer)),
                         }
                     }
                 };
                 if let Err(e) = world.remove_active_power_buffer(apb_id) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
                 if let Some(n) = pending_idx {
                     pending_apbs[n] = None;
@@ -418,7 +436,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.attach_active_power_buffer(id, node) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::DetachActivePowerBuffer { id } => {
@@ -427,7 +445,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.detach_active_power_buffer(id) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
             PowerTopologyOp::DrainActivePowerBuffer { id, amount } => {
@@ -436,7 +454,7 @@ pub fn apply_power_topology_ops(
                     Err(e) => fail!(e),
                 };
                 if let Err(e) = world.drain_active_power_buffer(id, *amount) {
-                    fail!(format!("{e:?}"));
+                    fail!(apply_failed(&e));
                 }
             }
         }
@@ -474,11 +492,17 @@ mod tests {
 
         let result = apply_power_topology_ops(&mut world, &ops);
         assert_eq!(result.op_failures.len(), 1);
-        let (op_index, reason) = &result.op_failures[0];
+        let (op_index, kind) = &result.op_failures[0];
         assert_eq!(*op_index, 2);
         assert!(
-            reason.contains("unresolved PendingInBatch"),
-            "expected unresolved-pending failure, got {reason}",
+            matches!(
+                kind,
+                PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                    kind: PowerIdKind::PowerNode,
+                    ..
+                },
+            ),
+            "expected UnresolvedPendingInBatch(PowerNode), got {kind:?}",
         );
     }
 
@@ -510,10 +534,12 @@ mod tests {
         let result = apply_power_topology_ops(&mut world, &ops);
         assert_eq!(result.op_failures.len(), 1);
         assert_eq!(result.op_failures[0].0, 2);
-        assert!(
-            result.op_failures[0]
-                .1
-                .contains("unresolved PendingInBatch")
-        );
+        assert!(matches!(
+            result.op_failures[0].1,
+            PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                kind: PowerIdKind::PassiveGenerator,
+                ..
+            },
+        ));
     }
 }

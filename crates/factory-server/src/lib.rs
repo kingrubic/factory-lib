@@ -1194,42 +1194,28 @@ fn apply_pending_power_topology_impl(
         };
 
         let result = apply_power_topology_ops(&mut world_mut, &req.ops);
-        let op_failures: Vec<(u32, OperationFailureInfo)> = result
-            .op_failures
-            .into_iter()
-            .map(|(i, reason)| {
-                (
-                    i,
-                    OperationFailureInfo {
-                        reason,
-                        is_dependency_failure: false,
-                    },
-                )
-            })
-            .collect();
+        let op_failures = result.op_failures;
         if !result.affected_factories.is_empty() {
             power_sink(req.world_id, &result.affected_factories);
         }
         all_affected.extend(result.affected_factories.iter().copied());
 
-        // Atomic requests with any apply-time failure route back to the
-        // originator as a targeted rejection rather than broadcasting a
-        // partial `AppliedPowerTopology`. Mirrors `apply_pending_mutations_impl`.
+        // Atomic apply-time failures (only reachable via multi-client
+        // races inside a single tick, since `validate_power_topology_ops`
+        // rejects ingress-side) route back to the originator as a
+        // targeted rejection carrying the typed error.
         if req.commit_mode == CommitMode::Atomic && !op_failures.is_empty() {
             let (first_op_index, first_failure) = &op_failures[0];
             debug!(
                 "Atomic power-topology request_id={} on world {:?} rejected at tick {} \
-                 (op_index={}, reason={})",
-                req.request_id, req.world_id, apply_tick, first_op_index, first_failure.reason,
+                 (op_index={}, error={:?})",
+                req.request_id, req.world_id, apply_tick, first_op_index, first_failure,
             );
             rejections.push(ServerOutput::RejectPowerTopology {
                 client: req.originator,
                 rejection: PowerTopologyRejected {
                     request_id: req.request_id,
-                    error: PowerTopologyErrorKind::InvalidOperation {
-                        op_index: *first_op_index,
-                        reason: first_failure.reason.clone(),
-                    },
+                    error: first_failure.clone(),
                 },
             });
             continue;

@@ -367,7 +367,7 @@ fn power_topology_atomic_cross_world_connect_routes_rejection() {
         .expect("expected PowerTopologyRejected for request_id=1");
 
     match rejected {
-        factory_protocol::power_topology::PowerTopologyErrorKind::InvalidOperation {
+        factory_protocol::power_topology::PowerTopologyErrorKind::ApplyFailed {
             op_index,
             reason,
         } => {
@@ -378,7 +378,7 @@ fn power_topology_atomic_cross_world_connect_routes_rejection() {
                 reason,
             );
         }
-        other => panic!("expected InvalidOperation, got {:?}", other),
+        other => panic!("expected ApplyFailed, got {:?}", other),
     }
 
     // Atomic-mode apply-time failures do NOT broadcast AppliedPowerTopology.
@@ -657,15 +657,22 @@ fn power_topology_best_effort_partial_success() {
         "expected 2 power-node id mappings (ops 0 + 2 succeeded), got {:?}",
         applied.id_mappings.power_nodes,
     );
-    // Exactly one failure, at op index 1, naming NotAttached.
+    // Exactly one failure, at op index 1, naming NotAttached (via
+    // best-effort's ApplyFailed variant, since pre-apply validation only
+    // fires for Atomic).
     assert_eq!(applied.op_failures.len(), 1);
-    let (op_index, info) = &applied.op_failures[0];
+    let (op_index, kind) = &applied.op_failures[0];
     assert_eq!(*op_index, 1);
-    assert!(
-        info.reason.contains("NotAttached"),
-        "expected NotAttached in reason, got {}",
-        info.reason,
-    );
+    match kind {
+        factory_protocol::power_topology::PowerTopologyErrorKind::ApplyFailed {
+            reason, ..
+        } => assert!(
+            reason.contains("NotAttached"),
+            "expected NotAttached in reason, got {}",
+            reason,
+        ),
+        other => panic!("expected ApplyFailed, got {other:?}"),
+    }
 }
 
 /// Observed-factory cache sync: after a `PowerTopologyRequest` that

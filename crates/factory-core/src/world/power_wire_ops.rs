@@ -22,7 +22,7 @@
 
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, EnergyBufferId, PassiveConsumerId,
-    PassiveGeneratorId, PowerNodeId, PowerNodeRef, PoweredEntityId,
+    PassiveGeneratorId, PowerNodeId, PowerNodeRef, PoweredEntityId, SegmentId, WorldId,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -248,4 +248,69 @@ pub struct PowerIdMappings {
     pub energy_buffers: Vec<(u16, EnergyBufferId, u16)>,
     pub passive_consumers: Vec<(u16, PassiveConsumerId, u16)>,
     pub active_power_buffers: Vec<(u16, ActivePowerBufferId, u16)>,
+}
+
+// =============================================================================
+// Error kinds — shared between the validator, apply executor, and wire protocol
+// =============================================================================
+
+/// Which kind of power id a ref was pointing at — tags
+/// [`PowerTopologyErrorKind::StaleReference`] and
+/// [`PowerTopologyErrorKind::UnresolvedPendingInBatch`] with the
+/// originating entity family so clients can map back to the submitting
+/// op's ref type.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PowerIdKind {
+    PowerNode,
+    PassiveGenerator,
+    EnergyBuffer,
+    PassiveConsumer,
+    ActivePowerBuffer,
+}
+
+/// Categories of power-topology rejection errors.
+///
+/// Produced by the validator (pre-schedule and pre-apply) and by the
+/// apply executor's best-effort path. Re-exported from
+/// `factory-protocol::power_topology` for wire callers.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+#[non_exhaustive]
+pub enum PowerTopologyErrorKind {
+    /// The target world does not exist.
+    WorldNotFound { world_id: WorldId },
+    /// A ref in the request pointed at a different world than the request's
+    /// declared `world_id`. `op_index` is the position in `ops`.
+    CrossWorld {
+        op_index: u32,
+        ref_world: WorldId,
+        request_world: WorldId,
+    },
+    /// An entity attach/detach op named a segment whose world differs from
+    /// the request's `world_id`.
+    EntityCrossWorld {
+        op_index: u32,
+        segment: SegmentId,
+        request_world: WorldId,
+    },
+    /// A `PendingInBatch(index)` ref named an index past the number of
+    /// creation ops of that kind earlier in the request, or an index
+    /// whose creation op failed or was in-batch-removed.
+    UnresolvedPendingInBatch { op_index: u32, kind: PowerIdKind },
+    /// An `Existing` ref's claimed generation did not match the server's
+    /// per-slot sidecar, or the slot was freed without reuse.
+    StaleReference {
+        op_index: u32,
+        kind: PowerIdKind,
+        claimed_gen: u16,
+        actual_gen: Option<u16>,
+    },
+    /// An op failed structural validation (e.g., duplicate connection,
+    /// entity already attached, consumer not on a network).
+    InvalidOperation { op_index: u32, reason: String },
+    /// Structural failure from the underlying core apply path (typically
+    /// a race between two scheduled requests in the same tick).
+    ApplyFailed { op_index: u32, reason: String },
+    /// Client is not subscribed to the target world.
+    WorldNotAssigned { world_id: WorldId },
 }

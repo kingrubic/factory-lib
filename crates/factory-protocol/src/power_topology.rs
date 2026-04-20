@@ -15,15 +15,15 @@
 //!    in `ServerTick::power_topology_applied`.
 //! 4. All clients apply the same ops at the same tick (deterministic).
 
-use factory_types::{SegmentId, Ticks, WorldId};
+use factory_types::{Ticks, WorldId};
 use rkyv::{Archive, Deserialize, Serialize};
 
 pub use factory_core::world::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdMappings, PowerNodeIdRef, PowerTopologyOp,
+    PowerIdKind, PowerIdMappings, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
 };
 
-use crate::mutation::{CommitMode, OperationFailureInfo};
+use crate::mutation::CommitMode;
 
 // =============================================================================
 // Client → Server
@@ -96,9 +96,10 @@ pub struct AppliedPowerTopology {
     /// Pending→real id mappings for each creation op.
     pub id_mappings: PowerIdMappings,
     /// Per-op failures for best-effort commits. Each entry is
-    /// `(op_index, failure_info)` where `op_index` is the position in `ops`.
-    /// Empty for atomic commits.
-    pub op_failures: Vec<(u32, OperationFailureInfo)>,
+    /// `(op_index, error)` where `op_index` is the position in `ops`.
+    /// Empty for atomic commits (which reject pre-apply via the
+    /// validator and never produce a partial `AppliedPowerTopology`).
+    pub op_failures: Vec<(u32, PowerTopologyErrorKind)>,
 }
 
 // =============================================================================
@@ -114,58 +115,10 @@ pub struct PowerTopologyRejected {
     pub error: PowerTopologyErrorKind,
 }
 
-/// Categories of power-topology rejection errors.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-#[non_exhaustive]
-pub enum PowerTopologyErrorKind {
-    /// The target world does not exist.
-    WorldNotFound { world_id: WorldId },
-    /// A ref in the request pointed at a different world than the request's
-    /// declared `world_id`. `op_index` is the position in `ops`.
-    CrossWorld {
-        op_index: u32,
-        ref_world: WorldId,
-        request_world: WorldId,
-    },
-    /// An entity attach/detach op named a segment whose world differs from
-    /// the request's `world_id`.
-    EntityCrossWorld {
-        op_index: u32,
-        segment: SegmentId,
-        request_world: WorldId,
-    },
-    /// A `PendingInBatch(index)` ref named an index past the number of
-    /// creation ops of that kind earlier in the request.
-    UnresolvedPendingInBatch { op_index: u32, kind: PowerIdKind },
-    /// An `Existing` ref's claimed generation did not match the server's
-    /// per-slot sidecar, or the slot was freed without reuse.
-    StaleReference {
-        op_index: u32,
-        kind: PowerIdKind,
-        claimed_gen: u16,
-        actual_gen: Option<u16>,
-    },
-    /// An op failed structural validation (e.g., duplicate connection,
-    /// entity already attached, consumer not on a network).
-    InvalidOperation { op_index: u32, reason: String },
-    /// Structural failure from the underlying core apply path.
-    ApplyFailed { op_index: u32, reason: String },
-    /// Client is not subscribed to the target world.
-    WorldNotAssigned { world_id: WorldId },
-}
-
-/// Which kind of power id a ref was pointing at — used by
-/// [`PowerTopologyErrorKind::StaleReference`] and
-/// [`PowerTopologyErrorKind::UnresolvedPendingInBatch`].
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum PowerIdKind {
-    PowerNode,
-    PassiveGenerator,
-    EnergyBuffer,
-    PassiveConsumer,
-    ActivePowerBuffer,
-}
+// `PowerTopologyErrorKind` and `PowerIdKind` live in
+// `factory_core::world::power_wire_ops` so the validator and apply
+// executor can produce them directly. Re-exported at the top of this
+// module for protocol callers.
 
 #[cfg(test)]
 mod tests {
