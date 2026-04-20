@@ -261,6 +261,19 @@ impl ListenHost {
             .expect("ListenHost::observation_mut_unchecked: world id not present")
     }
 
+    /// Returns the core [`factory_core::world::WorldMut`] for `world_id`
+    /// bypassing [`ClientWorldMut`]'s render-cache sync. Power mutations that
+    /// require cache sync must pair this with
+    /// [`NetworkedClient::sync_factory_caches_after_mutation`] (or the APB
+    /// siblings) — see the power forwarders below.
+    fn core_world_mut_unchecked(&mut self, world_id: WorldId) -> factory_core::world::WorldMut<'_> {
+        self.client
+            .host_mut()
+            .universe_mut()
+            .world_mut(world_id)
+            .expect("ListenHost::core_world_mut_unchecked: world id not present")
+    }
+
     /// Returns a reference to the bare server sidecar.
     pub fn server(&self) -> &ServerSubsystem {
         &self.server
@@ -566,7 +579,7 @@ impl ListenHost {
 
     /// Creates a new (empty) power node in the specified world.
     pub fn add_power_node(&mut self, world: WorldId) -> PowerNodeRef {
-        let local = self.world_mut_unchecked(world).add_power_node();
+        let local = self.core_world_mut_unchecked(world).add_power_node();
         PowerNodeRef::new(world, local)
     }
 
@@ -576,7 +589,7 @@ impl ListenHost {
         world: WorldId,
         output_per_tick: CompactPower,
     ) -> PassiveGeneratorId {
-        self.world_mut_unchecked(world)
+        self.core_world_mut_unchecked(world)
             .add_passive_generator(output_per_tick)
     }
 
@@ -586,7 +599,8 @@ impl ListenHost {
         world: WorldId,
         id: PassiveGeneratorId,
     ) -> Result<CompactPower, PassiveGeneratorError> {
-        self.world_mut_unchecked(world).remove_passive_generator(id)
+        self.core_world_mut_unchecked(world)
+            .remove_passive_generator(id)
     }
 
     /// Attaches a passive generator to a power node.
@@ -595,7 +609,7 @@ impl ListenHost {
         id: PassiveGeneratorId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        self.world_mut_unchecked(node.world)
+        self.core_world_mut_unchecked(node.world)
             .attach_passive_generator(id, node)
     }
 
@@ -605,8 +619,14 @@ impl ListenHost {
         entity: PoweredEntityId,
         node: PowerNodeRef,
     ) -> Result<PowerAttachResult, PowerNodeError> {
-        self.world_mut_unchecked(node.world)
-            .attach_to_power_node(entity, node)
+        let world = node.world;
+        let result = self
+            .core_world_mut_unchecked(world)
+            .attach_to_power_node(entity, node)?;
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        self.client
+            .sync_factory_caches_after_mutation(world, &[factory_ref]);
+        Ok(result)
     }
 
     /// Detaches a powered entity from its power node.
@@ -615,7 +635,13 @@ impl ListenHost {
         world: WorldId,
         entity: PoweredEntityId,
     ) -> Result<PowerDetachResult, PowerNodeError> {
-        self.world_mut_unchecked(world).detach_from_power(entity)
+        let result = self
+            .core_world_mut_unchecked(world)
+            .detach_from_power(entity)?;
+        let PoweredEntityId::Factory(factory_ref) = entity;
+        self.client
+            .sync_factory_caches_after_mutation(world, &[factory_ref]);
+        Ok(result)
     }
 
     /// Connects two power nodes into the same network.
@@ -624,7 +650,13 @@ impl ListenHost {
         a: PowerNodeRef,
         b: PowerNodeRef,
     ) -> Result<PowerConnectionMutationResult, PowerNodeError> {
-        self.world_mut_unchecked(a.world).connect_power_nodes(a, b)
+        let world = a.world;
+        let result = self
+            .core_world_mut_unchecked(world)
+            .connect_power_nodes(a, b)?;
+        self.client
+            .sync_factory_caches_after_mutation(world, &result.affected_factories);
+        Ok(result)
     }
 
     /// Disconnects two power nodes.
@@ -633,8 +665,13 @@ impl ListenHost {
         a: PowerNodeRef,
         b: PowerNodeRef,
     ) -> Result<PowerDisconnectionMutationResult, PowerNodeError> {
-        self.world_mut_unchecked(a.world)
-            .disconnect_power_nodes(a, b)
+        let world = a.world;
+        let result = self
+            .core_world_mut_unchecked(world)
+            .disconnect_power_nodes(a, b)?;
+        self.client
+            .sync_factory_caches_after_mutation(world, &result.affected_factories);
+        Ok(result)
     }
 
     /// Creates a new active power buffer in the specified world.
@@ -644,18 +681,22 @@ impl ListenHost {
         capacity: CompactEnergy,
         charge_rate: CompactPower,
     ) -> ActivePowerBufferId {
-        self.world_mut_unchecked(world)
+        self.core_world_mut_unchecked(world)
             .add_active_power_buffer(capacity, charge_rate)
     }
 
-    /// Removes an active power buffer.
+    /// Removes an active power buffer. On success, drops the APB's observed
+    /// cache entry so later observers don't see stale state.
     pub fn remove_active_power_buffer(
         &mut self,
         world: WorldId,
         id: ActivePowerBufferId,
     ) -> Result<CompactEnergy, ActivePowerBufferError> {
-        self.world_mut_unchecked(world)
-            .remove_active_power_buffer(id)
+        let result = self
+            .core_world_mut_unchecked(world)
+            .remove_active_power_buffer(id)?;
+        self.client.drop_apb_cache_after_removal(world, id);
+        Ok(result)
     }
 
     /// Attaches an active power buffer to a power node.
@@ -664,19 +705,22 @@ impl ListenHost {
         id: ActivePowerBufferId,
         node: PowerNodeRef,
     ) -> Result<(), PowerNodeError> {
-        self.world_mut_unchecked(node.world)
+        self.core_world_mut_unchecked(node.world)
             .attach_active_power_buffer(id, node)
     }
 
-    /// Drains energy from an active power buffer.
+    /// Drains energy from an active power buffer. On success, re-syncs the
+    /// APB cache so interpolation restarts from the new baseline.
     pub fn drain_active_power_buffer(
         &mut self,
         world: WorldId,
         id: ActivePowerBufferId,
         amount: CompactEnergy,
     ) -> Result<(), ActivePowerBufferError> {
-        self.world_mut_unchecked(world)
-            .drain_active_power_buffer(id, amount)
+        self.core_world_mut_unchecked(world)
+            .drain_active_power_buffer(id, amount)?;
+        self.client.sync_apb_cache_after_mutation(world, id);
+        Ok(())
     }
 
     /// Observation cache for the listen-host's sole world's active power buffers.

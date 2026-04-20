@@ -149,7 +149,8 @@ use factory_protocol::power_topology::{
     PowerTopologyScheduled,
 };
 use factory_types::{
-    DroneNetworkId, SegmentId, SlotLimitConfigId, Ticks, TransportCostConfigId, WorldId,
+    ActivePowerBufferId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId, Ticks,
+    TransportCostConfigId, WorldId,
 };
 use tracing::{info, warn};
 
@@ -569,6 +570,55 @@ impl NetworkedClient {
     /// Returns a mutable reference to the client services.
     pub fn services_mut(&mut self) -> &mut ClientServices {
         &mut self.client.services
+    }
+
+    /// Re-syncs render caches for a batch of factories in one world after a
+    /// power / fluid mutation performed via the core [`factory_core::world::WorldMut`]
+    /// facade (e.g. from a listen-host forwarder).
+    ///
+    /// Networked game clients submit power mutations via
+    /// `world_mut(w)?.mutations().request_power_topology(...)` and receive
+    /// auto cache-sync from the wire-apply pump; this helper exists for
+    /// single-process listen-host callers that mutate synchronously.
+    pub fn sync_factory_caches_after_mutation(
+        &mut self,
+        world: WorldId,
+        affected_factories: &[FactoryRef],
+    ) {
+        self.client.services.sync_factory_caches_batch(
+            self.host.universe_mut(),
+            world,
+            affected_factories,
+        );
+    }
+
+    /// Re-syncs the active-power-buffer cache entry for `id` after a core
+    /// [`factory_core::world::WorldMut`] mutation (e.g. detach / drain). See
+    /// [`Self::sync_factory_caches_after_mutation`] for the rationale.
+    pub fn sync_apb_cache_after_mutation(&mut self, world: WorldId, id: ActivePowerBufferId) {
+        let tick = self.host.universe().current_tick();
+        self.client.services.sync_single_active_power_buffer(
+            world,
+            id,
+            self.host.universe_mut(),
+            tick,
+        );
+    }
+
+    /// Drops the active-power-buffer cache entry for `id` after a core
+    /// [`factory_core::world::WorldMut`] removal. See
+    /// [`Self::sync_factory_caches_after_mutation`] for the rationale.
+    pub fn drop_apb_cache_after_removal(&mut self, world: WorldId, id: ActivePowerBufferId) {
+        self.client
+            .services
+            .unobserve_active_power_buffer(world, id);
+        if let Some(cache) = self
+            .client
+            .services
+            .active_power_buffer_cache_opt_mut(world)
+        {
+            cache.remove(id);
+        }
     }
 
     /// Processes an input event and returns output events.

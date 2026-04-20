@@ -329,15 +329,23 @@ fn two_world_client_with_factory_in_a() -> (
 #[test]
 fn attach_to_power_node_cross_world_entity_returns_err() {
     // C1: a FactoryRef from world A passed to attach_to_power_node on
-    // world B's facade must be rejected before the underlying World::*
-    // call corrupts the power graph.
+    // world B must be rejected before the underlying power graph is
+    // corrupted. The check lives on the core `WorldMut` facade now that
+    // Phase 7 moved power mutations off `ClientWorldMut`.
     let (mut client, _world_a, world_b, _seg_a, _seg_b, factory_a) =
         two_world_client_with_factory_in_a();
 
-    let node_b_local = client.world_mut(world_b).unwrap().add_power_node();
+    let node_b_local = client
+        .host_mut()
+        .universe_mut()
+        .world_mut(world_b)
+        .unwrap()
+        .add_power_node();
     let node_b = PowerNodeRef::new(world_b, node_b_local);
 
     let result = client
+        .host_mut()
+        .universe_mut()
         .world_mut(world_b)
         .unwrap()
         .attach_to_power_node(PoweredEntityId::Factory(factory_a), node_b);
@@ -523,24 +531,16 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
     let world = client.sole_world().unwrap();
 
     // Power infra: node + generator + APB (capacity 10000, charge_rate 200).
-    let node_local = client.world_mut(world).unwrap().add_power_node();
-    let node = PowerNodeRef::new(world, node_local);
-    let pg = client.world_mut(world).unwrap().add_passive_generator(1000);
-    client
-        .world_mut(world)
-        .unwrap()
-        .attach_passive_generator(pg, node)
-        .unwrap();
-
-    let buf: ActivePowerBufferId = client
-        .world_mut(world)
-        .unwrap()
-        .add_active_power_buffer(10_000, 200);
-    client
-        .world_mut(world)
-        .unwrap()
-        .attach_active_power_buffer(buf, node)
-        .unwrap();
+    let buf = {
+        let mut w = client.host_mut().universe_mut().world_mut(world).unwrap();
+        let node_local = w.add_power_node();
+        let node = PowerNodeRef::new(world, node_local);
+        let pg = w.add_passive_generator(1000);
+        w.attach_passive_generator(pg, node).unwrap();
+        let buf: ActivePowerBufferId = w.add_active_power_buffer(10_000, 200);
+        w.attach_active_power_buffer(buf, node).unwrap();
+        buf
+    };
 
     // Observe the buffer so the cache populates.
     client
@@ -569,12 +569,17 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
         charge_at_sync
     );
 
-    // Detach -- this is the operation under test.
+    // Detach -- this is the operation under test. Bypasses the client
+    // facade (Phase 7 moved direct power ops off `ClientWorldMut`); the
+    // explicit APB cache resync mirrors what the old facade did.
     client
+        .host_mut()
+        .universe_mut()
         .world_mut(world)
         .unwrap()
         .detach_active_power_buffer(buf)
         .expect("detach should succeed");
+    client.sync_apb_cache_after_mutation(world, buf);
 
     // After detach + cache resync, fill_rate should be 0 (no satisfaction
     // because the buffer is offline). Charge interpolated 100 ticks forward
@@ -867,57 +872,30 @@ fn two_world_client_with_apb_each() -> (
         .add_world(WorldCoords::new(1, 0, 0));
 
     // World A infra: two APBs so world A's id space extends past world B's.
-    let node_a_local = client.world_mut(world_a).unwrap().add_power_node();
-    let node_a = PowerNodeRef::new(world_a, node_a_local);
-    let pg_a = client
-        .world_mut(world_a)
-        .unwrap()
-        .add_passive_generator(5000);
-    client
-        .world_mut(world_a)
-        .unwrap()
-        .attach_passive_generator(pg_a, node_a)
-        .unwrap();
-    let apb_a0: ActivePowerBufferId = client
-        .world_mut(world_a)
-        .unwrap()
-        .add_active_power_buffer(10_000, 200);
-    client
-        .world_mut(world_a)
-        .unwrap()
-        .attach_active_power_buffer(apb_a0, node_a)
-        .unwrap();
-    let apb_a1: ActivePowerBufferId = client
-        .world_mut(world_a)
-        .unwrap()
-        .add_active_power_buffer(30_000, 500);
-    client
-        .world_mut(world_a)
-        .unwrap()
-        .attach_active_power_buffer(apb_a1, node_a)
-        .unwrap();
+    let (apb_a0, apb_a1) = {
+        let mut w = client.host_mut().universe_mut().world_mut(world_a).unwrap();
+        let node_a_local = w.add_power_node();
+        let node_a = PowerNodeRef::new(world_a, node_a_local);
+        let pg_a = w.add_passive_generator(5000);
+        w.attach_passive_generator(pg_a, node_a).unwrap();
+        let apb_a0: ActivePowerBufferId = w.add_active_power_buffer(10_000, 200);
+        w.attach_active_power_buffer(apb_a0, node_a).unwrap();
+        let apb_a1: ActivePowerBufferId = w.add_active_power_buffer(30_000, 500);
+        w.attach_active_power_buffer(apb_a1, node_a).unwrap();
+        (apb_a0, apb_a1)
+    };
 
     // World B infra: single APB at capacity 20_000 (distinct from world A's).
-    let node_b_local = client.world_mut(world_b).unwrap().add_power_node();
-    let node_b = PowerNodeRef::new(world_b, node_b_local);
-    let pg_b = client
-        .world_mut(world_b)
-        .unwrap()
-        .add_passive_generator(1000);
-    client
-        .world_mut(world_b)
-        .unwrap()
-        .attach_passive_generator(pg_b, node_b)
-        .unwrap();
-    let apb_b: ActivePowerBufferId = client
-        .world_mut(world_b)
-        .unwrap()
-        .add_active_power_buffer(20_000, 400);
-    client
-        .world_mut(world_b)
-        .unwrap()
-        .attach_active_power_buffer(apb_b, node_b)
-        .unwrap();
+    let apb_b = {
+        let mut w = client.host_mut().universe_mut().world_mut(world_b).unwrap();
+        let node_b_local = w.add_power_node();
+        let node_b = PowerNodeRef::new(world_b, node_b_local);
+        let pg_b = w.add_passive_generator(1000);
+        w.attach_passive_generator(pg_b, node_b).unwrap();
+        let apb_b: ActivePowerBufferId = w.add_active_power_buffer(20_000, 400);
+        w.attach_active_power_buffer(apb_b, node_b).unwrap();
+        apb_b
+    };
 
     (client, world_a, world_b, apb_a0, apb_a1, apb_b)
 }
