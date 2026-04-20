@@ -315,14 +315,14 @@ fn power_topology_request_add_add_connect_applied() {
 }
 
 /// A `ConnectPowerNodes` op whose two endpoints live in different worlds
-/// must be rejected at apply time with `PowerNodeError::CrossWorldConnection`
-/// and never mutate either world's power graph. Phase 7 does not pre-schedule
-/// cross-world validation (no wire-ABA yet — Phase 7 follow-up #4), so the
-/// failure surfaces in `AppliedPowerTopology::op_failures` rather than as a
-/// targeted `RejectPowerTopology` (follow-up #2 will tighten atomic-mode
-/// routing).
+/// must be rejected at apply time with `PowerNodeError::CrossWorldConnection`.
+/// For `CommitMode::Atomic`, the apply pipeline emits a targeted
+/// `PowerTopologyRejected` back to the originator instead of broadcasting
+/// a partial `AppliedPowerTopology`. (Phase 7 does not pre-schedule
+/// cross-world validation — that's follow-up #4, blocked on per-slot
+/// power-id generation sidecars.)
 #[test]
-fn power_topology_cross_world_connect_fails_in_op_failures() {
+fn power_topology_atomic_cross_world_connect_routes_rejection() {
     let mut listen = ListenHost::new();
     let world_a = listen.sole_world().unwrap();
     let world_b = listen
@@ -355,26 +355,38 @@ fn power_topology_cross_world_connect_fails_in_op_failures() {
 
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
 
-    let applied = events
+    let rejected = events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            LocalClientEvent::PowerTopologyRejected {
+                request_id: 1,
+                error,
+            } => Some(error),
             _ => None,
         })
-        .expect("expected PowerTopologyApplied for request_id=1");
+        .expect("expected PowerTopologyRejected for request_id=1");
 
-    assert_eq!(
-        applied.op_failures.len(),
-        1,
-        "expected exactly one op failure, got {:?}",
-        applied.op_failures,
-    );
-    let (op_index, info) = &applied.op_failures[0];
-    assert_eq!(*op_index, 0);
+    match rejected {
+        factory_protocol::power_topology::PowerTopologyErrorKind::InvalidOperation {
+            op_index,
+            reason,
+        } => {
+            assert_eq!(*op_index, 0);
+            assert!(
+                reason.contains("CrossWorldConnection"),
+                "expected CrossWorldConnection in reason, got {}",
+                reason,
+            );
+        }
+        other => panic!("expected InvalidOperation, got {:?}", other),
+    }
+
+    // Atomic-mode apply-time failures do NOT broadcast AppliedPowerTopology.
     assert!(
-        info.reason.contains("CrossWorldConnection"),
-        "expected CrossWorldConnection in reason, got {}",
-        info.reason,
+        !events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1)),
+        "atomic failure must not produce an AppliedPowerTopology event",
     );
 
     // Both worlds' power graphs must still show the node as unconnected: no

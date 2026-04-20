@@ -1096,20 +1096,46 @@ fn handle_client_power_topology_impl(
     vec![ServerOutput::BroadcastPowerTopologyScheduled(scheduled)]
 }
 
+/// Outcome of the apply-pending-power-topology pass. Mirrors
+/// [`AppliedMutationsOutcome`] for the power-topology wire family: every
+/// successfully applied request (or best-effort request with per-op
+/// failures) is broadcast in `SendTick.power_topology_applied`; every
+/// *atomic* request whose apply produced failures is routed back to its
+/// submitter as a targeted [`ServerOutput::RejectPowerTopology`] instead.
+///
+/// Note: Phase 7 does not implement true atomic rollback ([follow-up #3]).
+/// Atomic apply-time failures leave the world in a partially-mutated state
+/// whose prefix of ops (those that succeeded before the failing op) has
+/// already committed. The rejection gives the originator a clear
+/// "your request was not fully applied" signal; a client-side "refetch
+/// world state" is the recovery path until rollback lands.
+struct AppliedPowerTopologyOutcome {
+    applied: Vec<AppliedPowerTopology>,
+    rejections: Vec<ServerOutput>,
+    affected_factories: Vec<FactoryRef>,
+}
+
 /// Apply all power-topology requests scheduled for the current tick
 /// (before `universe.run()`). Sibling to `apply_pending_mutations_impl`.
 fn apply_pending_power_topology_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
-) -> (Vec<AppliedPowerTopology>, Vec<FactoryRef>) {
+) -> AppliedPowerTopologyOutcome {
     let apply_tick = universe.current_tick() + 1;
 
     let requests = match server.pending_power_topology.remove(&apply_tick) {
         Some(r) => r,
-        None => return (vec![], vec![]),
+        None => {
+            return AppliedPowerTopologyOutcome {
+                applied: vec![],
+                rejections: vec![],
+                affected_factories: vec![],
+            };
+        }
     };
 
     let mut applied = Vec::with_capacity(requests.len());
+    let mut rejections: Vec<ServerOutput> = Vec::new();
     let mut all_affected: Vec<FactoryRef> = Vec::new();
 
     for req in requests {
@@ -1141,6 +1167,29 @@ fn apply_pending_power_topology_impl(
             .collect();
         all_affected.extend(result.affected_factories.iter().copied());
 
+        // Atomic requests with any apply-time failure route back to the
+        // originator as a targeted rejection rather than broadcasting a
+        // partial `AppliedPowerTopology`. Mirrors `apply_pending_mutations_impl`.
+        if req.commit_mode == CommitMode::Atomic && !op_failures.is_empty() {
+            let (first_op_index, first_failure) = &op_failures[0];
+            debug!(
+                "Atomic power-topology request_id={} on world {:?} rejected at tick {} \
+                 (op_index={}, reason={})",
+                req.request_id, req.world_id, apply_tick, first_op_index, first_failure.reason,
+            );
+            rejections.push(ServerOutput::RejectPowerTopology {
+                client: req.originator,
+                rejection: PowerTopologyRejected {
+                    request_id: req.request_id,
+                    error: PowerTopologyErrorKind::InvalidOperation {
+                        op_index: *first_op_index,
+                        reason: first_failure.reason.clone(),
+                    },
+                },
+            });
+            continue;
+        }
+
         debug!(
             "Applied power-topology request_id={} on world {:?} at tick {} ({} failures)",
             req.request_id,
@@ -1159,7 +1208,11 @@ fn apply_pending_power_topology_impl(
         });
     }
 
-    (applied, all_affected)
+    AppliedPowerTopologyOutcome {
+        applied,
+        rejections,
+        affected_factories: all_affected,
+    }
 }
 
 /// Free-function helper: run one simulation tick and collect outputs.
@@ -1182,8 +1235,11 @@ fn execute_tick_impl(
     // server + all clients. Segment mutations first, then power topology:
     // connects/disconnects can reach factories that a segment mutation
     // just added, but not the reverse.
-    let (power_topology_applied, _affected_factories) =
-        apply_pending_power_topology_impl(universe, server);
+    let AppliedPowerTopologyOutcome {
+        applied: power_topology_applied,
+        rejections: power_topology_rejections,
+        affected_factories: _affected_factories,
+    } = apply_pending_power_topology_impl(universe, server);
 
     // Run the simulation
     universe.run();
@@ -1220,6 +1276,8 @@ fn execute_tick_impl(
 
     // Apply-time mutation rejections (one per originating client).
     outputs.extend(apply_rejections);
+    // Apply-time power-topology rejections (atomic-mode apply failures).
+    outputs.extend(power_topology_rejections);
 
     // Drift detection — check after building tick outputs
     let drift_outputs = check_client_drift_impl(universe, server, current);
