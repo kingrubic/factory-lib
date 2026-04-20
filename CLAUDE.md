@@ -14,6 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Multiplayer](docs/claude/multiplayer.md) — lockstep model, tickrate decisions, deployment modes, prediction-as-overlay rationale
 - [ID Generation Sidecar](docs/claude/id-generation.md) — narrow IDs + per-array sidecars + `Validated*Ref` ingress (why not `{index, gen}` types)
 - [Scope Boundaries](docs/claude/scope-boundaries.md) — what this library does and does not do (sim only, not renderer)
+- [API Refactor Deferred](docs/claude/api-refactor-deferred.md) — tracked follow-ups from the api-design-refactor that were explicitly deferred; resolve-and-delete-entry convention
 
 ## Build and Test Commands
 

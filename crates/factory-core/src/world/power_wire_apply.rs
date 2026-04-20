@@ -152,12 +152,24 @@ pub fn apply_power_topology_ops(
                     .push((pending_index, local, 0));
             }
             PowerTopologyOp::RemovePowerNode { node } => {
-                let node = match resolve_node(node, &pending_nodes) {
-                    Ok(n) => n,
-                    Err(e) => fail!(e),
+                let (node_ref, pending_idx) = match *node {
+                    PowerNodeIdRef::Existing { node, .. } => (node, None),
+                    PowerNodeIdRef::PendingInBatch(n) => match pending_nodes
+                        .get(n as usize)
+                        .copied()
+                    {
+                        Some(Some(local)) => (PowerNodeRef::new(world_id, local), Some(n as usize)),
+                        _ => fail!(format!("unresolved PendingInBatch({n}) for power node")),
+                    },
                 };
-                if let Err(e) = world.remove_power_node(node) {
+                if let Err(e) = world.remove_power_node(node_ref) {
                     fail!(format!("{e:?}"));
+                }
+                // Invalidate the in-batch slot so a subsequent Pending(n) ref
+                // surfaces UnresolvedPendingInBatch rather than resolving
+                // against the freed (and possibly reused) slot.
+                if let Some(n) = pending_idx {
+                    pending_nodes[n] = None;
                 }
             }
             PowerTopologyOp::ConnectPowerNodes { a, b } => {
@@ -218,12 +230,22 @@ pub fn apply_power_topology_ops(
                     .push((pending_index, id, 0));
             }
             PowerTopologyOp::RemovePassiveGenerator { id } => {
-                let id = match resolve_gen(id, &pending_gens) {
-                    Ok(i) => i,
-                    Err(e) => fail!(e),
+                let (gen_id, pending_idx) = match *id {
+                    PassiveGeneratorIdRef::Existing { id, .. } => (id, None),
+                    PassiveGeneratorIdRef::PendingInBatch(n) => {
+                        match pending_gens.get(n as usize).copied() {
+                            Some(Some(id)) => (id, Some(n as usize)),
+                            _ => fail!(format!(
+                                "unresolved PendingInBatch({n}) for passive generator"
+                            )),
+                        }
+                    }
                 };
-                if let Err(e) = world.remove_passive_generator(id) {
+                if let Err(e) = world.remove_passive_generator(gen_id) {
                     fail!(format!("{e:?}"));
+                }
+                if let Some(n) = pending_idx {
+                    pending_gens[n] = None;
                 }
             }
             PowerTopologyOp::AttachPassiveGenerator { id, node } => {
@@ -258,12 +280,20 @@ pub fn apply_power_topology_ops(
                     .push((pending_index, id, 0));
             }
             PowerTopologyOp::RemoveEnergyBuffer { id } => {
-                let id = match resolve_buf(id, &pending_bufs) {
-                    Ok(i) => i,
-                    Err(e) => fail!(e),
+                let (buf_id, pending_idx) = match *id {
+                    EnergyBufferIdRef::Existing { id, .. } => (id, None),
+                    EnergyBufferIdRef::PendingInBatch(n) => {
+                        match pending_bufs.get(n as usize).copied() {
+                            Some(Some(id)) => (id, Some(n as usize)),
+                            _ => fail!(format!("unresolved PendingInBatch({n}) for energy buffer")),
+                        }
+                    }
                 };
-                if let Err(e) = world.remove_energy_buffer(id) {
+                if let Err(e) = world.remove_energy_buffer(buf_id) {
                     fail!(format!("{e:?}"));
+                }
+                if let Some(n) = pending_idx {
+                    pending_bufs[n] = None;
                 }
             }
             PowerTopologyOp::AttachEnergyBuffer { id, node } => {
@@ -298,12 +328,22 @@ pub fn apply_power_topology_ops(
                     .push((pending_index, id, 0));
             }
             PowerTopologyOp::RemovePassiveConsumer { id } => {
-                let id = match resolve_con(id, &pending_cons) {
-                    Ok(i) => i,
-                    Err(e) => fail!(e),
+                let (con_id, pending_idx) = match *id {
+                    PassiveConsumerIdRef::Existing { id, .. } => (id, None),
+                    PassiveConsumerIdRef::PendingInBatch(n) => {
+                        match pending_cons.get(n as usize).copied() {
+                            Some(Some(id)) => (id, Some(n as usize)),
+                            _ => fail!(format!(
+                                "unresolved PendingInBatch({n}) for passive consumer"
+                            )),
+                        }
+                    }
                 };
-                if let Err(e) = world.remove_passive_consumer(id) {
+                if let Err(e) = world.remove_passive_consumer(con_id) {
                     fail!(format!("{e:?}"));
+                }
+                if let Some(n) = pending_idx {
+                    pending_cons[n] = None;
                 }
             }
             PowerTopologyOp::AttachPassiveConsumer { id, node } => {
@@ -350,12 +390,22 @@ pub fn apply_power_topology_ops(
                     .push((pending_index, id, 0));
             }
             PowerTopologyOp::RemoveActivePowerBuffer { id } => {
-                let id = match resolve_apb(id, &pending_apbs) {
-                    Ok(i) => i,
-                    Err(e) => fail!(e),
+                let (apb_id, pending_idx) = match *id {
+                    ActivePowerBufferIdRef::Existing { id, .. } => (id, None),
+                    ActivePowerBufferIdRef::PendingInBatch(n) => {
+                        match pending_apbs.get(n as usize).copied() {
+                            Some(Some(id)) => (id, Some(n as usize)),
+                            _ => fail!(format!(
+                                "unresolved PendingInBatch({n}) for active power buffer"
+                            )),
+                        }
+                    }
                 };
-                if let Err(e) = world.remove_active_power_buffer(id) {
+                if let Err(e) = world.remove_active_power_buffer(apb_id) {
                     fail!(format!("{e:?}"));
+                }
+                if let Some(n) = pending_idx {
+                    pending_apbs[n] = None;
                 }
             }
             PowerTopologyOp::AttachActivePowerBuffer { id, node } => {
@@ -393,4 +443,77 @@ pub fn apply_power_topology_ops(
     }
 
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::world::Universe;
+    use crate::world::power_wire_ops::PowerTopologyOp;
+
+    #[test]
+    fn remove_invalidates_pending_slot_for_power_node() {
+        let mut universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let mut world = universe.world_mut(world_id).unwrap();
+
+        // [Add, Remove(Pending(0)), Connect(Pending(0), Pending(0))]
+        // The Connect resolves Pending(0) against the invalidated slot
+        // and must surface UnresolvedPendingInBatch rather than resolving
+        // against the freed (and possibly reused) slot.
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::RemovePowerNode {
+                node: PowerNodeIdRef::PendingInBatch(0),
+            },
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(0),
+            },
+        ];
+
+        let result = apply_power_topology_ops(&mut world, &ops);
+        assert_eq!(result.op_failures.len(), 1);
+        let (op_index, reason) = &result.op_failures[0];
+        assert_eq!(*op_index, 2);
+        assert!(
+            reason.contains("unresolved PendingInBatch"),
+            "expected unresolved-pending failure, got {reason}",
+        );
+    }
+
+    #[test]
+    fn remove_invalidates_pending_slot_for_passive_generator() {
+        let mut universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let mut world = universe.world_mut(world_id).unwrap();
+
+        let node_local = world.add_power_node();
+        let node = PowerNodeRef::new(world_id, node_local);
+
+        let ops = vec![
+            PowerTopologyOp::AddPassiveGenerator {
+                output_per_tick: 1000,
+            },
+            PowerTopologyOp::RemovePassiveGenerator {
+                id: PassiveGeneratorIdRef::PendingInBatch(0),
+            },
+            PowerTopologyOp::AttachPassiveGenerator {
+                id: PassiveGeneratorIdRef::PendingInBatch(0),
+                node: PowerNodeIdRef::Existing {
+                    node,
+                    generation: 0,
+                },
+            },
+        ];
+
+        let result = apply_power_topology_ops(&mut world, &ops);
+        assert_eq!(result.op_failures.len(), 1);
+        assert_eq!(result.op_failures[0].0, 2);
+        assert!(
+            result.op_failures[0]
+                .1
+                .contains("unresolved PendingInBatch")
+        );
+    }
 }
