@@ -15,7 +15,9 @@ use factory_client::factory_core::world::{FactorySpec, segment::Segment};
 use factory_client::factory_types::{FactoryId, PowerRole, WorldCoords};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
-use factory_protocol::power_topology::{PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest};
+use factory_protocol::power_topology::{
+    PassiveGeneratorIdRef, PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest,
+};
 
 fn empty_segment() -> Segment {
     Segment::new(
@@ -495,5 +497,161 @@ fn power_topology_disconnect_roundtrip_splits_network() {
         net_before,
         net_0_after,
         net_1_after,
+    );
+}
+
+/// Multi-op atomic request: create a passive generator and attach it to a
+/// pre-existing node, all in one wire request. Verifies the
+/// `PendingInBatch` → real-id resolution for `PassiveGeneratorIdRef`
+/// works across ops within a single batch and that the attach lands.
+#[test]
+fn power_topology_atomic_creation_chain_attaches_generator() {
+    let mut listen = ListenHost::new();
+    let world_id = listen.sole_world().unwrap();
+    let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
+
+    // Pre-existing node via the synchronous fixture path.
+    let node = listen.add_power_node(world_id);
+
+    let request = PowerTopologyRequest {
+        request_id: 1,
+        world_id,
+        ops: vec![
+            PowerTopologyOp::AddPassiveGenerator {
+                output_per_tick: 1000,
+            },
+            PowerTopologyOp::AttachPassiveGenerator {
+                id: PassiveGeneratorIdRef::PendingInBatch(0),
+                node: PowerNodeIdRef::Existing {
+                    node,
+                    generation: 0,
+                },
+            },
+        ],
+        op_metadata: vec![None, None],
+        commit_mode: CommitMode::Atomic,
+    };
+
+    let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    let applied = events
+        .iter()
+        .find_map(|e| match e {
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            _ => None,
+        })
+        .expect("expected PowerTopologyApplied for request_id=1");
+
+    assert_eq!(
+        applied.id_mappings.passive_generators.len(),
+        1,
+        "expected 1 passive-generator id mapping, got {:?}",
+        applied.id_mappings.passive_generators,
+    );
+    let (pending_idx, _gen_id, _gen) = applied.id_mappings.passive_generators[0];
+    assert_eq!(pending_idx, 0);
+    assert!(
+        applied.op_failures.is_empty(),
+        "expected no op failures (AttachPassiveGenerator resolved \
+         PendingInBatch(0) → real id and attached), got {:?}",
+        applied.op_failures,
+    );
+
+    // Verify the attach landed: the node's network now reports non-zero
+    // capacity sourced from the 1000 output_per_tick generator.
+    let universe = listen.client().universe();
+    let world = universe.world(world_id).unwrap();
+    let network = world
+        .network_for_node(node)
+        .expect("node must belong to a network");
+    let stats = world
+        .network_stats(network)
+        .expect("network should have stats");
+    assert!(
+        stats.capacity > 0,
+        "post-attach capacity should be non-zero, got {}",
+        stats.capacity,
+    );
+}
+
+/// `CommitMode::BestEffort`: three-op batch where the middle op (a
+/// `DetachPassiveConsumer` on a consumer that was never attached) fails.
+/// Ops 0 and 2 succeed, op 1 lands in `op_failures`.
+#[test]
+fn power_topology_best_effort_partial_success() {
+    let mut listen = ListenHost::new();
+    let world_id = listen.sole_world().unwrap();
+    let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
+
+    let request = PowerTopologyRequest {
+        request_id: 1,
+        world_id,
+        ops: vec![
+            // 0: succeeds — allocates a new power node.
+            PowerTopologyOp::AddPowerNode,
+            // 1: fails — consumer was never attached (AddPassiveConsumer does
+            //    not auto-attach), so DetachPassiveConsumer returns NotAttached.
+            PowerTopologyOp::AddPassiveConsumer { power: 500 },
+        ],
+        op_metadata: vec![None, None],
+        commit_mode: CommitMode::BestEffort,
+    };
+
+    // Setup: create the consumer first, then a second request performs the
+    // (add_node, detach_unattached, add_node_2) mix so op 1 fails and 0/2 pass.
+    let setup_events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    let setup_applied = setup_events
+        .iter()
+        .find_map(|e| match e {
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            _ => None,
+        })
+        .expect("setup applied");
+    assert!(setup_applied.op_failures.is_empty());
+    let (_, consumer_id, _) = setup_applied.id_mappings.passive_consumers[0];
+
+    let partial = PowerTopologyRequest {
+        request_id: 2,
+        world_id,
+        ops: vec![
+            // 0: succeeds — fresh node allocation.
+            PowerTopologyOp::AddPowerNode,
+            // 1: fails — consumer is not currently attached to any node.
+            PowerTopologyOp::DetachPassiveConsumer {
+                id: factory_protocol::power_topology::PassiveConsumerIdRef::Existing {
+                    id: consumer_id,
+                    generation: 0,
+                },
+            },
+            // 2: succeeds — another fresh node allocation.
+            PowerTopologyOp::AddPowerNode,
+        ],
+        op_metadata: vec![None, None, None],
+        commit_mode: CommitMode::BestEffort,
+    };
+
+    let events = listen.tick(vec![LocalClientRequest::PowerTopology(partial)]);
+    let applied = events
+        .iter()
+        .find_map(|e| match e {
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 2 => Some(a),
+            _ => None,
+        })
+        .expect("best-effort applied");
+
+    // Both AddPowerNode ops (indices 0 and 2) succeeded → 2 id mappings.
+    assert_eq!(
+        applied.id_mappings.power_nodes.len(),
+        2,
+        "expected 2 power-node id mappings (ops 0 + 2 succeeded), got {:?}",
+        applied.id_mappings.power_nodes,
+    );
+    // Exactly one failure, at op index 1, naming NotAttached.
+    assert_eq!(applied.op_failures.len(), 1);
+    let (op_index, info) = &applied.op_failures[0];
+    assert_eq!(*op_index, 1);
+    assert!(
+        info.reason.contains("NotAttached"),
+        "expected NotAttached in reason, got {}",
+        info.reason,
     );
 }
