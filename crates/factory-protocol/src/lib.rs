@@ -8,6 +8,7 @@
 //! Uses rkyv for zero-copy deserialization.
 
 pub mod mutation;
+pub mod power_topology;
 
 use factory_types::{
     ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DroneNetworkId,
@@ -16,6 +17,7 @@ use factory_types::{
     PowerConsumerRef, PowerNetworkId, RouterRef, SegmentId, StationRef, StorageRef, Ticks, WorldId,
 };
 use mutation::{AppliedMutation, MutationScheduled};
+use power_topology::{AppliedPowerTopology, PowerTopologyScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
 
 // =============================================================================
@@ -41,6 +43,12 @@ pub struct ServerTick {
     /// Mutations newly accepted by the server this tick, scheduled for a future `apply_at_tick`.
     /// Broadcast to all clients so they can queue them for deterministic application.
     pub mutations_scheduled: Vec<MutationScheduled>,
+    /// Power-topology requests that completed (were applied) at this tick.
+    /// Parallel to [`Self::mutations_applied`] for the power-topology wire family.
+    pub power_topology_applied: Vec<AppliedPowerTopology>,
+    /// Power-topology requests newly accepted by the server this tick.
+    /// Parallel to [`Self::mutations_scheduled`] for the power-topology wire family.
+    pub power_topology_scheduled: Vec<PowerTopologyScheduled>,
     /// Per-World authoritative checksums, emitted every
     /// `CHECKSUM_INTERVAL_TICKS` ticks (empty on off-cadence ticks).
     /// Each entry is `(WorldId, hash)` for the client's subscribed worlds.
@@ -465,6 +473,8 @@ mod tests {
             incoming_drone_flights: vec![],
             mutations_applied: vec![],
             mutations_scheduled: vec![],
+            power_topology_applied: vec![],
+            power_topology_scheduled: vec![],
             world_checksums: vec![],
         };
 

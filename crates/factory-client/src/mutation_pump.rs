@@ -12,8 +12,10 @@
 use std::collections::BTreeMap;
 
 use factory_core::world::Universe;
+use factory_core::world::apply_power_topology_ops;
 use factory_core::world::mutation::{CommitResult, RecipeChangeInfo};
 use factory_protocol::mutation::{MutationScheduled, apply_ops_to_mutation};
+use factory_protocol::power_topology::PowerTopologyScheduled;
 use factory_types::{FactoryId, FluidTankRef, SegmentId, Ticks};
 
 use crate::services::ClientServices;
@@ -157,6 +159,51 @@ pub(crate) fn apply_scheduled_mutations_impl(
                     segment_id,
                 );
             }
+        }
+    }
+}
+
+/// Drain power-topology requests scheduled to apply at the next tick
+/// boundary. Sibling to [`apply_scheduled_mutations_impl`] for the
+/// power-topology wire family.
+///
+/// Applies ops in order via [`apply_power_topology_ops`] and runs
+/// `sync_factory_caches_batch` on the affected factories so client-side
+/// render caches observe the post-apply power state.
+pub(crate) fn apply_scheduled_power_topology_impl(
+    universe: &mut Universe,
+    services: &mut ClientServices,
+    scheduled: &mut BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+) {
+    let apply_tick = universe.current_tick() + 1;
+    let requests = match scheduled.remove(&apply_tick) {
+        Some(r) => r,
+        None => return,
+    };
+
+    for req in &requests {
+        let Some(mut world_mut) = universe.world_mut(req.world_id) else {
+            tracing::warn!(
+                "Client power-topology request_id={}: world {:?} not found at tick {}",
+                req.request_id,
+                req.world_id,
+                apply_tick,
+            );
+            continue;
+        };
+        let result = apply_power_topology_ops(&mut world_mut, &req.ops);
+        tracing::debug!(
+            "Client applied power-topology request_id={} on world {:?} at tick {} ({} failures)",
+            req.request_id,
+            req.world_id,
+            apply_tick,
+            result.op_failures.len(),
+        );
+        // Resync factory caches for any factory whose power state may
+        // have changed. The sync is a no-op for factories that aren't
+        // currently observed.
+        if !result.affected_factories.is_empty() {
+            services.sync_factory_caches_batch(universe, req.world_id, &result.affected_factories);
         }
     }
 }

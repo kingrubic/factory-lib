@@ -48,7 +48,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use factory_core::world::{CommitResult, MutationError, Universe, UniverseSnapshot};
+use factory_core::world::{
+    CommitResult, MutationError, Universe, UniverseSnapshot, apply_power_topology_ops,
+};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
@@ -56,7 +58,11 @@ use factory_protocol::mutation::{
     WireValidationError, apply_ops_to_mutation, collect_wire_validation_failures,
     validate_wire_ops,
 };
-use factory_types::{SegmentId, Ticks, WorldId};
+use factory_protocol::power_topology::{
+    AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRejected,
+    PowerTopologyRequest, PowerTopologyScheduled,
+};
+use factory_types::{FactoryRef, SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
 
 /// Unique identifier for a connected client.
@@ -82,6 +88,11 @@ pub enum ServerInput {
     ClientMutation {
         client: ClientHandle,
         request: MutationRequest,
+    },
+    /// Client requests a world-scoped power-topology mutation.
+    ClientPowerTopology {
+        client: ClientHandle,
+        request: PowerTopologyRequest,
     },
     /// Client requests a resync because its locally-computed state hash
     /// diverged from a server-broadcast [`Universe::state_hash`] checksum (or
@@ -113,6 +124,9 @@ pub enum ServerOutput {
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
         mutations_applied: Vec<AppliedMutation>,
+        /// Power-topology requests applied this tick. Parallel to
+        /// [`Self::SendTick::mutations_applied`] for the power-topology wire family.
+        power_topology_applied: Vec<AppliedPowerTopology>,
         /// Authoritative `Universe::state_hash` entries at the end of this
         /// tick. Non-empty on every `CHECKSUM_INTERVAL_TICKS`-th tick, empty
         /// otherwise.
@@ -131,6 +145,8 @@ pub enum ServerOutput {
     },
     /// Broadcast a scheduled mutation to all clients.
     BroadcastMutationScheduled(MutationScheduled),
+    /// Broadcast a scheduled power-topology request to all clients.
+    BroadcastPowerTopologyScheduled(PowerTopologyScheduled),
     /// Send a full universe snapshot to a client (initial sync or resync).
     SendUniverseSnapshot {
         client: ClientHandle,
@@ -143,6 +159,11 @@ pub enum ServerOutput {
     RejectMutation {
         client: ClientHandle,
         rejection: MutationRejected,
+    },
+    /// Reject a power-topology request (sent only to originating client).
+    RejectPowerTopology {
+        client: ClientHandle,
+        rejection: PowerTopologyRejected,
     },
     /// Disconnect a client (drift timeout exceeded).
     DisconnectClient {
@@ -205,6 +226,28 @@ struct ScheduledMutation {
     /// Originating client. Carried through scheduling so that apply-time
     /// stale-ref failures can be routed back to the submitter as a
     /// `MutationRejected`, mirroring schedule-time rejection.
+    originator: ClientHandle,
+}
+
+/// A power-topology request that has been accepted and is waiting to be applied.
+///
+/// Phase 7 currently drops apply-time failures into the broadcast
+/// [`AppliedPowerTopology::op_failures`] rather than routing them as a
+/// targeted `RejectPowerTopology` back to `originator` the way segment
+/// mutations do. The field is retained so a future tightening of
+/// atomic-rollback semantics can route failures correctly without
+/// plumbing. `accepted_at_tick` / `apply_at_tick` / `commit_mode` are
+/// read once snapshot propagation for the power-topology queue lands
+/// (mirror of `build_snapshot_and_pending_mutations`).
+#[allow(dead_code)]
+struct ScheduledPowerTopology {
+    request_id: u64,
+    world_id: WorldId,
+    ops: Vec<PowerTopologyOp>,
+    op_metadata: Vec<Option<Vec<u8>>>,
+    accepted_at_tick: Ticks,
+    apply_at_tick: Ticks,
+    commit_mode: CommitMode,
     originator: ClientHandle,
 }
 
@@ -275,6 +318,11 @@ pub struct ServerSubsystem {
     clients: HashMap<ClientHandle, ClientState>,
     /// Mutations queued for future application, keyed by apply tick.
     pending_mutations: BTreeMap<Ticks, Vec<ScheduledMutation>>,
+    /// Power-topology requests queued for future application, keyed by
+    /// apply tick. Drained in the same pre-tick slot as
+    /// [`Self::pending_mutations`] so both families apply deterministically
+    /// at `apply_at_tick` before `universe.run()`.
+    pending_power_topology: BTreeMap<Ticks, Vec<ScheduledPowerTopology>>,
     /// Game-configurable delay function. Returns the number of ticks to delay
     /// before applying a mutation. Default: 1 (apply next tick).
     apply_delay_fn: Box<dyn Fn(&MutationRequest) -> Ticks>,
@@ -318,6 +366,7 @@ impl DedicatedServer {
             server: ServerSubsystem {
                 clients: HashMap::new(),
                 pending_mutations: BTreeMap::new(),
+                pending_power_topology: BTreeMap::new(),
                 apply_delay_fn: Box::new(|_| DEFAULT_APPLY_DELAY),
             },
         }
@@ -439,6 +488,7 @@ impl ServerSubsystem {
         Self {
             clients: HashMap::new(),
             pending_mutations: BTreeMap::new(),
+            pending_power_topology: BTreeMap::new(),
             apply_delay_fn,
         }
     }
@@ -617,6 +667,9 @@ impl<'a> ServerView<'a> {
             }
             ServerInput::ClientMutation { client, request } => {
                 handle_client_mutation_impl(self.universe, self.server, client, request)
+            }
+            ServerInput::ClientPowerTopology { client, request } => {
+                handle_client_power_topology_impl(self.universe, self.server, client, request)
             }
             ServerInput::ClientRequestResync {
                 client,
@@ -970,6 +1023,145 @@ fn handle_client_mutation_impl(
     vec![ServerOutput::BroadcastMutationScheduled(scheduled)]
 }
 
+/// Free-function helper: validate and schedule a client power-topology request.
+///
+/// Mirrors [`handle_client_mutation_impl`] for the world-scoped power-topology
+/// wire family. Unlike segment mutations, the request carries `world_id`
+/// at the top level; per-op refs in `PowerTopologyOp` name segments
+/// where relevant and the server's underlying `WorldMut::*` methods
+/// validate cross-world references on apply.
+fn handle_client_power_topology_impl(
+    universe: &Universe,
+    server: &mut ServerSubsystem,
+    client: ClientHandle,
+    request: PowerTopologyRequest,
+) -> Vec<ServerOutput> {
+    if !server.clients.contains_key(&client) {
+        warn!(
+            "Power-topology request from unknown client {:?}, request_id={}",
+            client, request.request_id
+        );
+        return vec![];
+    }
+
+    if universe.world(request.world_id).is_none() {
+        return vec![ServerOutput::RejectPowerTopology {
+            client,
+            rejection: PowerTopologyRejected {
+                request_id: request.request_id,
+                error: PowerTopologyErrorKind::WorldNotFound {
+                    world_id: request.world_id,
+                },
+            },
+        }];
+    }
+
+    // Per Phase 7 scope: no pre-schedule wire-ABA validation (the
+    // `generation` field on `*IdRef::Existing` is reserved for future
+    // use once #83 Part B lands power-id sidecars). World-scope validation
+    // happens at apply time via the underlying `WorldMut::*` methods.
+    let current = universe.current_tick();
+    let apply_at_tick = current + DEFAULT_APPLY_DELAY;
+
+    let scheduled = PowerTopologyScheduled {
+        request_id: request.request_id,
+        world_id: request.world_id,
+        ops: request.ops.clone(),
+        op_metadata: request.op_metadata.clone(),
+        accepted_at_tick: current,
+        apply_at_tick,
+        commit_mode: request.commit_mode,
+    };
+
+    server
+        .pending_power_topology
+        .entry(apply_at_tick)
+        .or_default()
+        .push(ScheduledPowerTopology {
+            request_id: request.request_id,
+            world_id: request.world_id,
+            ops: request.ops,
+            op_metadata: request.op_metadata,
+            accepted_at_tick: current,
+            apply_at_tick,
+            commit_mode: request.commit_mode,
+            originator: client,
+        });
+
+    debug!(
+        "Power-topology request_id={} from {:?} scheduled for tick {} (world {:?})",
+        scheduled.request_id, client, apply_at_tick, scheduled.world_id,
+    );
+
+    vec![ServerOutput::BroadcastPowerTopologyScheduled(scheduled)]
+}
+
+/// Apply all power-topology requests scheduled for the current tick
+/// (before `universe.run()`). Sibling to `apply_pending_mutations_impl`.
+fn apply_pending_power_topology_impl(
+    universe: &mut Universe,
+    server: &mut ServerSubsystem,
+) -> (Vec<AppliedPowerTopology>, Vec<FactoryRef>) {
+    let apply_tick = universe.current_tick() + 1;
+
+    let requests = match server.pending_power_topology.remove(&apply_tick) {
+        Some(r) => r,
+        None => return (vec![], vec![]),
+    };
+
+    let mut applied = Vec::with_capacity(requests.len());
+    let mut all_affected: Vec<FactoryRef> = Vec::new();
+
+    for req in requests {
+        // World may have been removed between schedule and apply (worlds
+        // are declared non-removable today, but the defensive check costs
+        // nothing and protects against future world-removal without a
+        // pipeline rewrite).
+        let Some(mut world_mut) = universe.world_mut(req.world_id) else {
+            warn!(
+                "Power-topology request_id={} scheduled for missing world {:?} at tick {}",
+                req.request_id, req.world_id, apply_tick,
+            );
+            continue;
+        };
+
+        let result = apply_power_topology_ops(&mut world_mut, &req.ops);
+        let op_failures: Vec<(u32, OperationFailureInfo)> = result
+            .op_failures
+            .into_iter()
+            .map(|(i, reason)| {
+                (
+                    i,
+                    OperationFailureInfo {
+                        reason,
+                        is_dependency_failure: false,
+                    },
+                )
+            })
+            .collect();
+        all_affected.extend(result.affected_factories.iter().copied());
+
+        debug!(
+            "Applied power-topology request_id={} on world {:?} at tick {} ({} failures)",
+            req.request_id,
+            req.world_id,
+            apply_tick,
+            op_failures.len(),
+        );
+
+        applied.push(AppliedPowerTopology {
+            request_id: req.request_id,
+            world_id: req.world_id,
+            ops: req.ops,
+            op_metadata: req.op_metadata,
+            id_mappings: result.id_mappings,
+            op_failures,
+        });
+    }
+
+    (applied, all_affected)
+}
+
 /// Free-function helper: run one simulation tick and collect outputs.
 ///
 /// Threads `cache_sink` down through mutation application so listen-mode can
@@ -984,6 +1176,14 @@ fn execute_tick_impl(
         applied,
         rejections: apply_rejections,
     } = apply_pending_mutations_impl(universe, server, cache_sink);
+
+    // Apply pending power-topology requests in the same pre-tick slot so
+    // both wire families observe a deterministic apply order across
+    // server + all clients. Segment mutations first, then power topology:
+    // connects/disconnects can reach factories that a segment mutation
+    // just added, but not the reverse.
+    let (power_topology_applied, _affected_factories) =
+        apply_pending_power_topology_impl(universe, server);
 
     // Run the simulation
     universe.run();
@@ -1013,6 +1213,7 @@ fn execute_tick_impl(
             tick: current,
             incoming_flights,
             mutations_applied: applied.clone(),
+            power_topology_applied: power_topology_applied.clone(),
             world_checksums: Arc::clone(&world_checksums),
         });
     }

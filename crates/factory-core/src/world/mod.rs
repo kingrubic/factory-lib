@@ -11,6 +11,8 @@ pub mod graph;
 pub mod mutation;
 mod orchestrator;
 mod power_api;
+pub mod power_wire_apply;
+pub mod power_wire_ops;
 mod ref_validation;
 pub mod segment;
 pub mod snapshot;
@@ -33,6 +35,11 @@ pub use mutation::{
 };
 pub use orchestrator::{
     AddSegmentError, InsertError, SegmentEntityError, Universe, World, WorldCountError,
+};
+pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops};
+pub use power_wire_ops::{
+    ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
+    PowerIdMappings, PowerNodeIdRef, PowerTopologyOp,
 };
 pub use ref_validation::StaleRefError;
 pub use segment::Segment;

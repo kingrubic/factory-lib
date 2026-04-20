@@ -86,6 +86,9 @@ use factory_client::{
     NetworkedClient,
 };
 use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationRequest};
+use factory_protocol::power_topology::{
+    AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyRequest,
+};
 use factory_server::{
     LISTEN_HOST_LOCAL_CLIENT, ServerInput, ServerOutput, ServerSubsystem, ServerView,
 };
@@ -121,6 +124,9 @@ pub enum LocalClientRequest {
     /// `ServerView::process(ServerInput::ClientMutation)` — the same
     /// pipeline a networked client's `MutationRequest` would take.
     Mutation(MutationRequest),
+    /// Request a world-scoped power-topology mutation. Routed through
+    /// `ServerView::process(ServerInput::ClientPowerTopology)`.
+    PowerTopology(PowerTopologyRequest),
     /// Force a resync. Listen-host shares memory with the server so in
     /// practice the local and server checksums always match and this
     /// variant is exercised only by tests, but it exists so the
@@ -157,6 +163,22 @@ pub enum LocalClientEvent {
     /// callers can rebind pending-ID references without spelunking
     /// through the client cache.
     MutationApplied(Box<AppliedMutation>),
+    /// The server accepted a previously-submitted
+    /// [`LocalClientRequest::PowerTopology`] and scheduled it for
+    /// `apply_at_tick`. Mirrors `MutationAccepted` for the power-topology
+    /// wire family.
+    PowerTopologyAccepted {
+        request_id: u64,
+        apply_at_tick: Ticks,
+    },
+    /// The server rejected a previously-submitted
+    /// [`LocalClientRequest::PowerTopology`].
+    PowerTopologyRejected {
+        request_id: u64,
+        error: PowerTopologyErrorKind,
+    },
+    /// The server applied a power-topology request at this tick.
+    PowerTopologyApplied(Box<AppliedPowerTopology>),
 }
 
 /// Top-level container for listen-host deployment: one process that runs both
@@ -340,6 +362,13 @@ impl ListenHost {
                         client: LISTEN_HOST_LOCAL_CLIENT,
                         request,
                     })
+                }
+                LocalClientRequest::PowerTopology(request) => {
+                    self.server_view()
+                        .process(ServerInput::ClientPowerTopology {
+                            client: LISTEN_HOST_LOCAL_CLIENT,
+                            request,
+                        })
                 }
                 LocalClientRequest::RequestResync {
                     at_tick,
@@ -880,11 +909,15 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 tick,
                 incoming_flights: _,
                 mutations_applied,
+                power_topology_applied,
                 world_checksums: _,
             } if client == LISTEN_HOST_LOCAL_CLIENT => {
                 events.push(LocalClientEvent::TickCompleted { tick });
                 for applied in mutations_applied {
                     events.push(LocalClientEvent::MutationApplied(Box::new(applied)));
+                }
+                for applied in power_topology_applied {
+                    events.push(LocalClientEvent::PowerTopologyApplied(Box::new(applied)));
                 }
             }
             ServerOutput::BroadcastMutationScheduled(scheduled) => {
@@ -893,10 +926,24 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     apply_at_tick: scheduled.apply_at_tick,
                 });
             }
+            ServerOutput::BroadcastPowerTopologyScheduled(scheduled) => {
+                events.push(LocalClientEvent::PowerTopologyAccepted {
+                    request_id: scheduled.request_id,
+                    apply_at_tick: scheduled.apply_at_tick,
+                });
+            }
             ServerOutput::RejectMutation { client, rejection }
                 if client == LISTEN_HOST_LOCAL_CLIENT =>
             {
                 events.push(LocalClientEvent::MutationRejected {
+                    request_id: rejection.request_id,
+                    error: rejection.error,
+                });
+            }
+            ServerOutput::RejectPowerTopology { client, rejection }
+                if client == LISTEN_HOST_LOCAL_CLIENT =>
+            {
+                events.push(LocalClientEvent::PowerTopologyRejected {
                     request_id: rejection.request_id,
                     error: rejection.error,
                 });
@@ -920,6 +967,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             | ServerOutput::SendWelcome { .. }
             | ServerOutput::SendUniverseSnapshot { .. }
             | ServerOutput::RejectMutation { .. }
+            | ServerOutput::RejectPowerTopology { .. }
             | ServerOutput::TickCompleted { .. } => {}
         }
     }

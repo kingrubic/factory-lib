@@ -15,6 +15,7 @@ use factory_client::factory_core::world::{FactorySpec, segment::Segment};
 use factory_client::factory_types::{FactoryId, PowerRole};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
+use factory_protocol::power_topology::{PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest};
 
 fn empty_segment() -> Segment {
     Segment::new(
@@ -247,4 +248,66 @@ fn listen_mode_mutation_applied_event_observed() {
 
     assert_eq!(accepted_ids, vec![1, 2, 3]);
     assert_eq!(applied_ids, vec![1, 2, 3]);
+}
+
+/// Smoke test for Phase 7 `PowerTopologyRequest` end-to-end:
+/// add two power nodes via pending-in-batch refs, connect them in the
+/// same request, and verify the resulting `AppliedPowerTopology`
+/// carries id mappings for both nodes and no op failures.
+#[test]
+fn power_topology_request_add_add_connect_applied() {
+    let mut listen = ListenHost::new();
+    let world_id = listen.sole_world().unwrap();
+    // A segment is needed so the world is non-empty; the power nodes
+    // themselves are world-scoped and don't require segment placement.
+    let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
+
+    let request = PowerTopologyRequest {
+        request_id: 1,
+        world_id,
+        ops: vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ],
+        op_metadata: vec![None, None, None],
+        commit_mode: CommitMode::Atomic,
+    };
+
+    // One tick does it all (same pattern as AddFactory test above): the
+    // server accepts + schedules for current+1, then `execute_tick_impl`
+    // drains pending at `apply_tick = current + 1` and applies inside the
+    // same `tick()` call.
+    let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::PowerTopologyAccepted { request_id: 1, .. }
+        )),
+        "expected PowerTopologyAccepted, got {events:?}"
+    );
+
+    let applied = events
+        .iter()
+        .find_map(|e| match e {
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            _ => None,
+        })
+        .expect("expected PowerTopologyApplied for request_id=1");
+
+    assert_eq!(
+        applied.id_mappings.power_nodes.len(),
+        2,
+        "expected 2 power-node id mappings (pending→real), got {:?}",
+        applied.id_mappings.power_nodes,
+    );
+    assert!(
+        applied.op_failures.is_empty(),
+        "expected no op failures, got {:?}",
+        applied.op_failures,
+    );
 }

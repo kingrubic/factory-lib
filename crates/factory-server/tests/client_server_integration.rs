@@ -134,6 +134,7 @@ impl TestHarness {
                     tick,
                     incoming_flights,
                     mutations_applied,
+                    power_topology_applied: _,
                     world_checksums,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
@@ -141,6 +142,7 @@ impl TestHarness {
                             tick: *tick,
                             incoming_flights: incoming_flights.clone(),
                             mutations_applied: mutations_applied.clone(),
+                            power_topology_applied: vec![],
                             world_checksums: world_checksums.clone(),
                         });
                         all_client_outputs.push((*handle, co));
@@ -899,12 +901,14 @@ fn dispatch_to_client_no_ack(
                 tick,
                 incoming_flights,
                 mutations_applied,
+                power_topology_applied: _,
                 world_checksums,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
                     mutations_applied: mutations_applied.clone(),
+                    power_topology_applied: vec![],
                     world_checksums: world_checksums.clone(),
                 });
             }
@@ -940,12 +944,14 @@ fn dispatch_to_client(
                 tick,
                 incoming_flights,
                 mutations_applied,
+                power_topology_applied: _,
                 world_checksums,
             } if *c == handle => {
                 let client_outputs = client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
                     mutations_applied: mutations_applied.clone(),
+                    power_topology_applied: vec![],
                     world_checksums: world_checksums.clone(),
                 });
                 for co in &client_outputs {
