@@ -655,3 +655,91 @@ fn power_topology_best_effort_partial_success() {
         info.reason,
     );
 }
+
+/// Observed-factory cache sync: after a `PowerTopologyRequest` that
+/// attaches a power-consuming factory to a generator-backed node, the
+/// client's `factory_cache` for that factory must reflect the post-apply
+/// satisfaction. `AppliedPowerTopology::affected_factories` is populated
+/// by the apply executor for each attach/detach/connect/disconnect op;
+/// the listen-host path relies on the segment's power orchestrator to
+/// flag `satisfaction_changed_bitmap` so `post_tick_sync` syncs the
+/// observed cache entry.
+#[test]
+fn power_topology_attach_syncs_observed_factory_cache() {
+    let mut listen = ListenHost::new();
+    let world_id = listen.sole_world().unwrap();
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
+
+    // Pre-observe factory id 0 so the cache populates as soon as the
+    // power orchestrator touches the factory.
+    listen
+        .services_mut()
+        .set_observed_factories(segment_id, &[FactoryId::new(0)]);
+
+    // Tick 1: create a power-consuming factory via the wire.
+    let add_factory = MutationRequest {
+        request_id: 10,
+        segment_id,
+        operations: vec![MutationOp::AddFactory {
+            spec: FactorySpec::without_recipe(PowerRole::Consumer { power: 1000 }, 0, 0, cfg),
+        }],
+        operation_metadata: vec![None],
+        commit_mode: CommitMode::Atomic,
+    };
+    listen.tick(vec![LocalClientRequest::Mutation(add_factory)]);
+
+    let factory = factory_client::factory_types::FactoryRef::new(segment_id, FactoryId::new(0));
+
+    // Tick 2: single atomic power-topology request — add node, add
+    // generator, attach generator to node, attach factory to node.
+    let attach_req = PowerTopologyRequest {
+        request_id: 11,
+        world_id,
+        ops: vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPassiveGenerator {
+                output_per_tick: 1000,
+            },
+            PowerTopologyOp::AttachPassiveGenerator {
+                id: PassiveGeneratorIdRef::PendingInBatch(0),
+                node: PowerNodeIdRef::PendingInBatch(0),
+            },
+            PowerTopologyOp::AttachToPowerNode {
+                entity: factory_client::factory_types::PoweredEntityId::Factory(factory),
+                node: PowerNodeIdRef::PendingInBatch(0),
+            },
+        ],
+        op_metadata: vec![None, None, None, None],
+        commit_mode: CommitMode::Atomic,
+    };
+    let events = listen.tick(vec![LocalClientRequest::PowerTopology(attach_req)]);
+    let applied = events
+        .iter()
+        .find_map(|e| match e {
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 11 => Some(a),
+            _ => None,
+        })
+        .expect("attach applied");
+    assert!(applied.op_failures.is_empty(), "{:?}", applied.op_failures);
+
+    // Run additional ticks so the segment's power orchestrator picks up
+    // the new attach, computes satisfaction, and marks the factory in
+    // `satisfaction_changed_bitmap` — which `post_tick_sync` syncs into
+    // the observed `factory_cache` entry.
+    for _ in 0..3 {
+        listen.tick(vec![]);
+    }
+
+    let cache = listen
+        .factory_cache(segment_id)
+        .expect("factory cache should exist after observe");
+    let entry = cache
+        .get(FactoryId::new(0))
+        .expect("cache entry should exist for observed factory");
+    assert!(
+        entry.power_satisfaction() > 0,
+        "post-attach power satisfaction should be non-zero, got {}",
+        entry.power_satisfaction(),
+    );
+}
