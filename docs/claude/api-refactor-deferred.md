@@ -9,14 +9,6 @@ in the same commit as the fix.
 
 ## From the Phase 7 review follow-up (commits `667b822`..`dc2f00c`)
 
-### Style / ergonomic cleanups
-
-**S6 — `core_world_mut_unchecked` naming on `ListenHost`.**
-"Unchecked" conventionally reads as "invariant checks skipped"; here it
-means "panics on missing world + bypasses render-cache sync". Doc-clarify
-the second half so callers don't reach for it as a faster-than-`world_mut`
-shortcut.
-
 ### Design
 
 **D3 — `ClientWorldMut` carries 6 lifetime-bound borrows.**

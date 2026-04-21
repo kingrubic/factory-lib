@@ -261,11 +261,23 @@ impl ListenHost {
             .expect("ListenHost::observation_mut_unchecked: world id not present")
     }
 
-    /// Returns the core [`factory_core::world::WorldMut`] for `world_id`
-    /// bypassing [`ClientWorldMut`]'s render-cache sync. Power mutations that
-    /// require cache sync must pair this with
-    /// [`NetworkedClient::sync_factory_caches_after_mutation`] (or the APB
-    /// siblings) — see the power forwarders below.
+    /// Returns the core [`factory_core::world::WorldMut`] for `world_id`.
+    ///
+    /// The `_unchecked` suffix here is a pair of convenience guarantees, not
+    /// a skipped-invariants warning:
+    ///
+    /// 1. **Panics on missing world** (rather than returning `Option`) — all
+    ///    callers already hold a `world_id` that came out of
+    ///    `self.client.host_mut().universe_mut()`, so a missing world would
+    ///    be a programmer error, not a runtime condition.
+    /// 2. **Bypasses `ClientWorldMut`'s render-cache sync.** Power
+    ///    mutations that require cache sync must pair this with
+    ///    [`NetworkedClient::sync_factory_caches_after_mutation`] (or the
+    ///    APB siblings) — see the power forwarders below.
+    ///
+    /// This method is private precisely so external callers can't reach
+    /// for it as a faster-than-`world_mut` shortcut and forget the cache
+    /// sync. Prefer [`ClientWorldMut`] outside the forwarders.
     fn core_world_mut_unchecked(&mut self, world_id: WorldId) -> factory_core::world::WorldMut<'_> {
         self.client
             .host_mut()
