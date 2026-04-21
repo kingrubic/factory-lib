@@ -30,17 +30,6 @@ error vs. ingress error). Adding a projected entity-attachment map
 and network-graph union-find to the validator's `ProjectedState`
 would close this.
 
-### Pump robustness
-
-**D7 — Client pump orphans scheduled ops when `current_tick` skips past
-`apply_at_tick`.** Both `apply_scheduled_mutations_impl` (segment) and
-`apply_scheduled_power_topology_impl` (power-topology) use
-`scheduled.remove(&(current_tick + 1))`. If snapshot rehydration plants
-a request at `apply_at_tick = N` while the client universe is already at
-`N+2` (possible after a resync race), the entry never fires or GCs.
-Fix: `range(..=apply_tick).collect()` + drain, or warn+discard strictly-
-past entries. Needs companion segment-mutation pump fix in the same PR.
-
 ## Previously deferred Phase 7 items (pre-existing)
 
 **Phase 7 f/u #3 — True atomic rollback.**

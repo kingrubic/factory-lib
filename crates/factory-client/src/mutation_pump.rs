@@ -114,6 +114,35 @@ pub(crate) fn apply_commit_cache_effects_impl(
     }
 }
 
+/// Drain all entries in `scheduled` whose key is `<= apply_tick`.
+///
+/// Ordinary case: exactly the `apply_tick` bucket fires. But if snapshot
+/// rehydration plants a request at `apply_at_tick = N` while the client
+/// universe is already past `N` (possible after a resync race), the entry
+/// would be orphaned by a plain `scheduled.remove(&apply_tick)`. We
+/// range-drain instead and warn on strictly-past entries — they still run
+/// at `apply_tick`, which is the closest we can do without time-travel.
+fn drain_due_scheduled<T>(
+    scheduled: &mut BTreeMap<Ticks, Vec<T>>,
+    apply_tick: Ticks,
+    kind: &'static str,
+) -> Vec<T> {
+    let due_ticks: Vec<Ticks> = scheduled.range(..=apply_tick).map(|(&t, _)| t).collect();
+    let mut out = Vec::new();
+    for t in due_ticks {
+        if let Some(v) = scheduled.remove(&t) {
+            if t < apply_tick {
+                tracing::warn!(
+                    "Client draining stale scheduled {kind} planted at tick {t} (now applying at {apply_tick}); \
+                     likely a snapshot-rehydration race",
+                );
+            }
+            out.extend(v);
+        }
+    }
+    out
+}
+
 /// Drain any mutations scheduled to apply at the next tick boundary.
 ///
 /// Called from `ClientView::tick_local` before the local universe runs so
@@ -124,10 +153,10 @@ pub(crate) fn apply_scheduled_mutations_impl(
     scheduled: &mut BTreeMap<Ticks, Vec<MutationScheduled>>,
 ) {
     let apply_tick = universe.current_tick() + 1;
-    let mutations = match scheduled.remove(&apply_tick) {
-        Some(m) => m,
-        None => return,
-    };
+    let mutations = drain_due_scheduled(scheduled, apply_tick, "mutations");
+    if mutations.is_empty() {
+        return;
+    }
 
     for mutation in &mutations {
         let segment_id = mutation.segment_id;
@@ -176,10 +205,10 @@ pub(crate) fn apply_scheduled_power_topology_impl(
     scheduled: &mut BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
 ) {
     let apply_tick = universe.current_tick() + 1;
-    let requests = match scheduled.remove(&apply_tick) {
-        Some(r) => r,
-        None => return,
-    };
+    let requests = drain_due_scheduled(scheduled, apply_tick, "power-topology requests");
+    if requests.is_empty() {
+        return;
+    }
 
     for req in &requests {
         let Some(mut world_mut) = universe.world_mut(req.world_id) else {
@@ -205,5 +234,53 @@ pub(crate) fn apply_scheduled_power_topology_impl(
         if !result.affected_factories.is_empty() {
             services.sync_factory_caches_batch(universe, req.world_id, &result.affected_factories);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_due_fires_exact_tick() {
+        let mut map: BTreeMap<Ticks, Vec<u32>> = BTreeMap::new();
+        map.insert(10, vec![1, 2]);
+        let out = drain_due_scheduled(&mut map, 10, "test");
+        assert_eq!(out, vec![1, 2]);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn drain_due_skips_future_ticks() {
+        let mut map: BTreeMap<Ticks, Vec<u32>> = BTreeMap::new();
+        map.insert(10, vec![1]);
+        map.insert(20, vec![2]);
+        let out = drain_due_scheduled(&mut map, 10, "test");
+        assert_eq!(out, vec![1]);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&20), Some(&vec![2]));
+    }
+
+    #[test]
+    fn drain_due_also_fires_stale_entries() {
+        // Simulates the D7 scenario: an entry was planted at tick 5 but the
+        // pump didn't run until the local universe was at tick 10+1. The
+        // stale entry must still drain (or it orphans) and fire alongside
+        // the current bucket.
+        let mut map: BTreeMap<Ticks, Vec<u32>> = BTreeMap::new();
+        map.insert(5, vec![100]);
+        map.insert(11, vec![200]);
+        let out = drain_due_scheduled(&mut map, 11, "test");
+        assert_eq!(out, vec![100, 200]);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn drain_due_empty_returns_empty_and_leaves_map_untouched() {
+        let mut map: BTreeMap<Ticks, Vec<u32>> = BTreeMap::new();
+        map.insert(20, vec![1]);
+        let out = drain_due_scheduled(&mut map, 10, "test");
+        assert!(out.is_empty());
+        assert_eq!(map.len(), 1);
     }
 }
