@@ -217,7 +217,7 @@ macro_rules! id_ref {
             /// Resolve against the pending→real map built during `commit()`.
             ///
             /// Returns `None` when the ref names a pending entity whose add op
-            /// failed (in best-effort mode) or has not been processed yet.
+            /// failed as a Direct failure or has not been processed yet.
             pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
                 match self {
                     Self::Existing { id, .. } => Some(*id),
@@ -334,7 +334,7 @@ macro_rules! builder_ref {
             /// Resolve against the pending->real map built during `commit()`.
             ///
             /// Returns `None` when the ref names a pending entity whose add op
-            /// failed (in best-effort mode) or has not been processed yet.
+            /// failed as a Direct failure or has not been processed yet.
             pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
                 match self {
                     Self::Existing(id) => Some(*id),
@@ -2880,182 +2880,73 @@ impl<'a> SegmentMutation<'a> {
     /// Panics under `--features sanity-check` if the segment contains entities
     /// with other config IDs. Prefer [`commit`] with the real registry in
     /// production code and tests that register custom configs.
-    pub fn commit_default(self) -> Result<CommitResult, MutationError> {
+    // Result is wide (~1.4 KB): `CommitResult` on the Ok side already
+    // carries ~30 HashMap/Vec fields, so shrinking Err doesn't help the
+    // Result's stack footprint — it's dominated by Ok. We rely on NRVO
+    // to elide the return copy. Allow the lint at the declaration site
+    // so new Err fields would re-open the discussion if they ever
+    // landed.
+    #[allow(clippy::result_large_err)]
+    pub fn commit_default(self) -> Result<CommitResult, CommitFailures> {
         let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
         self.commit(&registry)
     }
 
-    /// Convenience best-effort commit using an unlimited slot-limit registry.
+    /// Applies all pending changes.
     ///
-    /// Suitable for tests and examples that only use `SlotLimitConfigId(0)`.
-    pub fn commit_best_effort_default(self) -> BestEffortCommitResult {
-        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
-        self.commit_best_effort(&registry)
+    /// The commit walks every op independently. Ops that fail directly
+    /// produce a [`FailureKind::Direct`] entry in
+    /// [`CommitFailures::failures`]; ops whose pending ref depends on
+    /// an earlier failed add produce a [`FailureKind::DependencyFailed`]
+    /// cascade. Ops that would succeed are applied regardless of earlier
+    /// failures, so the segment reflects everything that committed cleanly.
+    ///
+    /// Returns:
+    /// - `Ok(CommitResult)` if every op applied without error.
+    /// - `Err(CommitFailures)` if any op failed. `CommitFailures`
+    ///   carries the failure list and the partial [`CommitResult`] for
+    ///   the ops that did succeed — use it for diagnostics or to
+    ///   construct a client-side inverse-op batch.
+    ///
+    /// The segment is always left in a valid state after this call, whether
+    /// the result is `Ok` or `Err`.
+    ///
+    /// The `registry` is used to resolve slot-limit configs for initial
+    /// storage contents and sanity checking. Use
+    /// `universe.slot_limit_registry()` in production, or the registry
+    /// used to build the segment in tests.
+    ///
+    /// **Note on repeated `DependencyFailed` entries**: every op in the
+    /// batch that references a failed pending ref emits its own
+    /// `DependencyFailed` failure — the batch preserves op-order in
+    /// `failures` rather than deduping. A batch like
+    /// `AddFactory(bad) + DisconnectFluidInput(pending) + RemoveFactory(pending)`
+    /// produces three entries: one `Direct` (AddFactory) and two
+    /// `DependencyFailed`. Callers that need a per-ref cascade summary
+    /// should dedupe by the root `op_index` themselves.
+    // See `commit_default` for the rationale behind the lint allow.
+    #[allow(clippy::result_large_err)]
+    pub fn commit(
+        self,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Result<CommitResult, CommitFailures> {
+        let (result, failures) = self.commit_inner(registry);
+        if failures.is_empty() {
+            Ok(result)
+        } else {
+            Err(CommitFailures {
+                failures,
+                partial_result: result,
+            })
+        }
     }
 
-    /// Applies all pending changes atomically.
-    ///
-    /// The `registry` is used to resolve slot limit configs for initial storage
-    /// contents and sanity checking. Use `universe.slot_limit_registry()` in
-    /// production, or the registry used to build the segment in tests.
-    ///
-    /// On success:
-    /// - All additions are applied first (factories, storages, edges, routers)
-    /// - All removals are applied second
-    /// - The segment's execution order is recomputed
-    ///
-    /// On error:
-    /// - No changes are applied
-    /// - The mutation handle is consumed (changes are lost)
-    pub fn commit(self, registry: &SlotLimitConfigRegistry) -> Result<CommitResult, MutationError> {
-        let mut result = CommitResult::default();
-        let segment = self.segment;
-        let ops = categorize_operations(self.pending);
-        let mut routers_to_wake: Vec<RouterId> = Vec::new();
-        let mut factories_to_wake: Vec<FactoryId> = Vec::new();
-
-        for (_, pending_id, spec) in ops.factory_adds {
-            add_factory_to_segment(segment, pending_id, spec, registry, &mut result)?;
-        }
-        for (_, pending_id, spec) in ops.storage_adds {
-            add_storage_to_segment(segment, pending_id, spec, registry, &mut result)?;
-        }
-        for (_, pending_id, spec) in ops.station_adds {
-            add_station_to_segment(segment, pending_id, spec, &mut result);
-        }
-        for (_, pending_id) in ops.fluid_node_adds {
-            add_fluid_node_to_segment(segment, pending_id, &mut result);
-        }
-        for (_, pending_id, node, capacity) in ops.tank_adds {
-            apply_tank_add(segment, pending_id, node, capacity, &mut result)?;
-        }
-        for (_, pending_id, rate) in ops.fluid_source_adds {
-            apply_passive_fluid_source_add(segment, pending_id, rate, &mut result)?;
-        }
-        for (_, source_ref, node_ref) in ops.fluid_source_attaches {
-            apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)?;
-        }
-        // Factory fluid port ops. Two constraints stack here:
-        //
-        //   (a) Disconnects run before connects so a same-batch "port move"
-        //       (disconnect old + connect new on the same port) succeeds
-        //       atomically. Without this, the connect would see the old
-        //       attachment and fail `AlreadyAttached`.
-        //
-        //   (b) Both blocks run before `removals` because
-        //       `apply_removal::Factory` cascades a full fluid-port detach
-        //       (tombstones buffers, clears network membership). If an
-        //       explicit `DisconnectFluidInput(f) + RemoveFactory(f)` pair
-        //       ran disconnect AFTER removal, the cascade would tombstone
-        //       `f` first and the explicit disconnect would abort with
-        //       `FactoryNotFound` — aborting the whole commit. See
-        //       `test_same_batch_disconnect_then_remove_factory_succeeds`.
-        for (_, factory, port) in ops.fluid_port_input_disconnects {
-            apply_fluid_port_input_disconnect(segment, factory, port, &mut result)?;
-        }
-        for (_, factory, port) in ops.fluid_port_output_disconnects {
-            apply_fluid_port_output_disconnect(segment, factory, port, &mut result)?;
-        }
-        for (_, factory, port, node) in ops.fluid_port_input_connects {
-            apply_fluid_port_input_connect(segment, factory, port, node, &mut result)?;
-        }
-        for (_, factory, port, node) in ops.fluid_port_output_connects {
-            apply_fluid_port_output_connect(segment, factory, port, node, &mut result)?;
-        }
-        for (_, pending_id, spec) in ops.router_adds {
-            add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
-        }
-        for (_, pending_id, spec) in ops.edge_adds {
-            add_edge_to_segment(
-                segment,
-                pending_id,
-                spec,
-                &mut result,
-                registry,
-                &mut routers_to_wake,
-                &mut factories_to_wake,
-            )
-            .map_err(|e| e.error)?;
-        }
-        for (_, recipe_op) in ops.recipe_ops {
-            apply_recipe_op(segment, recipe_op, registry, &mut result)?;
-        }
-        for (_, belt_id, end, amount, is_extend) in ops.belt_modifications {
-            apply_belt_modification(segment, belt_id, end, amount, is_extend, &mut result)?;
-        }
-        for (_, removal_op) in ops.removals {
-            apply_removal(segment, removal_op, &mut result);
-        }
-        for (_, source_ref) in ops.fluid_source_detaches {
-            apply_passive_fluid_source_detach(segment, source_ref, &mut result)?;
-        }
-        for (_, source_ref) in ops.fluid_source_removals {
-            apply_passive_fluid_source_removal(segment, source_ref, &mut result)?;
-        }
-        for (_, tank_ref) in ops.tank_removals {
-            apply_tank_removal(segment, tank_ref, &mut result)?;
-        }
-        for (_, node_ref) in ops.fluid_node_removals {
-            apply_fluid_node_removal(segment, node_ref, &mut result)?;
-        }
-        for (_, a, b) in ops.fluid_node_connects {
-            apply_fluid_node_connect(segment, a, b, &mut result)?;
-        }
-        for (_, a, b) in ops.fluid_node_disconnects {
-            apply_fluid_node_disconnect(segment, a, b, &mut result)?;
-        }
-        // Two-pass reconnections for atomicity. `resolve_reconnect` returns
-        // `None` when the belt ref points at a pending `AddEdge` that didn't
-        // produce a real belt (best-effort mode only — in atomic mode any
-        // add failure aborts the whole commit before we get here).
-        let mut resolved = Vec::with_capacity(ops.reconnects.len());
-        for (_, belt_ref, new_from, new_to) in ops.reconnects {
-            if let Some(r) = resolve_reconnect(segment, belt_ref, &new_from, &new_to, &result)? {
-                resolved.push(r);
-            }
-        }
-        for r in resolved {
-            apply_resolved_reconnect(
-                segment,
-                r,
-                &mut result,
-                registry,
-                &mut routers_to_wake,
-                &mut factories_to_wake,
-            );
-        }
-        for (_, router_ref, belt_ref, target) in ops.port_reassignments {
-            apply_port_reassignment(
-                segment,
-                router_ref,
-                belt_ref,
-                target,
-                &result,
-                &mut routers_to_wake,
-            )?;
-        }
-        finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
-        Ok(result)
-    }
-
-    /// Applies all pending changes in best-effort mode.
-    ///
-    /// Unlike [`commit()`], this method does not abort on error. Each operation
-    /// is attempted independently; failures are collected and returned alongside
-    /// the successful results. Operations that depend on a failed predecessor
-    /// (e.g., an edge whose source factory failed to add) are skipped with a
-    /// `DependencyFailed` failure kind.
-    ///
-    /// The segment is always left in a valid state after this call.
-    ///
-    /// **Note on repeated `DependencyFailed` entries**: every op in the batch
-    /// that references a failed pending ref emits its own `DependencyFailed`
-    /// failure — the batch preserves op-order in `failures` rather than
-    /// deduping. A batch like `AddFactory(bad) + DisconnectFluidInput(pending)
-    /// + RemoveFactory(pending)` produces three entries: one `Direct`
-    /// (AddFactory) and two `DependencyFailed`. Callers that need a per-ref
-    /// cascade summary should dedupe by the root `op_index` themselves.
-    pub fn commit_best_effort(self, registry: &SlotLimitConfigRegistry) -> BestEffortCommitResult {
+    /// Internal: shared commit pipeline used by [`commit`]. Returns the
+    /// `CommitResult` plus per-op failures (empty on full success).
+    fn commit_inner(
+        self,
+        registry: &SlotLimitConfigRegistry,
+    ) -> (CommitResult, Vec<(usize, OperationFailure)>) {
         let mut result = CommitResult::default();
         let mut failures = Vec::new();
         let segment = self.segment;
@@ -3242,8 +3133,8 @@ impl<'a> SegmentMutation<'a> {
         }
         for (op_index, recipe_op) in ops.recipe_ops {
             // If the target factory's pending add failed, report a
-            // dependency failure so best-effort callers see the cascade
-            // explicitly (symmetric with edge_adds / reconnects).
+            // dependency failure so callers see the cascade explicitly
+            // (symmetric with edge_adds / reconnects).
             let factory_ref = recipe_op.factory_ref();
             if let Some(dep_error) = factory_ref_dep_failed(&factory_ref, &failed_factories) {
                 failures.push((
@@ -3458,24 +3349,81 @@ impl<'a> SegmentMutation<'a> {
             }
         }
         finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
-        BestEffortCommitResult { result, failures }
+        (result, failures)
     }
 }
 
 // =============================================================================
-// Best-effort commit result types
+// Commit result types
 // =============================================================================
 
-/// Result of a best-effort commit.
+/// Failure case returned by [`SegmentMutation::commit`] when any op in the
+/// batch failed.
+///
+/// Carries the full list of per-op failures plus the partial
+/// [`CommitResult`] for the ops that *did* commit. Clients that want to
+/// build an inverse-op batch use `partial_result` to find out which real
+/// ids were allocated; tests that want to assert on specific failures
+/// iterate `failures`.
 #[derive(Debug, Clone)]
-pub struct BestEffortCommitResult {
-    /// The successful commit result (ID maps, item losses, etc.).
-    pub result: CommitResult,
+pub struct CommitFailures {
     /// Operations that failed, with their original index in the pending list.
     pub failures: Vec<(usize, OperationFailure)>,
+    /// Partial `CommitResult` for the ops that committed cleanly. The
+    /// segment reflects the changes described here.
+    pub partial_result: CommitResult,
 }
 
-/// A single operation failure in a best-effort commit.
+impl std::fmt::Display for CommitFailures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let direct = self
+            .failures
+            .iter()
+            .filter(|(_, f)| f.kind == FailureKind::Direct)
+            .count();
+        let cascaded = self.failures.len() - direct;
+        write!(
+            f,
+            "commit failed: {direct} direct failure(s), {cascaded} dependency cascade(s)",
+        )?;
+        for (idx, failure) in &self.failures {
+            if failure.kind == FailureKind::Direct {
+                write!(f, "\n  op[{idx}]: {}", failure.error)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for CommitFailures {}
+
+impl CommitFailures {
+    /// Returns the first [`FailureKind::Direct`] failure in the batch,
+    /// skipping dependency cascades. Convenient for tests that want the
+    /// root cause without iterating.
+    pub fn first_direct(&self) -> Option<(usize, &OperationFailure)> {
+        self.failures
+            .iter()
+            .find(|(_, f)| f.kind == FailureKind::Direct)
+            .map(|(i, f)| (*i, f))
+    }
+
+    /// Unwraps [`first_direct`] to the underlying `MutationError`.
+    /// Panics if the batch has no `Direct` failures (only dependency
+    /// cascades). Intended for tests that expect exactly one root-cause
+    /// error and want to match against it.
+    ///
+    /// [`first_direct`]: Self::first_direct
+    pub fn expect_direct(&self) -> &MutationError {
+        &self
+            .first_direct()
+            .expect("CommitFailures contains no Direct failure")
+            .1
+            .error
+    }
+}
+
+/// A single operation failure in a commit.
 #[derive(Debug, Clone)]
 pub struct OperationFailure {
     /// The error that occurred.
@@ -3499,8 +3447,9 @@ pub enum FailureKind {
 
 /// Operations categorized by type for ordered processing.
 ///
-/// Each tuple's first element is the original index in the pending list
-/// (used by best-effort for failure reporting; ignored by atomic commit).
+/// Each tuple's first element is the original index in the pending list,
+/// used by the commit pipeline to tag per-op failures in
+/// [`CommitFailures::failures`].
 struct CategorizedOps {
     factory_adds: Vec<(usize, PendingFactoryId, FactorySpec)>,
     storage_adds: Vec<(usize, PendingStorageId, StorageSpec)>,
@@ -3529,7 +3478,7 @@ struct CategorizedOps {
 }
 
 /// Private error type for edge-add failures that carries the belt ID
-/// so the caller can tombstone the belt in best-effort mode.
+/// so the caller can tombstone the belt on failure.
 struct EdgeAddError {
     belt_id: BeltId,
     error: MutationError,
@@ -3928,15 +3877,15 @@ fn add_fluid_node_to_segment(
 /// the shared segment-local helper that also powers
 /// `Universe::remove_fluid_node`. Returns `MutationError::FluidNodeOperationFailed`
 /// if the node still has attached entities or the ref points at a pending
-/// add that failed (best-effort path).
+/// add that failed earlier in the batch.
 fn apply_fluid_node_removal(
     segment: &mut Segment,
     node_ref: BuilderFluidNodeRef,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     let Some(node_id) = node_ref.resolve(&result.fluid_node_id_map) else {
-        // The add this ref depends on failed (best-effort) or was never
-        // submitted — treat as silent skip, matching factory/storage removal
+        // The add this ref depends on failed earlier in the batch or was
+        // never submitted — treat as silent skip, matching factory/storage removal
         // semantics for unresolvable pending refs.
         return Ok(());
     };
@@ -3949,7 +3898,7 @@ fn apply_fluid_node_removal(
 /// Applies a queued `ConnectFluidNodes`. Resolves both refs, then delegates
 /// to the shared segment-local helper that also powers
 /// `Universe::connect_fluid_nodes`. Pending refs whose add failed
-/// (best-effort path) silently skip — matches the
+/// earlier in the batch silently skip — matches the
 /// `apply_fluid_node_removal` convention for unresolvable pending refs.
 fn apply_fluid_node_connect(
     segment: &mut Segment,
@@ -3993,7 +3942,7 @@ fn apply_fluid_node_disconnect(
 /// Applies a queued `AddTank`. Resolves the node ref, delegates to the
 /// shared segment-local helper, and records the new tank id + generation
 /// in `CommitResult`. A silent skip when the node ref can't be resolved
-/// (best-effort with a failed upstream `AddFluidNode`) matches the
+/// (e.g. an upstream `AddFluidNode` failed) matches the
 /// convention established by `apply_fluid_node_connect`.
 fn apply_tank_add(
     segment: &mut Segment,
@@ -4104,8 +4053,8 @@ fn apply_passive_fluid_source_detach(
 }
 
 /// Applies a queued `ConnectFluidInput`. Silent skip if either ref is
-/// unresolved (pending factory or pending node add failed upstream in
-/// best-effort mode).
+/// unresolved (pending factory or pending node add failed earlier in
+/// the batch).
 fn apply_fluid_port_input_connect(
     segment: &mut Segment,
     factory: BuilderFactoryRef,
@@ -4235,8 +4184,7 @@ fn add_router_to_segment(
 /// Adds an edge (belt) to the segment.
 ///
 /// All endpoint types (buffered nodes, routers, dangling) are handled uniformly.
-/// Returns `EdgeAddError` on failure so the caller can tombstone the belt
-/// (best-effort) or propagate the error (atomic).
+/// Returns `EdgeAddError` on failure so the caller can tombstone the belt.
 fn add_edge_to_segment(
     segment: &mut Segment,
     pending_id: PendingBeltId,
@@ -4310,7 +4258,7 @@ fn apply_recipe_op(
     // Resolve the factory ref against the pending→real map. Falling through
     // to `Ok(())` here matches the existing "skip factories that were removed
     // in this same mutation batch" behavior and covers the case where a
-    // best-effort `AddFactory` earlier in the batch failed.
+    // `AddFactory` earlier in the batch failed.
     let Some(id) = recipe_op.factory_ref().resolve(&result.factory_id_map) else {
         return Ok(());
     };
@@ -4557,7 +4505,7 @@ fn apply_belt_modification(
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     // Resolve the belt ref. A missing pending means the corresponding
-    // `AddEdge` failed (best-effort) or was never emitted — treat as a skip
+    // `AddEdge` failed or was never emitted — treat as a skip
     // since there's nothing to extend/shrink.
     let Some(belt_id) = belt_ref.resolve(&result.belt_id_map) else {
         return Ok(());
@@ -5134,9 +5082,9 @@ fn resolve_reconnect(
     new_to: &EndpointChange,
     result: &CommitResult,
 ) -> Result<Option<ResolvedReconnect>, MutationError> {
-    // A missing pending belt means the corresponding `AddEdge` failed in
-    // best-effort mode — nothing to reconnect; emit `None` so callers skip
-    // this entry rather than erroring.
+    // A missing pending belt means the corresponding `AddEdge` failed
+    // earlier in the batch — nothing to reconnect; emit `None` so callers
+    // skip this entry rather than erroring.
     let Some(belt_id) = belt_ref.resolve(&result.belt_id_map) else {
         return Ok(None);
     };
@@ -5385,7 +5333,7 @@ fn finalize_commit(
 /// Builds a `MutationError::InvalidEdgeEndpoint` carrying an opaque
 /// `ConnectionTarget` placeholder. Used as the dependency-failure error
 /// payload for non-edge ops (recipe / belt-mod / removal / port-reassign)
-/// whose pending ref points to a failed add in best-effort mode.
+/// whose pending ref points to a failed add earlier in the batch.
 fn dependency_failed_error(node: BuilderBufferedNodeRef) -> MutationError {
     MutationError::InvalidEdgeEndpoint {
         endpoint: BuilderConnectionTarget::Buffered { node, index: 0 },
@@ -5406,8 +5354,8 @@ fn factory_ref_dep_failed(
     }
 }
 
-/// Push a `FailureKind::DependencyFailed` entry into a best-effort failures
-/// vec. Shared by the many `dep_failed` guard blocks in `commit_best_effort`.
+/// Push a `FailureKind::DependencyFailed` entry into a failures vec.
+/// Shared by the many `dep_failed` guard blocks in `commit_inner`.
 fn push_dep_failure(
     failures: &mut Vec<(usize, OperationFailure)>,
     op_index: usize,
@@ -5422,8 +5370,8 @@ fn push_dep_failure(
     ));
 }
 
-/// Push a `FailureKind::Direct` entry into a best-effort failures vec.
-/// Shared by the many direct-apply error arms in `commit_best_effort`.
+/// Push a `FailureKind::Direct` entry into a failures vec.
+/// Shared by the many direct-apply error arms in `commit_inner`.
 fn push_direct_failure(
     failures: &mut Vec<(usize, OperationFailure)>,
     op_index: usize,
@@ -6998,7 +6946,7 @@ mod tests {
             );
             let err = mutation.commit_default().unwrap_err();
             assert!(matches!(
-                err,
+                err.expect_direct(),
                 MutationError::BeltEndNotDangling {
                     end: BeltEnd::Front,
                     ..
@@ -7029,7 +6977,7 @@ mod tests {
             mutation.disconnect_belt_end(belt_id, BeltEnd::Back);
             let err = mutation.commit_default().unwrap_err();
             assert!(matches!(
-                err,
+                err.expect_direct(),
                 MutationError::BeltEndAlreadyDangling {
                     end: BeltEnd::Back,
                     ..

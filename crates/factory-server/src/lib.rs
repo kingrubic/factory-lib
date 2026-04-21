@@ -1326,8 +1326,8 @@ fn apply_single_mutation(
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
     // Collect per-op wire-validation failures instead of short-circuiting:
-    // BestEffort's contract is to apply what succeeds and report per-op
-    // failures. A single stale ref must not abort the whole batch.
+    // the wire path's contract is to apply what succeeds and report
+    // per-op failures. A single stale ref must not abort the whole batch.
     let wire_failures =
         collect_wire_validation_failures(universe, mutation.segment_id, &mutation.operations);
 
@@ -1366,59 +1366,65 @@ fn apply_single_mutation(
         .map(|(_, op)| op.clone())
         .collect();
 
-    let result = universe.mutate_segment_best_effort(mutation.segment_id, |m| {
+    let result = universe.mutate_segment(mutation.segment_id, |m| {
         apply_ops_to_mutation(m, &effective_ops);
     });
 
-    match result {
-        Some(best_effort) => {
-            // Fire the sink before extracting id_mappings/item_loss.
-            cache_sink(mutation.segment_id, &best_effort.result);
-            let id_mappings = build_id_mappings(&best_effort.result);
-            // Collect per-op failures from both sources: wire-validation
-            // stale refs (pre-pass) and builder-time commit failures
-            // (direct errors + dependency cascades).
-            let mut operation_failures: Vec<(u32, OperationFailureInfo)> = wire_failures
-                .iter()
-                .filter_map(|e| match e {
-                    WireValidationError::StaleRef {
-                        op_index,
-                        kind,
-                        error,
-                    } => Some((
-                        *op_index as u32,
-                        OperationFailureInfo {
-                            reason: format!("stale {kind:?} ref: {error:?}"),
-                            is_dependency_failure: false,
-                        },
-                    )),
-                    WireValidationError::SegmentMissing => None,
-                })
-                .collect();
-            operation_failures.extend(best_effort.failures.iter().map(|(idx, failure)| {
-                (
-                    *idx as u32,
-                    OperationFailureInfo {
-                        reason: failure.error.to_string(),
-                        is_dependency_failure: failure.kind
-                            == factory_core::world::FailureKind::DependencyFailed,
-                    },
-                )
-            }));
-            Ok(AppliedMutation {
-                request_id: mutation.request_id,
-                segment_id: mutation.segment_id,
-                operations: mutation.operations.clone(),
-                operation_metadata: mutation.operation_metadata.clone(),
-                id_mappings,
-                item_loss: best_effort.result.item_loss,
-                operation_failures,
-            })
+    let (commit_result, builder_failures): (
+        factory_core::world::CommitResult,
+        Vec<(usize, factory_core::world::OperationFailure)>,
+    ) = match result {
+        Some(Ok(r)) => (r, Vec::new()),
+        Some(Err(cf)) => (cf.partial_result, cf.failures),
+        None => {
+            return Err(MutationErrorKind::NodeNotFound {
+                description: format!("segment {:?} not found at apply time", mutation.segment_id),
+            });
         }
-        None => Err(MutationErrorKind::NodeNotFound {
-            description: format!("segment {:?} not found at apply time", mutation.segment_id),
-        }),
-    }
+    };
+
+    // Fire the sink before extracting id_mappings/item_loss.
+    cache_sink(mutation.segment_id, &commit_result);
+    let id_mappings = build_id_mappings(&commit_result);
+    // Collect per-op failures from both sources: wire-validation stale
+    // refs (pre-pass) and builder-time commit failures (direct errors +
+    // dependency cascades).
+    let mut operation_failures: Vec<(u32, OperationFailureInfo)> = wire_failures
+        .iter()
+        .filter_map(|e| match e {
+            WireValidationError::StaleRef {
+                op_index,
+                kind,
+                error,
+            } => Some((
+                *op_index as u32,
+                OperationFailureInfo {
+                    reason: format!("stale {kind:?} ref: {error:?}"),
+                    is_dependency_failure: false,
+                },
+            )),
+            WireValidationError::SegmentMissing => None,
+        })
+        .collect();
+    operation_failures.extend(builder_failures.iter().map(|(idx, failure)| {
+        (
+            *idx as u32,
+            OperationFailureInfo {
+                reason: failure.error.to_string(),
+                is_dependency_failure: failure.kind
+                    == factory_core::world::FailureKind::DependencyFailed,
+            },
+        )
+    }));
+    Ok(AppliedMutation {
+        request_id: mutation.request_id,
+        segment_id: mutation.segment_id,
+        operations: mutation.operations.clone(),
+        operation_metadata: mutation.operation_metadata.clone(),
+        id_mappings,
+        item_loss: commit_result.item_loss,
+        operation_failures,
+    })
 }
 
 fn collect_incoming_flights(_segments: &[SegmentId]) -> Vec<DroneFlightSchedule> {

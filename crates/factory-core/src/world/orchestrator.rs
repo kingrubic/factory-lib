@@ -1979,12 +1979,13 @@ impl Universe {
     ///
     /// This is the primary way to modify segment topology at runtime. The closure
     /// receives a SegmentMutation handle that can be used to add or remove entities.
-    /// Changes are applied atomically when the closure returns.
     ///
     /// # Returns
-    /// - `Ok(CommitResult)` if the mutation was applied successfully
-    /// - `Err(MutationError)` if the mutation failed (segment unchanged)
-    /// - `None` if the segment ID is invalid
+    /// - `Some(Ok(CommitResult))` if every op applied cleanly.
+    /// - `Some(Err(CommitFailures))` if any op failed. The segment reflects
+    ///   whatever ops did succeed; [`CommitFailures::partial_result`] carries
+    ///   the `CommitResult` for those, and `failures` lists the rest.
+    /// - `None` if the segment ID is invalid.
     ///
     /// # Example
     /// ```ignore
@@ -1994,11 +1995,15 @@ impl Universe {
     ///     mutation.add_edge(PendingEdgeSpec { ... });
     /// });
     /// ```
+    // `CommitFailures` carries a full `CommitResult`, so the Err variant is
+    // wide — but the Ok `CommitResult` is the same size, so boxing would
+    // save nothing meaningful. See `SegmentMutation::commit`.
+    #[allow(clippy::result_large_err)]
     pub fn mutate_segment<F>(
         &mut self,
         segment: SegmentId,
         f: F,
-    ) -> Option<Result<super::mutation::CommitResult, super::mutation::MutationError>>
+    ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>>
     where
         F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
     {
@@ -2013,39 +2018,15 @@ impl Universe {
             mutation.commit(&self.slot_limit_registry)
         };
 
-        if let Ok(ref commit_result) = result {
-            self.apply_commit_side_effects(segment, &segment_arc, commit_result);
-        }
+        // Side effects fire for whatever committed — Ok's `CommitResult` or
+        // Err's `partial_result`. The segment has been mutated either way.
+        let commit_ref: &super::mutation::CommitResult = match &result {
+            Ok(r) => r,
+            Err(cf) => &cf.partial_result,
+        };
+        self.apply_commit_side_effects(segment, &segment_arc, commit_ref);
 
         Some(result)
-    }
-
-    /// Mutates a segment in best-effort mode: applies as many operations as
-    /// possible, skipping failures instead of aborting.
-    ///
-    /// Returns `None` if the segment doesn't exist.
-    /// Otherwise returns a [`BestEffortCommitResult`] with successful operations
-    /// and a list of per-operation failures.
-    pub fn mutate_segment_best_effort<F>(
-        &mut self,
-        segment: SegmentId,
-        f: F,
-    ) -> Option<super::mutation::BestEffortCommitResult>
-    where
-        F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
-    {
-        let segment_arc = self.segment_arc(segment)?.clone();
-
-        let best_effort_result = {
-            let mut seg = segment_arc.lock().expect("segment lock poisoned");
-            let mut mutation = seg.begin_mutation();
-            f(&mut mutation);
-            mutation.commit_best_effort(&self.slot_limit_registry)
-        };
-
-        self.apply_commit_side_effects(segment, &segment_arc, &best_effort_result.result);
-
-        Some(best_effort_result)
     }
 
     /// Applies post-commit side effects for a mutation result: resolves power

@@ -107,7 +107,7 @@ Universe            ← global state: research, registries, power cycles, drone 
 
 - **`Segment`**: Self-contained execution unit with internal SoA storage.
   - **Key methods**: `factory_count()`, `belt_count()`, `storage_count()`, `alive_belts()`, `begin_mutation()`
-  - **Mutation modes**: `SegmentMutation` supports atomic (`commit()` — all-or-nothing) and best-effort (`commit_best_effort()` — apply what succeeds, report per-operation failures with dependency cascade tracking). Best-effort is used for blueprint placement.
+  - **Mutation commit**: `SegmentMutation::commit(&registry)` returns `Result<CommitResult, Box<CommitFailures>>`. Every op runs independently; direct failures and dependency-cascade failures land in `CommitFailures::failures` while `CommitFailures::partial_result` carries the ops that did commit. The segment is always left in a valid state.
   - **Internal storage** (prefer high-level APIs over direct access):
     - `belts: Vec<Belt>`, `storages: Vec<Storage>`
     - `factory_arrays: FactoryArrays` (SoA factory state)

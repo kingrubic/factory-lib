@@ -299,13 +299,14 @@ fn test_invalid_edge_endpoint_pending_factory() {
     let result = mutation.commit_default();
     assert!(result.is_err());
 
-    if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
+    let err = result.unwrap_err();
+    if let MutationError::InvalidEdgeEndpoint { endpoint, .. } = err.expect_direct() {
         assert_eq!(
-            endpoint,
+            *endpoint,
             BuilderConnectionTarget::pending_factory(invalid_factory, 0)
         );
     } else {
-        panic!("Expected InvalidEdgeEndpoint error");
+        panic!("Expected InvalidEdgeEndpoint error, got {:?}", err);
     }
 }
 
@@ -329,13 +330,14 @@ fn test_invalid_edge_endpoint_pending_storage() {
     let result = mutation.commit_default();
     assert!(result.is_err());
 
-    if let Err(MutationError::InvalidEdgeEndpoint { endpoint, .. }) = result {
+    let err = result.unwrap_err();
+    if let MutationError::InvalidEdgeEndpoint { endpoint, .. } = err.expect_direct() {
         assert_eq!(
-            endpoint,
+            *endpoint,
             BuilderConnectionTarget::pending_storage(invalid_storage, 0)
         );
     } else {
-        panic!("Expected InvalidEdgeEndpoint error");
+        panic!("Expected InvalidEdgeEndpoint error, got {:?}", err);
     }
 }
 
@@ -359,10 +361,11 @@ fn test_storage_not_found_error() {
     let result = mutation.commit_default();
     assert!(result.is_err());
 
-    if let Err(MutationError::StorageNotFound(id)) = result {
-        assert_eq!(id, nonexistent_storage);
+    let err = result.unwrap_err();
+    if let MutationError::StorageNotFound(id) = err.expect_direct() {
+        assert_eq!(*id, nonexistent_storage);
     } else {
-        panic!("Expected StorageNotFound error");
+        panic!("Expected StorageNotFound error, got {:?}", err);
     }
 }
 
@@ -386,10 +389,11 @@ fn test_factory_not_found_error() {
     let result = mutation.commit_default();
     assert!(result.is_err());
 
-    if let Err(MutationError::FactoryNotFound(id)) = result {
-        assert_eq!(id, nonexistent_factory);
+    let err = result.unwrap_err();
+    if let MutationError::FactoryNotFound(id) = err.expect_direct() {
+        assert_eq!(*id, nonexistent_factory);
     } else {
-        panic!("Expected FactoryNotFound error");
+        panic!("Expected FactoryNotFound error, got {:?}", err);
     }
 }
 
@@ -1042,7 +1046,7 @@ fn extend_connected_end_errors() {
     mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance);
     let err = mutation.commit_default().unwrap_err();
     assert!(matches!(
-        err,
+        err.expect_direct(),
         MutationError::CannotExtendConnectedEnd { .. }
     ));
 
@@ -1110,7 +1114,10 @@ fn shrink_exceeds_length_errors() {
     let mut mutation = segment.begin_mutation();
     mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance * 2);
     let err = mutation.commit_default().unwrap_err();
-    assert!(matches!(err, MutationError::ShrinkExceedsBeltLength { .. }));
+    assert!(matches!(
+        err.expect_direct(),
+        MutationError::ShrinkExceedsBeltLength { .. }
+    ));
 }
 
 // =============================================================================
@@ -2687,7 +2694,7 @@ mod best_effort {
     use factory_types::SlotLimitConfigId;
 
     #[test]
-    fn all_ops_succeed_matches_atomic_behavior() {
+    fn all_ops_succeed_returns_ok() {
         let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         let mut segment = empty_segment();
 
@@ -2700,12 +2707,11 @@ mod best_effort {
             belt_length: 1000,
             belt_speed: 10,
         });
-        let result = mutation.commit_best_effort_default();
+        let result = mutation.commit_default().expect("commit succeeded");
 
-        assert!(result.failures.is_empty());
-        assert_eq!(result.result.factory_id_map.len(), 1);
-        assert_eq!(result.result.storage_id_map.len(), 1);
-        assert_eq!(result.result.belt_id_map.len(), 1);
+        assert_eq!(result.factory_id_map.len(), 1);
+        assert_eq!(result.storage_id_map.len(), 1);
+        assert_eq!(result.belt_id_map.len(), 1);
     }
 
     #[test]
@@ -2726,12 +2732,12 @@ mod best_effort {
             belt_length: 1000,
             belt_speed: 10,
         });
-        let result = mutation.commit_best_effort_default();
+        let cf = mutation.commit_default().unwrap_err();
 
-        assert_eq!(result.failures.len(), 2);
+        assert_eq!(cf.failures.len(), 2);
 
         // Factory failure (op index 0)
-        let (idx0, ref fail0) = result.failures[0];
+        let (idx0, ref fail0) = cf.failures[0];
         assert_eq!(idx0, 0);
         assert_eq!(fail0.kind, FailureKind::Direct);
         assert!(matches!(
@@ -2740,15 +2746,15 @@ mod best_effort {
         ));
 
         // Belt dependency failure (op index 2)
-        let (idx1, ref fail1) = result.failures[1];
+        let (idx1, ref fail1) = cf.failures[1];
         assert_eq!(idx1, 2);
         assert_eq!(fail1.kind, FailureKind::DependencyFailed);
 
         // Storage succeeded
-        assert_eq!(result.result.storage_id_map.len(), 1);
+        assert_eq!(cf.partial_result.storage_id_map.len(), 1);
         // Factory and belt did not
-        assert!(result.result.factory_id_map.is_empty());
-        assert!(result.result.belt_id_map.is_empty());
+        assert!(cf.partial_result.factory_id_map.is_empty());
+        assert!(cf.partial_result.belt_id_map.is_empty());
     }
 
     #[test]
@@ -2773,18 +2779,18 @@ mod best_effort {
             belt_length: 500,
             belt_speed: 5,
         });
-        let result = mutation.commit_best_effort_default();
+        let cf = mutation.commit_default().unwrap_err();
 
         // Only the bad edge failed
-        assert_eq!(result.failures.len(), 1);
-        let (idx, ref fail) = result.failures[0];
+        assert_eq!(cf.failures.len(), 1);
+        let (idx, ref fail) = cf.failures[0];
         assert_eq!(idx, 3); // op index 3 (factory=0, storage=1, good_belt=2, bad_belt=3)
         assert_eq!(fail.kind, FailureKind::Direct);
 
         // Good entities all succeeded
-        assert_eq!(result.result.factory_id_map.len(), 1);
-        assert_eq!(result.result.storage_id_map.len(), 1);
-        assert_eq!(result.result.belt_id_map.len(), 1);
+        assert_eq!(cf.partial_result.factory_id_map.len(), 1);
+        assert_eq!(cf.partial_result.storage_id_map.len(), 1);
+        assert_eq!(cf.partial_result.belt_id_map.len(), 1);
     }
 
     #[test]
@@ -2802,20 +2808,20 @@ mod best_effort {
             belt_length: 1000,
             belt_speed: 10,
         });
-        let result = mutation.commit_best_effort_default();
+        let cf = mutation.commit_default().unwrap_err();
 
-        assert_eq!(result.failures.len(), 2);
+        assert_eq!(cf.failures.len(), 2);
 
         // Storage failure
-        let (_, ref fail0) = result.failures[0];
+        let (_, ref fail0) = cf.failures[0];
         assert_eq!(fail0.kind, FailureKind::Direct);
 
         // Belt dependency failure
-        let (_, ref fail1) = result.failures[1];
+        let (_, ref fail1) = cf.failures[1];
         assert_eq!(fail1.kind, FailureKind::DependencyFailed);
 
         // Factory succeeded
-        assert_eq!(result.result.factory_id_map.len(), 1);
+        assert_eq!(cf.partial_result.factory_id_map.len(), 1);
     }
 
     #[test]
@@ -2845,28 +2851,27 @@ mod best_effort {
             belt_length: 500,
             belt_speed: 5,
         });
-        let result = mutation.commit_best_effort_default();
+        let cf = mutation.commit_default().unwrap_err();
 
         // Two failures: bad factory (op 1) + dependent belt (op 4)
-        assert_eq!(result.failures.len(), 2);
-        assert_eq!(result.failures[0].0, 1); // bad factory
-        assert_eq!(result.failures[1].0, 4); // dependent belt
+        assert_eq!(cf.failures.len(), 2);
+        assert_eq!(cf.failures[0].0, 1); // bad factory
+        assert_eq!(cf.failures[1].0, 4); // dependent belt
 
         // Good entities in result
-        assert_eq!(result.result.factory_id_map.len(), 1);
-        assert!(result.result.factory_id_map.contains_key(&good_f));
-        assert_eq!(result.result.storage_id_map.len(), 1);
-        assert_eq!(result.result.belt_id_map.len(), 1);
+        assert_eq!(cf.partial_result.factory_id_map.len(), 1);
+        assert!(cf.partial_result.factory_id_map.contains_key(&good_f));
+        assert_eq!(cf.partial_result.storage_id_map.len(), 1);
+        assert_eq!(cf.partial_result.belt_id_map.len(), 1);
     }
 
     #[test]
-    fn empty_best_effort_commit_succeeds() {
+    fn empty_commit_succeeds() {
         let mut segment = empty_segment();
         let mutation = segment.begin_mutation();
-        let result = mutation.commit_best_effort_default();
+        let result = mutation.commit_default().expect("commit succeeded");
 
-        assert!(result.failures.is_empty());
-        assert!(result.result.factory_id_map.is_empty());
+        assert!(result.factory_id_map.is_empty());
     }
 }
 
@@ -2937,20 +2942,20 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
         },
         30,
     );
-    let result = mutation.commit_best_effort_default();
+    let cf = mutation.commit_default().unwrap_err();
 
     // The add fails directly; the set_recipe is reported as a dependency
     // failure (symmetric with edge_adds / reconnects). Two failure entries:
     // one Direct for the add, one DependencyFailed for the recipe set.
-    assert_eq!(result.failures.len(), 2);
-    assert_eq!(result.failures[0].0, 0); // op 0 = add
-    assert!(matches!(result.failures[0].1.kind, FailureKind::Direct,));
-    assert_eq!(result.failures[1].0, 1); // op 1 = set_recipe
+    assert_eq!(cf.failures.len(), 2);
+    assert_eq!(cf.failures[0].0, 0); // op 0 = add
+    assert!(matches!(cf.failures[0].1.kind, FailureKind::Direct,));
+    assert_eq!(cf.failures[1].0, 1); // op 1 = set_recipe
     assert!(matches!(
-        result.failures[1].1.kind,
+        cf.failures[1].1.kind,
         FailureKind::DependencyFailed,
     ));
-    assert!(result.result.factory_id_map.is_empty());
+    assert!(cf.partial_result.factory_id_map.is_empty());
 }
 
 // =============================================================================
@@ -4045,21 +4050,17 @@ fn test_best_effort_fluid_port_dep_failed_cascades_from_failed_factory() {
     mutation.connect_fluid_output(bad_factory, 0, node);
     mutation.disconnect_fluid_input(bad_factory, 0);
     mutation.disconnect_fluid_output(bad_factory, 0);
-    let result = mutation.commit_best_effort_default();
+    let cf = mutation.commit_default().unwrap_err();
 
     assert_eq!(node, PendingFluidNodeId(0));
     // Five failure entries: AddFactory (Direct) + 4 port ops (DepFailed).
-    assert_eq!(
-        result.failures.len(),
-        5,
-        "expected one Direct + four DepFailed"
-    );
-    let direct_count = result
+    assert_eq!(cf.failures.len(), 5, "expected one Direct + four DepFailed");
+    let direct_count = cf
         .failures
         .iter()
         .filter(|(_, f)| matches!(f.kind, FailureKind::Direct))
         .count();
-    let dep_count = result
+    let dep_count = cf
         .failures
         .iter()
         .filter(|(_, f)| matches!(f.kind, FailureKind::DependencyFailed))

@@ -1963,19 +1963,21 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
         })
         .unwrap();
 
+    let cf = result.expect_err("expected resize to fail with RecipeOperationFailed");
     assert!(
         matches!(
-            result,
-            Err(MutationError::RecipeOperationFailed {
+            cf.expect_direct(),
+            MutationError::RecipeOperationFailed {
                 factory: _,
                 source: RecipeChangeError::ResizeBelowActiveRecipe {
                     buffer_kind: "fluid consumer",
                     target: 0,
                     recipe_requires: 1,
                 },
-            })
+            }
         ),
-        "Should fail with ResizeBelowActiveRecipe for fluid consumer: {result:?}"
+        "Should fail with ResizeBelowActiveRecipe for fluid consumer: {:?}",
+        cf,
     );
 }
 

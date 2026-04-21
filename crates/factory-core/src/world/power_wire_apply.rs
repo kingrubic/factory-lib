@@ -53,7 +53,7 @@ struct PendingTables {
 /// Applies a sequence of [`PowerTopologyOp`]s against `world`.
 ///
 /// See module docs for semantics around pending-in-batch ref resolution
-/// and Atomic/BestEffort handling.
+/// and best-effort per-op commit behavior.
 pub fn apply_power_topology_ops(
     world: &mut WorldMut<'_>,
     ops: &[PowerTopologyOp],

@@ -24,7 +24,7 @@ use factory_core::fluid::{
 };
 use factory_core::logistics::{MultiStack, Stack, StorageMode};
 use factory_core::production::{BufferSlotInfo, FactoryBufferPort};
-use factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
+use factory_core::world::mutation::{CommitFailures, CommitResult, SegmentMutation};
 use factory_core::world::segment::Segment;
 use factory_core::world::{AddSegmentError, SegmentEntityError, Universe, WorldMut, WorldRef};
 use factory_types::{
@@ -250,16 +250,24 @@ impl<'a> ClientWorldMut<'a> {
     /// commit's cache-invalidation effects.
     ///
     /// Returns `None` if the segment does not belong to this world.
+    #[allow(clippy::result_large_err)]
     pub fn mutate_segment<F>(
         &mut self,
         segment: SegmentId,
         f: F,
-    ) -> Option<Result<CommitResult, MutationError>>
+    ) -> Option<Result<CommitResult, CommitFailures>>
     where
         F: FnOnce(&mut SegmentMutation<'_>),
     {
         let result = self.core.mutate_segment(segment, f);
-        if let Some(Ok(ref commit)) = result {
+        // Cache effects fire for whatever committed — both the happy
+        // `Ok(CommitResult)` path and the `Err(CommitFailures)` path
+        // carry the same committed state, just on different branches.
+        if let Some(inner) = result.as_ref() {
+            let commit: &CommitResult = match inner {
+                Ok(r) => r,
+                Err(cf) => &cf.partial_result,
+            };
             crate::mutation_pump::apply_commit_cache_effects_impl(
                 self.core.universe_mut(),
                 self.services,

@@ -131,7 +131,7 @@ pub use factory_core::production::{
 };
 pub use factory_core::utils::DenseMap;
 pub use factory_core::world::mutation::{
-    CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
+    CommitFailures, CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
 };
 pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError, WorldCountError};
 pub use factory_types::{ResearchContribution, ResearchTypeId};
@@ -1077,17 +1077,22 @@ impl<'a> ClientView<'a> {
     }
 
     /// Mutates a segment and synchronizes render caches in a single step.
+    #[allow(clippy::result_large_err)]
     pub fn mutate_segment<F>(
         &mut self,
         segment_id: SegmentId,
         f: F,
-    ) -> Option<Result<CommitResult, MutationError>>
+    ) -> Option<Result<CommitResult, CommitFailures>>
     where
         F: FnOnce(&mut SegmentMutation<'_>),
     {
         let result = self.universe.mutate_segment(segment_id, f);
 
-        if let Some(Ok(ref commit)) = result {
+        if let Some(inner) = result.as_ref() {
+            let commit: &CommitResult = match inner {
+                Ok(r) => r,
+                Err(cf) => &cf.partial_result,
+            };
             mutation_pump::apply_commit_cache_effects_impl(
                 self.universe,
                 &mut self.client.services,

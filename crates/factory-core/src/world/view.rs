@@ -62,7 +62,7 @@ use factory_types::{
     StationSlotId, StorageRef, TransportMode, WorldCoords, WorldId,
 };
 
-use super::mutation::{CommitResult, MutationError, SegmentMutation};
+use super::mutation::{CommitFailures, CommitResult, SegmentMutation};
 use super::orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
 use super::segment::Segment;
 use crate::drone::{DroneError, StationInfo};
@@ -726,11 +726,12 @@ impl<'a> WorldMut<'a> {
         self.universe.remove_segment(segment)
     }
 
+    #[allow(clippy::result_large_err)]
     pub fn mutate_segment<F>(
         &mut self,
         segment: SegmentId,
         f: F,
-    ) -> Option<Result<CommitResult, MutationError>>
+    ) -> Option<Result<CommitResult, CommitFailures>>
     where
         F: FnOnce(&mut SegmentMutation<'_>),
     {

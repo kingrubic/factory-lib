@@ -28,11 +28,12 @@ library and owns everything outside the sim.
 - **Player state.** Players, inventories, character movement, combat,
   chat — all owned by the upper layer.
 - **Intent-level semantics of user actions.** The core mutation API
-  exposes mechanism — `commit()` (atomic) and `commit_best_effort()`
-  (per-op failures) on `SegmentMutation`; the wire protocol exposes
-  only the best-effort path. The upper layer maps its own notions of
-  "user deliberate action" vs "script cleanup" onto these primitives
-  at call time.
+  exposes mechanism — `SegmentMutation::commit` returns `Result<
+  CommitResult, CommitFailures>`, applying every op that can and
+  reporting per-op failures in `Err`. The upper layer maps its own
+  notions of "user deliberate action" vs "script cleanup" onto this
+  primitive (e.g., treating any non-empty `failures` as a user-
+  visible rejection) at call time.
 - **Blueprints / copy-paste.** Segment-level batching is supported through
   the mutation API's op vectors; framing those ops as a player-facing
   "blueprint" is an upper-layer concern.

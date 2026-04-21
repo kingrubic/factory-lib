@@ -78,7 +78,9 @@ use factory_client::factory_core::power::{
     PowerNodeError,
 };
 use factory_client::factory_core::production::{FactoryBufferInfo, FactoryBufferPort};
-use factory_client::factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
+use factory_client::factory_core::world::mutation::{
+    CommitFailures, CommitResult, SegmentMutation,
+};
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, Universe, WorldCountError};
 use factory_client::{
@@ -580,11 +582,12 @@ impl ListenHost {
     /// Mutates a segment via a closure. Direct client-side path; see the
     /// module docs — prefer `server_view().process(ClientMutation { .. })`
     /// for gameplay mutations.
+    #[allow(clippy::result_large_err)]
     pub fn mutate_segment<F>(
         &mut self,
         segment_id: SegmentId,
         f: F,
-    ) -> Option<Result<CommitResult, MutationError>>
+    ) -> Option<Result<CommitResult, CommitFailures>>
     where
         F: FnOnce(&mut SegmentMutation<'_>),
     {

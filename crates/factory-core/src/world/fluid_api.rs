@@ -44,15 +44,18 @@ fn validate_fluid_port_index(port_index: usize) -> Result<u8, FluidNodeError> {
     u8::try_from(port_index).map_err(|_| FluidNodeError::PortIndexOutOfRange)
 }
 
-/// Unwraps a `MutationError::FluidNodeOperationFailed { source }` to the
-/// inner `FluidNodeError`. Library fluid shims each queue a single op of a
-/// known error family, so no other `MutationError` variant can reach the
-/// match arm — the `other` branch panics with the offending op's name to
-/// surface the invariant at the exact call site if a future mutation
-/// pipeline refactor widens the failure taxonomy.
-fn expect_fluid_node_error(e: super::mutation::MutationError, op: &'static str) -> FluidNodeError {
-    match e {
-        super::mutation::MutationError::FluidNodeOperationFailed { source } => source,
+/// Unwraps a single-op commit's `CommitFailures` to the inner
+/// `FluidNodeError`. Library fluid shims each queue a single op of a
+/// known error family, so the batch must have exactly one `Direct`
+/// failure carrying a `MutationError::FluidNodeOperationFailed`. Any
+/// other shape is a pipeline-regression indicator and panics with the
+/// offending op's name.
+fn expect_fluid_node_error(e: super::mutation::CommitFailures, op: &'static str) -> FluidNodeError {
+    let (_, failure) = e
+        .first_direct()
+        .unwrap_or_else(|| panic!("expected a Direct failure from {op}, got {e:?}"));
+    match &failure.error {
+        super::mutation::MutationError::FluidNodeOperationFailed { source } => source.clone(),
         other => panic!("unexpected mutation error from {op}: {other:?}"),
     }
 }
@@ -60,11 +63,16 @@ fn expect_fluid_node_error(e: super::mutation::MutationError, op: &'static str) 
 /// Sibling of [`expect_fluid_node_error`] for shims that wrap the
 /// `PassiveFluidSourceError`-family apply helpers.
 fn expect_passive_fluid_source_error(
-    e: super::mutation::MutationError,
+    e: super::mutation::CommitFailures,
     op: &'static str,
 ) -> PassiveFluidSourceError {
-    match e {
-        super::mutation::MutationError::PassiveFluidSourceOperationFailed { source } => source,
+    let (_, failure) = e
+        .first_direct()
+        .unwrap_or_else(|| panic!("expected a Direct failure from {op}, got {e:?}"));
+    match &failure.error {
+        super::mutation::MutationError::PassiveFluidSourceOperationFailed { source } => {
+            source.clone()
+        }
         other => panic!("unexpected mutation error from {op}: {other:?}"),
     }
 }

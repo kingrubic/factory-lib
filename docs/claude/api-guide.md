@@ -356,15 +356,16 @@ if result.item_loss.has_losses() {
 
 ### Commit Semantics
 
-The **core-level** `SegmentMutation` builder offers two commit paths:
+`SegmentMutation::commit(&registry)` returns `Result<CommitResult, Box<CommitFailures>>`. Every op in the batch runs independently: ops that succeed apply to the segment, ops that fail directly land in `failures` with `FailureKind::Direct`, and ops whose pending ref depends on an earlier failed add cascade as `FailureKind::DependencyFailed`. The segment always ends in a valid state — partial on `Err`, fully-committed on `Ok`.
 
-- `commit()` / `mutate_segment()` — all-or-nothing. Any op failure rolls back the whole commit. Used by in-process callers that want transactional semantics against the core.
-- `commit_best_effort()` / `mutate_segment_best_effort()` — applies what it can, reports per-op failures (with dependency-cascade tracking). Used by blueprint placement and by the wire-protocol server path.
+- `Ok(CommitResult)` — every op committed; the result carries id-mappings, affected factories, item-loss, etc.
+- `Err(Box<CommitFailures>)` — at least one op failed. `CommitFailures::failures` lists every per-op failure; `CommitFailures::partial_result` is the `CommitResult` for the ops that *did* commit (used by clients to construct inverse-op batches or to sync caches).
 
-The **wire protocol** exposes only best-effort. `MutationRequest` has no commit-mode field; the server always routes through the best-effort apply path, and per-op failures surface in `AppliedMutation::operation_failures` (typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`). Clients that want all-or-nothing submission must construct batches that they've pre-validated locally, and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
+`?` propagates the boxed `CommitFailures` directly; `.unwrap()` panics with a `Display`-formatted summary of every direct failure. Tests that want the root cause can use `cf.expect_direct() -> &MutationError`, which panics if the batch had only dependency cascades (shouldn't happen in well-formed test fixtures).
+
+The **wire protocol** layer (server `apply_single_mutation`) wraps the result into `AppliedMutation::operation_failures`, also typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`. Clients that want all-or-nothing submission pre-validate locally (via `validate_power_topology_ops` for power-topology, or by trial-committing a segment clone for mutations) and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
 
 ```rust
-// Best-effort commit — applies what it can
 let mut mutation = segment.begin_mutation();
 let f1 = mutation.add_factory(spec_a);
 let f2 = mutation.add_factory(spec_b); // might fail (e.g., bad config)
@@ -373,18 +374,20 @@ let belt = mutation.add_edge(PendingEdgeSpec {
     to: BeltEndpointRef::Dangling,
     belt_length: 1000, belt_speed: 10,
 });
-let result = mutation.commit_best_effort(&registry);
-
-// result.failures contains (op_index, OperationFailure) pairs
-// If f2 failed, the belt referencing it is automatically skipped
-// with FailureKind::DependencyFailed
-for (op_index, failure) in &result.failures {
-    match failure.kind {
-        FailureKind::Direct => { /* this op itself failed */ }
-        FailureKind::DependencyFailed => { /* a dependency failed */ }
+match mutation.commit(&registry) {
+    Ok(result) => { /* every op committed; use result.id_mappings, etc. */ }
+    Err(cf) => {
+        // If f2 failed, the belt referencing it is automatically skipped
+        // with FailureKind::DependencyFailed.
+        for (op_index, failure) in &cf.failures {
+            match failure.kind {
+                FailureKind::Direct => { /* this op itself failed */ }
+                FailureKind::DependencyFailed => { /* a dependency failed */ }
+            }
+        }
+        // cf.partial_result is the CommitResult for ops that did commit.
     }
 }
-// result.result contains CommitResult for successful ops only
 ```
 
 ## Test Setup with Builders

@@ -1447,7 +1447,7 @@ fn reassign_returns_error_for_invalid_belt() {
     let err = mutation.commit_default().unwrap_err();
     assert!(
         matches!(
-            err,
+            err.expect_direct(),
             factory_core::world::mutation::MutationError::BeltNotFound(_)
         ),
         "expected BeltNotFound, got {:?}",
@@ -1502,7 +1502,7 @@ fn reassign_already_correct_is_not_error() {
 }
 
 #[test]
-fn best_effort_reports_reassignment_failure() {
+fn commit_reports_reassignment_failure() {
     let (registry, _cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
@@ -1518,7 +1518,7 @@ fn best_effort_reports_reassignment_failure() {
         mutation.commit_default().unwrap();
     }
 
-    // Queue a reassignment with a bad belt ID via best-effort
+    // Queue a reassignment with a bad belt ID
     let bad_belt = BeltId::new(99);
     let router_id = RouterId::new(0);
     let mut mutation = segment.begin_mutation();
@@ -1527,9 +1527,9 @@ fn best_effort_reports_reassignment_failure() {
         bad_belt,
         RouterPortSlot::append(RouterPortKind::Priority),
     );
-    let be_result = mutation.commit_best_effort(&registry);
+    let cf = mutation.commit(&registry).unwrap_err();
     assert!(
-        !be_result.failures.is_empty(),
-        "best-effort should report the reassignment failure"
+        !cf.failures.is_empty(),
+        "commit should report the reassignment failure"
     );
 }

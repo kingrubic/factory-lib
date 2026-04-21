@@ -502,14 +502,12 @@ pub fn validate_wire_ops(
 /// Per-op variant of [`validate_wire_ops`] — walks every op and collects
 /// every stale-ref failure instead of short-circuiting on the first.
 ///
-/// Used by `BestEffort` apply to surface per-op `StaleReference` failures
-/// without aborting the whole batch. Atomic apply uses the short-circuiting
-/// [`validate_wire_ops`] because a single stale ref must abort everything
-/// in that mode.
+/// Used by the wire apply path to surface per-op `StaleReference`
+/// failures without aborting the whole batch.
 ///
 /// Returns an empty vec if every ref validates cleanly. If the segment is
 /// missing, returns a single `SegmentMissing` entry (the batch can't
-/// proceed regardless of per-op mode).
+/// proceed regardless).
 pub fn collect_wire_validation_failures(
     universe: &Universe,
     segment_id: SegmentId,

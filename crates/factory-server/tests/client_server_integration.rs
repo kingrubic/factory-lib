@@ -1455,11 +1455,9 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
     };
     assert_eq!(live_ids.len(), 2);
 
-    // BestEffort batch: op 0 removes factory[0] with valid gen, op 1
-    // attempts to remove factory[1] with STALE gen (99), op 2 removes...
-    // there's no factory[2], so instead op 2 is a no-op `ClearFactoryRecipe`
-    // on factory[0] which now won't apply (the remove went first). Simpler:
-    // use a single valid op and a single stale op.
+    // Two-op batch: op 0 removes factory[0] with valid gen, op 1
+    // attempts to remove factory[1] with STALE gen (99). Op 0 should
+    // commit; op 1 should fail and land in `operation_failures`.
     let client_handle = h.clients[0].0;
     let request_id = 1234u64;
     let _submit = h.server.process(ServerInput::ClientMutation {
@@ -1489,7 +1487,7 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
     let seg = seg.lock().unwrap();
     assert!(
         !seg.factory_arrays().is_valid(live_ids[0]),
-        "valid-gen remove should have applied (BestEffort partial success)"
+        "valid-gen remove should have applied (partial success)"
     );
     assert!(
         seg.factory_arrays().is_valid(live_ids[1]),

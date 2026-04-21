@@ -26,7 +26,7 @@ pub use compiled_state::{
 };
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
-    BeltEnd, BeltEndpointRef, BeltIdRef, BestEffortCommitResult, BufferedNodeRef, CommitResult,
+    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, CommitFailures, CommitResult,
     CompactionResult, ConnectionTarget, EndpointChange, FactoryIdRef, FactorySpec, FailureKind,
     FluidNodeIdRef, FluidTankIdRef, ItemLossReport, MutationError, OperationFailure,
     PassiveFluidSourceIdRef, PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId,
