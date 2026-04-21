@@ -48,15 +48,12 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use factory_core::world::{
-    CommitResult, MutationError, Universe, UniverseSnapshot, apply_power_topology_ops,
-};
+use factory_core::world::{CommitResult, Universe, UniverseSnapshot, apply_power_topology_ops};
 use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
-    AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
-    MutationRequest, MutationScheduled, OperationFailureInfo, WireStaleRefDetail,
-    WireValidationError, apply_ops_to_mutation, collect_wire_validation_failures,
-    validate_wire_ops,
+    AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
+    MutationScheduled, OperationFailureInfo, WireStaleRefDetail, WireValidationError,
+    apply_ops_to_mutation, collect_wire_validation_failures,
 };
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRejected,
@@ -226,20 +223,17 @@ struct ScheduledMutation {
     operation_metadata: Vec<Option<Vec<u8>>>,
     accepted_at_tick: Ticks,
     apply_at_tick: Ticks,
-    commit_mode: CommitMode,
-    /// Originating client. Carried through scheduling so that apply-time
-    /// stale-ref failures can be routed back to the submitter as a
-    /// `MutationRejected`, mirroring schedule-time rejection.
+    /// Originating client. Kept for any future routing; currently unused
+    /// on the apply path because best-effort never rejects whole batches
+    /// at apply time — per-op failures ride on `AppliedMutation`.
+    #[allow(dead_code)]
     originator: ClientHandle,
 }
 
 /// A power-topology request that has been accepted and is waiting to be applied.
 ///
-/// Apply-time failures route back to `originator` as a targeted
-/// [`ServerOutput::RejectPowerTopology`] for atomic requests and into
-/// [`AppliedPowerTopology::op_failures`] for best-effort.
-/// `accepted_at_tick` / `apply_at_tick` / `commit_mode` are reshipped
-/// in [`ServerOutput::SendUniverseSnapshot`]'s `pending_power_topology`
+/// `accepted_at_tick` / `apply_at_tick` are reshipped in
+/// [`ServerOutput::SendUniverseSnapshot`]'s `pending_power_topology`
 /// so a late-joining or resyncing client rehydrates its scheduled queue
 /// at the same apply tick as the server.
 struct ScheduledPowerTopology {
@@ -249,7 +243,7 @@ struct ScheduledPowerTopology {
     op_metadata: Vec<Option<Vec<u8>>>,
     accepted_at_tick: Ticks,
     apply_at_tick: Ticks,
-    commit_mode: CommitMode,
+    #[allow(dead_code)]
     originator: ClientHandle,
 }
 
@@ -345,8 +339,8 @@ pub struct ServerSubsystem {
 /// `try_tick` / `force_tick` take a `cache_sink: &mut dyn FnMut(SegmentId,
 /// &CommitResult)` parameter — callers cannot drive the server without
 /// supplying one. The sink fires for every successful per-segment commit
-/// inside `apply_single_mutation_atomic` / `_best_effort`, which is exactly
-/// the point `ListenHost` routes commits into client-side cache sync.
+/// inside `apply_single_mutation`, which is exactly the point
+/// `ListenHost` routes commits into client-side cache sync.
 pub struct ServerView<'a> {
     universe: &'a mut Universe,
     server: &'a mut ServerSubsystem,
@@ -767,7 +761,6 @@ fn build_snapshot_and_pending_mutations(
             operation_metadata: m.operation_metadata.clone(),
             accepted_at_tick: m.accepted_at_tick,
             apply_at_tick: m.apply_at_tick,
-            commit_mode: m.commit_mode,
         })
         .collect();
     let pending_power_topology: Vec<PowerTopologyScheduled> = server
@@ -782,7 +775,6 @@ fn build_snapshot_and_pending_mutations(
             op_metadata: r.op_metadata.clone(),
             accepted_at_tick: r.accepted_at_tick,
             apply_at_tick: r.apply_at_tick,
-            commit_mode: r.commit_mode,
         })
         .collect();
     (snapshot, pending_mutations, pending_power_topology)
@@ -968,53 +960,19 @@ fn handle_client_mutation_impl(
         }];
     }
 
-    // Validate wire-ingress generation claims against the current server
-    // state. Atomic mode short-circuits on the first stale ref — the batch
-    // is all-or-nothing, so one bad ref rejects the whole thing at
-    // schedule time. BestEffort mode defers to apply-time per-op
-    // validation so partial success is preserved; only a hard failure
-    // (missing segment) rejects at schedule time.
-    match request.commit_mode {
-        CommitMode::Atomic => {
-            if let Err(wire_err) =
-                validate_wire_ops(universe, request.segment_id, &request.operations)
-            {
-                return vec![ServerOutput::RejectMutation {
-                    client,
-                    rejection: MutationRejected {
-                        request_id: request.request_id,
-                        error: wire_validation_error_to_kind(wire_err, request.segment_id),
-                    },
-                }];
-            }
-        }
-        CommitMode::BestEffort => {
-            if universe.segment(request.segment_id).is_none() {
-                return vec![ServerOutput::RejectMutation {
-                    client,
-                    rejection: MutationRejected {
-                        request_id: request.request_id,
-                        error: wire_validation_error_to_kind(
-                            WireValidationError::SegmentMissing,
-                            request.segment_id,
-                        ),
-                    },
-                }];
-            }
-        }
-    }
-
-    // Validate against the projected segment state (current + in-flight mutations).
-    // This catches errors at scheduling time so clients never apply mutations
-    // that the server would reject.
-    if let Err(error) =
-        validate_against_projected_state(universe, server, request.segment_id, &request.operations)
-    {
+    // Schedule-time validation: reject only hard failures (unknown
+    // segment). Wire-ref generation claims and projected-state
+    // contradictions are deferred to apply time, where they surface as
+    // per-op failures in `AppliedMutation::operation_failures`.
+    if universe.segment(request.segment_id).is_none() {
         return vec![ServerOutput::RejectMutation {
             client,
             rejection: MutationRejected {
                 request_id: request.request_id,
-                error,
+                error: wire_validation_error_to_kind(
+                    WireValidationError::SegmentMissing,
+                    request.segment_id,
+                ),
             },
         }];
     }
@@ -1031,7 +989,6 @@ fn handle_client_mutation_impl(
         operation_metadata: request.operation_metadata.clone(),
         accepted_at_tick: current,
         apply_at_tick,
-        commit_mode: request.commit_mode,
     };
 
     server
@@ -1045,7 +1002,6 @@ fn handle_client_mutation_impl(
             operation_metadata: request.operation_metadata,
             accepted_at_tick: current,
             apply_at_tick,
-            commit_mode: request.commit_mode,
             originator: client,
         });
 
@@ -1078,7 +1034,7 @@ fn handle_client_power_topology_impl(
         return vec![];
     }
 
-    let Some(world_ref) = universe.world(request.world_id) else {
+    if universe.world(request.world_id).is_none() {
         return vec![ServerOutput::RejectPowerTopology {
             client,
             rejection: PowerTopologyRejected {
@@ -1090,27 +1046,6 @@ fn handle_client_power_topology_impl(
         }];
     };
 
-    // Atomic mode runs through the validator pre-schedule: cross-world,
-    // unresolved pending-in-batch, stale-ref / wire-ABA, and existence
-    // all fail here, before any op commits. BestEffort skips validation
-    // (its contract is "apply what works") so per-op failures still
-    // surface via `AppliedPowerTopology::op_failures`.
-    if request.commit_mode == CommitMode::Atomic
-        && let Err((_op_index, kind)) =
-            factory_core::world::validate_power_topology_ops(&world_ref, &request.ops)
-    {
-        debug!(
-            "Atomic power-topology request_id={} rejected pre-schedule: {:?}",
-            request.request_id, kind,
-        );
-        return vec![ServerOutput::RejectPowerTopology {
-            client,
-            rejection: PowerTopologyRejected {
-                request_id: request.request_id,
-                error: kind,
-            },
-        }];
-    }
     let current = universe.current_tick();
     let apply_at_tick = current + DEFAULT_APPLY_DELAY;
 
@@ -1121,7 +1056,6 @@ fn handle_client_power_topology_impl(
         op_metadata: request.op_metadata.clone(),
         accepted_at_tick: current,
         apply_at_tick,
-        commit_mode: request.commit_mode,
     };
 
     server
@@ -1135,7 +1069,6 @@ fn handle_client_power_topology_impl(
             op_metadata: request.op_metadata,
             accepted_at_tick: current,
             apply_at_tick,
-            commit_mode: request.commit_mode,
             originator: client,
         });
 
@@ -1148,19 +1081,11 @@ fn handle_client_power_topology_impl(
 }
 
 /// Outcome of the apply-pending-power-topology pass. Mirrors
-/// [`AppliedMutationsOutcome`] for the power-topology wire family: every
-/// successfully applied request (or best-effort request with per-op
-/// failures) is broadcast in `SendTick.power_topology_applied`; every
-/// *atomic* request rejected by the pre-apply validator (multi-client
-/// race) routes back to its submitter as a targeted
-/// [`ServerOutput::RejectPowerTopology`] instead, leaving the world
-/// unmutated.
-///
-/// Note: true transactional rollback is not implemented (see
-/// `docs/claude/api-refactor-deferred.md`). With the validator running
-/// at both ingress and apply time, atomic is truly atomic on the happy
-/// path; the residual edge case is a multi-client race whose handling
-/// is captured in the deferred doc.
+/// [`AppliedMutationsOutcome`] for the power-topology wire family. Every
+/// applied request (including any with per-op failures) goes to
+/// `applied`, which is broadcast in `SendTick.power_topology_applied`.
+/// `rejections` is retained as an extension point but is always empty
+/// on the best-effort apply path.
 struct AppliedPowerTopologyOutcome {
     applied: Vec<AppliedPowerTopology>,
     rejections: Vec<ServerOutput>,
@@ -1192,7 +1117,7 @@ fn apply_pending_power_topology_impl(
     };
 
     let mut applied = Vec::with_capacity(requests.len());
-    let mut rejections: Vec<ServerOutput> = Vec::new();
+    let rejections: Vec<ServerOutput> = Vec::new();
 
     for req in requests {
         // World may have been removed between schedule and apply (worlds
@@ -1207,31 +1132,6 @@ fn apply_pending_power_topology_impl(
             continue;
         }
 
-        // Apply-time validator pass for Atomic requests: catches multi-
-        // client races where another request applied earlier this tick
-        // invalidated a ref that validated cleanly at ingress.
-        if req.commit_mode == CommitMode::Atomic {
-            let world_ref = universe
-                .world(req.world_id)
-                .expect("world liveness rechecked above");
-            if let Err((_op_index, kind)) =
-                factory_core::world::validate_power_topology_ops(&world_ref, &req.ops)
-            {
-                debug!(
-                    "Atomic power-topology request_id={} rejected pre-apply (race): {:?}",
-                    req.request_id, kind,
-                );
-                rejections.push(ServerOutput::RejectPowerTopology {
-                    client: req.originator,
-                    rejection: PowerTopologyRejected {
-                        request_id: req.request_id,
-                        error: kind,
-                    },
-                });
-                continue;
-            }
-        }
-
         let mut world_mut = universe
             .world_mut(req.world_id)
             .expect("world liveness rechecked above");
@@ -1239,27 +1139,6 @@ fn apply_pending_power_topology_impl(
         let op_failures = result.op_failures;
         if !result.affected_factories.is_empty() {
             power_sink(req.world_id, &result.affected_factories);
-        }
-
-        // Atomic apply-time failures (only reachable via multi-client
-        // races inside a single tick, since `validate_power_topology_ops`
-        // rejects ingress-side) route back to the originator as a
-        // targeted rejection carrying the typed error.
-        if req.commit_mode == CommitMode::Atomic && !op_failures.is_empty() {
-            let (first_op_index, first_failure) = &op_failures[0];
-            debug!(
-                "Atomic power-topology request_id={} on world {:?} rejected at tick {} \
-                 (op_index={}, error={:?})",
-                req.request_id, req.world_id, apply_tick, first_op_index, first_failure,
-            );
-            rejections.push(ServerOutput::RejectPowerTopology {
-                client: req.originator,
-                rejection: PowerTopologyRejected {
-                    request_id: req.request_id,
-                    error: first_failure.clone(),
-                },
-            });
-            continue;
         }
 
         debug!(
@@ -1347,7 +1226,10 @@ fn execute_tick_impl(
 
     // Apply-time mutation rejections (one per originating client).
     outputs.extend(apply_rejections);
-    // Apply-time power-topology rejections (atomic-mode apply failures).
+    // Power-topology apply path has no "whole-batch reject" signal anymore;
+    // `power_topology_rejections` is always empty on this path. Kept for
+    // future use (e.g., if a request targets a missing world at apply
+    // time and we want to route that back to the originator).
     outputs.extend(power_topology_rejections);
 
     // Drift detection — check after building tick outputs
@@ -1439,52 +1321,6 @@ fn apply_pending_mutations_impl(
 }
 
 fn apply_single_mutation(
-    universe: &mut Universe,
-    mutation: &ScheduledMutation,
-    cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
-) -> Result<AppliedMutation, MutationErrorKind> {
-    match mutation.commit_mode {
-        CommitMode::Atomic => apply_single_mutation_atomic(universe, mutation, cache_sink),
-        CommitMode::BestEffort => apply_single_mutation_best_effort(universe, mutation, cache_sink),
-    }
-}
-
-fn apply_single_mutation_atomic(
-    universe: &mut Universe,
-    mutation: &ScheduledMutation,
-    cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
-) -> Result<AppliedMutation, MutationErrorKind> {
-    if let Err(err) = validate_wire_ops(universe, mutation.segment_id, &mutation.operations) {
-        return Err(wire_validation_error_to_kind(err, mutation.segment_id));
-    }
-    let result = universe.mutate_segment(mutation.segment_id, |m| {
-        apply_ops_to_mutation(m, &mutation.operations);
-    });
-
-    match result {
-        Some(Ok(commit_result)) => {
-            // Fire the sink before extracting id_mappings/item_loss so listen-mode
-            // sees the full CommitResult (including recipe_changes and belt_modifications).
-            cache_sink(mutation.segment_id, &commit_result);
-            let id_mappings = build_id_mappings(&commit_result);
-            Ok(AppliedMutation {
-                request_id: mutation.request_id,
-                segment_id: mutation.segment_id,
-                operations: mutation.operations.clone(),
-                operation_metadata: mutation.operation_metadata.clone(),
-                id_mappings,
-                item_loss: commit_result.item_loss,
-                operation_failures: vec![],
-            })
-        }
-        Some(Err(err)) => Err(mutation_error_to_kind(err)),
-        None => Err(MutationErrorKind::NodeNotFound {
-            description: format!("segment {:?} not found at apply time", mutation.segment_id),
-        }),
-    }
-}
-
-fn apply_single_mutation_best_effort(
     universe: &mut Universe,
     mutation: &ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
@@ -1649,53 +1485,6 @@ fn check_client_drift_impl(
     outputs
 }
 
-/// Validate `new_ops` against the projected segment state after all currently-pending
-/// mutations for the same segment have been applied (in tick order).
-///
-/// Returns `Ok(())` if the mutation would succeed, `Err(kind)` if it would fail.
-/// This is called at scheduling time so that clients never apply mutations the server
-/// would reject at apply time.
-fn validate_against_projected_state(
-    universe: &Universe,
-    server: &ServerSubsystem,
-    segment_id: SegmentId,
-    new_ops: &[MutationOp],
-) -> Result<(), MutationErrorKind> {
-    // Clone the current segment — Segment derives Clone, so this is safe and correct.
-    let segment_arc = match universe.segment(segment_id) {
-        Some(arc) => arc,
-        None => {
-            return Err(MutationErrorKind::NodeNotFound {
-                description: format!("segment {:?} not found", segment_id),
-            });
-        }
-    };
-    let mut segment = segment_arc.lock().expect("segment lock poisoned").clone();
-    let registry = universe.slot_limit_registry();
-
-    // Apply all pending mutations for this segment in tick order to build the
-    // projected state that will exist when the new mutation is applied.
-    // If a pending mutation itself fails on the clone (segment unchanged), we continue
-    // — this matches what happens at apply time (atomic, all-or-nothing commit).
-    for pending in server
-        .pending_mutations
-        .values()
-        .flat_map(|v| v.iter())
-        .filter(|m| m.segment_id == segment_id)
-    {
-        let mut m = segment.begin_mutation();
-        apply_ops_to_mutation(&mut m, &pending.operations);
-        let _ = m.commit(registry);
-    }
-
-    // Validate the new ops against the projected state.
-    let mut m = segment.begin_mutation();
-    apply_ops_to_mutation(&mut m, new_ops);
-    m.commit(registry)
-        .map(|_| ())
-        .map_err(mutation_error_to_kind)
-}
-
 /// Build `IdMappings` from a `CommitResult`, pairing each real id with the
 /// generation the sidecar held at allocation time.
 ///
@@ -1797,13 +1586,6 @@ fn build_id_mappings(result: &CommitResult) -> IdMappings {
                 (pending.0, *actual, generation)
             })
             .collect(),
-    }
-}
-
-/// Convert a `MutationError` from factory-core into a protocol `MutationErrorKind`.
-fn mutation_error_to_kind(err: MutationError) -> MutationErrorKind {
-    MutationErrorKind::MutationFailed {
-        reason: err.to_string(),
     }
 }
 
@@ -2102,7 +1884,6 @@ mod tests {
                 segment_id: SegmentId::new(0, 0),
                 operations: vec![],
                 operation_metadata: vec![],
-                commit_mode: CommitMode::Atomic,
             },
         });
         assert!(outputs.is_empty());
@@ -2123,7 +1904,6 @@ mod tests {
                 segment_id: SegmentId::new(99, 0), // Not assigned
                 operations: vec![],
                 operation_metadata: vec![],
-                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -2168,7 +1948,6 @@ mod tests {
                 segment_id: seg,
                 operations: vec![],
                 operation_metadata: vec![],
-                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -2193,7 +1972,6 @@ mod tests {
                     spec: StorageSpec::new(500, cfg),
                 }],
                 operation_metadata: vec![None],
-                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -2233,7 +2011,6 @@ mod tests {
                     spec: StorageSpec::new(500, cfg),
                 }],
                 operation_metadata: vec![None],
-                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -2303,7 +2080,6 @@ mod tests {
                     spec: StorageSpec::new(500, cfg),
                 }],
                 operation_metadata: vec![None],
-                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -2375,7 +2151,6 @@ mod tests {
                     spec: StorageSpec::new(500, cfg),
                 }],
                 operation_metadata: vec![None],
-                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -2406,7 +2181,6 @@ mod tests {
                     spec: StorageSpec::new(100, cfg),
                 }],
                 operation_metadata: vec![],
-                commit_mode: CommitMode::Atomic,
             },
         });
         subsystem.process(ServerInput::ClientMutation {
@@ -2418,7 +2192,6 @@ mod tests {
                     spec: StorageSpec::new(200, cfg),
                 }],
                 operation_metadata: vec![],
-                commit_mode: CommitMode::Atomic,
             },
         });
 
@@ -2462,7 +2235,6 @@ mod tests {
                     },
                 ],
                 operation_metadata: vec![],
-                commit_mode: CommitMode::Atomic,
             },
         });
 

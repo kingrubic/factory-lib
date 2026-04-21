@@ -1,11 +1,15 @@
-//! Pre-apply validator for [`PowerTopologyOp`] batches.
+//! Pre-submission validator for [`PowerTopologyOp`] batches.
 //!
-//! Runs before the apply executor mutates any state. For `Atomic`
-//! requests, the server runs this at ingress (pre-schedule) and again
-//! immediately before apply; a failure rejects the whole batch before
-//! any op commits, which is what gives atomic its "all-or-nothing"
-//! guarantee. Clients also run it locally before submitting so obvious
-//! errors never hit the wire.
+//! Runs on the client side before a request is put on the wire, so
+//! obvious errors (cross-world refs, stale generations, contradictory
+//! in-batch ops) never hit the server. The server itself does not run
+//! this — the wire protocol is best-effort per-op, so any failure that
+//! slips past the client-side check surfaces at apply time via
+//! [`PowerTopologyErrorKind::ApplyFailed`] in the broadcast
+//! `AppliedPowerTopology::op_failures`. Upper layers that want
+//! all-or-nothing submission must run this validator locally and treat
+//! any non-empty `op_failures` on the applied response as a full-batch
+//! failure themselves.
 //!
 //! # Coverage
 //!
@@ -51,8 +55,8 @@
 //! only — the core graph has no public direct-edge query today, so
 //! the live-world seed is deferred. Live-world structural failures
 //! (`Connect(a, b)` where the edge already exists pre-batch) still
-//! surface at apply time as `ApplyFailed`; atomic-reject handles them
-//! correctly.
+//! surface at apply time via `ApplyFailed` entries in the per-op
+//! failure list.
 
 use std::collections::HashMap;
 

@@ -23,8 +23,6 @@ pub use factory_core::world::{
     PowerIdKind, PowerIdMappings, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
 };
 
-use crate::mutation::CommitMode;
-
 // =============================================================================
 // Client → Server
 // =============================================================================
@@ -35,6 +33,14 @@ use crate::mutation::CommitMode;
 /// which is segment-scoped). Each [`PowerTopologyOp`] carries its own
 /// segment where relevant — the top-level `world_id` is the validation
 /// scope for every ref in the op list.
+///
+/// Commit semantics are best-effort per-op: the server applies every op
+/// that survives validation at apply time, and any that fail surface in
+/// [`AppliedPowerTopology::op_failures`]. There is no all-or-nothing
+/// mode — upper layers that want all-or-nothing guarantees must submit
+/// batches they've already locally validated via
+/// `validate_power_topology_ops`, or treat any non-empty `op_failures`
+/// as a full-batch failure themselves.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct PowerTopologyRequest {
     /// Client-local ID for matching the server's response. Monotonically
@@ -48,10 +54,6 @@ pub struct PowerTopologyRequest {
     /// Per-op opaque metadata (indexed parallel to `ops`). Core protocol
     /// treats as opaque bytes; game layer encodes/decodes game-specific data.
     pub op_metadata: Vec<Option<Vec<u8>>>,
-    /// How to commit this batch.
-    /// `Atomic` (default): all-or-nothing — any op failure rejects the batch.
-    /// `BestEffort`: apply what succeeds, report per-op failures.
-    pub commit_mode: CommitMode,
 }
 
 // =============================================================================
@@ -74,10 +76,8 @@ pub struct PowerTopologyScheduled {
     pub op_metadata: Vec<Option<Vec<u8>>>,
     /// Tick when the server validated and accepted the request.
     pub accepted_at_tick: Ticks,
-    /// Tick when all clients apply the ops atomically.
+    /// Tick when all clients apply the ops.
     pub apply_at_tick: Ticks,
-    /// Commit mode (passthrough).
-    pub commit_mode: CommitMode,
 }
 
 /// A power-topology request that has been applied by the server at the
@@ -95,10 +95,9 @@ pub struct AppliedPowerTopology {
     pub op_metadata: Vec<Option<Vec<u8>>>,
     /// Pending→real id mappings for each creation op.
     pub id_mappings: PowerIdMappings,
-    /// Per-op failures for best-effort commits. Each entry is
-    /// `(op_index, error)` where `op_index` is the position in `ops`.
-    /// Empty for atomic commits (which reject pre-apply via the
-    /// validator and never produce a partial `AppliedPowerTopology`).
+    /// Per-op failures. Each entry is `(op_index, error)` where
+    /// `op_index` is the position in `ops`. Empty if every op
+    /// committed cleanly.
     pub op_failures: Vec<(u32, PowerTopologyErrorKind)>,
 }
 
@@ -139,7 +138,6 @@ mod tests {
             world_id: WorldId(0),
             ops: vec![],
             op_metadata: vec![],
-            commit_mode: CommitMode::Atomic,
         };
         let rt = roundtrip!(req, PowerTopologyRequest);
         assert_eq!(rt.request_id, 7);
@@ -160,7 +158,6 @@ mod tests {
                 },
             ],
             op_metadata: vec![None, None, Some(vec![42])],
-            commit_mode: CommitMode::BestEffort,
         };
         let rt = roundtrip!(req, PowerTopologyRequest);
         assert_eq!(rt.ops.len(), 3);
@@ -185,7 +182,6 @@ mod tests {
             op_metadata: vec![None],
             accepted_at_tick: 100,
             apply_at_tick: 101,
-            commit_mode: CommitMode::Atomic,
         };
         let rt = roundtrip!(msg, PowerTopologyScheduled);
         assert_eq!(rt.request_id, 99);

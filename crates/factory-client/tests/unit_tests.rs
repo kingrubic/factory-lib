@@ -27,8 +27,8 @@ use factory_client::{
 };
 use factory_host::{ListenHost, LocalClientEvent};
 use factory_protocol::mutation::{
-    AppliedMutation, CommitMode, IdMappings, MutationErrorKind, MutationOp, MutationRejected,
-    MutationRequest, MutationScheduled,
+    AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
+    MutationScheduled,
 };
 use factory_server::{ClientHandle, ServerInput};
 use factory_types::{FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId};
@@ -1366,7 +1366,6 @@ fn request_mutation_emits_send_request() {
                 spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
             }],
             vec![None],
-            CommitMode::Atomic,
         )
         .unwrap();
 
@@ -1395,19 +1394,19 @@ fn request_mutation_increments_ids() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![], CommitMode::Atomic)
+        .request_segment(segment_id, vec![], vec![])
         .unwrap();
     let (id2, _) = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![], CommitMode::Atomic)
+        .request_segment(segment_id, vec![], vec![])
         .unwrap();
     let (id3, _) = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![], CommitMode::Atomic)
+        .request_segment(segment_id, vec![], vec![])
         .unwrap();
 
     assert_eq!(id1, 0);
@@ -1432,7 +1431,7 @@ fn mutation_scheduled_emits_accepted_for_own_request() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![], CommitMode::Atomic)
+        .request_segment(segment_id, vec![], vec![])
         .unwrap();
 
     let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
@@ -1442,7 +1441,6 @@ fn mutation_scheduled_emits_accepted_for_own_request() {
         operation_metadata: vec![],
         accepted_at_tick: 0,
         apply_at_tick: 2,
-        commit_mode: CommitMode::Atomic,
     }));
 
     assert!(outputs.iter().any(|o| matches!(
@@ -1471,7 +1469,6 @@ fn mutation_scheduled_no_output_for_others_request() {
         operation_metadata: vec![],
         accepted_at_tick: 0,
         apply_at_tick: 2,
-        commit_mode: CommitMode::Atomic,
     }));
 
     // No MutationAccepted output since this isn't our request
@@ -1496,7 +1493,7 @@ fn mutation_rejected_emits_rejected_output() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![], CommitMode::Atomic)
+        .request_segment(segment_id, vec![], vec![])
         .unwrap();
 
     let outputs = client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
@@ -1566,7 +1563,6 @@ fn scheduled_mutation_applied_at_correct_tick() {
                 spec: StorageSpec::new(500, cfg),
             }],
             operation_metadata: vec![None],
-            commit_mode: CommitMode::Atomic,
         },
     });
 

@@ -407,8 +407,8 @@ impl std::error::Error for WireValidationError {}
 
 // Method wrappers on `Universe` for ergonomic parity with the existing
 // `validate_*_ref` family. The free functions remain for callers that
-// don't have an `impl` block handy (`apply_single_mutation_best_effort`
-// inside factory-server uses them).
+// don't have an `impl` block handy (`apply_single_mutation` inside
+// factory-server uses them to collect per-op stale-ref failures).
 impl Universe {
     /// Shorthand for [`validate_wire_ops`] with this universe as the
     /// target. Returns on the first stale ref.

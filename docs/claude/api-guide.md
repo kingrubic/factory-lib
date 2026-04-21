@@ -354,14 +354,14 @@ if result.item_loss.has_losses() {
 }
 ```
 
-### Best-Effort Commit (Blueprint Placement)
+### Commit Semantics
 
-Mutations support two commit modes:
+The **core-level** `SegmentMutation` builder offers two commit paths:
 
-- **Atomic** (`commit()` / `mutate_segment()`): All operations succeed or all fail. Default mode.
-- **Best-effort** (`commit_best_effort()` / `mutate_segment_best_effort()`): Apply as many operations as possible, skip failures, and report which operations failed.
+- `commit()` / `mutate_segment()` — all-or-nothing. Any op failure rolls back the whole commit. Used by in-process callers that want transactional semantics against the core.
+- `commit_best_effort()` / `mutate_segment_best_effort()` — applies what it can, reports per-op failures (with dependency-cascade tracking). Used by blueprint placement and by the wire-protocol server path.
 
-Best-effort mode is designed for blueprint placement where the player places a batch of buildings and belts, and the game should place what it can rather than rejecting the entire blueprint.
+The **wire protocol** exposes only best-effort. `MutationRequest` has no commit-mode field; the server always routes through the best-effort apply path, and per-op failures surface in `AppliedMutation::operation_failures` (typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`). Clients that want all-or-nothing submission must construct batches that they've pre-validated locally, and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
 
 ```rust
 // Best-effort commit — applies what it can
@@ -386,8 +386,6 @@ for (op_index, failure) in &result.failures {
 }
 // result.result contains CommitResult for successful ops only
 ```
-
-On the wire protocol, `MutationRequest` has a `commit_mode: CommitMode` field (`Atomic` or `BestEffort`). The server's `AppliedMutation` response includes `operation_failures: Vec<(u32, OperationFailureInfo)>` for best-effort commits.
 
 ## Test Setup with Builders
 

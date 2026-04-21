@@ -5,20 +5,15 @@
 //! [`WorldMut`] method, and collects id-mappings + affected factories for
 //! client cache sync.
 //!
-//! # Atomic vs BestEffort semantics
+//! # Commit semantics
 //!
-//! This executor does not implement transactional rollback. Atomic mode
-//! relies on [`validate_power_topology_ops`](crate::world::power_wire_validate::validate_power_topology_ops)
-//! at ingress (pre-schedule) and at apply time (pre-mutation) to reject
-//! batches that would fail, so a successful apply is guaranteed to mean
-//! every op committed. `op_failures` is only populated under `BestEffort`,
-//! where per-op failure is the expected outcome.
-//!
-//! If an apply-time failure escapes validation (multi-client race within
-//! a single tick), `op_failures` is returned non-empty and the world is
-//! in a partially-applied state; callers route the first failure as a
-//! [`PowerTopologyErrorKind::ApplyFailed`] rejection back to the
-//! originating client.
+//! Best-effort per-op: each op applies independently, and any that fail
+//! populate `op_failures` while the rest commit. The executor does not
+//! roll back — a partial-apply outcome is the normal reporting shape,
+//! not an error. Clients that want all-or-nothing submission must run
+//! [`validate_power_topology_ops`](crate::world::power_wire_validate::validate_power_topology_ops)
+//! locally before submitting and treat any non-empty `op_failures` on
+//! the applied response as a full-batch failure themselves.
 
 use crate::world::power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,

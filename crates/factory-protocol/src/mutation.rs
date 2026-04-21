@@ -38,6 +38,13 @@ pub use factory_core::world::{
 /// The client does NOT apply this locally — it waits for the server's
 /// `MutationScheduled` response. The game frontend MAY show a ghost/placeholder
 /// visual, but that is purely cosmetic (not managed by factory-lib).
+///
+/// Commit semantics are best-effort per-op: the server applies every op
+/// that validates at apply time, and any that fail surface in
+/// [`AppliedMutation::operation_failures`]. There is no all-or-nothing
+/// mode — upper layers that want all-or-nothing guarantees must
+/// construct batches they've already locally validated, or treat any
+/// non-empty `operation_failures` as a full-batch failure themselves.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct MutationRequest {
     /// Client-local ID for matching the server's response.
@@ -51,20 +58,6 @@ pub struct MutationRequest {
     /// Core protocol treats as opaque bytes; game layer encodes/decodes
     /// positions, visuals, and other game-specific data.
     pub operation_metadata: Vec<Option<Vec<u8>>>,
-    /// How to commit this mutation batch.
-    /// `Atomic` (default): all-or-nothing — any failure rejects the entire batch.
-    /// `BestEffort`: apply what succeeds, report per-operation failures.
-    pub commit_mode: CommitMode,
-}
-
-/// How a mutation batch should be committed.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum CommitMode {
-    /// All operations succeed or all fail (default).
-    #[default]
-    Atomic,
-    /// Apply as many operations as possible; report which ones failed.
-    BestEffort,
 }
 
 // `MutationOp` lives in `factory_core::world::wire_ops`; re-exported at the
@@ -91,12 +84,10 @@ pub struct MutationScheduled {
     pub operation_metadata: Vec<Option<Vec<u8>>>,
     /// Tick when the server validated and accepted the mutation.
     pub accepted_at_tick: Ticks,
-    /// Tick when all clients apply the mutation atomically.
+    /// Tick when all clients apply the mutation.
     /// May equal `accepted_at_tick + 1` (immediate) or be further in the future
     /// (construction delay, configured by the game layer).
     pub apply_at_tick: Ticks,
-    /// The commit mode for this mutation (passthrough from request).
-    pub commit_mode: CommitMode,
 }
 
 /// A mutation that has been applied by the server at the current tick.
@@ -118,13 +109,13 @@ pub struct AppliedMutation {
     pub id_mappings: IdMappings,
     /// Report of any items lost during removal operations.
     pub item_loss: ItemLossReport,
-    /// Per-operation failures for best-effort commits.
-    /// Each entry is `(op_index, failure_info)` where `op_index` is the position
-    /// in `operations`. Empty for atomic commits.
+    /// Per-operation failures. Each entry is `(op_index, failure_info)`
+    /// where `op_index` is the position in `operations`. Empty if every
+    /// op committed cleanly.
     pub operation_failures: Vec<(u32, OperationFailureInfo)>,
 }
 
-/// Describes why a single operation failed in a best-effort commit.
+/// Describes why a single operation failed during apply.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct OperationFailureInfo {
     /// Human-readable description of the error.
@@ -255,7 +246,6 @@ mod tests {
             segment_id: SegmentId::new(1, 0),
             operations: vec![],
             operation_metadata: vec![],
-            commit_mode: CommitMode::Atomic,
         };
         let rt = roundtrip!(req, MutationRequest);
         assert_eq!(rt.request_id, 42);
@@ -277,7 +267,6 @@ mod tests {
                 },
             ],
             operation_metadata: vec![None, Some(vec![1, 2, 3])],
-            commit_mode: CommitMode::BestEffort,
         };
         let rt = roundtrip!(req, MutationRequest);
         assert_eq!(rt.operations.len(), 2);
@@ -467,7 +456,6 @@ mod tests {
             operation_metadata: vec![None],
             accepted_at_tick: 100,
             apply_at_tick: 101,
-            commit_mode: CommitMode::Atomic,
         };
         let rt = roundtrip!(msg, MutationScheduled);
         assert_eq!(rt.request_id, 99);

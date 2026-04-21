@@ -40,7 +40,7 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 |---------|---------|
 | `ClientHello` | Connection request with `requested_home_segment` and `protocol_version` |
 | `ClientTickAck` | Acknowledges tick completion (`tick`). Used by the server as the liveness signal. |
-| `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`, `operation_metadata`, `commit_mode`) |
+| `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`, `operation_metadata`). Commit semantics are best-effort per-op; per-op failures surface in `AppliedMutation::operation_failures`. |
 | `ClientRequestResync` | Client notices a `world_checksums` mismatch and asks the server to ship a fresh `UniverseSnapshot`. Carries `at_tick` and `local_checksum` for diagnostics. |
 
 ### Server → Client
@@ -196,7 +196,7 @@ Alternative path via universe snapshot:
 
 ### Mutation Request Flow
 
-1. `client.world_mut(world).unwrap().mutations().request_segment(segment_id, ops, metadata, commit_mode)` → allocates `request_id`, emits `SendMutationRequest`.
+1. `client.world_mut(world).unwrap().mutations().request_segment(segment_id, ops, metadata)` → allocates `request_id`, emits `SendMutationRequest`. Commit semantics are best-effort per-op.
 2. `ReceiveMutationScheduled` → matches `request_id`, queues for `apply_at_tick`, emits `MutationAccepted`.
 3. At tick N: drain `scheduled_mutations`, apply to local universe, emit `MutationApplied` with `IdMappings`.
 

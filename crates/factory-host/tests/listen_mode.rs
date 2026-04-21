@@ -14,7 +14,7 @@ use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::world::{FactorySpec, segment::Segment};
 use factory_client::factory_types::{FactoryId, PowerRole, WorldCoords};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
-use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest};
+use factory_protocol::mutation::{MutationOp, MutationRequest};
 use factory_protocol::power_topology::{
     PassiveGeneratorIdRef, PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest,
 };
@@ -65,7 +65,6 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
         }],
         operation_metadata: vec![None],
-        commit_mode: CommitMode::Atomic,
     };
     let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
 
@@ -134,7 +133,6 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
         }],
         operation_metadata: vec![None],
-        commit_mode: CommitMode::Atomic,
     };
     listen.tick(vec![LocalClientRequest::Mutation(request)]);
 
@@ -150,7 +148,6 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
                     spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
                 }],
                 operation_metadata: vec![None],
-                commit_mode: CommitMode::Atomic,
             })]
         } else {
             vec![]
@@ -226,7 +223,6 @@ fn listen_mode_mutation_applied_event_observed() {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
             operation_metadata: vec![None],
-            commit_mode: CommitMode::Atomic,
         })]);
         for e in &events {
             match e {
@@ -276,7 +272,6 @@ fn power_topology_request_add_add_connect_applied() {
             },
         ],
         op_metadata: vec![None, None, None],
-        commit_mode: CommitMode::Atomic,
     };
 
     // One tick does it all (same pattern as AddFactory test above): the
@@ -315,14 +310,13 @@ fn power_topology_request_add_add_connect_applied() {
 }
 
 /// A `ConnectPowerNodes` op whose two endpoints live in different worlds
-/// must be rejected at apply time with `PowerNodeError::CrossWorldConnection`.
-/// For `CommitMode::Atomic`, the apply pipeline emits a targeted
-/// `PowerTopologyRejected` back to the originator instead of broadcasting
-/// a partial `AppliedPowerTopology`. (Phase 7 does not pre-schedule
-/// cross-world validation — that's follow-up #4, blocked on per-slot
-/// power-id generation sidecars.)
+/// fails at apply time. Best-effort: the op surfaces as a per-op
+/// failure in `AppliedPowerTopology::op_failures` rather than rejecting
+/// the whole request. Clients that want all-or-nothing should use the
+/// client-side validator before submitting (see
+/// `client_side_validator_rejects_cross_world_pre_submission`).
 #[test]
-fn power_topology_atomic_cross_world_connect_routes_rejection() {
+fn power_topology_cross_world_connect_surfaces_as_op_failure() {
     let mut listen = ListenHost::new();
     let world_a = listen.sole_world().unwrap();
     let world_b = listen
@@ -350,36 +344,21 @@ fn power_topology_atomic_cross_world_connect_routes_rejection() {
             },
         }],
         op_metadata: vec![None],
-        commit_mode: CommitMode::Atomic,
     };
 
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
 
-    let rejected = events
+    let applied = events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyRejected {
-                request_id: 1,
-                error,
-            } => Some(error),
+            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
             _ => None,
         })
-        .expect("expected PowerTopologyRejected for request_id=1");
+        .expect("expected PowerTopologyApplied for request_id=1");
 
-    // Pre-schedule validator catches this as a typed `CrossWorld`
-    // variant — it never makes it to apply time.
-    match rejected {
-        factory_protocol::power_topology::PowerTopologyErrorKind::CrossWorld {
-            op_index,
-            ref_world,
-            request_world,
-        } => {
-            assert_eq!(*op_index, 0);
-            assert_eq!(*ref_world, world_b);
-            assert_eq!(*request_world, world_a);
-        }
-        other => panic!("expected CrossWorld, got {:?}", other),
-    }
+    assert_eq!(applied.op_failures.len(), 1);
+    let (op_index, _kind) = &applied.op_failures[0];
+    assert_eq!(*op_index, 0);
 }
 
 /// `WorldMutationClient::request_power_topology` runs the validator
@@ -426,7 +405,7 @@ fn client_side_validator_rejects_cross_world_pre_submission() {
         .world_mut(world_a)
         .unwrap()
         .mutations()
-        .request_power_topology(ops, vec![None], CommitMode::Atomic);
+        .request_power_topology(ops, vec![None]);
 
     match result {
         Err(WorldMutationError::InvalidPowerTopology {
@@ -480,7 +459,6 @@ fn power_topology_disconnect_roundtrip_splits_network() {
             },
         ],
         op_metadata: vec![None, None, None],
-        commit_mode: CommitMode::Atomic,
     };
     let connect_events = listen.tick(vec![LocalClientRequest::PowerTopology(connect_req)]);
     let connect_applied = connect_events
@@ -525,7 +503,6 @@ fn power_topology_disconnect_roundtrip_splits_network() {
             },
         }],
         op_metadata: vec![None],
-        commit_mode: CommitMode::Atomic,
     };
     let disc_events = listen.tick(vec![LocalClientRequest::PowerTopology(disconnect_req)]);
     let disc_applied = disc_events
@@ -562,12 +539,12 @@ fn power_topology_disconnect_roundtrip_splits_network() {
     );
 }
 
-/// Multi-op atomic request: create a passive generator and attach it to a
+/// Multi-op request: create a passive generator and attach it to a
 /// pre-existing node, all in one wire request. Verifies the
 /// `PendingInBatch` → real-id resolution for `PassiveGeneratorIdRef`
 /// works across ops within a single batch and that the attach lands.
 #[test]
-fn power_topology_atomic_creation_chain_attaches_generator() {
+fn power_topology_creation_chain_attaches_generator() {
     let mut listen = ListenHost::new();
     let world_id = listen.sole_world().unwrap();
     let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
@@ -591,7 +568,6 @@ fn power_topology_atomic_creation_chain_attaches_generator() {
             },
         ],
         op_metadata: vec![None, None],
-        commit_mode: CommitMode::Atomic,
     };
 
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
@@ -635,7 +611,7 @@ fn power_topology_atomic_creation_chain_attaches_generator() {
     );
 }
 
-/// `CommitMode::BestEffort`: three-op batch where the middle op (a
+/// Best-effort semantics: three-op batch where the middle op (a
 /// `DetachPassiveConsumer` on a consumer that was never attached) fails.
 /// Ops 0 and 2 succeed, op 1 lands in `op_failures`.
 #[test]
@@ -655,7 +631,6 @@ fn power_topology_best_effort_partial_success() {
             PowerTopologyOp::AddPassiveConsumer { power: 500 },
         ],
         op_metadata: vec![None, None],
-        commit_mode: CommitMode::BestEffort,
     };
 
     // Setup: create the consumer first, then a second request performs the
@@ -688,7 +663,6 @@ fn power_topology_best_effort_partial_success() {
             PowerTopologyOp::AddPowerNode,
         ],
         op_metadata: vec![None, None, None],
-        commit_mode: CommitMode::BestEffort,
     };
 
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(partial)]);
@@ -707,9 +681,8 @@ fn power_topology_best_effort_partial_success() {
         "expected 2 power-node id mappings (ops 0 + 2 succeeded), got {:?}",
         applied.id_mappings.power_nodes,
     );
-    // Exactly one failure, at op index 1, naming NotAttached (via
-    // best-effort's ApplyFailed variant, since pre-apply validation only
-    // fires for Atomic).
+    // Exactly one failure, at op index 1, naming NotAttached via
+    // the apply executor's `ApplyFailed` wrapping.
     assert_eq!(applied.op_failures.len(), 1);
     let (op_index, kind) = &applied.op_failures[0];
     assert_eq!(*op_index, 1);
@@ -754,14 +727,13 @@ fn power_topology_attach_syncs_observed_factory_cache() {
             spec: FactorySpec::without_recipe(PowerRole::Consumer { power: 1000 }, 0, 0, cfg),
         }],
         operation_metadata: vec![None],
-        commit_mode: CommitMode::Atomic,
     };
     listen.tick(vec![LocalClientRequest::Mutation(add_factory)]);
 
     let factory = factory_client::factory_types::FactoryRef::new(segment_id, FactoryId::new(0));
 
-    // Tick 2: single atomic power-topology request — add node, add
-    // generator, attach generator to node, attach factory to node.
+    // Tick 2: single power-topology request — add node, add generator,
+    // attach generator to node, attach factory to node.
     let attach_req = PowerTopologyRequest {
         request_id: 11,
         world_id,
@@ -780,7 +752,6 @@ fn power_topology_attach_syncs_observed_factory_cache() {
             },
         ],
         op_metadata: vec![None, None, None, None],
-        commit_mode: CommitMode::Atomic,
     };
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(attach_req)]);
     let applied = events

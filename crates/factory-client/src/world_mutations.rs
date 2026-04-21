@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use factory_core::world::{Universe, validate_power_topology_ops};
-use factory_protocol::mutation::{CommitMode, MutationOp, MutationRequest, MutationScheduled};
+use factory_protocol::mutation::{MutationOp, MutationRequest, MutationScheduled};
 use factory_protocol::power_topology::{
     PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRequest, PowerTopologyScheduled,
 };
@@ -101,12 +101,15 @@ impl<'a> WorldMutationClient<'a> {
     /// [`WorldMutationError::CrossWorldSegment`] without hitting the wire.
     /// Returns the assigned `request_id` + the outputs to send on the
     /// transport.
+    ///
+    /// Commit semantics are best-effort: server applies every op that
+    /// survives validation at apply time; per-op failures surface in
+    /// `AppliedMutation::operation_failures`.
     pub fn request_segment(
         &mut self,
         segment: SegmentId,
         operations: Vec<MutationOp>,
         metadata: Vec<Option<Vec<u8>>>,
-        commit_mode: CommitMode,
     ) -> Result<(u64, Vec<ClientOutput>), WorldMutationError> {
         match self.universe.world_for_segment(segment) {
             None => return Err(WorldMutationError::SegmentNotFound { segment }),
@@ -131,7 +134,6 @@ impl<'a> WorldMutationClient<'a> {
             segment_id: segment,
             operations,
             operation_metadata: metadata,
-            commit_mode,
         };
         Ok((request_id, vec![ClientOutput::SendMutationRequest(request)]))
     }
@@ -140,14 +142,13 @@ impl<'a> WorldMutationClient<'a> {
     ///
     /// Runs the local validator before enqueueing so obvious errors
     /// (cross-world refs, unresolved pending-in-batch, stale
-    /// generations, unknown entities) never hit the wire. Server-side
-    /// runs the same validator at ingress and again at apply time to
-    /// catch multi-client races.
+    /// generations, unknown entities) never hit the wire. Commit
+    /// semantics are best-effort: per-op failures at apply time surface
+    /// in `AppliedPowerTopology::op_failures`.
     pub fn request_power_topology(
         &mut self,
         ops: Vec<PowerTopologyOp>,
         op_metadata: Vec<Option<Vec<u8>>>,
-        commit_mode: CommitMode,
     ) -> Result<(u64, Vec<ClientOutput>), WorldMutationError> {
         // World existence is guaranteed by `ClientWorldMut` construction,
         // but we re-check through `universe.world()` so the early-validator
@@ -175,7 +176,6 @@ impl<'a> WorldMutationClient<'a> {
             world_id: self.world_id,
             ops,
             op_metadata,
-            commit_mode,
         };
         Ok((
             request_id,

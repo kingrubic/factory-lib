@@ -271,8 +271,9 @@ pub enum PowerIdKind {
 
 /// Categories of power-topology rejection errors.
 ///
-/// Produced by the validator (pre-schedule and pre-apply) and by the
-/// apply executor's best-effort path. Re-exported from
+/// Produced by the client-side validator
+/// [`validate_power_topology_ops`](super::power_wire_validate::validate_power_topology_ops)
+/// and by the apply executor. Re-exported from
 /// `factory-protocol::power_topology` for wire callers.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 #[non_exhaustive]
