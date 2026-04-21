@@ -11,21 +11,6 @@ in the same commit as the fix.
 
 ### Style / ergonomic cleanups
 
-**S3 — Collapse five near-identical `resolve_*` closures in `power_wire_apply.rs`.**
-`resolve_node` / `resolve_gen` / `resolve_buf` / `resolve_con` / `resolve_apb`
-differ only in the `IdRef` variant name and the error kind. The validator's
-`power_wire_validate.rs` folds four of the five into a
-`resolver_for_world_scoped_kind!` macro; the apply executor still has five
-hand-rolled closures. Applying the same macro (or promoting it to a shared
-helper in `power_wire_ops`) collapses ~60 lines.
-
-**S4 — Split the 400-line match on `PowerTopologyOp` into per-kind helpers.**
-`apply_power_topology_ops` has 24 arms mixing create/remove/attach/detach
-for 5 entity kinds. Splitting into `apply_power_node_op`,
-`apply_passive_generator_op`, etc., dispatched from a thin outer match,
-would localize each kind's resolve closure + pending-table reference.
-Do this concurrently with S3.
-
 **S6 — `core_world_mut_unchecked` naming on `ListenHost`.**
 "Unchecked" conventionally reads as "invariant checks skipped"; here it
 means "panics on missing world + bypasses render-cache sync". Doc-clarify
