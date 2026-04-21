@@ -30,14 +30,29 @@
 //! - **Existence**: every `Existing` ref whose id is not currently live
 //!   (removed before the request arrived, or name slot out of range).
 //!
-//! # Not covered (tracked in `docs/claude/api-refactor-deferred.md`)
+//! # Structural-precondition projection
 //!
-//! - **Structural precondition projection** through the batch:
-//!   already-connected, not-currently-attached, etc. would require
-//!   modeling the network graph under batch evolution. Apply-time
-//!   catches these via `ApplyFailed`, so the atomic-reject pipeline
-//!   still does the right thing — the defense just runs one layer
-//!   deeper than the validator.
+//! The validator also catches structural failures that evolve through
+//! the batch — things that only become errors when the batch is
+//! examined as a whole. Examples:
+//!
+//! - `[Connect(a, b), Connect(a, b)]` → second is [`PowerTopologyErrorKind::InvalidOperation`]
+//!   because the first already added the edge.
+//! - `[AttachToPowerNode(e, n1), AttachToPowerNode(e, n2)]` → second
+//!   fails the same way (entity already attached).
+//! - Similar "double-attach" and "double-detach" coverage for passive
+//!   generators, energy buffers, passive consumers, and active power
+//!   buffers.
+//!
+//! Entity attachment *is* seeded from live world state via
+//! `network_for_entity`, so an `AttachToPowerNode` on an already-
+//! attached entity is rejected at ingress even without any in-batch
+//! detach first. Connect/Disconnect edge projection is batch-local
+//! only — the core graph has no public direct-edge query today, so
+//! the live-world seed is deferred. Live-world structural failures
+//! (`Connect(a, b)` where the edge already exists pre-batch) still
+//! surface at apply time as `ApplyFailed`; atomic-reject handles them
+//! correctly.
 
 use std::collections::HashMap;
 
@@ -75,7 +90,9 @@ pub fn validate_power_topology_ops(
 
 /// Projected batch state: tracks creations (as `Option<Id>` slots) and
 /// removals so `PendingInBatch` resolution matches the apply executor
-/// exactly, including C1 (remove-in-batch invalidation).
+/// exactly, including C1 (remove-in-batch invalidation). Also tracks
+/// in-batch structural state (direct-edge set, per-entity attachment)
+/// so batch-internal contradictions fail at ingress instead of apply.
 #[derive(Default)]
 struct ProjectedState {
     pending_nodes: Vec<Option<PowerNodeId>>,
@@ -92,6 +109,91 @@ struct ProjectedState {
     removed_bufs: HashMap<EnergyBufferId, ()>,
     removed_cons: HashMap<PassiveConsumerId, ()>,
     removed_apbs: HashMap<ActivePowerBufferId, ()>,
+
+    // Direct edges touched by `ConnectPowerNodes`/`DisconnectPowerNodes`
+    // earlier in the batch, normalized so `(a, b)` and `(b, a)` collide.
+    // Value = currently-connected-after-our-ops. Absence = untouched by
+    // this batch (live-world state wins at apply time).
+    in_batch_edge_state: HashMap<(ProjectedNode, ProjectedNode), bool>,
+
+    // Per-entity attachment state. Entries created lazily when an op
+    // touches the entity; live-world state is seeded via
+    // `network_for_entity` for `Existing` refs.
+    entity_attach: HashMap<PoweredEntityId, AttachState>,
+
+    // Same shape for the four power-entity kinds that have their own
+    // attach/detach wire ops. Batch-local only — the core arrays don't
+    // expose a public "is attached?" query today, so `Existing` refs
+    // touched exactly once are assumed detached (first-attach is never
+    // an in-batch error; second is).
+    gen_attach: HashMap<ProjectedEntity<PassiveGeneratorId>, AttachState>,
+    buf_attach: HashMap<ProjectedEntity<EnergyBufferId>, AttachState>,
+    con_attach: HashMap<ProjectedEntity<PassiveConsumerId>, AttachState>,
+    apb_attach: HashMap<ProjectedEntity<ActivePowerBufferId>, AttachState>,
+}
+
+impl ProjectedNode {
+    fn from_resolved(pending_idx: Option<usize>, local: PowerNodeId) -> Self {
+        match pending_idx {
+            Some(slot) => Self::InBatch(slot),
+            None => Self::Existing(local),
+        }
+    }
+}
+
+impl<Id: Copy + Eq + std::hash::Hash> ProjectedEntity<Id> {
+    fn from_resolved(pending_idx: Option<usize>, id: Id) -> Self {
+        match pending_idx {
+            Some(slot) => Self::InBatch(slot),
+            None => Self::Existing(id),
+        }
+    }
+}
+
+/// Batch-local identity for a power node: either a stable `PowerNodeId`
+/// from an `Existing` ref, or the pending-slot index from a
+/// `PendingInBatch`. Keeping them in separate variants avoids collisions
+/// between real ids and the sentinel ids we stuff into `pending_nodes`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum ProjectedNode {
+    Existing(PowerNodeId),
+    InBatch(usize),
+}
+
+/// Same shape as `ProjectedNode` for the four power-entity kinds that
+/// have their own attach/detach ops.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ProjectedEntity<Id: Copy + Eq + std::hash::Hash> {
+    Existing(Id),
+    InBatch(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AttachState {
+    Attached,
+    Detached,
+}
+
+/// Normalize an edge pair so `(a, b)` and `(b, a)` collide in the set.
+fn edge_key(a: ProjectedNode, b: ProjectedNode) -> (ProjectedNode, ProjectedNode) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Current in-batch attachment state for a `PoweredEntityId`, seeded
+/// from live world if the batch hasn't touched it yet.
+fn entity_attach_status(
+    state: &ProjectedState,
+    world: &WorldRef<'_>,
+    entity: PoweredEntityId,
+) -> AttachState {
+    if let Some(&s) = state.entity_attach.get(&entity) {
+        return s;
+    }
+    if world.network_for_entity(entity).is_some() {
+        AttachState::Attached
+    } else {
+        AttachState::Detached
+    }
 }
 
 fn validate_op(
@@ -131,6 +233,17 @@ fn validate_op(
             let (b_ref, b_idx) = resolve_node_with_index(world_id, b, state, op_index)?;
             check_node_exists(world, a_ref, op_index, a_idx)?;
             check_node_exists(world, b_ref, op_index, b_idx)?;
+            let key = edge_key(
+                ProjectedNode::from_resolved(a_idx, a_ref.local),
+                ProjectedNode::from_resolved(b_idx, b_ref.local),
+            );
+            if let Some(&true) = state.in_batch_edge_state.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "nodes already connected earlier in this batch".to_string(),
+                });
+            }
+            state.in_batch_edge_state.insert(key, true);
             Ok(())
         }
         PowerTopologyOp::DisconnectPowerNodes { a, b } => {
@@ -138,16 +251,41 @@ fn validate_op(
             let (b_ref, b_idx) = resolve_node_with_index(world_id, b, state, op_index)?;
             check_node_exists(world, a_ref, op_index, a_idx)?;
             check_node_exists(world, b_ref, op_index, b_idx)?;
+            let key = edge_key(
+                ProjectedNode::from_resolved(a_idx, a_ref.local),
+                ProjectedNode::from_resolved(b_idx, b_ref.local),
+            );
+            if let Some(&false) = state.in_batch_edge_state.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "nodes already disconnected earlier in this batch".to_string(),
+                });
+            }
+            state.in_batch_edge_state.insert(key, false);
             Ok(())
         }
         PowerTopologyOp::AttachToPowerNode { entity, node } => {
             let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
             check_node_exists(world, node_ref, op_index, node_idx)?;
             check_entity_world(universe, world_id, *entity, op_index)?;
+            if let AttachState::Attached = entity_attach_status(state, world, *entity) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "entity already attached to a power node".to_string(),
+                });
+            }
+            state.entity_attach.insert(*entity, AttachState::Attached);
             Ok(())
         }
         PowerTopologyOp::DetachFromPower { entity } => {
             check_entity_world(universe, world_id, *entity, op_index)?;
+            if let AttachState::Detached = entity_attach_status(state, world, *entity) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "entity not attached to any power node".to_string(),
+                });
+            }
+            state.entity_attach.insert(*entity, AttachState::Detached);
             Ok(())
         }
 
@@ -167,15 +305,31 @@ fn validate_op(
             Ok(())
         }
         PowerTopologyOp::AttachPassiveGenerator { id, node } => {
-            let (real_id, _) = resolve_gen(id, state, op_index)?;
+            let (real_id, gen_idx) = resolve_gen(id, state, op_index)?;
             let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
             check_gen_exists(universe, world_id, real_id, id, op_index, state)?;
             check_node_exists(world, node_ref, op_index, node_idx)?;
+            let key = ProjectedEntity::from_resolved(gen_idx, real_id);
+            if let Some(AttachState::Attached) = state.gen_attach.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "passive generator already attached earlier in this batch".to_string(),
+                });
+            }
+            state.gen_attach.insert(key, AttachState::Attached);
             Ok(())
         }
         PowerTopologyOp::DetachPassiveGenerator { id } => {
-            let (real_id, _) = resolve_gen(id, state, op_index)?;
+            let (real_id, gen_idx) = resolve_gen(id, state, op_index)?;
             check_gen_exists(universe, world_id, real_id, id, op_index, state)?;
+            let key = ProjectedEntity::from_resolved(gen_idx, real_id);
+            if let Some(AttachState::Detached) = state.gen_attach.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "passive generator already detached earlier in this batch".to_string(),
+                });
+            }
+            state.gen_attach.insert(key, AttachState::Detached);
             Ok(())
         }
 
@@ -195,15 +349,31 @@ fn validate_op(
             Ok(())
         }
         PowerTopologyOp::AttachEnergyBuffer { id, node } => {
-            let (real_id, _) = resolve_buf(id, state, op_index)?;
+            let (real_id, buf_idx) = resolve_buf(id, state, op_index)?;
             let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
             check_buf_exists(universe, world_id, real_id, id, op_index, state)?;
             check_node_exists(world, node_ref, op_index, node_idx)?;
+            let key = ProjectedEntity::from_resolved(buf_idx, real_id);
+            if let Some(AttachState::Attached) = state.buf_attach.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "energy buffer already attached earlier in this batch".to_string(),
+                });
+            }
+            state.buf_attach.insert(key, AttachState::Attached);
             Ok(())
         }
         PowerTopologyOp::DetachEnergyBuffer { id } => {
-            let (real_id, _) = resolve_buf(id, state, op_index)?;
+            let (real_id, buf_idx) = resolve_buf(id, state, op_index)?;
             check_buf_exists(universe, world_id, real_id, id, op_index, state)?;
+            let key = ProjectedEntity::from_resolved(buf_idx, real_id);
+            if let Some(AttachState::Detached) = state.buf_attach.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "energy buffer already detached earlier in this batch".to_string(),
+                });
+            }
+            state.buf_attach.insert(key, AttachState::Detached);
             Ok(())
         }
 
@@ -223,15 +393,31 @@ fn validate_op(
             Ok(())
         }
         PowerTopologyOp::AttachPassiveConsumer { id, node } => {
-            let (real_id, _) = resolve_con(id, state, op_index)?;
+            let (real_id, con_idx) = resolve_con(id, state, op_index)?;
             let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
             check_con_exists(universe, world_id, real_id, id, op_index, state)?;
             check_node_exists(world, node_ref, op_index, node_idx)?;
+            let key = ProjectedEntity::from_resolved(con_idx, real_id);
+            if let Some(AttachState::Attached) = state.con_attach.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "passive consumer already attached earlier in this batch".to_string(),
+                });
+            }
+            state.con_attach.insert(key, AttachState::Attached);
             Ok(())
         }
         PowerTopologyOp::DetachPassiveConsumer { id } => {
-            let (real_id, _) = resolve_con(id, state, op_index)?;
+            let (real_id, con_idx) = resolve_con(id, state, op_index)?;
             check_con_exists(universe, world_id, real_id, id, op_index, state)?;
+            let key = ProjectedEntity::from_resolved(con_idx, real_id);
+            if let Some(AttachState::Detached) = state.con_attach.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "passive consumer already detached earlier in this batch".to_string(),
+                });
+            }
+            state.con_attach.insert(key, AttachState::Detached);
             Ok(())
         }
         PowerTopologyOp::SetPassiveConsumerPower { id, .. } => {
@@ -256,15 +442,33 @@ fn validate_op(
             Ok(())
         }
         PowerTopologyOp::AttachActivePowerBuffer { id, node } => {
-            let (real_id, _) = resolve_apb(id, state, op_index)?;
+            let (real_id, apb_idx) = resolve_apb(id, state, op_index)?;
             let (node_ref, node_idx) = resolve_node_with_index(world_id, node, state, op_index)?;
             check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
             check_node_exists(world, node_ref, op_index, node_idx)?;
+            let key = ProjectedEntity::from_resolved(apb_idx, real_id);
+            if let Some(AttachState::Attached) = state.apb_attach.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "active power buffer already attached earlier in this batch"
+                        .to_string(),
+                });
+            }
+            state.apb_attach.insert(key, AttachState::Attached);
             Ok(())
         }
         PowerTopologyOp::DetachActivePowerBuffer { id } => {
-            let (real_id, _) = resolve_apb(id, state, op_index)?;
+            let (real_id, apb_idx) = resolve_apb(id, state, op_index)?;
             check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
+            let key = ProjectedEntity::from_resolved(apb_idx, real_id);
+            if let Some(AttachState::Detached) = state.apb_attach.get(&key) {
+                return Err(PowerTopologyErrorKind::InvalidOperation {
+                    op_index,
+                    reason: "active power buffer already detached earlier in this batch"
+                        .to_string(),
+                });
+            }
+            state.apb_attach.insert(key, AttachState::Detached);
             Ok(())
         }
         PowerTopologyOp::DrainActivePowerBuffer { id, .. } => {
@@ -773,5 +977,216 @@ mod tests {
             },
         ];
         validate_power_topology_ops(&world, &ops).unwrap();
+    }
+
+    // ---------- Structural-projection tests ----------
+
+    #[test]
+    fn in_batch_duplicate_connect_rejects_at_ingress() {
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        // `[Add, Add, Connect(0, 1), Connect(0, 1)]` — second Connect is an
+        // in-batch duplicate. Used to fall through to apply-time as
+        // `ApplyFailed(AlreadyConnected)`; now rejected at ingress.
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 3);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::InvalidOperation { .. },
+        ));
+    }
+
+    #[test]
+    fn in_batch_connect_reverse_order_also_collides() {
+        // Normalization: `Connect(a, b)` then `Connect(b, a)` still fires.
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(1),
+                b: PowerNodeIdRef::PendingInBatch(0),
+            },
+        ];
+
+        assert!(matches!(
+            validate_power_topology_ops(&world, &ops).unwrap_err().1,
+            PowerTopologyErrorKind::InvalidOperation { .. },
+        ));
+    }
+
+    #[test]
+    fn in_batch_double_disconnect_rejects_at_ingress() {
+        // `[Add, Add, Connect, Disconnect, Disconnect]` — second disconnect
+        // is an in-batch contradiction.
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+            PowerTopologyOp::DisconnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+            PowerTopologyOp::DisconnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 4);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::InvalidOperation { .. },
+        ));
+    }
+
+    #[test]
+    fn connect_disconnect_reconnect_is_fine() {
+        // Full cycle: ensures the edge-state map doesn't get "stuck" after
+        // a disconnect.
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+            PowerTopologyOp::DisconnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+            PowerTopologyOp::ConnectPowerNodes {
+                a: PowerNodeIdRef::PendingInBatch(0),
+                b: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ];
+
+        validate_power_topology_ops(&world, &ops).unwrap();
+    }
+
+    #[test]
+    fn in_batch_entity_double_attach_rejects_at_ingress() {
+        // `[Add, Add, Attach(e, n1), Attach(e, n2)]` — second Attach is the
+        // deferred-doc example for entity-already-attached projection.
+        let mut universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        // Factory needs to exist under this world's segment for the
+        // attach-targeted entity to resolve. Create a segment.
+        let segment =
+            crate::utils::builders::SegmentBuilder::new().build_for_world(&universe, world_id);
+        let seg = universe.add_segment(world_id, segment).unwrap();
+        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0)));
+
+        let world = universe.world(world_id).unwrap();
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AttachToPowerNode {
+                entity,
+                node: PowerNodeIdRef::PendingInBatch(0),
+            },
+            PowerTopologyOp::AttachToPowerNode {
+                entity,
+                node: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 3);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::InvalidOperation { .. },
+        ));
+    }
+
+    #[test]
+    fn in_batch_entity_double_detach_rejects_at_ingress() {
+        let mut universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let segment =
+            crate::utils::builders::SegmentBuilder::new().build_for_world(&universe, world_id);
+        let seg = universe.add_segment(world_id, segment).unwrap();
+        let entity = PoweredEntityId::Factory(FactoryRef::new(seg, FactoryId::new(0)));
+
+        let world = universe.world(world_id).unwrap();
+        let ops = vec![
+            PowerTopologyOp::DetachFromPower { entity },
+            PowerTopologyOp::DetachFromPower { entity },
+        ];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        // First Detach: entity is not attached in live world → ingress
+        // rejects immediately as InvalidOperation. This is stricter than
+        // apply-time (which would also reject as ApplyFailed), and better:
+        // the client learns at submit time, not at apply.
+        assert_eq!(err.0, 0);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::InvalidOperation { .. },
+        ));
+    }
+
+    #[test]
+    fn in_batch_generator_double_attach_rejects() {
+        let universe = Universe::new();
+        let world_id = universe.sole_world().unwrap();
+        let world = universe.world(world_id).unwrap();
+
+        let ops = vec![
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPowerNode,
+            PowerTopologyOp::AddPassiveGenerator {
+                output_per_tick: 100,
+            },
+            PowerTopologyOp::AttachPassiveGenerator {
+                id: PassiveGeneratorIdRef::PendingInBatch(0),
+                node: PowerNodeIdRef::PendingInBatch(0),
+            },
+            PowerTopologyOp::AttachPassiveGenerator {
+                id: PassiveGeneratorIdRef::PendingInBatch(0),
+                node: PowerNodeIdRef::PendingInBatch(1),
+            },
+        ];
+
+        let err = validate_power_topology_ops(&world, &ops).unwrap_err();
+        assert_eq!(err.0, 4);
+        assert!(matches!(
+            err.1,
+            PowerTopologyErrorKind::InvalidOperation { .. },
+        ));
     }
 }

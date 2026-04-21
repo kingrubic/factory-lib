@@ -7,22 +7,6 @@ deferred; this doc is the durable list so nothing falls through.
 When picking items up, delete the corresponding section from this file
 in the same commit as the fix.
 
-## From the Phase 7 review follow-up (commits `667b822`..`dc2f00c`)
-
-### Design
-
-**Structural-precondition projection in the validator.**
-`power_wire_validate.rs` covers cross-world, pending-in-batch, wire-ABA,
-entity-cross-world, and existence — but not projected structural
-preconditions that evolve through the batch (e.g. `[Connect(a,b),
-Connect(a,b)]` producing `AlreadyConnected`, or `[Attach(e, n1),
-Attach(e, n2)]` producing `EntityAlreadyAttached`). Those still fall
-through to apply-time and surface as `ApplyFailed`; atomic-reject
-handles them correctly, so the only gap is ergonomics (apply-time
-error vs. ingress error). Adding a projected entity-attachment map
-and network-graph union-find to the validator's `ProjectedState`
-would close this.
-
 ## Previously deferred Phase 7 items (pre-existing)
 
 **Phase 7 f/u #3 — True atomic rollback.**
