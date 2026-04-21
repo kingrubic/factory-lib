@@ -11,13 +11,6 @@ in the same commit as the fix.
 
 ### Design
 
-**D3 — `ClientWorldMut` carries 6 lifetime-bound borrows.**
-Composition works today but won't scale if future wire families
-(fluid-topology, drone-topology) add more per-client bookkeeping fields.
-Group `pending_requests` / `next_request_id` / `scheduled_mutations` /
-`scheduled_power_topology` into a single `ClientRequestBookkeeping<'a>`
-borrowed struct owned on `ClientSubsystem`.
-
 **Structural-precondition projection in the validator.**
 `power_wire_validate.rs` covers cross-world, pending-in-batch, wire-ABA,
 entity-cross-world, and existence — but not projected structural

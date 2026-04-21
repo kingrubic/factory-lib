@@ -102,6 +102,7 @@ pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry}
 pub use render_tick::RenderTick;
 pub use services::ClientServices;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
+use world_mutations::ClientRequestBookkeeping;
 pub use world_mutations::{WorldMutationClient, WorldMutationError};
 
 // Full crate re-exports — game clients should depend only on factory-client
@@ -135,7 +136,6 @@ pub use factory_core::world::mutation::{
 pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError, WorldCountError};
 pub use factory_types::{ResearchContribution, ResearchTypeId};
 
-use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use factory_core::world::segment::Segment;
@@ -286,18 +286,12 @@ pub struct ClientSubsystem {
     state: ClientState,
     /// Segments pending load (networked mode only).
     pending_segments: Vec<SegmentId>,
-    /// Mutation / power-topology requests awaiting server acknowledgement
-    /// (request_id → sent_at_tick). Shared across both wire families — the
-    /// `u64` id space is unified so collisions are impossible.
-    pending_requests: HashMap<u64, Ticks>,
-    /// Mutations scheduled for future application, keyed by apply_at_tick.
-    scheduled_mutations: BTreeMap<Ticks, Vec<MutationScheduled>>,
-    /// Power-topology requests scheduled for future application, keyed by
-    /// apply_at_tick. Sibling to [`Self::scheduled_mutations`] for the
-    /// power-topology wire family.
-    scheduled_power_topology: BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
-    /// Next request ID to assign (monotonically increasing).
-    next_request_id: u64,
+    /// Per-client-subsystem request tracking (pending table, id counter,
+    /// scheduled mutations, scheduled power-topology requests) shared by
+    /// every wire family. Grouped so downstream facades
+    /// ([`ClientWorldMut`], [`crate::WorldMutationClient`]) carry one
+    /// lifetime-bound borrow instead of one per field.
+    requests: ClientRequestBookkeeping,
     /// Set when `handle_tick` detected a checksum mismatch and emitted a
     /// `RequestResync` output. Suppresses further resync requests until a
     /// `UniverseSnapshot` arrives (which clears the flag in
@@ -344,10 +338,7 @@ impl NetworkedClient {
                 services: ClientServices::new(),
                 state: ClientState::AwaitingWelcome,
                 pending_segments: Vec::new(),
-                pending_requests: HashMap::new(),
-                scheduled_mutations: BTreeMap::new(),
-                scheduled_power_topology: BTreeMap::new(),
-                next_request_id: 0,
+                requests: ClientRequestBookkeeping::default(),
                 awaiting_resync: false,
                 world_sync_scratch: Vec::new(),
             },
@@ -370,10 +361,7 @@ impl NetworkedClient {
                 services: ClientServices::new(),
                 state: ClientState::Running,
                 pending_segments: Vec::new(),
-                pending_requests: HashMap::new(),
-                scheduled_mutations: BTreeMap::new(),
-                scheduled_power_topology: BTreeMap::new(),
-                next_request_id: 0,
+                requests: ClientRequestBookkeeping::default(),
                 awaiting_resync: false,
                 world_sync_scratch: Vec::new(),
             },
@@ -407,10 +395,7 @@ impl NetworkedClient {
         Some(ClientWorldMut::new(
             core,
             &mut self.client.services,
-            &mut self.client.pending_requests,
-            &mut self.client.next_request_id,
-            &self.client.scheduled_mutations,
-            &self.client.scheduled_power_topology,
+            &mut self.client.requests,
         ))
     }
 
@@ -800,17 +785,19 @@ impl NetworkedClient {
         let apply_at_tick = scheduled.apply_at_tick;
 
         // Check if this is a response to one of our pending requests
-        let is_ours = self.client.pending_requests.remove(&request_id).is_some();
+        let is_ours = self.client.requests.pending.remove(&request_id).is_some();
 
         // Deduplicate: if already queued (e.g. transport retransmission), skip enqueueing.
         let already_queued = self
             .client
+            .requests
             .scheduled_mutations
             .values()
             .any(|v| v.iter().any(|m| m.request_id == request_id));
         if !already_queued {
             // Queue for application at the scheduled tick
             self.client
+                .requests
                 .scheduled_mutations
                 .entry(apply_at_tick)
                 .or_default()
@@ -831,7 +818,7 @@ impl NetworkedClient {
         let request_id = rejected.request_id;
 
         // Remove from pending if it was ours
-        if self.client.pending_requests.remove(&request_id).is_some() {
+        if self.client.requests.pending.remove(&request_id).is_some() {
             vec![ClientOutput::MutationRejected {
                 request_id,
                 error: rejected.error,
@@ -849,15 +836,17 @@ impl NetworkedClient {
         let request_id = scheduled.request_id;
         let apply_at_tick = scheduled.apply_at_tick;
 
-        let is_ours = self.client.pending_requests.remove(&request_id).is_some();
+        let is_ours = self.client.requests.pending.remove(&request_id).is_some();
 
         let already_queued = self
             .client
+            .requests
             .scheduled_power_topology
             .values()
             .any(|v| v.iter().any(|m| m.request_id == request_id));
         if !already_queued {
             self.client
+                .requests
                 .scheduled_power_topology
                 .entry(apply_at_tick)
                 .or_default()
@@ -880,7 +869,7 @@ impl NetworkedClient {
     ) -> Vec<ClientOutput> {
         let request_id = rejected.request_id;
 
-        if self.client.pending_requests.remove(&request_id).is_some() {
+        if self.client.requests.pending.remove(&request_id).is_some() {
             vec![ClientOutput::PowerTopologyRejected {
                 request_id,
                 error: rejected.error,
@@ -906,9 +895,10 @@ impl NetworkedClient {
         *self.host.universe_mut() = Universe::from_snapshot(snapshot);
 
         // Queue pending mutations for future application
-        self.client.scheduled_mutations.clear();
+        self.client.requests.scheduled_mutations.clear();
         for mutation in pending_mutations {
             self.client
+                .requests
                 .scheduled_mutations
                 .entry(mutation.apply_at_tick)
                 .or_default()
@@ -917,9 +907,10 @@ impl NetworkedClient {
         // Queue pending power-topology requests for future application,
         // keyed by the server's `apply_at_tick` so client + server apply
         // the same op batch at the same tick after resync.
-        self.client.scheduled_power_topology.clear();
+        self.client.requests.scheduled_power_topology.clear();
         for req in pending_power_topology {
             self.client
+                .requests
                 .scheduled_power_topology
                 .entry(req.apply_at_tick)
                 .or_default()
@@ -927,7 +918,7 @@ impl NetworkedClient {
         }
 
         // Clear in-flight requests (stale after snapshot)
-        self.client.pending_requests.clear();
+        self.client.requests.pending.clear();
 
         // Snapshot delivery clears any in-flight resync request: the local
         // universe is now authoritative and the next checksum comparison
@@ -1135,7 +1126,7 @@ impl<'a> ClientView<'a> {
         mutation_pump::apply_scheduled_mutations_impl(
             self.universe,
             &mut self.client.services,
-            &mut self.client.scheduled_mutations,
+            &mut self.client.requests.scheduled_mutations,
         );
         // Power-topology ops apply in the same pre-tick slot as segment
         // mutations. Segment mutations first so connect/disconnect ops
@@ -1144,7 +1135,7 @@ impl<'a> ClientView<'a> {
         mutation_pump::apply_scheduled_power_topology_impl(
             self.universe,
             &mut self.client.services,
-            &mut self.client.scheduled_power_topology,
+            &mut self.client.requests.scheduled_power_topology,
         );
 
         let world_run_span =

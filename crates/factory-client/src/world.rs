@@ -27,16 +27,14 @@ use factory_core::production::{BufferSlotInfo, FactoryBufferPort};
 use factory_core::world::mutation::{CommitResult, MutationError, SegmentMutation};
 use factory_core::world::segment::Segment;
 use factory_core::world::{AddSegmentError, SegmentEntityError, Universe, WorldMut, WorldRef};
-use factory_protocol::mutation::MutationScheduled;
-use factory_protocol::power_topology::PowerTopologyScheduled;
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
     PassiveFluidSourceId, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
-    Ticks, TransportMode, WorldId,
+    TransportMode, WorldId,
 };
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
@@ -45,7 +43,7 @@ use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::services::ClientServices;
-use crate::world_mutations::WorldMutationClient;
+use crate::world_mutations::{ClientRequestBookkeeping, WorldMutationClient};
 
 // =============================================================================
 // ClientWorldRef — immutable client-side world view.
@@ -183,28 +181,19 @@ impl<'a> std::ops::Deref for ClientWorldRef<'a> {
 pub struct ClientWorldMut<'a> {
     core: WorldMut<'a>,
     services: &'a mut ClientServices,
-    pending_requests: &'a mut HashMap<u64, Ticks>,
-    next_request_id: &'a mut u64,
-    scheduled_mutations: &'a BTreeMap<Ticks, Vec<MutationScheduled>>,
-    scheduled_power_topology: &'a BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+    requests: &'a mut ClientRequestBookkeeping,
 }
 
 impl<'a> ClientWorldMut<'a> {
     pub(crate) fn new(
         core: WorldMut<'a>,
         services: &'a mut ClientServices,
-        pending_requests: &'a mut HashMap<u64, Ticks>,
-        next_request_id: &'a mut u64,
-        scheduled_mutations: &'a BTreeMap<Ticks, Vec<MutationScheduled>>,
-        scheduled_power_topology: &'a BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+        requests: &'a mut ClientRequestBookkeeping,
     ) -> Self {
         Self {
             core,
             services,
-            pending_requests,
-            next_request_id,
-            scheduled_mutations,
-            scheduled_power_topology,
+            requests,
         }
     }
 
@@ -227,14 +216,7 @@ impl<'a> ClientWorldMut<'a> {
     /// sub-view calls.
     pub fn mutations(&mut self) -> WorldMutationClient<'_> {
         let world_id = self.core.id();
-        WorldMutationClient::new(
-            world_id,
-            self.core.universe(),
-            self.pending_requests,
-            self.next_request_id,
-            self.scheduled_mutations,
-            self.scheduled_power_topology,
-        )
+        WorldMutationClient::new(world_id, self.core.universe(), self.requests)
     }
 
     // -------------------------------------------------------------------------

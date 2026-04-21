@@ -18,6 +18,29 @@ use factory_types::{SegmentId, Ticks, WorldId};
 
 use crate::ClientOutput;
 
+/// Per-subsystem request tracking shared by every wire family.
+///
+/// Owned by [`crate::ClientSubsystem`] and reborrowed through
+/// [`crate::ClientWorldMut`] / [`WorldMutationClient`] so adding a new wire
+/// family (e.g. fluid-topology, drone-topology) grows this struct and its
+/// accessors instead of widening every downstream facade's lifetime-bound
+/// borrow list.
+#[derive(Default)]
+pub(crate) struct ClientRequestBookkeeping {
+    /// Requests awaiting server acknowledgement (`request_id → sent_at_tick`).
+    /// Shared across all wire families — the `u64` id space is unified so
+    /// collisions are impossible.
+    pub pending: HashMap<u64, Ticks>,
+    /// Next request id to assign (monotonically increasing).
+    pub next_request_id: u64,
+    /// Segment mutations scheduled for future application, keyed by
+    /// `apply_at_tick`.
+    pub scheduled_mutations: BTreeMap<Ticks, Vec<MutationScheduled>>,
+    /// Power-topology requests scheduled for future application, keyed by
+    /// `apply_at_tick`.
+    pub scheduled_power_topology: BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+}
+
 /// Errors produced by [`WorldMutationClient`] during local-side request
 /// preparation (before the request hits the wire).
 #[derive(Debug, Clone)]
@@ -44,34 +67,25 @@ pub enum WorldMutationError {
 
 /// World-scoped wire-submission facade.
 ///
-/// Holds direct field borrows from the [`crate::ClientSubsystem`] so the
+/// Holds a reborrow of the client's [`ClientRequestBookkeeping`] so the
 /// rest of the client stays usable. Reached via
 /// [`ClientWorldMut::mutations`](crate::ClientWorldMut::mutations).
 pub struct WorldMutationClient<'a> {
     world_id: WorldId,
     universe: &'a Universe,
-    pending: &'a mut HashMap<u64, Ticks>,
-    next_request_id: &'a mut u64,
-    scheduled_mutations: &'a BTreeMap<Ticks, Vec<MutationScheduled>>,
-    scheduled_power_topology: &'a BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+    requests: &'a mut ClientRequestBookkeeping,
 }
 
 impl<'a> WorldMutationClient<'a> {
     pub(crate) fn new(
         world_id: WorldId,
         universe: &'a Universe,
-        pending: &'a mut HashMap<u64, Ticks>,
-        next_request_id: &'a mut u64,
-        scheduled_mutations: &'a BTreeMap<Ticks, Vec<MutationScheduled>>,
-        scheduled_power_topology: &'a BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+        requests: &'a mut ClientRequestBookkeeping,
     ) -> Self {
         Self {
             world_id,
             universe,
-            pending,
-            next_request_id,
-            scheduled_mutations,
-            scheduled_power_topology,
+            requests,
         }
     }
 
@@ -106,9 +120,10 @@ impl<'a> WorldMutationClient<'a> {
             Some(_) => {}
         }
 
-        let request_id = *self.next_request_id;
-        *self.next_request_id += 1;
-        self.pending
+        let request_id = self.requests.next_request_id;
+        self.requests.next_request_id += 1;
+        self.requests
+            .pending
             .insert(request_id, self.universe.current_tick());
 
         let request = MutationRequest {
@@ -149,9 +164,10 @@ impl<'a> WorldMutationClient<'a> {
             return Err(WorldMutationError::InvalidPowerTopology { op_index, kind });
         }
 
-        let request_id = *self.next_request_id;
-        *self.next_request_id += 1;
-        self.pending
+        let request_id = self.requests.next_request_id;
+        self.requests.next_request_id += 1;
+        self.requests
+            .pending
             .insert(request_id, self.universe.current_tick());
 
         let request = PowerTopologyRequest {
@@ -169,17 +185,22 @@ impl<'a> WorldMutationClient<'a> {
 
     /// Total pending request count (both families share the `u64` id space).
     pub fn pending_count(&self) -> usize {
-        self.pending.len()
+        self.requests.pending.len()
     }
 
     /// Segment-scoped mutations scheduled but not yet applied.
     pub fn scheduled_segment_count(&self) -> usize {
-        self.scheduled_mutations.values().map(|v| v.len()).sum()
+        self.requests
+            .scheduled_mutations
+            .values()
+            .map(|v| v.len())
+            .sum()
     }
 
     /// Power-topology requests scheduled but not yet applied.
     pub fn scheduled_power_topology_count(&self) -> usize {
-        self.scheduled_power_topology
+        self.requests
+            .scheduled_power_topology
             .values()
             .map(|v| v.len())
             .sum()
