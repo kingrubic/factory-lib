@@ -1715,8 +1715,8 @@ fn scheduled_mutation_applied_at_correct_tick() {
         worlds: vec![factory_types::WorldId(0)],
     });
 
-    // Submit a mutation via the server path. With apply_delay = 2 it
-    // will be scheduled for apply_at_tick = current + 2.
+    // Submit a mutation via the server path. With min_apply_latency = 2
+    // it will be scheduled for apply_at_tick = current + 2.
     client.server_view().process(ServerInput::ClientMutation {
         client: handle,
         request: MutationRequest {

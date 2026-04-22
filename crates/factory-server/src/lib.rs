@@ -261,10 +261,6 @@ struct ScheduledPowerTopology {
     originator: Option<ClientHandle>,
 }
 
-// `DEFAULT_APPLY_DELAY` constant removed in Phase 8. Callers now reference
-// the effective floor via `ServerSubsystem::effective_floor()` (or `+ 1`
-// for test assertions that deliberately name the default).
-
 /// Failures when the upper layer injects a server-origin scheduled
 /// mutation via [`ServerSubsystem::schedule_server_mutation`] or
 /// [`ServerSubsystem::schedule_server_power_topology`].
@@ -2903,7 +2899,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_apply_delay() {
+    fn min_apply_latency_floor_delays_apply() {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
 
         // Set a 3-tick apply-latency floor

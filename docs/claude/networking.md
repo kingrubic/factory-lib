@@ -50,10 +50,10 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 | Message | Purpose |
 |---------|---------|
 | `ServerWelcome` | Assigns segments and initial tick |
-| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled`, `mutations_cancelled`, power-topology mirrors, and `world_checksums: Vec<(WorldId, u64)>` (populated every `CHECKSUM_INTERVAL_TICKS` ticks, empty otherwise) |
+| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled`, power-topology mirrors, and `world_checksums: Vec<(WorldId, u64)>` (populated every `CHECKSUM_INTERVAL_TICKS` ticks, empty otherwise). Cancels are NOT bundled into the per-tick envelope — they ride on the standalone `MutationCancelled` broadcast (one wire path, no risk of producer/consumer drift). |
 | `MutationScheduled` | Broadcast: mutation accepted (or server-origin-injected), apply at `apply_at_tick`. Carries `handle: ScheduledMutationHandle` (unique across both wire families) and `origin: ScheduledMutationOrigin::{Client(ClientId), Server}`. |
 | `PowerTopologyScheduled` | World-scoped sibling of `MutationScheduled`. Same `handle` + `origin` fields. |
-| `MutationCancelled` | Broadcast: a scheduled entry was cancelled before its `apply_at_tick`. Carries `handle` + `reason: CancellationReason::{ServerRequested, ClientRequested}`. Shared across both wire families (handle identifies the family). |
+| `MutationCancelled` | Broadcast: a scheduled entry was cancelled before its `apply_at_tick` (or its server-side apply returned `Err` for a server-origin entry). Carries `handle` + `reason: CancellationReason::{ServerRequested, ClientRequested, ApplyFailed}`. Shared across both wire families (handle identifies the family). The `ApplyFailed` variant is a desync-detection / debug breadcrumb — clients discover apply failures locally via their own deterministic `mutate_segment` call; the broadcast is belt-and-suspenders. |
 | `MutationRejected` | Unicast to originator: mutation failed with `MutationErrorKind` |
 | `UniverseSnapshot` (delivered via `SendUniverseSnapshot`) | Full-universe payload sent in response to `ClientHello` (initial sync) or `ClientRequestResync` (recovery) |
 
@@ -110,7 +110,7 @@ Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsy
 **Server-origin scheduling (Phase 8):**
 - `DedicatedServer::schedule_server_mutation(world_id, segment, ops, metadata, delay)` → `(ScheduledMutationHandle, Vec<ServerOutput>)` — inject a scheduled mutation with caller-chosen delay (clamped up against the floor). Upper-layer game rules (construction drones, NPC actions, timed events) use this instead of routing through a synthetic client. Returns a handle the caller can later pass to `cancel_scheduled`.
 - `DedicatedServer::schedule_server_power_topology(...)` — sibling for the world-scoped wire family.
-- `DedicatedServer::cancel_scheduled(handle)` — withdraw a scheduled entry (segment or power-topology) before its `apply_at_tick`. Emits `BroadcastMutationCancelled` on success; `CancelError::NotFound` if the handle is unknown or already applied.
+- `DedicatedServer::cancel_scheduled(handle)` — withdraw a scheduled entry (segment or power-topology) before its `apply_at_tick`. Emits `BroadcastMutationCancelled` on success; `CancelError::NotFound` if the handle is unknown OR already applied (storage cannot distinguish drained-past-apply from never-existed; both collapse to the same variant).
 
 **Tick execution:**
 - `try_tick(cache_sink)` — advance only if all clients acked (lockstep)
@@ -145,6 +145,34 @@ Client                    Server                          All Clients
 ```
 
 **Projected state validation**: Server clones the segment, replays all pending mutations for that segment in order, then applies the new mutation. Prevents accepting mutations that would fail at apply time.
+
+### Cancel and server-origin scheduling (Phase 8)
+
+Two additional flows extend the basic mutation pipeline:
+
+```
+Client                    Server                          All Clients
+  |--- CancelScheduledMutation { handle } -->|                    |
+  |                        | locate handle in pending queues      |
+  |                        | (segment + power-topology)           |
+  |                        |--- BroadcastMutationCancelled -----> all
+  |<-- MutationCancelled ------------- (via broadcast) -----------|
+  |   drop scheduled entry, clear ghost      drop scheduled entry, clear ghost
+```
+
+```
+Upper layer                Server                          All Clients
+  |  game-rule decides:    |                                   |
+  |  schedule_server_mutation(world, seg, ops, delay)          |
+  |                        | clamp delay to floor              |
+  |                        | allocate handle, push to queue    |
+  |                        |--- BroadcastMutationScheduled --> all
+  |  (no MutationAccepted ack — caller already has handle)     |
+  |                        |              ... apply at tick ...|
+  |                        |--- SendTick(mutations_applied) -->|
+```
+
+`MutationScheduled.origin: Server` lets every client distinguish player-driven from rule-driven entries (relevant for animation cues; non-originators see both via the same broadcast). Server-origin apply failures emit `MutationCancelled { reason: ApplyFailed }` as a desync / debug breadcrumb — the client's own deterministic local apply remains the load-bearing teardown trigger.
 
 ### Resync & Liveness (client-initiated)
 

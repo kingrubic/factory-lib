@@ -99,6 +99,18 @@ loop {
             LocalClientEvent::MutationRejected { request_id, error } => {
                 // Show placement failure feedback.
             }
+            LocalClientEvent::MutationCancelled { handle, reason } => {
+                // A scheduled mutation was withdrawn before its apply tick
+                // (server-side `cancel_scheduled` for an upper-layer game
+                // event, or a `CancellationReason::ApplyFailed` desync
+                // breadcrumb). Tear down any pre-apply animation tied to
+                // `handle`.
+            }
+            LocalClientEvent::PowerTopologyAccepted { .. }
+            | LocalClientEvent::PowerTopologyApplied(_)
+            | LocalClientEvent::PowerTopologyRejected { .. } => {
+                // Power-topology family mirrors the segment-mutation flow.
+            }
             LocalClientEvent::TickCompleted { tick } => {
                 // Per-tick hook (render, audio, …).
             }
@@ -119,7 +131,8 @@ loop {
 `ListenHost` exposes two families of mutators, and the distinction matters:
 
 - **Setup-time direct forwarders** (`add_segment`, `add_slot_limit_config`, `add_power_node`, `add_passive_generator`, `add_fluid_node`, …): mutate the shared `Universe` directly. Use these when building the initial universe before gameplay starts.
-- **Gameplay mutations** via `LocalClientRequest::Mutation(MutationRequest { ... })` through `tick`: route through the authoritative server pipeline under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, produce `MutationScheduled` / `MutationApplied` / `MutationRejected` events, and exercise the exact code path a networked client would. Use this for anything the player does during play.
+- **Gameplay mutations** via `LocalClientRequest::Mutation(MutationRequest { ... })` through `tick`: route through the authoritative server pipeline under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, produce `MutationAccepted` / `MutationApplied` / `MutationRejected` / `MutationCancelled` events, and exercise the exact code path a networked client would. Use this for anything the player does during play.
+- **Server-origin scheduled mutations** via `ListenHost::schedule_server_mutation(world_id, segment, ops, metadata, delay)` (and the power-topology / cancel siblings): inject a scheduled mutation that no client requested — useful when an upper-layer game rule (construction-drone arrival, NPC action, timed unlock) needs to apply a sim mutation at a chosen future tick. Returns a `ScheduledMutationHandle` so the caller can cancel before the apply tick fires.
 
 Mixing the two is allowed but intentional: setup-time mutators are for "build the starting universe," not for "the player placed a factory."
 
@@ -276,7 +289,7 @@ let satisfaction = universe.world(world).unwrap()
 
 ## Segment Mutation (Runtime Changes)
 
-**Preferred for gameplay mutations (listen-host):** submit a `LocalClientRequest::Mutation(MutationRequest { ... })` through `ListenHost::tick`. Routes the mutation through the authoritative server pipeline, produces `MutationAccepted`/`MutationApplied`/`MutationRejected` events at the local-client boundary, and exercises the same code path networked clients use. See [networking.md](networking.md) for the full listen-host loopback semantics.
+**Preferred for gameplay mutations (listen-host):** submit a `LocalClientRequest::Mutation(MutationRequest { ... })` through `ListenHost::tick`. Routes the mutation through the authoritative server pipeline, produces `MutationAccepted`/`MutationApplied`/`MutationRejected`/`MutationCancelled` events at the local-client boundary, and exercises the same code path networked clients use. See [networking.md](networking.md) for the full listen-host loopback semantics.
 
 **Preferred for setup-time fixture construction:** `ListenHost::mutate_segment(segment, |m| ...)` (host-side, infers world) or `NetworkedClient::world_mut(world).unwrap().mutate_segment(segment, |m| ...)` (raw client-side). Both forms mutate the shared universe directly and prune render caches for removed entities. Appropriate for building the initial universe before gameplay starts or for tests that need a specific starting state. Using `Universe::mutate_segment()` directly (via a raw `&mut Universe`) bypasses cache invalidation and should only appear in factory-core internals.
 
