@@ -15,6 +15,7 @@
 //!    in `ServerTick::power_topology_applied`.
 //! 4. All clients apply the same ops at the same tick (deterministic).
 
+use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
 use factory_types::{Ticks, WorldId};
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -62,12 +63,24 @@ pub struct PowerTopologyRequest {
 
 /// Server confirms a power-topology request and schedules it for all clients.
 ///
-/// Broadcast to ALL clients. The originating client matches by `request_id`
-/// and treats it as an ack. Other clients treat `request_id` as opaque.
+/// Broadcast to ALL clients. The originating client (if any) matches by
+/// `request_id` and treats it as an ack; other clients queue the entry
+/// for apply. Non-originators can also inspect [`Self::origin`] to
+/// distinguish player-driven requests from server-driven ones (see sibling
+/// [`crate::mutation::MutationScheduled`]).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct PowerTopologyScheduled {
-    /// Echoed from the originating client's request.
+    /// Echoed from the originating client's request. `0` for server-
+    /// originated requests.
     pub request_id: u64,
+    /// Unique identifier for this scheduled entry. Shared id space with
+    /// [`crate::mutation::MutationScheduled::handle`] so either family's
+    /// handle can be cancelled via the same [`crate::CancelScheduledMutation`]
+    /// wire message.
+    pub handle: ScheduledMutationHandle,
+    /// Origin of this scheduled request. See sibling
+    /// [`crate::mutation::MutationScheduled::origin`].
+    pub origin: ScheduledMutationOrigin,
     /// World whose power topology is being mutated.
     pub world_id: WorldId,
     /// The ops (same as request, possibly normalized).
@@ -166,8 +179,12 @@ mod tests {
 
     #[test]
     fn power_topology_scheduled_roundtrip() {
+        use crate::{ClientId, ScheduledMutationHandle, ScheduledMutationOrigin};
+
         let msg = PowerTopologyScheduled {
             request_id: 99,
+            handle: ScheduledMutationHandle(31),
+            origin: ScheduledMutationOrigin::Client(ClientId(2)),
             world_id: WorldId(0),
             ops: vec![PowerTopologyOp::DisconnectPowerNodes {
                 a: PowerNodeIdRef::existing(
@@ -185,7 +202,31 @@ mod tests {
         };
         let rt = roundtrip!(msg, PowerTopologyScheduled);
         assert_eq!(rt.request_id, 99);
+        assert_eq!(rt.handle.0, 31);
+        assert!(matches!(
+            rt.origin,
+            ScheduledMutationOrigin::Client(ClientId(2))
+        ));
         assert_eq!(rt.apply_at_tick, 101);
+    }
+
+    #[test]
+    fn power_topology_scheduled_server_origin_roundtrip() {
+        use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
+
+        let msg = PowerTopologyScheduled {
+            request_id: 0,
+            handle: ScheduledMutationHandle(777),
+            origin: ScheduledMutationOrigin::Server,
+            world_id: WorldId(0),
+            ops: vec![],
+            op_metadata: vec![],
+            accepted_at_tick: 100,
+            apply_at_tick: 105,
+        };
+        let rt = roundtrip!(msg, PowerTopologyScheduled);
+        assert_eq!(rt.handle.0, 777);
+        assert!(matches!(rt.origin, ScheduledMutationOrigin::Server));
     }
 
     #[test]

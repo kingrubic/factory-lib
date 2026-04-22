@@ -316,8 +316,8 @@ fn two_clients_mutate_same_segment_both_succeed() {
 fn custom_delay_applies_at_correct_tick() {
     let mut h = TestHarness::new(1);
 
-    // Set a 3-tick delay
-    h.server.set_apply_delay(|_| 3);
+    // Set a 3-tick apply-latency floor
+    h.server.set_min_apply_latency(Some(3));
 
     h.submit_mutation(
         0,
@@ -559,8 +559,8 @@ fn late_join_client_runs_in_sync_after_snapshot() {
 fn snapshot_includes_pending_mutations() {
     let (mut server, segment_id, cfg) = setup_production_server();
 
-    // Set a 5-tick delay
-    server.set_apply_delay(|_| 5);
+    // Set a 5-tick apply-latency floor
+    server.set_min_apply_latency(Some(5));
 
     // Client A joins
     let handle_a = ClientHandle(1);
@@ -639,11 +639,11 @@ fn snapshot_includes_pending_mutations() {
 /// in its snapshot, so scheduled requests apply at the same tick on the
 /// late joiner as on the server and earlier clients.
 ///
-/// Power-topology uses a fixed 1-tick apply delay (no configurable
-/// `set_apply_delay` hook today), so this test exercises the same-tick
-/// window: submit the request, have the late client join the universe
-/// *before* the next tick fires, and verify the snapshot carries the
-/// scheduled request.
+/// With the default 1-tick `min_apply_latency`, power-topology applies
+/// one tick after submission (matching the segment mutation floor).
+/// This test exercises the same-tick window: submit the request, have
+/// the late client join the universe *before* the next tick fires, and
+/// verify the snapshot carries the scheduled request.
 #[test]
 fn snapshot_includes_pending_power_topology() {
     use factory_protocol::power_topology::{PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest};

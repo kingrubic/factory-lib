@@ -91,8 +91,10 @@ use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationReq
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyRequest,
 };
+use factory_protocol::{CancellationReason, ScheduledMutationHandle};
 use factory_server::{
-    LISTEN_HOST_LOCAL_CLIENT, ServerInput, ServerOutput, ServerSubsystem, ServerView,
+    CancelError, LISTEN_HOST_LOCAL_CLIENT, ScheduleError, ServerInput, ServerOutput,
+    ServerSubsystem, ServerView,
 };
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, FactoryId, FactoryRef, FluidNetworkRef,
@@ -181,6 +183,15 @@ pub enum LocalClientEvent {
     },
     /// The server applied a power-topology request at this tick.
     PowerTopologyApplied(Box<AppliedPowerTopology>),
+    /// A scheduled mutation or power-topology request (either submitted
+    /// by the local client or injected server-origin) was cancelled
+    /// before its `apply_at_tick`. Fires on every client — originators
+    /// tear down any locally-shown ghost; non-originators roll back any
+    /// pre-apply animation.
+    MutationCancelled {
+        handle: ScheduledMutationHandle,
+        reason: CancellationReason,
+    },
 }
 
 /// Top-level container for listen-host deployment: one process that runs both
@@ -198,33 +209,42 @@ pub struct ListenHost {
 }
 
 impl ListenHost {
-    /// Constructs a new `ListenHost` with the minimum apply-delay that keeps
+    /// Constructs a new `ListenHost` with the default minimum apply-latency
+    /// floor (1 tick) — the minimum that keeps
     /// `server_view().process(ClientMutation); tick(); read(...)` synchronous.
     ///
-    /// The server schedules mutations at `current + delay` and applies them
-    /// inside `execute_tick` when the queue key equals `current + 1`. A delay
-    /// of 1 therefore causes a mutation submitted at tick N to take effect
-    /// during the very next `tick()` call — the synchronous-feel the old
-    /// `ClientSubsystem::new_offline` path provided. A delay of 0 would
-    /// schedule at apply_at_tick N, which `execute_tick` skips (it only
-    /// drains N+1), so the mutation would never apply. Use
-    /// [`with_apply_delay`](Self::with_apply_delay) for tests that want
-    /// larger delays or queued-mutation behavior.
+    /// The server schedules mutations at `current + effective_floor()` and
+    /// applies them inside `execute_tick` when the queue key equals
+    /// `current + 1`. A floor of 1 therefore causes a mutation submitted at
+    /// tick N to take effect during the very next `tick()` call — the
+    /// synchronous-feel the old `ClientSubsystem::new_offline` path
+    /// provided. A floor of 0 would schedule at apply_at_tick N, which
+    /// `execute_tick` skips (it only drains N+1), so the mutation would
+    /// never apply — so the effective floor clamps at 1. Use
+    /// [`with_min_apply_latency`](Self::with_min_apply_latency) for tests
+    /// that want larger delays or queued-mutation behavior.
     pub fn new() -> Self {
-        Self::with_apply_delay(Box::new(|_| 1))
+        Self::with_min_apply_latency(None)
     }
 
-    /// Constructs a new `ListenHost` with a caller-supplied apply-delay
-    /// function. The closure is called for every incoming [`MutationRequest`]
-    /// and returns the number of ticks to delay before applying it.
-    pub fn with_apply_delay(apply_delay_fn: Box<dyn Fn(&MutationRequest) -> Ticks>) -> Self {
-        let client = NetworkedClient::new_standalone();
-        let mut server = ServerSubsystem::new_bare(apply_delay_fn);
+    /// Constructs a new `ListenHost` with an explicit minimum apply-latency
+    /// floor. `None` selects the default (1 tick). `Some(n)` forces every
+    /// scheduled mutation (both segment and power-topology) to apply at
+    /// least `n` ticks after submission.
+    pub fn with_min_apply_latency(floor: Option<Ticks>) -> Self {
+        let mut client = NetworkedClient::new_standalone();
+        let mut server = ServerSubsystem::new_bare();
+        server.set_min_apply_latency(floor);
         // Register the in-process local client. The handle is a reserved
         // const (`u64::MAX`) so it cannot collide with sequential test
         // handles. Empty segment list at construction; `add_segment` /
         // `insert_segment` mirror the assignment as segments are added.
         server.register_listen_host_local_client(client.universe().current_tick());
+        // Listen-host sessions always have exactly one local client;
+        // setting its id up front lets the client's broadcast-handler
+        // strictly match origin when a `MutationScheduled` echoes back
+        // (see `NetworkedClient::set_client_id`).
+        client.set_client_id(factory_protocol::ClientId(LISTEN_HOST_LOCAL_CLIENT.0));
         Self { client, server }
     }
 
@@ -298,6 +318,13 @@ impl ListenHost {
         &mut self.server
     }
 
+    /// Sets the minimum apply-latency floor on the embedded server
+    /// sidecar. See [`ServerSubsystem::set_min_apply_latency`] for the
+    /// full contract.
+    pub fn set_min_apply_latency(&mut self, floor: Option<Ticks>) {
+        self.server.set_min_apply_latency(floor);
+    }
+
     /// Returns a reference to the underlying `Universe`.
     pub fn universe(&self) -> &Universe {
         self.client.universe()
@@ -328,6 +355,86 @@ impl ListenHost {
     /// both take `&mut self`.
     pub fn server_view(&mut self) -> ServerView<'_> {
         ServerView::new(self.client.host_mut().universe_mut(), &mut self.server)
+    }
+
+    // -----------------------------------------------------------------------
+    // Server-origin scheduling (Phase 8)
+    //
+    // Upper-layer game rules running in-process can inject scheduled
+    // mutations with a caller-chosen delay without routing through the
+    // loopback's `LocalClientRequest::Mutation` path. These are
+    // server-origin (no client originator); the returned
+    // `ScheduledMutationHandle` is the caller's handle on the queued
+    // entry for cancel.
+    //
+    // The returned events are what the local client sees from the
+    // primitive's broadcast — for server-origin schedules this is empty
+    // (see the translator: server-origin `BroadcastMutationScheduled`
+    // emits no `MutationAccepted`), so the caller typically ignores it.
+    // For cancel, the translator emits `LocalClientEvent::MutationCancelled`
+    // which the game layer can use for animation teardown.
+    // -----------------------------------------------------------------------
+
+    /// Injects a server-origin scheduled mutation. Forwards to
+    /// [`ServerSubsystem::schedule_server_mutation`] and routes the
+    /// resulting broadcast through the listen-host translator so the
+    /// in-process event stream mirrors what a networked client would see.
+    pub fn schedule_server_mutation(
+        &mut self,
+        world_id: WorldId,
+        segment: SegmentId,
+        ops: Vec<factory_protocol::mutation::MutationOp>,
+        metadata: Vec<Option<Vec<u8>>>,
+        delay: Ticks,
+    ) -> Result<
+        (
+            factory_protocol::ScheduledMutationHandle,
+            Vec<LocalClientEvent>,
+        ),
+        ScheduleError,
+    > {
+        let universe = self.client.universe();
+        let (handle, outputs) = self
+            .server
+            .schedule_server_mutation(universe, world_id, segment, ops, metadata, delay)?;
+        Ok((handle, translate_server_outputs(outputs)))
+    }
+
+    /// Injects a server-origin scheduled power-topology request. Forwards
+    /// to [`ServerSubsystem::schedule_server_power_topology`].
+    pub fn schedule_server_power_topology(
+        &mut self,
+        world_id: WorldId,
+        ops: Vec<factory_protocol::power_topology::PowerTopologyOp>,
+        metadata: Vec<Option<Vec<u8>>>,
+        delay: Ticks,
+    ) -> Result<
+        (
+            factory_protocol::ScheduledMutationHandle,
+            Vec<LocalClientEvent>,
+        ),
+        ScheduleError,
+    > {
+        let universe = self.client.universe();
+        let (handle, outputs) = self
+            .server
+            .schedule_server_power_topology(universe, world_id, ops, metadata, delay)?;
+        Ok((handle, translate_server_outputs(outputs)))
+    }
+
+    /// Cancels a scheduled mutation or power-topology request by handle.
+    /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
+    /// `CancellationReason::ServerRequested`. Returns translated events
+    /// for the local client (a single `LocalClientEvent::MutationCancelled`
+    /// on success; empty on `NotFound`).
+    pub fn cancel_scheduled(
+        &mut self,
+        handle: factory_protocol::ScheduledMutationHandle,
+    ) -> Result<Vec<LocalClientEvent>, CancelError> {
+        let outputs = self
+            .server
+            .cancel_scheduled(handle, CancellationReason::ServerRequested)?;
+        Ok(translate_server_outputs(outputs))
     }
 
     // -----------------------------------------------------------------------
@@ -996,15 +1103,36 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 }
             }
             ServerOutput::BroadcastMutationScheduled(scheduled) => {
-                events.push(LocalClientEvent::MutationAccepted {
-                    request_id: scheduled.request_id,
-                    apply_at_tick: scheduled.apply_at_tick,
-                });
+                // Server-origin mutations have no client originator — the
+                // upper layer called `schedule_server_mutation` and already
+                // has the handle. Emitting a `MutationAccepted` event
+                // (whose semantics is "your submission was accepted")
+                // would be misleading.
+                if matches!(
+                    scheduled.origin,
+                    factory_protocol::ScheduledMutationOrigin::Client(_)
+                ) {
+                    events.push(LocalClientEvent::MutationAccepted {
+                        request_id: scheduled.request_id,
+                        apply_at_tick: scheduled.apply_at_tick,
+                    });
+                }
             }
             ServerOutput::BroadcastPowerTopologyScheduled(scheduled) => {
-                events.push(LocalClientEvent::PowerTopologyAccepted {
-                    request_id: scheduled.request_id,
-                    apply_at_tick: scheduled.apply_at_tick,
+                if matches!(
+                    scheduled.origin,
+                    factory_protocol::ScheduledMutationOrigin::Client(_)
+                ) {
+                    events.push(LocalClientEvent::PowerTopologyAccepted {
+                        request_id: scheduled.request_id,
+                        apply_at_tick: scheduled.apply_at_tick,
+                    });
+                }
+            }
+            ServerOutput::BroadcastMutationCancelled(msg) => {
+                events.push(LocalClientEvent::MutationCancelled {
+                    handle: msg.handle,
+                    reason: msg.reason,
                 });
             }
             ServerOutput::RejectMutation { client, rejection }

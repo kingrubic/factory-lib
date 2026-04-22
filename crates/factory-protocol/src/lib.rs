@@ -462,6 +462,102 @@ pub struct WireDroneNetworkRef {
 /// and begin a changelog here.
 pub const PROTOCOL_VERSION: u32 = 1;
 
+// =============================================================================
+// Scheduled-mutation identity + origin (Phase 8)
+// =============================================================================
+
+/// Wire-format client identifier. Carried on
+/// [`ScheduledMutationOrigin::Client`] so every client on the broadcast
+/// receiver side can see which client originated a given mutation.
+///
+/// Corresponds 1:1 with factory-server's `ClientHandle(u64)` (a server-
+/// internal type) but is a distinct wire type so the protocol crate does
+/// not depend on factory-server. Conversions live at the server boundary.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ClientId(pub u64);
+
+/// Names a scheduled-but-not-yet-applied mutation (either segment-family
+/// [`MutationScheduled`](mutation::MutationScheduled) or world-family
+/// [`PowerTopologyScheduled`](power_topology::PowerTopologyScheduled)).
+/// Assigned at schedule time; unique within a server session across both
+/// wire families. Used for cancel (Phase 8) and — in Phase 9 — cross-batch
+/// entity-ref resolution.
+///
+/// Server-origin scheduled mutations have server-allocated handles. Phase 9
+/// extends this so client-origin requests can carry a client-assigned
+/// handle on submission, but Phase 8's wire shape only covers the
+/// server-assigned case; clients receive handles through broadcasts and
+/// echo them back via [`CancelScheduledMutation`] to cancel.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ScheduledMutationHandle(pub u64);
+
+/// Origin of a scheduled mutation, carried on every broadcast so
+/// non-originators can distinguish player-driven mutations from server-
+/// driven ones (relevant for animation cues, UI presentation, logging).
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScheduledMutationOrigin {
+    /// Player-originated via a networked client.
+    Client(ClientId),
+    /// Server-originated via
+    /// `ServerSubsystem::schedule_server_mutation` /
+    /// `schedule_server_power_topology` (upper-layer game rules, NPC
+    /// actions, timed events, construction-drone dispatch).
+    Server,
+}
+
+/// Why a scheduled mutation was cancelled. Open enum shape so future
+/// reasons (drift-triggered rollback etc.) can land without widening
+/// every match arm.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancellationReason {
+    /// Server-side `cancel_scheduled` call (upper layer game rules).
+    ServerRequested,
+    /// Originating client submitted [`CancelScheduledMutation`].
+    ClientRequested,
+    /// The server's deterministic apply of this scheduled entry returned
+    /// `Err`. Emitted for server-origin entries only — client-origin
+    /// apply failures route to the originator via [`MutationRejected`].
+    ///
+    /// Under lockstep determinism the client's own local apply should
+    /// fail the same way deterministically; this broadcast is therefore
+    /// **not** the authoritative teardown signal (the client's own
+    /// `universe.mutate_segment` returning `Err` is). It's a belt-and-
+    /// suspenders signal useful for:
+    /// - **Desync detection**: if a client's local apply succeeded while
+    ///   the server's broadcast says `ApplyFailed`, the state has
+    ///   diverged before the next `world_checksums` cadence could catch
+    ///   it.
+    /// - **Debug breadcrumbs**: the game layer gets a named event
+    ///   rather than inferring a failure from a missing
+    ///   [`crate::mutation::AppliedMutation`].
+    ApplyFailed,
+}
+
+/// Client → server wire message requesting cancellation of a scheduled
+/// mutation the client previously submitted.
+///
+/// Server validates the handle (must identify a scheduled entry, and —
+/// per-client scoping lands in Phase 9 — must belong to the submitting
+/// client). On success the server removes the entry and broadcasts
+/// [`MutationCancelled`] to all clients; on failure the server drops the
+/// message (no ack — cancel is best-effort).
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct CancelScheduledMutation {
+    pub handle: ScheduledMutationHandle,
+}
+
+/// Broadcast notification that a scheduled mutation was cancelled before
+/// its `apply_at_tick`. Receivers search both their segment and power-
+/// topology scheduled queues by handle and drop the matching entry.
+///
+/// Unified across families (segment + power-topology) because handles are
+/// unique across both.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct MutationCancelled {
+    pub handle: ScheduledMutationHandle,
+    pub reason: CancellationReason,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,6 +579,52 @@ mod tests {
 
         assert_eq!(archived.tick, 100);
         assert!(archived.incoming_drone_flights.is_empty());
+    }
+
+    #[test]
+    fn mutation_cancelled_roundtrip() {
+        let msg = MutationCancelled {
+            handle: ScheduledMutationHandle(42),
+            reason: CancellationReason::ClientRequested,
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&msg).unwrap();
+        let rt = rkyv::from_bytes::<MutationCancelled, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(rt.handle.0, 42);
+        assert!(matches!(rt.reason, CancellationReason::ClientRequested));
+
+        let msg2 = MutationCancelled {
+            handle: ScheduledMutationHandle(7),
+            reason: CancellationReason::ServerRequested,
+        };
+        let bytes2 = rkyv::to_bytes::<rkyv::rancor::Error>(&msg2).unwrap();
+        let rt2 = rkyv::from_bytes::<MutationCancelled, rkyv::rancor::Error>(&bytes2).unwrap();
+        assert!(matches!(rt2.reason, CancellationReason::ServerRequested));
+    }
+
+    #[test]
+    fn cancel_scheduled_mutation_roundtrip() {
+        let msg = CancelScheduledMutation {
+            handle: ScheduledMutationHandle(99),
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&msg).unwrap();
+        let rt = rkyv::from_bytes::<CancelScheduledMutation, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(rt.handle.0, 99);
+    }
+
+    #[test]
+    fn scheduled_mutation_origin_roundtrip() {
+        let server_origin = ScheduledMutationOrigin::Server;
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&server_origin).unwrap();
+        let rt = rkyv::from_bytes::<ScheduledMutationOrigin, rkyv::rancor::Error>(&bytes).unwrap();
+        assert!(matches!(rt, ScheduledMutationOrigin::Server));
+
+        let client_origin = ScheduledMutationOrigin::Client(ClientId(123));
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&client_origin).unwrap();
+        let rt = rkyv::from_bytes::<ScheduledMutationOrigin, rkyv::rancor::Error>(&bytes).unwrap();
+        match rt {
+            ScheduledMutationOrigin::Client(ClientId(n)) => assert_eq!(n, 123),
+            _ => panic!("expected Client"),
+        }
     }
 
     #[test]

@@ -30,6 +30,7 @@ use factory_protocol::mutation::{
     AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
     MutationScheduled,
 };
+use factory_protocol::{CancellationReason, MutationCancelled, ScheduledMutationHandle};
 use factory_server::{ClientHandle, ServerInput};
 use factory_types::{FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId};
 
@@ -1436,6 +1437,8 @@ fn mutation_scheduled_emits_accepted_for_own_request() {
 
     let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
         request_id,
+        handle: factory_protocol::ScheduledMutationHandle(1),
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
         segment_id,
         operations: vec![],
         operation_metadata: vec![],
@@ -1464,6 +1467,8 @@ fn mutation_scheduled_no_output_for_others_request() {
     // Receive a scheduled mutation we didn't request (from another client)
     let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
         request_id: 999,
+        handle: factory_protocol::ScheduledMutationHandle(2),
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
         segment_id,
         operations: vec![],
         operation_metadata: vec![],
@@ -1480,6 +1485,66 @@ fn mutation_scheduled_no_output_for_others_request() {
             .unwrap()
             .mutations()
             .scheduled_segment_count(),
+        1
+    );
+}
+
+#[test]
+fn mutation_scheduled_does_not_match_pending_from_other_client_when_id_set() {
+    // Regression: without strict origin matching, if my client has a
+    // pending `request_id = 0` in-flight AND another client's mutation
+    // with `request_id = 0` + `origin: Client(other)` is broadcast, my
+    // `handle_mutation_scheduled` would false-positive the pending
+    // lookup and emit a spurious `MutationAccepted` for someone else's
+    // mutation. Phase 8 fix 2d: set my own `ClientId` and require
+    // `origin == Client(my_id)` before consuming the pending entry.
+    let (mut client, segment_id) = setup_networked_client();
+    client.set_client_id(factory_protocol::ClientId(42));
+
+    // Simulate my-pending `request_id = 0` (we can't easily get one via
+    // the normal submission path without matching id-allocation, so
+    // force-mirror via a direct submit — first submission allocates 0).
+    let world_id = client.host().universe().sole_world().unwrap();
+    let (request_id, _) = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![], vec![])
+        .unwrap();
+    assert_eq!(
+        request_id, 0,
+        "first submit should get request_id = 0 from the fresh counter"
+    );
+
+    // Someone else's broadcast arrives with the same request_id but a
+    // different client origin.
+    let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id: 0,
+        handle: factory_protocol::ScheduledMutationHandle(99),
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
+        segment_id,
+        operations: vec![],
+        operation_metadata: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 2,
+    }));
+
+    // Must NOT emit MutationAccepted — the pending entry belongs to us,
+    // not to client 7.
+    assert!(
+        !outputs
+            .iter()
+            .any(|o| matches!(o, ClientOutput::MutationAccepted { .. })),
+        "strict origin match should suppress spurious MutationAccepted, got {:?}",
+        outputs
+    );
+    // Our pending entry must still be intact.
+    assert_eq!(
+        client
+            .world_mut(world_id)
+            .unwrap()
+            .mutations()
+            .pending_count(),
         1
     );
 }
@@ -1527,13 +1592,111 @@ fn mutation_rejected_for_unknown_request_ignored() {
     assert!(outputs.is_empty());
 }
 
+#[test]
+fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = client.host().universe().sole_world().unwrap();
+    let handle = ScheduledMutationHandle(77);
+
+    // Seed the client's scheduled queue by receiving a MutationScheduled.
+    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id: 0,
+        handle,
+        origin: factory_protocol::ScheduledMutationOrigin::Server,
+        segment_id,
+        operations: vec![],
+        operation_metadata: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 5,
+    }));
+    assert_eq!(
+        client
+            .world_mut(world_id)
+            .unwrap()
+            .mutations()
+            .scheduled_segment_count(),
+        1
+    );
+
+    let outputs = client.process(ClientInput::ReceiveMutationCancelled(MutationCancelled {
+        handle,
+        reason: CancellationReason::ServerRequested,
+    }));
+
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            ClientOutput::MutationCancelled {
+                handle: h,
+                reason: CancellationReason::ServerRequested,
+            } if *h == handle
+        )),
+        "expected MutationCancelled output, got {:?}",
+        outputs
+    );
+    assert_eq!(
+        client
+            .world_mut(world_id)
+            .unwrap()
+            .mutations()
+            .scheduled_segment_count(),
+        0,
+        "cancelled entry must leave the scheduled queue"
+    );
+}
+
+#[test]
+fn mutation_cancelled_for_unknown_handle_drops_silently() {
+    let (mut client, _segment_id) = setup_networked_client();
+
+    // Explicit cancels (ServerRequested / ClientRequested) for an unknown
+    // handle drop silently: the queue entry is gone, so there's nothing
+    // for the game layer to tear down.
+    let outputs = client.process(ClientInput::ReceiveMutationCancelled(MutationCancelled {
+        handle: ScheduledMutationHandle(12345),
+        reason: CancellationReason::ServerRequested,
+    }));
+    assert!(
+        outputs.is_empty(),
+        "unknown handle explicit cancel should emit nothing; got {:?}",
+        outputs
+    );
+}
+
+#[test]
+fn apply_failed_cancelled_for_unknown_handle_still_emits_event() {
+    let (mut client, _segment_id) = setup_networked_client();
+
+    // ApplyFailed broadcasts can arrive AFTER the client has already
+    // drained the scheduled entry locally (in lockstep the client's own
+    // apply fires at the same tick as the server's). The handle is
+    // unknown to the scheduled queue, but the signal is still useful
+    // as a desync/debug breadcrumb — so the event surfaces to the game
+    // layer regardless of whether the queue still carries the handle.
+    let outputs = client.process(ClientInput::ReceiveMutationCancelled(MutationCancelled {
+        handle: ScheduledMutationHandle(54321),
+        reason: CancellationReason::ApplyFailed,
+    }));
+    assert!(
+        outputs.iter().any(|o| matches!(
+            o,
+            ClientOutput::MutationCancelled {
+                handle: h,
+                reason: CancellationReason::ApplyFailed,
+            } if h.0 == 54321
+        )),
+        "ApplyFailed cancel should emit event even when handle is unknown; got {:?}",
+        outputs
+    );
+}
+
 /// Verifies that a mutation submitted via the server with a 2-tick apply
 /// delay is applied on the second tick and not earlier. Exercises the
 /// server-side `pending_mutations` queue (the `ListenHost` equivalent of
 /// the old client-side `scheduled_mutations` path).
 #[test]
 fn scheduled_mutation_applied_at_correct_tick() {
-    let mut client = ListenHost::with_apply_delay(Box::new(|_| 2));
+    let mut client = ListenHost::with_min_apply_latency(Some(2));
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(100, cfg)

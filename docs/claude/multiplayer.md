@@ -42,16 +42,14 @@ The "constructing" animation is the player-visible artifact of the latency windo
 
 ### Where does `apply_at_tick` get computed?
 
-**Open question.** Today, the server-side `set_apply_delay_fn(fn)` (on `DedicatedServer` / `ServerSubsystem`) is a static per-mutation function the game layer configures, defaulting to 1 tick. That works for single-player / local-host but is too coarse for real multiplayer where the right delay depends on the slowest healthy client's RTT.
+**Decided (Phase 8).** The server owns `apply_at_tick` computation and no longer accepts per-mutation closures from the game layer. Two surfaces:
 
-Candidates for who computes the delay:
+- **Client-origin mutations** (player submits `MutationRequest` / `PowerTopologyRequest`): server schedules at `current_tick + effective_floor()`. The floor is a single tick value configured via `ServerSubsystem::set_min_apply_latency(Option<Ticks>)` — `None` = auto (today: 1 tick; future: RTT-observed once that machinery lands), `Some(n)` = test/tuning override. The floor applies uniformly to both wire families.
+- **Server-origin mutations** (upper-layer game rules inject via `ServerSubsystem::schedule_server_mutation` / `schedule_server_power_topology`): caller passes a relative `delay: Ticks`; server schedules at `current_tick + max(delay, effective_floor())`. Below-floor delays are silently clamped up (network-propagation invariant applies even to server-origin, since `MutationScheduled` still broadcasts to all clients).
 
-- **Server, statically**: current behavior; game layer configures `set_apply_delay_fn`.
-- **Server, dynamically based on observed RTT**: server tracks max-RTT-across-healthy-clients and floors `apply_at_tick` at `current_tick + max_rtt_in_ticks + game_layer_delay`. Most robust; requires per-client RTT measurement (the server already has tick-ack timing data).
-- **Networking layer**: the transport adapter computes its own delay floor based on QUIC RTT and hands it to the server.
-- **Game layer**: passes the delay explicitly with each `MutationRequest`. Most flexible; pushes the burden to the embedder.
+Game-specific delay logic — construction-drone travel time, build progress, timed reservations — lives in the upper layer. The upper layer owns the state it needs (drone positions, player inventory, recipe state), computes the target tick, and invokes `schedule_server_mutation` with the resulting delay. Factory-lib never inspects mutation content to decide scheduling; this is the sharper scope boundary Phase 8 enforced by deleting the content-aware `apply_delay_fn` callback.
 
-Lean is "server, dynamically based on observed RTT, with the game-layer `set_apply_delay_fn` providing a per-mutation *additional* delay on top." That keeps the latency-floor logic in one place and lets the game layer tune above it (e.g. extra delay for blueprint placement to give players time to cancel). Not blocking initial multiplayer; can land as a tightening pass once the static-delay mode hits its limits.
+RTT-observed floor computation is deferred — greenfield work with no existing signal in the client tick-ack path. When it lands it will derive from `max_rtt_in_ticks` across healthy clients and replace the static default; the `set_min_apply_latency` API stays compatible (override still wins).
 
 ### Rejections during the latency window
 
@@ -135,7 +133,7 @@ Phase 2 of #67 (incremental cached hash with per-subsystem dirty tracking) is fi
 ## Open questions
 
 1. **Factory tickrate**: 16 TPS or 8 TPS? Pick before first multiplayer playtest.
-2. **`apply_at_tick` computation**: stays static (current `set_apply_delay_fn`), goes RTT-aware on the server, lives in the networking layer, or gets passed by the game layer per request? Lean toward "server-side, RTT-aware, with `set_apply_delay_fn` as a per-mutation top-up." Not blocking initial multiplayer.
+2. **RTT-observed floor** (folds into the Phase 8 `min_apply_latency` knob): land when a consumer needs it. Today `set_min_apply_latency(None)` means a 1-tick default; auto-derivation from `max_rtt_in_ticks` across healthy clients is deferred greenfield work. Not blocking initial multiplayer.
 3. **Liveness + resync timeout tuning**: current `LIVENESS_TIMEOUT_TICKS` / `RESYNC_TIMEOUT_TICKS` values are arbitrary. Calibrate against measured residential RTT distributions before first playtest.
 4. **Spectator demotion as a softer fallback before disconnect**: nice-to-have hardening pass.
 5. **Combat subsystem architecture**: not yet designed. Probably a sibling crate (`factory-combat`?) that owns its own state, ticks at 64 Hz, and uses the same `MutationRequest` channel to deliver settlement events into the factory `World`.

@@ -169,6 +169,134 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
     assert_eq!(listen.current_tick(), 100);
 }
 
+/// Server-origin schedule → tick → MutationApplied round-trip via the
+/// Phase 8 primitive. Confirms:
+/// (a) `schedule_server_mutation` with a delay of 2 lands `apply_at_tick = current + 2`
+/// (b) the local client sees no `MutationAccepted` (server-origin has no originator)
+/// (c) `tick()` at apply_at_tick fires `MutationApplied` via the normal path
+/// (d) factory count reflects the mutation in the shared universe
+#[test]
+fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
+    let mut listen = ListenHost::new();
+    listen.set_min_apply_latency(Some(2));
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment_id = listen
+        .add_segment(listen.sole_world().unwrap(), empty_segment())
+        .unwrap();
+
+    let start = listen.current_tick();
+    let (handle, schedule_events) = listen
+        .schedule_server_mutation(
+            listen.sole_world().unwrap(),
+            segment_id,
+            vec![MutationOp::AddFactory {
+                spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
+            }],
+            vec![None],
+            2,
+        )
+        .unwrap();
+
+    // Server-origin schedule emits no MutationAccepted at the listen-host
+    // boundary — the caller already has the handle.
+    assert_eq!(handle.0, 0);
+    assert!(
+        !schedule_events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::MutationAccepted { .. })),
+        "server-origin schedule must not emit MutationAccepted, got {schedule_events:?}"
+    );
+
+    // Tick once at `start`: effective_floor=2 → apply_at_tick=start+2. Drain at
+    // `current+1` only hits on tick(start+1 → start+2). So tick 1 applies nothing.
+    let events1 = listen.tick(vec![]);
+    assert!(
+        !events1
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::MutationApplied(_))),
+        "mutation must not apply at tick {}, got {events1:?}",
+        listen.current_tick()
+    );
+    // Factory count still 0 after tick 1.
+    {
+        let seg = listen.universe().segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        assert_eq!(seg.factory_count(), 0);
+    }
+
+    // Tick 2: `apply_pending_mutations_impl` drains at current+1 = start+2,
+    // applies, fires MutationApplied.
+    let events2 = listen.tick(vec![]);
+    assert!(
+        events2
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::MutationApplied(_))),
+        "mutation must apply at tick {}, got {events2:?}",
+        listen.current_tick()
+    );
+    // Factory count now 1.
+    {
+        let seg = listen.universe().segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        assert_eq!(seg.factory_count(), 1);
+    }
+
+    assert_eq!(listen.current_tick(), start + 2);
+}
+
+/// Server-origin schedule then cancel before apply: the pending entry is
+/// removed from the server queue, a `MutationCancelled` event fires, and
+/// ticking past the original `apply_at_tick` does NOT emit `MutationApplied`.
+#[test]
+fn listen_mode_cancel_scheduled_prevents_apply() {
+    let mut listen = ListenHost::new();
+    listen.set_min_apply_latency(Some(3));
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let segment_id = listen
+        .add_segment(listen.sole_world().unwrap(), empty_segment())
+        .unwrap();
+
+    let (handle, _) = listen
+        .schedule_server_mutation(
+            listen.sole_world().unwrap(),
+            segment_id,
+            vec![MutationOp::AddFactory {
+                spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
+            }],
+            vec![None],
+            3,
+        )
+        .unwrap();
+
+    // Cancel before apply.
+    let cancel_events = listen.cancel_scheduled(handle).unwrap();
+    assert!(
+        cancel_events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::MutationCancelled { handle: h, .. } if *h == handle
+        )),
+        "expected MutationCancelled event, got {cancel_events:?}"
+    );
+
+    // Tick past the original apply window — nothing applies.
+    for _ in 0..5 {
+        let events = listen.tick(vec![]);
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, LocalClientEvent::MutationApplied(_))),
+            "cancelled mutation must not apply, got {events:?}"
+        );
+    }
+
+    // Factory count still 0.
+    let seg = listen.universe().segment(segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    assert_eq!(seg.factory_count(), 0);
+}
+
 /// Liveness sanity: run the listen-host for well past
 /// `LIVENESS_TIMEOUT_TICKS` (=600) without submitting any requests. The
 /// in-process local client is auto-stamped live by `ListenHost::tick`,

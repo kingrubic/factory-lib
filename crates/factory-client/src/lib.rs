@@ -140,13 +140,15 @@ use std::sync::Arc;
 
 use factory_core::world::segment::Segment;
 use factory_core::world::{Universe, UniverseSnapshot};
-use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, MutationErrorKind, MutationRejected, MutationRequest, MutationScheduled,
 };
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyRejected, PowerTopologyRequest,
     PowerTopologyScheduled,
+};
+use factory_protocol::{
+    CancellationReason, DroneFlightSchedule, MutationCancelled, ScheduledMutationHandle,
 };
 use factory_types::{
     ActivePowerBufferId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId, Ticks,
@@ -212,6 +214,12 @@ pub enum ClientInput {
     ReceivePowerTopologyScheduled(PowerTopologyScheduled),
     /// Received a power-topology rejection from server (for our request).
     ReceivePowerTopologyRejected(PowerTopologyRejected),
+    /// Received a cancel-broadcast from the server. Client drops the
+    /// matching handle from its scheduled-mutation queue (either family)
+    /// and, if it was the originator, clears the entry from its pending
+    /// request map. Surfaces to the game layer as
+    /// [`ClientOutput::MutationCancelled`] for animation teardown.
+    ReceiveMutationCancelled(MutationCancelled),
     /// Received a full universe snapshot from server (initial sync or resync).
     ReceiveUniverseSnapshot {
         snapshot: Box<UniverseSnapshot>,
@@ -264,6 +272,15 @@ pub enum ClientOutput {
     },
     /// A power-topology request was applied at this tick (includes id mappings).
     PowerTopologyApplied(Box<AppliedPowerTopology>),
+    /// A scheduled mutation (segment or power-topology) was cancelled
+    /// before its `apply_at_tick`. Emitted to every client — originators
+    /// tear down any locally-shown ghost; non-originators roll back any
+    /// pre-apply animation. `reason` distinguishes server-initiated
+    /// cancels (e.g. construction-drone pickup) from client-initiated.
+    MutationCancelled {
+        handle: ScheduledMutationHandle,
+        reason: CancellationReason,
+    },
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
     /// Local `Universe::state_hash` diverged from the authoritative checksum
@@ -298,6 +315,16 @@ pub struct ClientSubsystem {
     /// `handle_world_snapshot`). Rate-limit fallback so a persistent
     /// desync can't spam the server.
     awaiting_resync: bool,
+    /// The server-assigned identity of this client, if known.
+    ///
+    /// Networked consumers call [`NetworkedClient::set_client_id`] after
+    /// receiving `ServerWelcome` so subsequent `MutationScheduled`
+    /// broadcasts can be matched strictly against this id. Until set,
+    /// the client falls back to "any `Client(_)` origin" matching, which
+    /// is correct for listen-host (single-client sessions) but risks
+    /// cross-client `request_id` false-positives under networked
+    /// multi-player — the transport layer SHOULD set it at welcome-time.
+    my_client_id: Option<factory_protocol::ClientId>,
     /// Scratch buffer reused by [`ClientView::post_tick_sync_impl`] to
     /// iterate worlds for APB sync without allocating a fresh `Vec` each
     /// tick. Lives here (not on `ClientView`) because `ClientView` is a
@@ -340,6 +367,7 @@ impl NetworkedClient {
                 pending_segments: Vec::new(),
                 requests: ClientRequestBookkeeping::default(),
                 awaiting_resync: false,
+                my_client_id: None,
                 world_sync_scratch: Vec::new(),
             },
         }
@@ -363,9 +391,31 @@ impl NetworkedClient {
                 pending_segments: Vec::new(),
                 requests: ClientRequestBookkeeping::default(),
                 awaiting_resync: false,
+                my_client_id: None,
                 world_sync_scratch: Vec::new(),
             },
         }
+    }
+
+    /// Sets this client's server-assigned identity. Transport layers
+    /// should call this after receiving the initial `ServerWelcome` (or
+    /// equivalent) so subsequent `MutationScheduled` broadcasts match
+    /// strictly against this id — closing the cross-client
+    /// `request_id = 0` collision that would otherwise let one client's
+    /// broadcast accidentally claim another client's pending entry with
+    /// the same id value.
+    ///
+    /// Listen-host sets this automatically to `LISTEN_HOST_LOCAL_CLIENT`;
+    /// standalone/offline tests can leave it unset (single-client
+    /// sessions have no cross-client collisions to worry about).
+    pub fn set_client_id(&mut self, id: factory_protocol::ClientId) {
+        self.client.my_client_id = Some(id);
+    }
+
+    /// Returns the server-assigned identity of this client, if set via
+    /// [`Self::set_client_id`].
+    pub fn client_id(&self) -> Option<factory_protocol::ClientId> {
+        self.client.my_client_id
     }
 
     /// Returns a transient `ClientView` bundling `&mut Universe` with the sidecar.
@@ -655,6 +705,7 @@ impl NetworkedClient {
             ClientInput::ReceivePowerTopologyRejected(rejected) => {
                 self.handle_power_topology_rejected(rejected)
             }
+            ClientInput::ReceiveMutationCancelled(msg) => self.handle_mutation_cancelled(msg),
             ClientInput::ReceiveUniverseSnapshot {
                 snapshot,
                 pending_mutations,
@@ -783,17 +834,34 @@ impl NetworkedClient {
     fn handle_mutation_scheduled(&mut self, scheduled: MutationScheduled) -> Vec<ClientOutput> {
         let request_id = scheduled.request_id;
         let apply_at_tick = scheduled.apply_at_tick;
+        let handle = scheduled.handle;
 
-        // Check if this is a response to one of our pending requests
-        let is_ours = self.client.requests.pending.remove(&request_id).is_some();
+        // Only consume the pending-map entry if this broadcast originated
+        // from _this_ client. Matching strictly against `my_client_id`
+        // (when known) closes the cross-client `request_id` collision
+        // window: two clients can each have pending `request_id = 0`
+        // in-flight, and without the id check one client's broadcast
+        // would false-positive against the other's pending map. If
+        // `my_client_id` is unset (listen-host / offline), fall back to
+        // "any `Client(_)` origin" — correct for single-client sessions.
+        let is_ours = match (scheduled.origin, self.client.my_client_id) {
+            (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
+                sender == my_id
+            }
+            (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
+            (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+        } && self.client.requests.pending.remove(&request_id).is_some();
 
-        // Deduplicate: if already queued (e.g. transport retransmission), skip enqueueing.
+        // Deduplicate by handle (unique across both families and origins,
+        // replacing the pre-Phase-8 request_id-based dedup which would
+        // collide across multiple server-origin entries that share
+        // request_id=0).
         let already_queued = self
             .client
             .requests
             .scheduled_mutations
             .values()
-            .any(|v| v.iter().any(|m| m.request_id == request_id));
+            .any(|v| v.iter().any(|m| m.handle == handle));
         if !already_queued {
             // Queue for application at the scheduled tick
             self.client
@@ -835,15 +903,24 @@ impl NetworkedClient {
     ) -> Vec<ClientOutput> {
         let request_id = scheduled.request_id;
         let apply_at_tick = scheduled.apply_at_tick;
+        let handle = scheduled.handle;
 
-        let is_ours = self.client.requests.pending.remove(&request_id).is_some();
+        // Strict origin match — see sibling `handle_mutation_scheduled`
+        // for rationale.
+        let is_ours = match (scheduled.origin, self.client.my_client_id) {
+            (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
+                sender == my_id
+            }
+            (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
+            (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+        } && self.client.requests.pending.remove(&request_id).is_some();
 
         let already_queued = self
             .client
             .requests
             .scheduled_power_topology
             .values()
-            .any(|v| v.iter().any(|m| m.request_id == request_id));
+            .any(|v| v.iter().any(|m| m.handle == handle));
         if !already_queued {
             self.client
                 .requests
@@ -860,6 +937,79 @@ impl NetworkedClient {
             }]
         } else {
             vec![]
+        }
+    }
+
+    fn handle_mutation_cancelled(&mut self, msg: MutationCancelled) -> Vec<ClientOutput> {
+        let handle = msg.handle;
+        let reason = msg.reason;
+
+        // Find the handle in the segment-scheduled queue and remove it.
+        let mutation_tick =
+            self.client
+                .requests
+                .scheduled_mutations
+                .iter()
+                .find_map(|(tick, entries)| {
+                    entries.iter().any(|m| m.handle == handle).then_some(*tick)
+                });
+        if let Some(tick) = mutation_tick {
+            let entries = self
+                .client
+                .requests
+                .scheduled_mutations
+                .get_mut(&tick)
+                .unwrap();
+            entries.retain(|m| m.handle != handle);
+            if entries.is_empty() {
+                self.client.requests.scheduled_mutations.remove(&tick);
+            }
+            return vec![ClientOutput::MutationCancelled { handle, reason }];
+        }
+
+        // Not in segment queue — scan power-topology queue.
+        let power_tick = self
+            .client
+            .requests
+            .scheduled_power_topology
+            .iter()
+            .find_map(|(tick, entries)| {
+                entries.iter().any(|r| r.handle == handle).then_some(*tick)
+            });
+        if let Some(tick) = power_tick {
+            let entries = self
+                .client
+                .requests
+                .scheduled_power_topology
+                .get_mut(&tick)
+                .unwrap();
+            entries.retain(|r| r.handle != handle);
+            if entries.is_empty() {
+                self.client.requests.scheduled_power_topology.remove(&tick);
+            }
+            return vec![ClientOutput::MutationCancelled { handle, reason }];
+        }
+
+        // Never saw this handle (joined after schedule, already applied,
+        // duplicate cancel, or a late-arriving `ApplyFailed` broadcast for
+        // an entry the client already drained locally). For `ApplyFailed`
+        // still surface the event to the game layer — the local apply
+        // already ran, but the signal is useful for desync diagnostics
+        // and debug breadcrumbs. For explicit cancels (ServerRequested /
+        // ClientRequested) drop silently since the queue entry is gone
+        // and the game layer has nothing to tear down.
+        match reason {
+            CancellationReason::ApplyFailed => {
+                vec![ClientOutput::MutationCancelled { handle, reason }]
+            }
+            CancellationReason::ServerRequested | CancellationReason::ClientRequested => {
+                tracing::debug!(
+                    "Received MutationCancelled for unknown handle {:?} (reason {:?})",
+                    handle,
+                    reason
+                );
+                vec![]
+            }
         }
     }
 

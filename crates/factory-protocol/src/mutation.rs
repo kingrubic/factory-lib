@@ -12,6 +12,7 @@
 //! 3. At `apply_at_tick`, server applies mutation → includes `AppliedMutation` in `ServerTick`
 //! 4. All clients apply the same mutation at the same tick (deterministic)
 
+use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
 use factory_core::world::ItemLossReport;
 use factory_types::{
     BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId, SegmentId,
@@ -70,12 +71,27 @@ pub struct MutationRequest {
 
 /// Server confirms a mutation and schedules it for all clients.
 ///
-/// Broadcast to ALL clients. The originating client matches by `request_id`
-/// and treats it as an ack. Other clients treat `request_id` as opaque.
+/// Broadcast to ALL clients. The originating client (if any) matches by
+/// `request_id` and treats it as an ack; other clients queue the entry
+/// for apply. Non-originators can also inspect [`Self::origin`] to
+/// distinguish player-driven mutations from server-driven ones.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct MutationScheduled {
-    /// Echoed from the originating client's request.
+    /// Echoed from the originating client's request. `0` for server-
+    /// originated mutations that have no request_id to echo (clients
+    /// should rely on [`Self::origin`] instead of matching request_id
+    /// for server-origin entries).
     pub request_id: u64,
+    /// Unique identifier for this scheduled entry. Used by
+    /// [`crate::CancelScheduledMutation`] to name the entry for cancel
+    /// and — in Phase 9 — by future `FactoryIdRef::PendingInScheduled`
+    /// refs for cross-batch entity resolution.
+    pub handle: ScheduledMutationHandle,
+    /// Origin of this scheduled mutation. `Client(ClientId)` for player-
+    /// initiated submissions; `Server` for upper-layer-game-rules /
+    /// construction-drone / NPC / timed-event mutations injected via
+    /// `ServerSubsystem::schedule_server_mutation`.
+    pub origin: ScheduledMutationOrigin,
     /// Which segment is being mutated.
     pub segment_id: SegmentId,
     /// The operations being performed (same as request, possibly normalized).
@@ -447,8 +463,12 @@ mod tests {
 
     #[test]
     fn mutation_scheduled_roundtrip() {
+        use crate::{ClientId, ScheduledMutationHandle, ScheduledMutationOrigin};
+
         let msg = MutationScheduled {
             request_id: 99,
+            handle: ScheduledMutationHandle(17),
+            origin: ScheduledMutationOrigin::Client(ClientId(5)),
             segment_id: SegmentId::new(0, 0),
             operations: vec![MutationOp::ClearFactoryRecipe {
                 factory: FactoryIdRef::existing(FactoryId::new(0), 0),
@@ -459,9 +479,33 @@ mod tests {
         };
         let rt = roundtrip!(msg, MutationScheduled);
         assert_eq!(rt.request_id, 99);
+        assert_eq!(rt.handle.0, 17);
+        assert!(matches!(
+            rt.origin,
+            ScheduledMutationOrigin::Client(ClientId(5))
+        ));
         assert_eq!(rt.accepted_at_tick, 100);
         assert_eq!(rt.apply_at_tick, 101);
         assert_eq!(rt.operations.len(), 1);
+    }
+
+    #[test]
+    fn mutation_scheduled_server_origin_roundtrip() {
+        use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
+
+        let msg = MutationScheduled {
+            request_id: 0,
+            handle: ScheduledMutationHandle(u64::MAX - 3),
+            origin: ScheduledMutationOrigin::Server,
+            segment_id: SegmentId::new(2, 0),
+            operations: vec![],
+            operation_metadata: vec![],
+            accepted_at_tick: 50,
+            apply_at_tick: 55,
+        };
+        let rt = roundtrip!(msg, MutationScheduled);
+        assert_eq!(rt.handle.0, u64::MAX - 3);
+        assert!(matches!(rt.origin, ScheduledMutationOrigin::Server));
     }
 
     #[test]

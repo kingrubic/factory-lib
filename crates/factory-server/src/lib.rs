@@ -49,7 +49,6 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use factory_core::world::{CommitResult, Universe, UniverseSnapshot, apply_power_topology_ops};
-use factory_protocol::DroneFlightSchedule;
 use factory_protocol::mutation::{
     AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
     MutationScheduled, OperationFailureInfo, WireStaleRefDetail, WireValidationError,
@@ -58,6 +57,10 @@ use factory_protocol::mutation::{
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRejected,
     PowerTopologyRequest, PowerTopologyScheduled,
+};
+use factory_protocol::{
+    CancelScheduledMutation, CancellationReason, ClientId, DroneFlightSchedule, MutationCancelled,
+    ScheduledMutationHandle, ScheduledMutationOrigin,
 };
 use factory_types::{FactoryRef, SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -90,6 +93,15 @@ pub enum ServerInput {
     ClientPowerTopology {
         client: ClientHandle,
         request: PowerTopologyRequest,
+    },
+    /// Client requests cancellation of a previously submitted scheduled
+    /// mutation or power-topology request. Ownership scoping (only the
+    /// originating client may cancel) lands alongside the Phase 9
+    /// client-side `WorldMutationClient::cancel` API; Phase 8 accepts
+    /// cancel from any registered client as a temporary relaxation.
+    ClientCancelScheduledMutation {
+        client: ClientHandle,
+        cancel: CancelScheduledMutation,
     },
     /// Client requests a resync because its locally-computed state hash
     /// diverged from a server-broadcast [`Universe::state_hash`] checksum (or
@@ -144,6 +156,10 @@ pub enum ServerOutput {
     BroadcastMutationScheduled(MutationScheduled),
     /// Broadcast a scheduled power-topology request to all clients.
     BroadcastPowerTopologyScheduled(PowerTopologyScheduled),
+    /// Broadcast a cancellation of a scheduled entry (segment or power-
+    /// topology family — handles are unique across both). Clients search
+    /// their scheduled queues by handle and drop the matching entry.
+    BroadcastMutationCancelled(MutationCancelled),
     /// Send a full universe snapshot to a client (initial sync or resync).
     SendUniverseSnapshot {
         client: ClientHandle,
@@ -217,17 +233,19 @@ struct ClientState {
 
 /// A mutation that has been accepted and is waiting to be applied.
 struct ScheduledMutation {
-    request_id: u64,
-    segment_id: SegmentId,
-    operations: Vec<MutationOp>,
-    operation_metadata: Vec<Option<Vec<u8>>>,
-    accepted_at_tick: Ticks,
-    apply_at_tick: Ticks,
-    /// Originating client. Kept for any future routing; currently unused
-    /// on the apply path because best-effort never rejects whole batches
-    /// at apply time — per-op failures ride on `AppliedMutation`.
+    /// The exact wire shape that was (or will be) broadcast for this
+    /// entry. Server-side storage shares this struct with the wire
+    /// output, avoiding a field-by-field duplication between the queue
+    /// entry and the `BroadcastMutationScheduled(...)` output. The
+    /// broadcast clones `wire` (one `Vec` clone for `operations` +
+    /// `operation_metadata`); the stored entry retains its own copy for
+    /// the eventual apply.
+    wire: MutationScheduled,
+    /// Originating client for client-origin entries; carried as `None` for
+    /// server-origin. Used by the cancel path to enforce "only the
+    /// originator can cancel" (Phase 9) and for any future routing.
     #[allow(dead_code)]
-    originator: ClientHandle,
+    originator: Option<ClientHandle>,
 }
 
 /// A power-topology request that has been accepted and is waiting to be applied.
@@ -237,18 +255,60 @@ struct ScheduledMutation {
 /// so a late-joining or resyncing client rehydrates its scheduled queue
 /// at the same apply tick as the server.
 struct ScheduledPowerTopology {
-    request_id: u64,
-    world_id: WorldId,
-    ops: Vec<PowerTopologyOp>,
-    op_metadata: Vec<Option<Vec<u8>>>,
-    accepted_at_tick: Ticks,
-    apply_at_tick: Ticks,
+    /// See [`ScheduledMutation::wire`].
+    wire: PowerTopologyScheduled,
     #[allow(dead_code)]
-    originator: ClientHandle,
+    originator: Option<ClientHandle>,
 }
 
-/// Default apply delay: apply on the very next tick.
-const DEFAULT_APPLY_DELAY: Ticks = 1;
+// `DEFAULT_APPLY_DELAY` constant removed in Phase 8. Callers now reference
+// the effective floor via `ServerSubsystem::effective_floor()` (or `+ 1`
+// for test assertions that deliberately name the default).
+
+/// Failures when the upper layer injects a server-origin scheduled
+/// mutation via [`ServerSubsystem::schedule_server_mutation`] or
+/// [`ServerSubsystem::schedule_server_power_topology`].
+///
+/// A delay below the current [`ServerSubsystem::effective_floor`] is NOT
+/// an error — it's silently clamped up, preserving the network-propagation
+/// invariant without forcing the caller to know the floor. If the caller
+/// genuinely needs a shorter delay, they lower the global floor.
+#[derive(Debug, Clone)]
+pub enum ScheduleError {
+    /// Requested `world_id` is unknown to the universe.
+    WorldNotFound { world_id: WorldId },
+    /// Requested `segment` is unknown to the universe.
+    SegmentNotFound { segment: SegmentId },
+    /// Requested `segment` belongs to a different world than `world_id`.
+    CrossWorldSegment {
+        segment: SegmentId,
+        requested_world: WorldId,
+        segment_world: WorldId,
+    },
+    /// `current_tick + effective_delay` overflows [`Ticks`]. The caller
+    /// passed a delay large enough that the apply-at tick would wrap
+    /// past `u32::MAX`. No silent wraparound — explicitly surfaced so
+    /// upper-layer game rules can't accidentally schedule a mutation
+    /// that lands at tick 0 a minute from now.
+    DelayOverflow {
+        current_tick: Ticks,
+        requested_delay: Ticks,
+    },
+}
+
+/// Failures when cancelling a scheduled mutation via
+/// [`ServerSubsystem::cancel_scheduled`].
+///
+/// Storage cannot distinguish "already applied" from "never existed" —
+/// both surface as [`Self::NotFound`]. If finer-grained tracking becomes
+/// useful, add the variant alongside the code that produces it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CancelError {
+    /// No scheduled entry (segment-family or power-topology-family) carries
+    /// this handle. Either the handle was never valid, it already applied,
+    /// or a previous cancel removed it.
+    NotFound { handle: ScheduledMutationHandle },
+}
 
 /// Reserved [`ClientHandle`] for `factory_host::ListenHost`'s in-process
 /// local client. Listen-host registers exactly one client via this handle
@@ -319,9 +379,22 @@ pub struct ServerSubsystem {
     /// [`Self::pending_mutations`] so both families apply deterministically
     /// at `apply_at_tick` before `universe.run()`.
     pending_power_topology: BTreeMap<Ticks, Vec<ScheduledPowerTopology>>,
-    /// Game-configurable delay function. Returns the number of ticks to delay
-    /// before applying a mutation. Default: 1 (apply next tick).
-    apply_delay_fn: Box<dyn Fn(&MutationRequest) -> Ticks>,
+    /// Minimum latency floor applied to every scheduled mutation, in ticks.
+    ///
+    /// `None` = auto (today: effective floor of 1 tick; future: RTT-observed
+    /// when that machinery lands). `Some(n)` = explicit override for tests /
+    /// single-player / tuning. See [`Self::effective_floor`].
+    ///
+    /// Invariant: the effective floor is always `>= 1` so scheduled mutations
+    /// are strictly future (the `apply_pending_mutations_impl` drain expects
+    /// `apply_at_tick == current_tick + 1` or later — a floor of 0 would
+    /// strand entries scheduled "at now" forever).
+    min_apply_latency: Option<Ticks>,
+    /// Monotonic counter allocating [`ScheduledMutationHandle`] values.
+    /// Incremented on every schedule (both client-origin and server-origin).
+    /// The `u64` space is large enough that wraparound is not a real
+    /// concern; overflow panics loudly rather than silently reusing.
+    next_handle: u64,
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
@@ -363,7 +436,8 @@ impl DedicatedServer {
                 clients: HashMap::new(),
                 pending_mutations: BTreeMap::new(),
                 pending_power_topology: BTreeMap::new(),
-                apply_delay_fn: Box::new(|_| DEFAULT_APPLY_DELAY),
+                min_apply_latency: None,
+                next_handle: 0,
             },
         }
     }
@@ -401,13 +475,33 @@ impl DedicatedServer {
         self.host.universe().current_tick()
     }
 
-    /// Sets the apply delay function for mutations.
+    /// Sets the minimum latency floor applied to every scheduled mutation,
+    /// in ticks. `None` selects auto (today: effective floor of 1 tick);
+    /// `Some(n)` forces an explicit override with `n >= 1`.
     ///
-    /// The function receives the mutation request and returns the number of ticks
-    /// to delay before applying. Default is 1 (apply on the next tick).
-    /// Use this to implement construction delays based on building type, size, etc.
-    pub fn set_apply_delay(&mut self, f: impl Fn(&MutationRequest) -> Ticks + 'static) {
-        self.server.apply_delay_fn = Box::new(f);
+    /// The floor applies to both the segment [`MutationRequest`] family and
+    /// the world-scoped power-topology family uniformly, and is also the
+    /// lower bound that clamps server-origin
+    /// [`ServerSubsystem::schedule_server_mutation`] delays. A per-request
+    /// construction delay (the pre-Phase-8 `apply_delay_fn` callback) is
+    /// no longer available at this layer — upper layers that need a
+    /// content-aware delay should intercept at their own protocol layer
+    /// and inject the resulting mutation through the server-origin
+    /// scheduling primitive with a caller-chosen delay.
+    ///
+    /// Passing `Some(0)` is a caller bug — a floor of 0 would schedule at
+    /// `current_tick`, which the drain (at `current_tick + 1`) never
+    /// revisits, so the mutation would strand forever. Debug builds
+    /// `debug_assert!` on this; release builds coerce up to 1 via
+    /// [`ServerSubsystem::effective_floor`].
+    pub fn set_min_apply_latency(&mut self, floor: Option<Ticks>) {
+        debug_assert!(
+            floor != Some(0),
+            "set_min_apply_latency(Some(0)) — a zero floor schedules at \
+             current_tick which the drain skips, stranding the mutation; \
+             pass Some(1) or higher"
+        );
+        self.server.min_apply_latency = floor;
     }
 
     /// Processes an input event and returns output events.
@@ -464,34 +558,335 @@ impl DedicatedServer {
     pub fn client_acked_tick(&self, client: ClientHandle) -> Option<Ticks> {
         self.server.client_acked_tick(client)
     }
+
+    /// Injects a server-origin scheduled mutation. Forwards to
+    /// [`ServerSubsystem::schedule_server_mutation`]; see there for the
+    /// full contract.
+    pub fn schedule_server_mutation(
+        &mut self,
+        world_id: WorldId,
+        segment: SegmentId,
+        ops: Vec<MutationOp>,
+        metadata: Vec<Option<Vec<u8>>>,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        self.server.schedule_server_mutation(
+            self.host.universe(),
+            world_id,
+            segment,
+            ops,
+            metadata,
+            delay,
+        )
+    }
+
+    /// Injects a server-origin scheduled power-topology request. Forwards
+    /// to [`ServerSubsystem::schedule_server_power_topology`].
+    pub fn schedule_server_power_topology(
+        &mut self,
+        world_id: WorldId,
+        ops: Vec<PowerTopologyOp>,
+        metadata: Vec<Option<Vec<u8>>>,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        self.server.schedule_server_power_topology(
+            self.host.universe(),
+            world_id,
+            ops,
+            metadata,
+            delay,
+        )
+    }
+
+    /// Cancels a scheduled mutation or power-topology request by handle.
+    /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
+    /// `CancellationReason::ServerRequested`.
+    pub fn cancel_scheduled(
+        &mut self,
+        handle: ScheduledMutationHandle,
+    ) -> Result<Vec<ServerOutput>, CancelError> {
+        self.server
+            .cancel_scheduled(handle, CancellationReason::ServerRequested)
+    }
 }
 
 impl ServerSubsystem {
-    /// Constructs a bare `ServerSubsystem` sidecar (no `Universe` ownership)
-    /// with a caller-supplied apply-delay function. Used by
-    /// `factory-host::ListenHost` which owns the shared `SimHost` externally.
+    /// Constructs a bare `ServerSubsystem` sidecar (no `Universe` ownership).
+    /// Used by `factory-host::ListenHost` which owns the shared `SimHost`
+    /// externally.
     ///
-    /// `apply_delay_fn` returns the number of ticks to delay before applying
-    /// a scheduled mutation. `ListenHost::new` passes a minimum-delay
-    /// closure (`|_| 1`): `execute_tick_impl` drains the pending-mutations
-    /// queue at `current_tick + 1`, so a delay of 1 is the smallest value
+    /// The minimum apply latency floor defaults to `None` (auto — effective
+    /// floor of 1 tick). `execute_tick_impl` drains the pending-mutations
+    /// queue at `current_tick + 1`, so a floor of 1 is the smallest value
     /// that causes the mutation to apply during the very next `tick()`
-    /// call (delay 0 would land at `current_tick` which the drain never
-    /// revisits, stranding the mutation forever). This preserves the
+    /// call (a floor of 0 would land at `current_tick` which the drain
+    /// never revisits, stranding the mutation forever). This preserves the
     /// synchronous-mutation feel of the old `ClientSubsystem::new_offline`
-    /// path.
-    pub fn new_bare(apply_delay_fn: Box<dyn Fn(&MutationRequest) -> Ticks>) -> Self {
+    /// path. Override via [`Self::set_min_apply_latency`].
+    pub fn new_bare() -> Self {
         Self {
             clients: HashMap::new(),
             pending_mutations: BTreeMap::new(),
             pending_power_topology: BTreeMap::new(),
-            apply_delay_fn,
+            min_apply_latency: None,
+            next_handle: 0,
         }
     }
 
-    /// Replaces the apply-delay function.
-    pub fn set_apply_delay_fn(&mut self, f: Box<dyn Fn(&MutationRequest) -> Ticks>) {
-        self.apply_delay_fn = f;
+    /// Allocates a fresh [`ScheduledMutationHandle`]. Monotonic;
+    /// wraparound panics.
+    fn allocate_handle(&mut self) -> ScheduledMutationHandle {
+        let handle = ScheduledMutationHandle(self.next_handle);
+        self.next_handle = self
+            .next_handle
+            .checked_add(1)
+            .expect("ScheduledMutationHandle u64 counter overflow");
+        handle
+    }
+
+    /// Sets the minimum latency floor. See
+    /// [`DedicatedServer::set_min_apply_latency`] for the full contract
+    /// (including the `Some(0)` debug-assert).
+    pub fn set_min_apply_latency(&mut self, floor: Option<Ticks>) {
+        debug_assert!(
+            floor != Some(0),
+            "set_min_apply_latency(Some(0)) — see DedicatedServer::set_min_apply_latency"
+        );
+        self.min_apply_latency = floor;
+    }
+
+    /// Returns the effective latency floor in ticks. Always `>= 1`.
+    pub fn effective_floor(&self) -> Ticks {
+        self.min_apply_latency.unwrap_or(1).max(1)
+    }
+
+    /// Injects a server-origin scheduled mutation targeting `segment` in
+    /// `world_id`, to apply at `current_tick + max(delay, effective_floor())`.
+    ///
+    /// Used by upper-layer game rules (construction drones, NPC-placed
+    /// entities, timed events) that own state factory-lib doesn't know
+    /// about. The upper layer decides when the mutation should apply and
+    /// invokes this primitive with the resulting delay; factory-lib handles
+    /// scheduling, broadcast, and deterministic apply.
+    ///
+    /// Delay-clamping contract: if `delay < effective_floor()`, the
+    /// effective delay is silently raised to the floor and a debug log
+    /// line records the clamp. No error is returned — the floor is a
+    /// network-propagation invariant that applies to every scheduled
+    /// mutation (even server-origin, which still broadcasts to all
+    /// clients who need time to receive `MutationScheduled` before apply).
+    ///
+    /// On success, returns the newly allocated [`ScheduledMutationHandle`]
+    /// and the [`ServerOutput`] stream to dispatch (a single
+    /// `BroadcastMutationScheduled` with `origin: Server`). No
+    /// `MutationAccepted` unicast is emitted — there's no originating
+    /// client to ack.
+    pub fn schedule_server_mutation(
+        &mut self,
+        universe: &Universe,
+        world_id: WorldId,
+        segment: SegmentId,
+        ops: Vec<MutationOp>,
+        metadata: Vec<Option<Vec<u8>>>,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        if universe.world(world_id).is_none() {
+            return Err(ScheduleError::WorldNotFound { world_id });
+        }
+        match universe.world_for_segment(segment) {
+            None => return Err(ScheduleError::SegmentNotFound { segment }),
+            Some(w) if w != world_id => {
+                return Err(ScheduleError::CrossWorldSegment {
+                    segment,
+                    requested_world: world_id,
+                    segment_world: w,
+                });
+            }
+            Some(_) => {}
+        }
+
+        let current = universe.current_tick();
+        let floor = self.effective_floor();
+        let effective_delay = delay.max(floor);
+        if delay < floor {
+            debug!(
+                "schedule_server_mutation: delay {} below floor {}, clamping up",
+                delay, floor
+            );
+        }
+        let apply_at_tick =
+            current
+                .checked_add(effective_delay)
+                .ok_or(ScheduleError::DelayOverflow {
+                    current_tick: current,
+                    requested_delay: effective_delay,
+                })?;
+        let handle = self.allocate_handle();
+        let origin = ScheduledMutationOrigin::Server;
+
+        let wire = MutationScheduled {
+            request_id: 0,
+            handle,
+            origin,
+            segment_id: segment,
+            operations: ops,
+            operation_metadata: metadata,
+            accepted_at_tick: current,
+            apply_at_tick,
+        };
+        let broadcast = wire.clone();
+
+        self.pending_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(ScheduledMutation {
+                wire,
+                originator: None,
+            });
+
+        debug!(
+            "Server-origin mutation handle={:?} scheduled for tick {} (delay={})",
+            handle, apply_at_tick, effective_delay
+        );
+
+        Ok((
+            handle,
+            vec![ServerOutput::BroadcastMutationScheduled(broadcast)],
+        ))
+    }
+
+    /// Power-topology sibling of [`Self::schedule_server_mutation`].
+    /// Semantics are identical: upper layer chooses the delay, factory-lib
+    /// enforces the floor, schedules, and broadcasts.
+    pub fn schedule_server_power_topology(
+        &mut self,
+        universe: &Universe,
+        world_id: WorldId,
+        ops: Vec<PowerTopologyOp>,
+        metadata: Vec<Option<Vec<u8>>>,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        if universe.world(world_id).is_none() {
+            return Err(ScheduleError::WorldNotFound { world_id });
+        }
+
+        let current = universe.current_tick();
+        let floor = self.effective_floor();
+        let effective_delay = delay.max(floor);
+        if delay < floor {
+            debug!(
+                "schedule_server_power_topology: delay {} below floor {}, clamping up",
+                delay, floor
+            );
+        }
+        let apply_at_tick =
+            current
+                .checked_add(effective_delay)
+                .ok_or(ScheduleError::DelayOverflow {
+                    current_tick: current,
+                    requested_delay: effective_delay,
+                })?;
+        let handle = self.allocate_handle();
+        let origin = ScheduledMutationOrigin::Server;
+
+        let wire = PowerTopologyScheduled {
+            request_id: 0,
+            handle,
+            origin,
+            world_id,
+            ops,
+            op_metadata: metadata,
+            accepted_at_tick: current,
+            apply_at_tick,
+        };
+        let broadcast = wire.clone();
+
+        self.pending_power_topology
+            .entry(apply_at_tick)
+            .or_default()
+            .push(ScheduledPowerTopology {
+                wire,
+                originator: None,
+            });
+
+        debug!(
+            "Server-origin power-topology handle={:?} scheduled for tick {} (world {:?}, delay={})",
+            handle, apply_at_tick, world_id, effective_delay
+        );
+
+        Ok((
+            handle,
+            vec![ServerOutput::BroadcastPowerTopologyScheduled(broadcast)],
+        ))
+    }
+
+    /// Cancels a scheduled mutation (either segment-family or power-
+    /// topology-family) by handle, before its `apply_at_tick` fires.
+    /// Returns a broadcast [`MutationCancelled`] message for every
+    /// connected client so non-originators can tear down pre-apply
+    /// animations. If no queued entry carries the handle, returns
+    /// [`CancelError::NotFound`] and emits no broadcast.
+    ///
+    /// Use case: upper-layer game rules invoke this for server-origin
+    /// entries (construction-drone pick-up, cancelled NPC action, timed
+    /// event preempted). Client-submitted cancels land through
+    /// [`ServerInput::ClientCancelScheduledMutation`], which forwards to
+    /// this method.
+    ///
+    /// Search is linear across both scheduled BTreeMaps; queues are small
+    /// (bounded by the effective floor window × typical submission rate).
+    pub fn cancel_scheduled(
+        &mut self,
+        handle: ScheduledMutationHandle,
+        reason: CancellationReason,
+    ) -> Result<Vec<ServerOutput>, CancelError> {
+        // Scan mutation queue.
+        let mut found_tick: Option<Ticks> = None;
+        for (&tick, mutations) in self.pending_mutations.iter() {
+            if mutations.iter().any(|m| m.wire.handle == handle) {
+                found_tick = Some(tick);
+                break;
+            }
+        }
+        if let Some(tick) = found_tick {
+            let entry = self.pending_mutations.get_mut(&tick).unwrap();
+            entry.retain(|m| m.wire.handle != handle);
+            if entry.is_empty() {
+                self.pending_mutations.remove(&tick);
+            }
+            debug!(
+                "Cancelled scheduled mutation handle={:?} at tick {} (reason={:?})",
+                handle, tick, reason
+            );
+            return Ok(vec![ServerOutput::BroadcastMutationCancelled(
+                MutationCancelled { handle, reason },
+            )]);
+        }
+
+        // Scan power-topology queue.
+        let mut found_tick: Option<Ticks> = None;
+        for (&tick, reqs) in self.pending_power_topology.iter() {
+            if reqs.iter().any(|r| r.wire.handle == handle) {
+                found_tick = Some(tick);
+                break;
+            }
+        }
+        if let Some(tick) = found_tick {
+            let entry = self.pending_power_topology.get_mut(&tick).unwrap();
+            entry.retain(|r| r.wire.handle != handle);
+            if entry.is_empty() {
+                self.pending_power_topology.remove(&tick);
+            }
+            debug!(
+                "Cancelled scheduled power-topology handle={:?} at tick {} (reason={:?})",
+                handle, tick, reason
+            );
+            return Ok(vec![ServerOutput::BroadcastMutationCancelled(
+                MutationCancelled { handle, reason },
+            )]);
+        }
+
+        Err(CancelError::NotFound { handle })
     }
 
     /// Returns whether all clients have acknowledged the current tick.
@@ -667,6 +1062,9 @@ impl<'a> ServerView<'a> {
             ServerInput::ClientPowerTopology { client, request } => {
                 handle_client_power_topology_impl(self.universe, self.server, client, request)
             }
+            ServerInput::ClientCancelScheduledMutation { client, cancel } => {
+                handle_client_cancel_scheduled_impl(self.server, client, cancel)
+            }
             ServerInput::ClientRequestResync {
                 client,
                 world: _,
@@ -753,29 +1151,15 @@ fn build_snapshot_and_pending_mutations(
         .pending_mutations
         .iter()
         .flat_map(|(_, mutations)| mutations.iter())
-        .filter(|m| segment_set.contains(&m.segment_id))
-        .map(|m| MutationScheduled {
-            request_id: m.request_id,
-            segment_id: m.segment_id,
-            operations: m.operations.clone(),
-            operation_metadata: m.operation_metadata.clone(),
-            accepted_at_tick: m.accepted_at_tick,
-            apply_at_tick: m.apply_at_tick,
-        })
+        .filter(|m| segment_set.contains(&m.wire.segment_id))
+        .map(|m| m.wire.clone())
         .collect();
     let pending_power_topology: Vec<PowerTopologyScheduled> = server
         .pending_power_topology
         .iter()
         .flat_map(|(_, reqs)| reqs.iter())
-        .filter(|r| world_set.contains(&r.world_id))
-        .map(|r| PowerTopologyScheduled {
-            request_id: r.request_id,
-            world_id: r.world_id,
-            ops: r.ops.clone(),
-            op_metadata: r.op_metadata.clone(),
-            accepted_at_tick: r.accepted_at_tick,
-            apply_at_tick: r.apply_at_tick,
-        })
+        .filter(|r| world_set.contains(&r.wire.world_id))
+        .map(|r| r.wire.clone())
         .collect();
     (snapshot, pending_mutations, pending_power_topology)
 }
@@ -979,38 +1363,38 @@ fn handle_client_mutation_impl(
 
     // Schedule the mutation
     let current = universe.current_tick();
-    let delay = (server.apply_delay_fn)(&request);
+    let delay = server.effective_floor();
     let apply_at_tick = current + delay;
+    let handle = server.allocate_handle();
+    let origin = ScheduledMutationOrigin::Client(ClientId(client.0));
 
-    let scheduled = MutationScheduled {
+    let wire = MutationScheduled {
         request_id: request.request_id,
+        handle,
+        origin,
         segment_id: request.segment_id,
-        operations: request.operations.clone(),
-        operation_metadata: request.operation_metadata.clone(),
+        operations: request.operations,
+        operation_metadata: request.operation_metadata,
         accepted_at_tick: current,
         apply_at_tick,
     };
+    let broadcast = wire.clone();
 
     server
         .pending_mutations
         .entry(apply_at_tick)
         .or_default()
         .push(ScheduledMutation {
-            request_id: request.request_id,
-            segment_id: request.segment_id,
-            operations: request.operations,
-            operation_metadata: request.operation_metadata,
-            accepted_at_tick: current,
-            apply_at_tick,
-            originator: client,
+            wire,
+            originator: Some(client),
         });
 
     debug!(
-        "Mutation request_id={} from {:?} scheduled for tick {} (delay={})",
-        scheduled.request_id, client, apply_at_tick, delay
+        "Mutation request_id={} handle={:?} from {:?} scheduled for tick {} (delay={})",
+        broadcast.request_id, handle, client, apply_at_tick, delay
     );
 
-    vec![ServerOutput::BroadcastMutationScheduled(scheduled)]
+    vec![ServerOutput::BroadcastMutationScheduled(broadcast)]
 }
 
 /// Free-function helper: validate and schedule a client power-topology request.
@@ -1047,37 +1431,71 @@ fn handle_client_power_topology_impl(
     };
 
     let current = universe.current_tick();
-    let apply_at_tick = current + DEFAULT_APPLY_DELAY;
+    let apply_at_tick = current + server.effective_floor();
+    let handle = server.allocate_handle();
+    let origin = ScheduledMutationOrigin::Client(ClientId(client.0));
 
-    let scheduled = PowerTopologyScheduled {
+    let wire = PowerTopologyScheduled {
         request_id: request.request_id,
+        handle,
+        origin,
         world_id: request.world_id,
-        ops: request.ops.clone(),
-        op_metadata: request.op_metadata.clone(),
+        ops: request.ops,
+        op_metadata: request.op_metadata,
         accepted_at_tick: current,
         apply_at_tick,
     };
+    let broadcast = wire.clone();
 
     server
         .pending_power_topology
         .entry(apply_at_tick)
         .or_default()
         .push(ScheduledPowerTopology {
-            request_id: request.request_id,
-            world_id: request.world_id,
-            ops: request.ops,
-            op_metadata: request.op_metadata,
-            accepted_at_tick: current,
-            apply_at_tick,
-            originator: client,
+            wire,
+            originator: Some(client),
         });
 
     debug!(
-        "Power-topology request_id={} from {:?} scheduled for tick {} (world {:?})",
-        scheduled.request_id, client, apply_at_tick, scheduled.world_id,
+        "Power-topology request_id={} handle={:?} from {:?} scheduled for tick {} (world {:?})",
+        broadcast.request_id, handle, client, apply_at_tick, broadcast.world_id,
     );
 
-    vec![ServerOutput::BroadcastPowerTopologyScheduled(scheduled)]
+    vec![ServerOutput::BroadcastPowerTopologyScheduled(broadcast)]
+}
+
+/// Free-function helper: validate and process a client cancel request.
+///
+/// Phase 8 scope accepts cancel from any registered client — per-client
+/// ownership enforcement (only the originator may cancel) lands with the
+/// Phase 9 per-client handle table. For now, anyone can cancel anyone's
+/// scheduled entry; games deploying multi-player before Phase 9 should
+/// guard against this at their own protocol layer.
+///
+/// A no-match (handle already applied / never existed) silently drops
+/// the input — cancel is best-effort. Debug-log records the event.
+fn handle_client_cancel_scheduled_impl(
+    server: &mut ServerSubsystem,
+    client: ClientHandle,
+    cancel: CancelScheduledMutation,
+) -> Vec<ServerOutput> {
+    if !server.clients.contains_key(&client) {
+        warn!(
+            "Cancel from unknown client {:?}, handle={:?}",
+            client, cancel.handle
+        );
+        return vec![];
+    }
+    match server.cancel_scheduled(cancel.handle, CancellationReason::ClientRequested) {
+        Ok(outputs) => outputs,
+        Err(CancelError::NotFound { handle }) => {
+            debug!(
+                "Cancel from {:?} for handle {:?}: no matching scheduled entry",
+                client, handle
+            );
+            vec![]
+        }
+    }
 }
 
 /// Outcome of the apply-pending-power-topology pass. Mirrors
@@ -1117,43 +1535,55 @@ fn apply_pending_power_topology_impl(
     };
 
     let mut applied = Vec::with_capacity(requests.len());
-    let rejections: Vec<ServerOutput> = Vec::new();
+    let mut rejections: Vec<ServerOutput> = Vec::new();
 
     for req in requests {
         // World may have been removed between schedule and apply (worlds
         // are declared non-removable today, but the defensive check costs
         // nothing and protects against future world-removal without a
-        // pipeline rewrite).
-        if universe.world(req.world_id).is_none() {
+        // pipeline rewrite). Server-origin entries that hit this path
+        // get a `BroadcastMutationCancelled(ApplyFailed)` so clients can
+        // detect desync and run debug breadcrumbs; client-origin entries
+        // fall through silently (the client's local apply will fail the
+        // same way deterministically).
+        if universe.world(req.wire.world_id).is_none() {
             warn!(
-                "Power-topology request_id={} scheduled for missing world {:?} at tick {}",
-                req.request_id, req.world_id, apply_tick,
+                "Power-topology request_id={} handle={:?} scheduled for missing world {:?} at tick {}",
+                req.wire.request_id, req.wire.handle, req.wire.world_id, apply_tick,
             );
+            if req.originator.is_none() {
+                rejections.push(ServerOutput::BroadcastMutationCancelled(
+                    MutationCancelled {
+                        handle: req.wire.handle,
+                        reason: CancellationReason::ApplyFailed,
+                    },
+                ));
+            }
             continue;
         }
 
         let mut world_mut = universe
-            .world_mut(req.world_id)
+            .world_mut(req.wire.world_id)
             .expect("world liveness rechecked above");
-        let result = apply_power_topology_ops(&mut world_mut, &req.ops);
+        let result = apply_power_topology_ops(&mut world_mut, &req.wire.ops);
         let op_failures = result.op_failures;
         if !result.affected_factories.is_empty() {
-            power_sink(req.world_id, &result.affected_factories);
+            power_sink(req.wire.world_id, &result.affected_factories);
         }
 
         debug!(
             "Applied power-topology request_id={} on world {:?} at tick {} ({} failures)",
-            req.request_id,
-            req.world_id,
+            req.wire.request_id,
+            req.wire.world_id,
             apply_tick,
             op_failures.len(),
         );
 
         applied.push(AppliedPowerTopology {
-            request_id: req.request_id,
-            world_id: req.world_id,
-            ops: req.ops,
-            op_metadata: req.op_metadata,
+            request_id: req.wire.request_id,
+            world_id: req.wire.world_id,
+            ops: req.wire.ops,
+            op_metadata: req.wire.op_metadata,
             id_mappings: result.id_mappings,
             op_failures,
         });
@@ -1289,7 +1719,7 @@ fn apply_pending_mutations_impl(
             Ok(applied_mutation) => {
                 debug!(
                     "Applied mutation request_id={} on segment {:?} at tick {}",
-                    mutation.request_id, mutation.segment_id, apply_tick
+                    mutation.wire.request_id, mutation.wire.segment_id, apply_tick
                 );
                 applied.push(applied_mutation);
             }
@@ -1298,18 +1728,35 @@ fn apply_pending_mutations_impl(
                 // two in-flight mutations, or the target segment was removed
                 // after scheduling. Route back to the originating client as
                 // a structured `MutationRejected` (mirrors schedule-time
-                // rejection); non-originators receive nothing.
+                // rejection); non-originators receive nothing. Server-origin
+                // mutations have no originator to route to — emit a
+                // `BroadcastMutationCancelled(ApplyFailed)` so every client
+                // at least sees a terminal event for the handle (useful for
+                // desync detection if a client's local apply succeeded and
+                // for game-layer debug breadcrumbs).
                 debug!(
-                    "Scheduled mutation request_id={} rejected at apply time: {:?}",
-                    mutation.request_id, error_kind
+                    "Scheduled mutation request_id={} handle={:?} rejected at apply time: {:?}",
+                    mutation.wire.request_id, mutation.wire.handle, error_kind
                 );
-                rejections.push(ServerOutput::RejectMutation {
-                    client: mutation.originator,
-                    rejection: MutationRejected {
-                        request_id: mutation.request_id,
-                        error: error_kind,
-                    },
-                });
+                match mutation.originator {
+                    Some(originator) => {
+                        rejections.push(ServerOutput::RejectMutation {
+                            client: originator,
+                            rejection: MutationRejected {
+                                request_id: mutation.wire.request_id,
+                                error: error_kind,
+                            },
+                        });
+                    }
+                    None => {
+                        rejections.push(ServerOutput::BroadcastMutationCancelled(
+                            MutationCancelled {
+                                handle: mutation.wire.handle,
+                                reason: CancellationReason::ApplyFailed,
+                            },
+                        ));
+                    }
+                }
             }
         }
     }
@@ -1328,8 +1775,11 @@ fn apply_single_mutation(
     // Collect per-op wire-validation failures instead of short-circuiting:
     // the wire path's contract is to apply what succeeds and report
     // per-op failures. A single stale ref must not abort the whole batch.
-    let wire_failures =
-        collect_wire_validation_failures(universe, mutation.segment_id, &mutation.operations);
+    let wire_failures = collect_wire_validation_failures(
+        universe,
+        mutation.wire.segment_id,
+        &mutation.wire.operations,
+    );
 
     // `SegmentMissing` is not a per-op failure; it aborts regardless.
     if wire_failures
@@ -1338,7 +1788,7 @@ fn apply_single_mutation(
     {
         return Err(wire_validation_error_to_kind(
             WireValidationError::SegmentMissing,
-            mutation.segment_id,
+            mutation.wire.segment_id,
         ));
     }
 
@@ -1359,6 +1809,7 @@ fn apply_single_mutation(
     // stale refs can only hit non-add ops (`Existing*` never appears on
     // adds), so filtering doesn't shift pending IDs.
     let effective_ops: Vec<MutationOp> = mutation
+        .wire
         .operations
         .iter()
         .enumerate()
@@ -1366,7 +1817,7 @@ fn apply_single_mutation(
         .map(|(_, op)| op.clone())
         .collect();
 
-    let result = universe.mutate_segment(mutation.segment_id, |m| {
+    let result = universe.mutate_segment(mutation.wire.segment_id, |m| {
         apply_ops_to_mutation(m, &effective_ops);
     });
 
@@ -1378,13 +1829,16 @@ fn apply_single_mutation(
         Some(Err(cf)) => (cf.partial_result, cf.failures),
         None => {
             return Err(MutationErrorKind::NodeNotFound {
-                description: format!("segment {:?} not found at apply time", mutation.segment_id),
+                description: format!(
+                    "segment {:?} not found at apply time",
+                    mutation.wire.segment_id
+                ),
             });
         }
     };
 
     // Fire the sink before extracting id_mappings/item_loss.
-    cache_sink(mutation.segment_id, &commit_result);
+    cache_sink(mutation.wire.segment_id, &commit_result);
     let id_mappings = build_id_mappings(&commit_result);
     // Collect per-op failures from both sources: wire-validation stale
     // refs (pre-pass) and builder-time commit failures (direct errors +
@@ -1417,10 +1871,10 @@ fn apply_single_mutation(
         )
     }));
     Ok(AppliedMutation {
-        request_id: mutation.request_id,
-        segment_id: mutation.segment_id,
-        operations: mutation.operations.clone(),
-        operation_metadata: mutation.operation_metadata.clone(),
+        request_id: mutation.wire.request_id,
+        segment_id: mutation.wire.segment_id,
+        operations: mutation.wire.operations.clone(),
+        operation_metadata: mutation.wire.operation_metadata.clone(),
         id_mappings,
         item_loss: commit_result.item_loss,
         operation_failures,
@@ -1988,15 +2442,322 @@ mod tests {
                 assert_eq!(scheduled.segment_id, segment_id);
                 assert_eq!(scheduled.operations.len(), 1);
                 assert_eq!(scheduled.accepted_at_tick, subsystem.current_tick());
-                assert_eq!(
-                    scheduled.apply_at_tick,
-                    subsystem.current_tick() + DEFAULT_APPLY_DELAY
-                );
+                assert_eq!(scheduled.apply_at_tick, subsystem.current_tick() + 1);
             }
             _ => panic!("Expected BroadcastMutationScheduled"),
         }
 
         assert_eq!(subsystem.pending_mutation_count(), 1);
+    }
+
+    // =========================================================================
+    // Server-origin scheduling (Phase 8)
+    // =========================================================================
+
+    #[test]
+    fn min_apply_latency_floor_affects_both_families() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(4));
+
+        let mutation_outputs = subsystem.process(ServerInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id,
+                operations: vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                operation_metadata: vec![None],
+            },
+        });
+        match &mutation_outputs[0] {
+            ServerOutput::BroadcastMutationScheduled(scheduled) => {
+                assert_eq!(scheduled.apply_at_tick, subsystem.current_tick() + 4);
+            }
+            other => panic!("expected BroadcastMutationScheduled, got {:?}", other),
+        }
+
+        let power_outputs = subsystem.process(ServerInput::ClientPowerTopology {
+            client: ClientHandle(1),
+            request: PowerTopologyRequest {
+                request_id: 2,
+                world_id: factory_types::WorldId(0),
+                ops: vec![],
+                op_metadata: vec![],
+            },
+        });
+        match &power_outputs[0] {
+            ServerOutput::BroadcastPowerTopologyScheduled(scheduled) => {
+                assert_eq!(scheduled.apply_at_tick, subsystem.current_tick() + 4);
+            }
+            other => panic!("expected BroadcastPowerTopologyScheduled, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn server_origin_mutation_broadcasts_with_origin_server() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        let current = subsystem.current_tick();
+
+        let (handle, outputs) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                3,
+            )
+            .unwrap();
+
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ServerOutput::BroadcastMutationScheduled(scheduled) => {
+                assert_eq!(scheduled.handle, handle);
+                assert!(matches!(scheduled.origin, ScheduledMutationOrigin::Server));
+                assert_eq!(scheduled.request_id, 0);
+                assert_eq!(scheduled.apply_at_tick, current + 3);
+            }
+            other => panic!("expected BroadcastMutationScheduled, got {:?}", other),
+        }
+        assert_eq!(subsystem.pending_mutation_count(), 1);
+    }
+
+    #[test]
+    fn server_origin_power_topology_broadcasts_with_origin_server() {
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        let current = subsystem.current_tick();
+
+        let (handle, outputs) = subsystem
+            .schedule_server_power_topology(factory_types::WorldId(0), vec![], vec![], 2)
+            .unwrap();
+
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ServerOutput::BroadcastPowerTopologyScheduled(scheduled) => {
+                assert_eq!(scheduled.handle, handle);
+                assert!(matches!(scheduled.origin, ScheduledMutationOrigin::Server));
+                assert_eq!(scheduled.request_id, 0);
+                assert_eq!(scheduled.apply_at_tick, current + 2);
+            }
+            other => panic!("expected BroadcastPowerTopologyScheduled, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn server_origin_below_floor_delay_clamps_up() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+        let current = subsystem.current_tick();
+
+        let (_handle, outputs) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                1, // below floor
+            )
+            .unwrap();
+
+        match &outputs[0] {
+            ServerOutput::BroadcastMutationScheduled(scheduled) => {
+                // Clamped up to the floor, not the caller's 1.
+                assert_eq!(scheduled.apply_at_tick, current + 5);
+            }
+            other => panic!("expected BroadcastMutationScheduled, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn server_origin_unknown_world_errors() {
+        let (mut subsystem, segment_id, _cfg) = setup_with_segment();
+        let err = subsystem
+            .schedule_server_mutation(factory_types::WorldId(99), segment_id, vec![], vec![], 1)
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ScheduleError::WorldNotFound {
+                world_id: factory_types::WorldId(99),
+            }
+        ));
+    }
+
+    #[test]
+    fn server_origin_unknown_segment_errors() {
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        let err = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                SegmentId::new(123, 0),
+                vec![],
+                vec![],
+                1,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ScheduleError::SegmentNotFound { .. }));
+    }
+
+    #[test]
+    fn cancel_scheduled_removes_entry_and_broadcasts() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+
+        // Schedule a server-origin mutation.
+        let (handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                5,
+            )
+            .unwrap();
+        assert_eq!(subsystem.pending_mutation_count(), 1);
+
+        let outputs = subsystem.cancel_scheduled(handle).unwrap();
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ServerOutput::BroadcastMutationCancelled(msg) => {
+                assert_eq!(msg.handle, handle);
+                assert!(matches!(msg.reason, CancellationReason::ServerRequested));
+            }
+            other => panic!("expected BroadcastMutationCancelled, got {:?}", other),
+        }
+        assert_eq!(
+            subsystem.pending_mutation_count(),
+            0,
+            "cancelled entry must leave the queue"
+        );
+    }
+
+    #[test]
+    fn cancel_scheduled_unknown_handle_returns_not_found() {
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        let err = subsystem
+            .cancel_scheduled(ScheduledMutationHandle(999))
+            .unwrap_err();
+        assert!(matches!(err, CancelError::NotFound { .. }));
+    }
+
+    #[test]
+    fn cancel_after_apply_returns_not_found() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        // Default floor is 1, so mutation applies on next tick.
+        let (handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                1,
+            )
+            .unwrap();
+        // Advance past apply_at_tick so the scheduled entry drains.
+        subsystem.force_tick();
+        let err = subsystem.cancel_scheduled(handle).unwrap_err();
+        assert!(matches!(err, CancelError::NotFound { .. }));
+    }
+
+    #[test]
+    fn cancel_power_topology_removes_entry() {
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(3));
+        let (handle, _) = subsystem
+            .schedule_server_power_topology(factory_types::WorldId(0), vec![], vec![], 3)
+            .unwrap();
+        let outputs = subsystem.cancel_scheduled(handle).unwrap();
+        match &outputs[0] {
+            ServerOutput::BroadcastMutationCancelled(msg) => {
+                assert_eq!(msg.handle, handle);
+            }
+            other => panic!("expected BroadcastMutationCancelled, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn server_origin_apply_failure_broadcasts_apply_failed_cancel() {
+        // Schedule a server-origin mutation, then remove the segment out
+        // from under it via direct universe access. At apply time
+        // `apply_single_mutation` returns `Err(SegmentMissing)`; the
+        // Phase 8 path emits `BroadcastMutationCancelled(ApplyFailed)`
+        // for every client instead of the (absent) originator
+        // `RejectMutation` route.
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        // Default floor = 1, so delay=1 schedules for apply_at_tick = 1
+        // and a single force_tick drains it.
+
+        let (handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                1,
+            )
+            .unwrap();
+
+        // Remove the segment before the apply tick so the drain hits
+        // the `Err(SegmentMissing)` branch deterministically.
+        {
+            let universe = subsystem.host.universe_mut();
+            assert!(universe.remove_segment(segment_id));
+        }
+
+        let outputs = subsystem.force_tick();
+        assert!(
+            outputs.iter().any(|o| matches!(
+                o,
+                ServerOutput::BroadcastMutationCancelled(MutationCancelled {
+                    handle: h,
+                    reason: CancellationReason::ApplyFailed,
+                }) if *h == handle
+            )),
+            "expected BroadcastMutationCancelled(ApplyFailed) for handle {:?}, got {:?}",
+            handle,
+            outputs
+        );
+    }
+
+    #[test]
+    fn client_cancel_input_routes_through_server_input() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+
+        let (handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                5,
+            )
+            .unwrap();
+
+        let outputs = subsystem.process(ServerInput::ClientCancelScheduledMutation {
+            client: ClientHandle(1),
+            cancel: CancelScheduledMutation { handle },
+        });
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ServerOutput::BroadcastMutationCancelled(msg) => {
+                assert_eq!(msg.handle, handle);
+                assert!(matches!(msg.reason, CancellationReason::ClientRequested));
+            }
+            other => panic!("expected BroadcastMutationCancelled, got {:?}", other),
+        }
+        assert_eq!(subsystem.pending_mutation_count(), 0);
     }
 
     // =========================================================================
@@ -2145,8 +2906,8 @@ mod tests {
     fn custom_apply_delay() {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
 
-        // Set a 3-tick delay
-        subsystem.set_apply_delay(|_| 3);
+        // Set a 3-tick apply-latency floor
+        subsystem.set_min_apply_latency(Some(3));
 
         subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),

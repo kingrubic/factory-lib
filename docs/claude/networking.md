@@ -25,9 +25,9 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 ## Design Principles
 
 1. **Server never waits on clients** — ticks regardless of client state. A client that can't keep up asks for a resync; a client that goes silent gets disconnected by the liveness timeout.
-2. **Construction delays absorb latency** — game layer configures per-mutation delay via `set_apply_delay_fn()` / `DedicatedServer::set_apply_delay()`. Delay gives the network time to propagate before `apply_at_tick`.
+2. **Min-apply-latency floor absorbs latency** — server-wide `set_min_apply_latency(Option<Ticks>)` (replaces the pre-Phase-8 per-mutation `apply_delay_fn` callback). Floor applies uniformly to both wire families; upper layers that want per-mutation variable delays (construction drones, timed events) inject via the server-origin primitive `schedule_server_mutation` with their own delay.
 3. **Drone flights mask inter-segment latency** — flights take many ticks, arrival is deterministic. Drones are the only cross-segment traffic the server has to stream each tick.
-4. **Unified broadcast** — server broadcasts `MutationScheduled` to all clients. Originator matches by `request_id` and treats it as its own ack; other clients treat it as a new scheduled mutation to replay at `apply_at_tick`.
+4. **Unified broadcast** — server broadcasts `MutationScheduled` to all clients with an `origin: Client(ClientId) | Server` tag. Originator matches by `request_id` and treats it as its own ack; other clients queue the entry by `handle` for deterministic apply at `apply_at_tick`. Server-origin entries have no `request_id` to ack.
 5. **Deterministic local simulation** — clients simulate their assigned segments locally. The per-tick stream carries drone arrivals, mutation broadcasts, and the periodic checksum — not per-entity state deltas.
 6. **Client-initiated resync** — the server never speculates about drift-based snapshot delivery. Clients notice a checksum mismatch against the server's broadcast, emit `RequestResync`, and the server responds with a fresh `UniverseSnapshot`.
 7. **Liveness is a separate concern from resync** — a single hard timeout (`LIVENESS_TIMEOUT_TICKS`) on the last observed ack. No intermediate Drifting/NeedsResync states.
@@ -41,6 +41,8 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 | `ClientHello` | Connection request with `requested_home_segment` and `protocol_version` |
 | `ClientTickAck` | Acknowledges tick completion (`tick`). Used by the server as the liveness signal. |
 | `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`, `operation_metadata`). Commit semantics are best-effort per-op; per-op failures surface in `AppliedMutation::operation_failures`. |
+| `PowerTopologyRequest` | Requests world-scoped power-topology ops (connect / disconnect / attach / detach). Parallel to `MutationRequest` for the world-scoped wire family. |
+| `CancelScheduledMutation` | Asks the server to withdraw a scheduled entry by `handle` before its `apply_at_tick`. Best-effort (no ack); if the handle already applied or never existed, the server drops the message silently. Phase 9 adds the client-side `WorldMutationClient::cancel` API that emits this. |
 | `ClientRequestResync` | Client notices a `world_checksums` mismatch and asks the server to ship a fresh `UniverseSnapshot`. Carries `at_tick` and `local_checksum` for diagnostics. |
 
 ### Server → Client
@@ -48,8 +50,10 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 | Message | Purpose |
 |---------|---------|
 | `ServerWelcome` | Assigns segments and initial tick |
-| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled`, and `world_checksums: Vec<(WorldId, u64)>` (populated every `CHECKSUM_INTERVAL_TICKS` ticks, empty otherwise) |
-| `MutationScheduled` | Broadcast: mutation accepted, apply at `apply_at_tick` |
+| `ServerTick` | Per-tick sync: `incoming_drone_flights`, `mutations_applied`, `mutations_scheduled`, `mutations_cancelled`, power-topology mirrors, and `world_checksums: Vec<(WorldId, u64)>` (populated every `CHECKSUM_INTERVAL_TICKS` ticks, empty otherwise) |
+| `MutationScheduled` | Broadcast: mutation accepted (or server-origin-injected), apply at `apply_at_tick`. Carries `handle: ScheduledMutationHandle` (unique across both wire families) and `origin: ScheduledMutationOrigin::{Client(ClientId), Server}`. |
+| `PowerTopologyScheduled` | World-scoped sibling of `MutationScheduled`. Same `handle` + `origin` fields. |
+| `MutationCancelled` | Broadcast: a scheduled entry was cancelled before its `apply_at_tick`. Carries `handle` + `reason: CancellationReason::{ServerRequested, ClientRequested}`. Shared across both wire families (handle identifies the family). |
 | `MutationRejected` | Unicast to originator: mutation failed with `MutationErrorKind` |
 | `UniverseSnapshot` (delivered via `SendUniverseSnapshot`) | Full-universe payload sent in response to `ClientHello` (initial sync) or `ClientRequestResync` (recovery) |
 
@@ -98,10 +102,15 @@ Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsy
 
 **Constructors:**
 - `DedicatedServer::new(universe)` / `empty()` — standard authoritative server
-- `ServerSubsystem::new_bare(apply_delay_fn)` — bare sidecar for `ListenHost` to drive against an externally-owned `Universe`
+- `ServerSubsystem::new_bare()` — bare sidecar for `ListenHost` to drive against an externally-owned `Universe`
 
 **Config:**
-- `DedicatedServer::set_apply_delay(fn)` / `ServerSubsystem::set_apply_delay_fn(fn)` — game-configurable mutation delay (default: 1 tick)
+- `DedicatedServer::set_min_apply_latency(floor)` / `ServerSubsystem::set_min_apply_latency(floor)` — server-wide apply-latency floor (default: `None` → auto, today meaning 1 tick; future RTT-observed). Applies uniformly to both wire families.
+
+**Server-origin scheduling (Phase 8):**
+- `DedicatedServer::schedule_server_mutation(world_id, segment, ops, metadata, delay)` → `(ScheduledMutationHandle, Vec<ServerOutput>)` — inject a scheduled mutation with caller-chosen delay (clamped up against the floor). Upper-layer game rules (construction drones, NPC actions, timed events) use this instead of routing through a synthetic client. Returns a handle the caller can later pass to `cancel_scheduled`.
+- `DedicatedServer::schedule_server_power_topology(...)` — sibling for the world-scoped wire family.
+- `DedicatedServer::cancel_scheduled(handle)` — withdraw a scheduled entry (segment or power-topology) before its `apply_at_tick`. Emits `BroadcastMutationCancelled` on success; `CancelError::NotFound` if the handle is unknown or already applied.
 
 **Tick execution:**
 - `try_tick(cache_sink)` — advance only if all clients acked (lockstep)
