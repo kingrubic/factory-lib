@@ -242,10 +242,32 @@ struct ScheduledMutation {
     /// the eventual apply.
     wire: MutationScheduled,
     /// Originating client for client-origin entries; carried as `None` for
-    /// server-origin. Used by the cancel path to enforce "only the
-    /// originator can cancel" (Phase 9) and for any future routing.
-    #[allow(dead_code)]
+    /// server-origin. Read by [`ServerSubsystem::find_handle_originator`]
+    /// to enforce wire-cancel originator ownership (server-origin handles
+    /// are not cancellable from the wire).
     originator: Option<ClientHandle>,
+}
+
+/// Result of a non-mutating originator lookup over both scheduled queues
+/// (mutations + power-topology). Returned by
+/// [`ServerSubsystem::find_handle_originator`] and consumed by the
+/// wire-cancel ownership gate in
+/// [`handle_client_cancel_scheduled_impl`]. In-process callers
+/// ([`ServerSubsystem::cancel_scheduled`]) bypass this lookup — by design
+/// they may cancel any handle.
+enum HandleLookup {
+    /// Handle not present in either scheduled queue. Could be never-existed
+    /// or already drained past `apply_at_tick`; storage cannot distinguish.
+    NotFound,
+    /// Handle was scheduled by the server (no client originator). Wire
+    /// cancels for these are silently dropped — server-origin entries are
+    /// only cancellable via the in-process
+    /// [`ServerSubsystem::cancel_scheduled`] path.
+    ServerOrigin,
+    /// Handle was scheduled by the named client. The wire-cancel path
+    /// forwards to `cancel_scheduled` only when the requester equals this
+    /// originator; otherwise the cancel is silently dropped.
+    ClientOrigin(ClientHandle),
 }
 
 /// A power-topology request that has been accepted and is waiting to be applied.
@@ -257,7 +279,8 @@ struct ScheduledMutation {
 struct ScheduledPowerTopology {
     /// See [`ScheduledMutation::wire`].
     wire: PowerTopologyScheduled,
-    #[allow(dead_code)]
+    /// See [`ScheduledMutation::originator`]. Same wire-cancel ownership
+    /// gate applies to power-topology entries.
     originator: Option<ClientHandle>,
 }
 
@@ -391,6 +414,14 @@ pub struct ServerSubsystem {
     /// The `u64` space is large enough that wraparound is not a real
     /// concern; overflow panics loudly rather than silently reusing.
     next_handle: u64,
+    /// Diagnostic counter — number of wire `ClientCancelScheduledMutation`
+    /// inputs the server silently dropped because the cancelling client did
+    /// not originate the targeted handle (or the handle is server-origin
+    /// and not cancellable from the wire). Bumped only on rejects, never
+    /// on the not-found path. Exposed via
+    /// [`Self::unauthorized_cancel_count`] for tests and ops visibility;
+    /// migrates to a real metrics counter when that infrastructure lands.
+    unauthorized_cancel_count: u64,
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
@@ -434,6 +465,7 @@ impl DedicatedServer {
                 pending_power_topology: BTreeMap::new(),
                 min_apply_latency: None,
                 next_handle: 0,
+                unauthorized_cancel_count: 0,
             },
         }
     }
@@ -545,6 +577,19 @@ impl DedicatedServer {
         self.server.pending_mutation_count()
     }
 
+    /// Returns the number of power-topology requests pending application.
+    pub fn pending_power_topology_count(&self) -> usize {
+        self.server.pending_power_topology_count()
+    }
+
+    /// Returns the diagnostic counter for wire `ClientCancelScheduledMutation`
+    /// inputs the server silently dropped due to originator-ownership
+    /// mismatch (or server-origin handles being wire-uncancellable). See
+    /// [`ServerSubsystem::unauthorized_cancel_count`].
+    pub fn unauthorized_cancel_count(&self) -> u64 {
+        self.server.unauthorized_cancel_count()
+    }
+
     /// Returns the sync state of a client.
     pub fn client_sync_state(&self, client: ClientHandle) -> Option<ClientSyncState> {
         self.server.client_sync_state(client)
@@ -626,6 +671,7 @@ impl ServerSubsystem {
             pending_power_topology: BTreeMap::new(),
             min_apply_latency: None,
             next_handle: 0,
+            unauthorized_cancel_count: 0,
         }
     }
 
@@ -816,6 +862,50 @@ impl ServerSubsystem {
         ))
     }
 
+    /// Returns the count of wire `ClientCancelScheduledMutation` inputs
+    /// the server has silently dropped because the cancelling client did
+    /// not originate the handle (or the handle is server-origin and not
+    /// cancellable from the wire). Diagnostic — exposed for tests and ops
+    /// visibility ahead of real metrics infrastructure.
+    pub fn unauthorized_cancel_count(&self) -> u64 {
+        self.unauthorized_cancel_count
+    }
+
+    /// Looks up which client (if any) owns the scheduled entry with the
+    /// given handle, without mutating the queues. Returns
+    /// [`HandleLookup::ClientOrigin`] for client-origin entries,
+    /// [`HandleLookup::ServerOrigin`] for entries scheduled via
+    /// [`Self::schedule_server_mutation`] / [`Self::schedule_server_power_topology`],
+    /// and [`HandleLookup::NotFound`] when the handle is in neither queue.
+    ///
+    /// Used by the wire-cancel path
+    /// ([`handle_client_cancel_scheduled_impl`]) to gate on originator
+    /// ownership before forwarding to [`Self::cancel_scheduled`]. Linear
+    /// scan, same shape as `cancel_scheduled`'s search; queues are small.
+    fn find_handle_originator(&self, handle: ScheduledMutationHandle) -> HandleLookup {
+        for mutations in self.pending_mutations.values() {
+            for m in mutations {
+                if m.wire.handle == handle {
+                    return match m.originator {
+                        Some(originator) => HandleLookup::ClientOrigin(originator),
+                        None => HandleLookup::ServerOrigin,
+                    };
+                }
+            }
+        }
+        for reqs in self.pending_power_topology.values() {
+            for r in reqs {
+                if r.wire.handle == handle {
+                    return match r.originator {
+                        Some(originator) => HandleLookup::ClientOrigin(originator),
+                        None => HandleLookup::ServerOrigin,
+                    };
+                }
+            }
+        }
+        HandleLookup::NotFound
+    }
+
     /// Cancels a scheduled mutation (either segment-family or power-
     /// topology-family) by handle, before its `apply_at_tick` fires.
     /// Returns a broadcast [`MutationCancelled`] message for every
@@ -827,7 +917,9 @@ impl ServerSubsystem {
     /// entries (construction-drone pick-up, cancelled NPC action, timed
     /// event preempted). Client-submitted cancels land through
     /// [`ServerInput::ClientCancelScheduledMutation`], which forwards to
-    /// this method.
+    /// this method *after* the wire-path handler has gated on originator
+    /// ownership — this method itself is reason-agnostic and does not
+    /// re-check ownership, so in-process callers can cancel any handle.
     ///
     /// Search is linear across both scheduled BTreeMaps; queues are small
     /// (bounded by the effective floor window × typical submission rate).
@@ -918,6 +1010,11 @@ impl ServerSubsystem {
     /// Returns the number of mutations pending application.
     pub fn pending_mutation_count(&self) -> usize {
         self.pending_mutations.values().map(|v| v.len()).sum()
+    }
+
+    /// Returns the number of power-topology requests pending application.
+    pub fn pending_power_topology_count(&self) -> usize {
+        self.pending_power_topology.values().map(|v| v.len()).sum()
     }
 
     /// Returns the sync state of a client.
@@ -1462,14 +1559,21 @@ fn handle_client_power_topology_impl(
 
 /// Free-function helper: validate and process a client cancel request.
 ///
-/// Phase 8 scope accepts cancel from any registered client — per-client
-/// ownership enforcement (only the originator may cancel) lands with the
-/// Phase 9 per-client handle table. For now, anyone can cancel anyone's
-/// scheduled entry; games deploying multi-player before Phase 9 should
-/// guard against this at their own protocol layer.
+/// Gates the wire `CancelScheduledMutation` ingress on originator
+/// ownership ahead of forwarding to [`ServerSubsystem::cancel_scheduled`]:
 ///
-/// A no-match (handle already applied / never existed) silently drops
-/// the input — cancel is best-effort. Debug-log records the event.
+/// - **Originator owns the handle** → forward to `cancel_scheduled`,
+///   broadcast `MutationCancelled { reason: ClientRequested }` to peers.
+/// - **Originator does NOT own the handle** → silently drop (no wire error
+///   so we don't leak ownership info to potential griefers). Logs at
+///   `warn!` and bumps
+///   [`ServerSubsystem::unauthorized_cancel_count`] for diagnostics.
+/// - **Handle is server-origin** → silently drop. Server-origin entries
+///   are only cancellable via the in-process
+///   [`ServerSubsystem::cancel_scheduled`] path (no wire surface).
+/// - **Handle not found** → silently drop. Either never-existed or
+///   already drained past `apply_at_tick`; storage cannot distinguish.
+///   Logged at `debug!` (cancel is best-effort, not-found is normal).
 fn handle_client_cancel_scheduled_impl(
     server: &mut ServerSubsystem,
     client: ClientHandle,
@@ -1482,14 +1586,47 @@ fn handle_client_cancel_scheduled_impl(
         );
         return vec![];
     }
-    match server.cancel_scheduled(cancel.handle, CancellationReason::ClientRequested) {
-        Ok(outputs) => outputs,
-        Err(CancelError::NotFound { handle }) => {
+    match server.find_handle_originator(cancel.handle) {
+        HandleLookup::NotFound => {
             debug!(
                 "Cancel from {:?} for handle {:?}: no matching scheduled entry",
-                client, handle
+                client, cancel.handle
             );
             vec![]
+        }
+        HandleLookup::ServerOrigin => {
+            server.unauthorized_cancel_count = server.unauthorized_cancel_count.saturating_add(1);
+            warn!(
+                "Wire cancel rejected: client {:?} attempted to cancel server-origin handle {:?}",
+                client, cancel.handle
+            );
+            vec![]
+        }
+        HandleLookup::ClientOrigin(originator) if originator != client => {
+            server.unauthorized_cancel_count = server.unauthorized_cancel_count.saturating_add(1);
+            warn!(
+                "Wire cancel rejected: client {:?} attempted to cancel handle {:?} owned by {:?}",
+                client, cancel.handle, originator
+            );
+            vec![]
+        }
+        HandleLookup::ClientOrigin(_) => {
+            // Originator confirmed; forward to the reason-agnostic cancel.
+            // `NotFound` here would indicate a TOCTOU (entry drained between
+            // peek and remove), which is impossible inside `process` — both
+            // calls run on the same `&mut ServerSubsystem` with no
+            // intervening tick — but treat it the same as the not-found
+            // branch above for safety.
+            match server.cancel_scheduled(cancel.handle, CancellationReason::ClientRequested) {
+                Ok(outputs) => outputs,
+                Err(CancelError::NotFound { handle }) => {
+                    debug!(
+                        "Cancel from {:?} for handle {:?}: race-drained between peek and remove",
+                        client, handle
+                    );
+                    vec![]
+                }
+            }
         }
     }
 }
@@ -2726,20 +2863,30 @@ mod tests {
 
     #[test]
     fn client_cancel_input_routes_through_server_input() {
+        // The originator-cancels-own-handle happy path through the
+        // wire-input router. Pre-9a this test scheduled server-origin then
+        // had ClientHandle(1) cancel; that path now routes to the silent-
+        // drop branch (server-origin handles are not wire-cancellable).
+        // Updated to a client-origin schedule so this remains a positive
+        // routing test for the originator-match branch.
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
         subsystem.set_min_apply_latency(Some(5));
 
-        let (handle, _) = subsystem
-            .schedule_server_mutation(
-                factory_types::WorldId(0),
+        let scheduled_outputs = subsystem.process(ServerInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
                 segment_id,
-                vec![MutationOp::AddStorage {
+                operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                vec![None],
-                5,
-            )
-            .unwrap();
+                operation_metadata: vec![None],
+            },
+        });
+        let handle = match &scheduled_outputs[0] {
+            ServerOutput::BroadcastMutationScheduled(scheduled) => scheduled.handle,
+            other => panic!("expected BroadcastMutationScheduled, got {:?}", other),
+        };
 
         let outputs = subsystem.process(ServerInput::ClientCancelScheduledMutation {
             client: ClientHandle(1),
@@ -2754,6 +2901,196 @@ mod tests {
             other => panic!("expected BroadcastMutationCancelled, got {:?}", other),
         }
         assert_eq!(subsystem.pending_mutation_count(), 0);
+        assert_eq!(subsystem.unauthorized_cancel_count(), 0);
+    }
+
+    #[test]
+    fn wire_cancel_from_non_originator_silently_drops() {
+        // Client A schedules a mutation; client B attempts to cancel it via
+        // the wire. Phase 9a gate rejects: empty outputs, entry retained,
+        // diagnostic counter bumped.
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+        // setup_with_segment registers ClientHandle(1); add a second client.
+        subsystem.process(ServerInput::AssignClient {
+            client: ClientHandle(2),
+            worlds: vec![factory_types::WorldId(0)],
+        });
+
+        let scheduled_outputs = subsystem.process(ServerInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                segment_id,
+                operations: vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                operation_metadata: vec![None],
+            },
+        });
+        let handle = match &scheduled_outputs[0] {
+            ServerOutput::BroadcastMutationScheduled(scheduled) => scheduled.handle,
+            other => panic!("expected BroadcastMutationScheduled, got {:?}", other),
+        };
+        assert_eq!(subsystem.pending_mutation_count(), 1);
+
+        // Client B (non-originator) tries to cancel.
+        let outputs = subsystem.process(ServerInput::ClientCancelScheduledMutation {
+            client: ClientHandle(2),
+            cancel: CancelScheduledMutation { handle },
+        });
+        assert!(
+            outputs.is_empty(),
+            "unauthorized wire cancel should produce no outputs, got {:?}",
+            outputs
+        );
+        assert_eq!(
+            subsystem.pending_mutation_count(),
+            1,
+            "scheduled entry should remain after unauthorized cancel"
+        );
+        assert_eq!(subsystem.unauthorized_cancel_count(), 1);
+    }
+
+    #[test]
+    fn wire_cancel_for_server_origin_handle_silently_drops() {
+        // Server-origin handles are not cancellable from the wire, even
+        // when the requester is a registered client. The in-process
+        // ServerSubsystem::cancel_scheduled path remains the only way to
+        // cancel them.
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+
+        let (handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                5,
+            )
+            .unwrap();
+        assert_eq!(subsystem.pending_mutation_count(), 1);
+
+        // Wire cancel from a registered client — should be dropped.
+        let outputs = subsystem.process(ServerInput::ClientCancelScheduledMutation {
+            client: ClientHandle(1),
+            cancel: CancelScheduledMutation { handle },
+        });
+        assert!(
+            outputs.is_empty(),
+            "wire cancel of server-origin handle should produce no outputs, got {:?}",
+            outputs
+        );
+        assert_eq!(
+            subsystem.pending_mutation_count(),
+            1,
+            "server-origin entry should remain after wire-cancel attempt"
+        );
+        assert_eq!(subsystem.unauthorized_cancel_count(), 1);
+
+        // In-process cancel (e.g. via DedicatedServer::cancel_scheduled)
+        // still works and broadcasts as ServerRequested.
+        let in_process = subsystem.cancel_scheduled(handle).unwrap();
+        assert_eq!(in_process.len(), 1);
+        match &in_process[0] {
+            ServerOutput::BroadcastMutationCancelled(msg) => {
+                assert_eq!(msg.handle, handle);
+                assert!(matches!(msg.reason, CancellationReason::ServerRequested));
+            }
+            other => panic!("expected BroadcastMutationCancelled, got {:?}", other),
+        }
+        assert_eq!(subsystem.pending_mutation_count(), 0);
+        assert_eq!(
+            subsystem.unauthorized_cancel_count(),
+            1,
+            "in-process cancel must not bump the diagnostic counter"
+        );
+    }
+
+    #[test]
+    fn wire_cancel_power_topology_unauthorized() {
+        // Symmetric to wire_cancel_from_non_originator_silently_drops, but
+        // for the power-topology scheduled queue.
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+        subsystem.process(ServerInput::AssignClient {
+            client: ClientHandle(2),
+            worlds: vec![factory_types::WorldId(0)],
+        });
+
+        let scheduled_outputs = subsystem.process(ServerInput::ClientPowerTopology {
+            client: ClientHandle(1),
+            request: PowerTopologyRequest {
+                request_id: 1,
+                world_id: factory_types::WorldId(0),
+                ops: vec![],
+                op_metadata: vec![],
+            },
+        });
+        let handle = match &scheduled_outputs[0] {
+            ServerOutput::BroadcastPowerTopologyScheduled(scheduled) => scheduled.handle,
+            other => panic!("expected BroadcastPowerTopologyScheduled, got {:?}", other),
+        };
+        assert_eq!(subsystem.pending_power_topology_count(), 1);
+
+        // Client B tries to cancel client A's power-topology handle.
+        let outputs = subsystem.process(ServerInput::ClientCancelScheduledMutation {
+            client: ClientHandle(2),
+            cancel: CancelScheduledMutation { handle },
+        });
+        assert!(
+            outputs.is_empty(),
+            "unauthorized wire cancel should produce no outputs, got {:?}",
+            outputs
+        );
+        assert_eq!(
+            subsystem.pending_power_topology_count(),
+            1,
+            "scheduled power-topology entry should remain after unauthorized cancel"
+        );
+        assert_eq!(subsystem.unauthorized_cancel_count(), 1);
+    }
+
+    #[test]
+    fn wire_cancel_power_topology_from_originator_works() {
+        // Symmetric positive case for the power-topology family —
+        // client_cancel_input_routes_through_server_input covers the
+        // mutation family, this covers power-topology.
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+
+        let scheduled_outputs = subsystem.process(ServerInput::ClientPowerTopology {
+            client: ClientHandle(1),
+            request: PowerTopologyRequest {
+                request_id: 1,
+                world_id: factory_types::WorldId(0),
+                ops: vec![],
+                op_metadata: vec![],
+            },
+        });
+        let handle = match &scheduled_outputs[0] {
+            ServerOutput::BroadcastPowerTopologyScheduled(scheduled) => scheduled.handle,
+            other => panic!("expected BroadcastPowerTopologyScheduled, got {:?}", other),
+        };
+        assert_eq!(subsystem.pending_power_topology_count(), 1);
+
+        let outputs = subsystem.process(ServerInput::ClientCancelScheduledMutation {
+            client: ClientHandle(1),
+            cancel: CancelScheduledMutation { handle },
+        });
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ServerOutput::BroadcastMutationCancelled(msg) => {
+                assert_eq!(msg.handle, handle);
+                assert!(matches!(msg.reason, CancellationReason::ClientRequested));
+            }
+            other => panic!("expected BroadcastMutationCancelled, got {:?}", other),
+        }
+        assert_eq!(subsystem.pending_power_topology_count(), 0);
+        assert_eq!(subsystem.unauthorized_cancel_count(), 0);
     }
 
     // =========================================================================
