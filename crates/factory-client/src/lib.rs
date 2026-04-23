@@ -141,7 +141,8 @@ use std::sync::Arc;
 use factory_core::world::segment::Segment;
 use factory_core::world::{Universe, UniverseSnapshot};
 use factory_protocol::mutation::{
-    AppliedMutation, MutationErrorKind, MutationRejected, MutationRequest, MutationScheduled,
+    AppliedMutation, IdMappings, MutationErrorKind, MutationRejected, MutationRequest,
+    MutationScheduled,
 };
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyRejected, PowerTopologyRequest,
@@ -231,6 +232,15 @@ pub enum ClientInput {
         /// filtered to this client's assigned worlds. Sibling of
         /// `pending_mutations` for the power-topology wire family.
         pending_power_topology: Vec<PowerTopologyScheduled>,
+        /// Terminal `IdMappings` for pre-snapshot handles referenced by
+        /// `pending_mutations`' cross-batch refs. Client restores these
+        /// into its local `handle_mappings` mirror so the resolver can
+        /// resolve those refs at apply time. Without this, a resync /
+        /// late-join client would drop those ops (`UnresolvedHandle`)
+        /// while the server's resolver still succeeds — producing
+        /// Path A lockstep divergence for the first batch after
+        /// rehydration.
+        handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>,
     },
     /// Server disconnected.
     Disconnected,
@@ -745,7 +755,13 @@ impl NetworkedClient {
                 snapshot,
                 pending_mutations,
                 pending_power_topology,
-            } => self.handle_world_snapshot(*snapshot, pending_mutations, pending_power_topology),
+                handle_id_mappings,
+            } => self.handle_world_snapshot(
+                *snapshot,
+                pending_mutations,
+                pending_power_topology,
+                handle_id_mappings,
+            ),
             ClientInput::Disconnected => {
                 self.client.state = ClientState::Disconnected;
                 // Clear the in-flight resync flag so that a reconnected
@@ -1069,6 +1085,7 @@ impl NetworkedClient {
         snapshot: UniverseSnapshot,
         pending_mutations: Vec<MutationScheduled>,
         pending_power_topology: Vec<PowerTopologyScheduled>,
+        handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>,
     ) -> Vec<ClientOutput> {
         info!(
             "Received universe snapshot at tick {} with {} segments",
@@ -1102,8 +1119,28 @@ impl NetworkedClient {
                 .push(req);
         }
 
-        // Clear in-flight requests (stale after snapshot)
+        // Clear in-flight requests (stale after snapshot).
         self.client.requests.pending.clear();
+        // Reset the cross-batch-ref mirror to exactly the handles the
+        // server ships as reachable from `pending_mutations` —
+        // anything else is pre-snapshot and unreachable. Use the
+        // snapshot's tick as the `apply_at_tick` so every restored
+        // entry sits at the freshest edge of the liveness-timeout
+        // retention window (they get GC'd the same way post-apply
+        // entries do, no special-casing needed).
+        self.client.requests.handle_mappings.clear();
+        self.client.requests.handle_mapping_apply_ticks.clear();
+        let snapshot_tick = self.host.universe().current_tick();
+        for (handle, mappings) in handle_id_mappings {
+            self.client
+                .requests
+                .handle_mappings
+                .insert(handle, mappings);
+            self.client
+                .requests
+                .handle_mapping_apply_ticks
+                .insert(handle, snapshot_tick);
+        }
 
         // Snapshot delivery clears any in-flight resync request: the local
         // universe is now authoritative and the next checksum comparison
@@ -1190,6 +1227,43 @@ impl NetworkedClient {
         }
 
         let mut outputs = self.view_mut().tick_local(&incoming_flights);
+
+        // Cross-check every authoritative `AppliedMutation.id_mappings`
+        // against the entry the client locally built in
+        // `handle_mappings` at apply time. Mismatch is an early
+        // desync signal — Path A lockstep guarantees identical
+        // mappings across participants, so any divergence means the
+        // client's local apply differed from the server's. Trigger a
+        // resync immediately instead of waiting for the next
+        // `CHECKSUM_INTERVAL_TICKS` cadence (checksum drift
+        // eventually catches it, but often many ticks later — giving
+        // bad state time to propagate via cross-batch refs).
+        let mut id_mapping_drift = false;
+        for applied in &mutations_applied {
+            let Some(local) = self.client.requests.handle_mappings.get(&applied.handle) else {
+                // Client skipped inserting (apply failure locally) —
+                // that's surfaced via the shared cross-batch resolver
+                // on later batches as `UnresolvedHandle`. No extra
+                // action needed here.
+                continue;
+            };
+            if local != &applied.id_mappings {
+                warn!(
+                    "Client id_mappings drift on handle {:?}: local != authoritative; requesting resync",
+                    applied.handle,
+                );
+                id_mapping_drift = true;
+            }
+        }
+        if id_mapping_drift && !self.client.awaiting_resync {
+            let at_tick = self.host.universe().current_tick();
+            let local_checksum = self.host.universe().state_hash();
+            self.client.awaiting_resync = true;
+            outputs.push(ClientOutput::RequestResync {
+                at_tick,
+                local_checksum,
+            });
+        }
 
         // Emit MutationApplied outputs for each applied mutation (ID mapping confirmation)
         for applied in mutations_applied {
@@ -1317,6 +1391,8 @@ impl<'a> ClientView<'a> {
             self.universe,
             &mut self.client.services,
             &mut self.client.requests.scheduled_mutations,
+            &mut self.client.requests.handle_mappings,
+            &mut self.client.requests.handle_mapping_apply_ticks,
         );
         // Power-topology ops apply in the same pre-tick slot as segment
         // mutations. Segment mutations first so connect/disconnect ops

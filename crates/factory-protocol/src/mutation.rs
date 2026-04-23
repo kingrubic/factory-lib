@@ -30,6 +30,88 @@ pub use factory_core::world::{
     collect_wire_validation_failures, validate_wire_ops,
 };
 
+/// Build `IdMappings` from a [`CommitResult`], pairing each real id with
+/// the generation its per-array sidecar held at allocation time.
+///
+/// Every pending id in a `{kind}_id_map` must have a matching entry in
+/// `{kind}_generations` — populated in the same `add_*_to_segment`
+/// helpers that populate the id maps. A missing entry is a builder bug;
+/// the panic below catches it loudly. Silently defaulting to generation
+/// 0 would produce wire mappings that pass validation on fresh slots
+/// but break the moment a slot is reused.
+///
+/// Pure function of `CommitResult` — no server/client state. Both the
+/// server's post-apply broadcast path and the client's local
+/// [`crate::resolver::HandleMappingLookup`] mirror call this. The
+/// returned per-kind `Vec`s are sorted by `pending_index` so the
+/// structure is byte-identical across participants under the Path A
+/// lockstep contract — the underlying `{kind}_id_map` HashMaps use
+/// `RandomState` with process-local seeds, so raw iteration order is
+/// nondeterministic and would diverge the serialized form even when
+/// the contents agree.
+///
+/// [`CommitResult`]: factory_core::world::CommitResult
+pub fn build_id_mappings(result: &factory_core::world::CommitResult) -> IdMappings {
+    const MISSING_GEN: &str = "pending id in id_map has no matching generations entry";
+    fn sorted<P: Copy, I: Copy>(
+        id_map: &std::collections::HashMap<P, I>,
+        get_generation: impl Fn(&P) -> Option<u16>,
+        extract_pending: impl Fn(P) -> u16,
+    ) -> Vec<(u16, I, u16)> {
+        let mut out: Vec<(u16, I, u16)> = id_map
+            .iter()
+            .map(|(pending, actual)| {
+                let generation = get_generation(pending).expect(MISSING_GEN);
+                (extract_pending(*pending), *actual, generation)
+            })
+            .collect();
+        out.sort_by_key(|(pending_index, _, _)| *pending_index);
+        out
+    }
+    IdMappings {
+        factories: sorted(
+            &result.factory_id_map,
+            |p| result.factory_generations.get(p).copied(),
+            |p| p.0,
+        ),
+        storages: sorted(
+            &result.storage_id_map,
+            |p| result.storage_generations.get(p).copied(),
+            |p| p.0,
+        ),
+        routers: sorted(
+            &result.router_id_map,
+            |p| result.router_generations.get(p).copied(),
+            |p| p.0,
+        ),
+        belts: sorted(
+            &result.belt_id_map,
+            |p| result.belt_generations.get(p).copied(),
+            |p| p.0,
+        ),
+        stations: sorted(
+            &result.station_id_map,
+            |p| result.station_generations.get(p).copied(),
+            |p| p.0,
+        ),
+        fluid_nodes: sorted(
+            &result.fluid_node_id_map,
+            |p| result.fluid_node_generations.get(p).copied(),
+            |p| p.0,
+        ),
+        fluid_tanks: sorted(
+            &result.fluid_tank_id_map,
+            |p| result.fluid_tank_generations.get(p).copied(),
+            |p| p.0,
+        ),
+        fluid_sources: sorted(
+            &result.fluid_source_id_map,
+            |p| result.fluid_source_generations.get(p).copied(),
+            |p| p.0,
+        ),
+    }
+}
+
 // =============================================================================
 // Client → Server
 // =============================================================================
@@ -125,6 +207,15 @@ pub struct MutationScheduled {
 pub struct AppliedMutation {
     /// Echoed from the originating client's request.
     pub request_id: u64,
+    /// The [`ScheduledMutationHandle`] this apply belongs to. Carries
+    /// the same value that was broadcast via
+    /// [`MutationScheduled::handle`]. Lets non-originating clients
+    /// correlate the authoritative `id_mappings` against the entry
+    /// they locally populated in `handle_mappings`, so a Path A
+    /// lockstep divergence surfaces immediately at apply time (instead
+    /// of waiting for the next checksum cadence or a later
+    /// cross-batch-ref resolution failure).
+    pub handle: ScheduledMutationHandle,
     /// Which segment was mutated.
     pub segment_id: SegmentId,
     /// The operations that were applied.
@@ -162,7 +253,7 @@ pub struct OperationFailureInfo {
 /// entity was allocated. Clients record it alongside the id so later wire
 /// mutations that reference the entity as `Existing { id, generation }`
 /// carry the claim needed by `validate_wire_ops`.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default)]
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdMappings {
     pub factories: Vec<(u16, FactoryId, u16)>,
     pub storages: Vec<(u16, StorageId, u16)>,
@@ -596,6 +687,7 @@ mod tests {
     fn applied_mutation_roundtrip() {
         let msg = AppliedMutation {
             request_id: 7,
+            handle: ScheduledMutationHandle::new(1, 99),
             segment_id: SegmentId::new(2, 0),
             operations: vec![MutationOp::AddRouter {
                 spec: RouterSpec {

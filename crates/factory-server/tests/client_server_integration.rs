@@ -166,12 +166,14 @@ impl TestHarness {
                     snapshot,
                     pending_mutations,
                     pending_power_topology,
+                    handle_id_mappings,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveUniverseSnapshot {
                             snapshot: snapshot.clone(),
                             pending_mutations: pending_mutations.clone(),
                             pending_power_topology: pending_power_topology.clone(),
+                            handle_id_mappings: handle_id_mappings.clone(),
                         });
                         all_client_outputs.push((*handle, co));
                     }
@@ -446,8 +448,10 @@ fn join_client_via_snapshot(
             ServerOutput::SendWelcome {
                 assigned_segments,
                 initial_tick,
+                handle_prefix,
                 ..
             } => {
+                client.set_handle_prefix(*handle_prefix);
                 client.process(ClientInput::ReceiveWelcome {
                     assigned_segments: assigned_segments.clone(),
                     initial_tick: *initial_tick,
@@ -457,12 +461,14 @@ fn join_client_via_snapshot(
                 snapshot,
                 pending_mutations,
                 pending_power_topology,
+                handle_id_mappings,
                 ..
             } => {
                 let client_outputs = client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
                     pending_power_topology: pending_power_topology.clone(),
+                    handle_id_mappings: handle_id_mappings.clone(),
                 });
                 // Should emit Ready
                 assert!(
@@ -793,6 +799,7 @@ fn snapshot_replaces_load_segment_flow() {
             snapshot,
             pending_mutations,
             pending_power_topology,
+            handle_id_mappings,
             ..
         } = output
         {
@@ -800,6 +807,7 @@ fn snapshot_replaces_load_segment_flow() {
                 snapshot: snapshot.clone(),
                 pending_mutations: pending_mutations.clone(),
                 pending_power_topology: pending_power_topology.clone(),
+                handle_id_mappings: handle_id_mappings.clone(),
             });
         }
     }
@@ -888,12 +896,14 @@ fn multiple_segments_snapshot_sync() {
                 snapshot,
                 pending_mutations,
                 pending_power_topology,
+                handle_id_mappings,
                 ..
             } => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
                     pending_power_topology: pending_power_topology.clone(),
+                    handle_id_mappings: handle_id_mappings.clone(),
                 });
             }
             _ => {}
@@ -1048,11 +1058,13 @@ fn dispatch_to_client_no_ack(
                 snapshot,
                 pending_mutations,
                 pending_power_topology,
+                handle_id_mappings,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
                     pending_power_topology: pending_power_topology.clone(),
+                    handle_id_mappings: handle_id_mappings.clone(),
                 });
             }
             _ => {}
@@ -1107,11 +1119,13 @@ fn dispatch_to_client(
                 snapshot,
                 pending_mutations,
                 pending_power_topology,
+                handle_id_mappings,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
                     pending_mutations: pending_mutations.clone(),
                     pending_power_topology: pending_power_topology.clone(),
+                    handle_id_mappings: handle_id_mappings.clone(),
                 });
             }
             _ => {}
@@ -1615,4 +1629,700 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
         "failure reason should mention stale/router: {}",
         info.reason,
     );
+}
+
+// =============================================================================
+// Path A determinism regression (pre-refactor safety net)
+// =============================================================================
+
+/// Path A premise test: server + two networked clients applying the same
+/// mutation stream produce byte-identical `Universe::state_hash` after
+/// every tick. Exercises per-kind allocation (storage, factory, router)
+/// and slot reuse (remove-then-add) so free-list LIFO determinism is
+/// stressed across participants.
+///
+/// Cross-batch refs (`PendingInScheduled`) are intentionally *not* used
+/// here — pre-refactor, the client-side apply path panics on them in
+/// `From<FooIdRef> for BuilderFooRef`. This test is the baseline: it
+/// must pass today, and must keep passing after the client-side resolver
+/// lands. A sibling test exercising cross-batch refs will be added once
+/// the client-side resolver is in place.
+#[test]
+fn determinism_two_clients_agree_on_state_hash() {
+    use factory_core::world::FactoryIdRef;
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::mutation::{FactorySpec, RouterSpec};
+    use factory_types::DenseId;
+
+    let (mut server, segment_id, cfg) = setup_production_server();
+
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    let check =
+        |label: &str, server: &DedicatedServer, a: &NetworkedClient, b: &NetworkedClient| {
+            let server_hash = server.universe().state_hash();
+            let a_hash = a.universe().state_hash();
+            let b_hash = b.universe().state_hash();
+            assert_eq!(
+                a_hash, server_hash,
+                "client A diverged at {label} (a={a_hash:016x}, server={server_hash:016x})",
+            );
+            assert_eq!(
+                b_hash, server_hash,
+                "client B diverged at {label} (b={b_hash:016x}, server={server_hash:016x})",
+            );
+        };
+
+    // Baseline after joins (before any mutations).
+    check("post-join", &server, &client_a, &client_b);
+
+    // Find one live factory on the server; clients agree by invariant.
+    let first_live_factory = |server: &DedicatedServer| -> Option<(factory_types::FactoryId, u16)> {
+        let seg = server.universe().segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let arrays = seg.factory_arrays();
+        let id = (0u16..u16::MAX)
+            .map(factory_types::FactoryId::new)
+            .find(|id| arrays.is_valid(*id))?;
+        let generation = arrays.generation(id.to_index())?;
+        Some((id, generation))
+    };
+
+    let mut request_id: u64 = 0;
+    let mut submit = |server: &mut DedicatedServer,
+                      client_a: &mut NetworkedClient,
+                      client_b: &mut NetworkedClient,
+                      originator: ClientHandle,
+                      ops: Vec<CoreMutationOp>| {
+        request_id += 1;
+        let outputs = server.process(ServerInput::ClientMutation {
+            client: originator,
+            request: MutationRequest {
+                request_id,
+                handle: None,
+                segment_id,
+                operations: ops,
+                operation_metadata: vec![],
+            },
+        });
+        // Broadcast MutationScheduled to both clients so each
+        // re-applies the same batch locally at its apply tick.
+        dispatch_to_client(server, &outputs, handle_a, client_a);
+        dispatch_to_client(server, &outputs, handle_b, client_b);
+    };
+
+    // Mixed workload across 20 ticks alternating originators.
+    for tick in 0u32..20 {
+        let originator = if tick.is_multiple_of(2) {
+            handle_a
+        } else {
+            handle_b
+        };
+        match tick {
+            0..=4 => {
+                submit(
+                    &mut server,
+                    &mut client_a,
+                    &mut client_b,
+                    originator,
+                    vec![
+                        CoreMutationOp::AddStorage {
+                            spec: StorageSpec::new(500, cfg),
+                        },
+                        CoreMutationOp::AddFactory {
+                            spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
+                        },
+                        CoreMutationOp::AddRouter {
+                            spec: RouterSpec {
+                                priority_input_count: 1,
+                                rr_input_count: 0,
+                                priority_output_count: 1,
+                                rr_output_count: 0,
+                            },
+                        },
+                    ],
+                );
+            }
+            5..=9 => {
+                if let Some((id, generation)) = first_live_factory(&server) {
+                    submit(
+                        &mut server,
+                        &mut client_a,
+                        &mut client_b,
+                        originator,
+                        vec![CoreMutationOp::RemoveFactory {
+                            factory: FactoryIdRef::existing(id, generation),
+                            cascade: true,
+                        }],
+                    );
+                }
+            }
+            _ => {
+                submit(
+                    &mut server,
+                    &mut client_a,
+                    &mut client_b,
+                    originator,
+                    vec![CoreMutationOp::AddFactory {
+                        spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
+                    }],
+                );
+            }
+        }
+        let tick_outputs = server.force_tick();
+        dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
+        dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
+        check(&format!("after tick {tick}"), &server, &client_a, &client_b);
+    }
+}
+
+/// Cross-batch refs via `PendingInScheduled` must resolve identically on
+/// server + every networked client. This exercises the
+/// [`factory_protocol::resolver`] path from the client side: the client
+/// populates `handle_mappings` from its own local apply, then uses that
+/// mirror to rewrite refs in the next batch before the builder sees them.
+///
+/// Workflow:
+/// - Client A submits batch1 (AddFactory) with an explicit handle.
+/// - Client A submits batch2 (SetFactoryRecipe via
+///   `FactoryIdRef::PendingInScheduled { handle: H1, op_index: 0 }`)
+///   in the same tick, before batch1 applies.
+/// - Server schedules both; broadcasts both to both clients.
+/// - Both clients + server apply each batch locally at its
+///   `apply_at_tick`; the resolver on each participant rewrites the
+///   cross-batch ref to `Existing` using the just-populated
+///   `handle_mappings`.
+/// - State converges: `state_hash` byte-identical across all three.
+///
+/// Pre-refactor this test would panic on client apply (the
+/// `From<FactoryIdRef> for BuilderFactoryRef` safety net in
+/// `factory-core`). Post-refactor the resolver fires first and the
+/// panic arm is dead.
+#[test]
+fn cross_batch_refs_resolve_on_networked_clients() {
+    use factory_core::production::Recipe;
+    use factory_core::world::FactoryIdRef;
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_protocol::ScheduledMutationHandle;
+
+    let (mut server, segment_id, cfg) = setup_production_server();
+    // Bump the apply-latency floor so batch1 and batch2 are both
+    // pending when batch2 is submitted — otherwise batch1 would apply
+    // at tick 1 and batch2 at tick 2, and the "cross-batch" ref
+    // degenerates into "cross-tick" with batch1's handle already
+    // `Applied` when batch2 reaches the resolver (nothing new
+    // exercised).
+    server.set_min_apply_latency(Some(4));
+
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    let check =
+        |label: &str, server: &DedicatedServer, a: &NetworkedClient, b: &NetworkedClient| {
+            let server_hash = server.universe().state_hash();
+            let a_hash = a.universe().state_hash();
+            let b_hash = b.universe().state_hash();
+            assert_eq!(
+                a_hash, server_hash,
+                "client A diverged at {label} (a={a_hash:016x}, server={server_hash:016x})",
+            );
+            assert_eq!(
+                b_hash, server_hash,
+                "client B diverged at {label} (b={b_hash:016x}, server={server_hash:016x})",
+            );
+        };
+
+    check("post-join", &server, &client_a, &client_b);
+
+    // Client A composes an explicit handle for batch1 so batch2 can
+    // name it. In a real client this comes from
+    // `WorldMutationClient::request_segment` / the handle-allocation
+    // path; here we construct it directly against the assigned
+    // prefix.
+    let prefix_a = server.sidecar().client_handle_prefix(handle_a).unwrap();
+    let batch1_handle = ScheduledMutationHandle::new(prefix_a, 1);
+
+    // Batch 1: AddFactory with explicit handle.
+    let outputs = server.process(ServerInput::ClientMutation {
+        client: handle_a,
+        request: MutationRequest {
+            request_id: 100,
+            handle: Some(batch1_handle),
+            segment_id,
+            operations: vec![CoreMutationOp::AddFactory {
+                spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
+            }],
+            operation_metadata: vec![],
+        },
+    });
+    dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
+
+    // Batch 2: SetFactoryRecipe via PendingInScheduled, submitted
+    // before batch1 applies. Same-tick submission; batch2 resolves
+    // against batch1's mappings during its own apply on every
+    // participant.
+    let recipe = Recipe {
+        input_requirements: vec![],
+        output_products: vec![],
+        fluid_inputs: vec![],
+        fluid_outputs: vec![],
+        research_contributions: vec![],
+    };
+    let outputs = server.process(ServerInput::ClientMutation {
+        client: handle_a,
+        request: MutationRequest {
+            request_id: 101,
+            handle: None,
+            segment_id,
+            operations: vec![CoreMutationOp::SetFactoryRecipe {
+                factory: FactoryIdRef::pending_in_scheduled(batch1_handle, 0),
+                recipe,
+                ticks_per_cycle: 30,
+            }],
+            operation_metadata: vec![],
+        },
+    });
+    dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
+
+    // Tick forward until both batches have applied everywhere. With
+    // min_apply_latency = 4, batch1 applies at the tick it reaches
+    // the pending queue + 4.
+    let mut saw_recipe_apply = false;
+    for _ in 0..8 {
+        let tick_outputs = server.force_tick();
+        // Positive assertion on apply-time behavior: the SetFactoryRecipe
+        // op (request_id 101) must surface in `mutations_applied` with
+        // an empty `operation_failures`, proving the cross-batch ref
+        // actually resolved (vs. all three participants silently
+        // dropping it via a shared bug).
+        for output in &tick_outputs {
+            if let ServerOutput::SendTick {
+                mutations_applied, ..
+            } = output
+            {
+                for applied in mutations_applied.iter() {
+                    if applied.request_id == 101 {
+                        saw_recipe_apply = true;
+                        assert!(
+                            applied.operation_failures.is_empty(),
+                            "cross-batch SetFactoryRecipe should resolve cleanly; \
+                             got failures: {:?}",
+                            applied.operation_failures,
+                        );
+                    }
+                }
+            }
+        }
+        dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
+        dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
+        check("cross-batch tick", &server, &client_a, &client_b);
+    }
+    assert!(
+        saw_recipe_apply,
+        "batch2 (SetFactoryRecipe via PendingInScheduled) must apply within the 8-tick window"
+    );
+
+    // Confirm the factory actually has the recipe set on all three
+    // participants — the strongest positive assertion possible.
+    let factory_recipe_set = |universe: &factory_core::world::Universe| -> bool {
+        let seg = universe.segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let arrays = seg.factory_arrays();
+        (0u16..u16::MAX)
+            .map(factory_types::FactoryId::new)
+            .any(|id| {
+                arrays
+                    .config(id)
+                    .is_some_and(|cfg| cfg.recipe.is_some() && !cfg.is_no_recipe())
+            })
+    };
+    assert!(
+        factory_recipe_set(server.universe()),
+        "server factory should have recipe set after cross-batch apply"
+    );
+    assert!(
+        factory_recipe_set(client_a.universe()),
+        "client A factory should have recipe set after cross-batch apply"
+    );
+    assert!(
+        factory_recipe_set(client_b.universe()),
+        "client B factory should have recipe set after cross-batch apply"
+    );
+}
+
+/// Stale-generation regression: server + 2 clients stay in lockstep when
+/// a batch cites `Existing { id, generation }` for a slot that was
+/// reused after the submission was in flight.
+///
+/// Before the wire-validation pass was added to the client, server
+/// filtered the stale op while the client silently applied it to the
+/// reused entity — divergent `state_hash` on the next tick.
+#[test]
+fn stale_generation_filter_matches_across_server_and_clients() {
+    use factory_core::production::Recipe;
+    use factory_core::world::FactoryIdRef;
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_types::DenseId;
+
+    let (mut server, segment_id, cfg) = setup_production_server();
+
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    let check =
+        |label: &str, server: &DedicatedServer, a: &NetworkedClient, b: &NetworkedClient| {
+            let server_hash = server.universe().state_hash();
+            let a_hash = a.universe().state_hash();
+            let b_hash = b.universe().state_hash();
+            assert_eq!(a_hash, server_hash, "client A diverged at {label}");
+            assert_eq!(b_hash, server_hash, "client B diverged at {label}");
+        };
+
+    let run_tick =
+        |server: &mut DedicatedServer, a: &mut NetworkedClient, b: &mut NetworkedClient| {
+            let outputs = server.force_tick();
+            dispatch_to_client(server, &outputs, handle_a, a);
+            dispatch_to_client(server, &outputs, handle_b, b);
+        };
+
+    let submit = |server: &mut DedicatedServer,
+                  a: &mut NetworkedClient,
+                  b: &mut NetworkedClient,
+                  request_id: u64,
+                  ops: Vec<CoreMutationOp>| {
+        let outputs = server.process(ServerInput::ClientMutation {
+            client: handle_a,
+            request: MutationRequest {
+                request_id,
+                handle: None,
+                segment_id,
+                operations: ops,
+                operation_metadata: vec![],
+            },
+        });
+        dispatch_to_client(server, &outputs, handle_a, a);
+        dispatch_to_client(server, &outputs, handle_b, b);
+    };
+
+    // 1. Allocate a factory (will get some id, gen=0).
+    submit(
+        &mut server,
+        &mut client_a,
+        &mut client_b,
+        1,
+        vec![CoreMutationOp::AddFactory {
+            spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
+        }],
+    );
+    run_tick(&mut server, &mut client_a, &mut client_b);
+    let original_id = {
+        let seg = server.universe().segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        let arrays = seg.factory_arrays();
+        (0u16..u16::MAX)
+            .map(factory_types::FactoryId::new)
+            .find(|id| arrays.is_valid(*id))
+            .expect("factory present after add")
+    };
+
+    // 2. Remove it — slot now free with gen 0 retired.
+    submit(
+        &mut server,
+        &mut client_a,
+        &mut client_b,
+        2,
+        vec![CoreMutationOp::RemoveFactory {
+            factory: FactoryIdRef::existing(original_id, 0),
+            cascade: true,
+        }],
+    );
+    run_tick(&mut server, &mut client_a, &mut client_b);
+
+    // 3. Add a new factory. The allocator reuses the freed slot and bumps
+    //    its generation to 1.
+    submit(
+        &mut server,
+        &mut client_a,
+        &mut client_b,
+        3,
+        vec![CoreMutationOp::AddFactory {
+            spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
+        }],
+    );
+    run_tick(&mut server, &mut client_a, &mut client_b);
+    let reused_generation = {
+        let seg = server.universe().segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        seg.factory_arrays()
+            .generation(original_id.to_index())
+            .unwrap()
+    };
+    assert_eq!(reused_generation, 1, "slot should have been reused");
+
+    // 4. Submit a batch citing `Existing { id, generation: 0 }` — stale.
+    //    Server's wire validator filters it; client's (now matching
+    //    pre-pass) does the same. Without the client filter, the
+    //    builder's `From<FactoryIdRef>` drops the generation and the
+    //    `SetFactoryRecipe` silently binds to the new factory at gen 1,
+    //    diverging state between server and clients.
+    let recipe = Recipe {
+        input_requirements: vec![],
+        output_products: vec![],
+        fluid_inputs: vec![],
+        fluid_outputs: vec![],
+        research_contributions: vec![],
+    };
+    submit(
+        &mut server,
+        &mut client_a,
+        &mut client_b,
+        4,
+        vec![CoreMutationOp::SetFactoryRecipe {
+            factory: FactoryIdRef::existing(original_id, 0),
+            recipe,
+            ticks_per_cycle: 30,
+        }],
+    );
+    run_tick(&mut server, &mut client_a, &mut client_b);
+    check("stale-ref tick", &server, &client_a, &client_b);
+
+    // Run a few more ticks to confirm sustained parity.
+    for _ in 0..5 {
+        run_tick(&mut server, &mut client_a, &mut client_b);
+        check("post-stale tick", &server, &client_a, &client_b);
+    }
+}
+
+/// Multi-ref cross-batch test: `AddEdge` with two `PendingInScheduled`
+/// endpoints, one resolvable and one not, must short-circuit on the
+/// first failure identically on server + every client. Verifies the
+/// resolver's `if !*$failed` gate in `rewrite_ref!` + parity of
+/// `rewrite_buffered_node`'s early-return.
+#[test]
+fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, PendingEdgeSpec,
+    };
+    use factory_protocol::ScheduledMutationHandle;
+
+    let (mut server, segment_id, cfg) = setup_production_server();
+    server.set_min_apply_latency(Some(4));
+
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    let prefix_a = server.sidecar().client_handle_prefix(handle_a).unwrap();
+    let real_handle = ScheduledMutationHandle::new(prefix_a, 1);
+    // Bogus handle: correct prefix but unallocated seq — will fail
+    // resolution with `UnresolvedHandle`.
+    let bogus_handle = ScheduledMutationHandle::new(prefix_a, 9999);
+
+    // Batch 1: AddFactory so real_handle's IdMappings will contain a
+    // resolvable FactoryIdRef::PendingInScheduled { handle, op_index: 0 }.
+    let outputs = server.process(ServerInput::ClientMutation {
+        client: handle_a,
+        request: MutationRequest {
+            request_id: 50,
+            handle: Some(real_handle),
+            segment_id,
+            operations: vec![CoreMutationOp::AddFactory {
+                spec: FactorySpec::simple(vec![], vec![], 60, 1, 1, cfg),
+            }],
+            operation_metadata: vec![],
+        },
+    });
+    dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
+
+    // Batch 2: AddEdge with one resolvable endpoint (factory from
+    // batch 1) and one bogus (handle that will never exist). The
+    // resolver must filter this op without rewriting the resolvable
+    // side's ref — the short-circuit guarantees only one
+    // `UnresolvedHandle` entry per op regardless of endpoint count.
+    let outputs = server.process(ServerInput::ClientMutation {
+        client: handle_a,
+        request: MutationRequest {
+            request_id: 51,
+            handle: None,
+            segment_id,
+            operations: vec![CoreMutationOp::AddEdge {
+                spec: PendingEdgeSpec {
+                    from: BeltEndpointRef::Connected(ConnectionTarget::Buffered {
+                        node: BufferedNodeRef::ScheduledFactory {
+                            handle: real_handle,
+                            op_index: 0,
+                        },
+                        index: 0,
+                    }),
+                    to: BeltEndpointRef::Connected(ConnectionTarget::Buffered {
+                        node: BufferedNodeRef::ScheduledFactory {
+                            handle: bogus_handle,
+                            op_index: 0,
+                        },
+                        index: 0,
+                    }),
+                    belt_length: 128,
+                    belt_speed: 1,
+                },
+            }],
+            operation_metadata: vec![],
+        },
+    });
+    dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
+
+    // Tick through apply. state_hash must stay identical — the
+    // filter is the same on every participant. Also confirm the
+    // apply broadcast reports exactly one op_failure for op_index 0
+    // (the short-circuit ensures no duplicate entries).
+    let mut saw_apply = false;
+    for _ in 0..8 {
+        let tick_outputs = server.force_tick();
+        for output in &tick_outputs {
+            if let ServerOutput::SendTick {
+                mutations_applied, ..
+            } = output
+            {
+                for applied in mutations_applied.iter() {
+                    if applied.request_id == 51 {
+                        saw_apply = true;
+                        let cb_failures: Vec<_> = applied
+                            .operation_failures
+                            .iter()
+                            .filter(|(_, info)| info.reason.contains("UnresolvedHandle"))
+                            .collect();
+                        assert_eq!(
+                            cb_failures.len(),
+                            1,
+                            "short-circuit should produce exactly one UnresolvedHandle failure; \
+                             got: {:?}",
+                            applied.operation_failures,
+                        );
+                    }
+                }
+            }
+        }
+        dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
+        dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
+        let server_hash = server.universe().state_hash();
+        assert_eq!(client_a.universe().state_hash(), server_hash);
+        assert_eq!(client_b.universe().state_hash(), server_hash);
+    }
+    assert!(
+        saw_apply,
+        "batch2 apply broadcast should have been observed"
+    );
+}
+
+/// Late-join client receives a snapshot whose `pending_mutations` cite
+/// a pre-snapshot handle via `PendingInScheduled`. Without the new
+/// `handle_id_mappings` field on the snapshot wire, that client would
+/// drop the referencing op (local `UnresolvedHandle`) while the server
+/// successfully applies it — Path A divergence. With the field, the
+/// snapshot ships the reachable mappings and the late-join client
+/// resolves identically.
+#[test]
+fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
+    use factory_core::production::Recipe;
+    use factory_core::world::FactoryIdRef;
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::mutation::FactorySpec;
+    use factory_protocol::ScheduledMutationHandle;
+
+    let (mut server, segment_id, cfg) = setup_production_server();
+    // 4-tick floor so batch1 and batch2 can both be submitted before
+    // batch1 applies.
+    server.set_min_apply_latency(Some(4));
+
+    let handle_a = ClientHandle(1);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+
+    let prefix_a = server.sidecar().client_handle_prefix(handle_a).unwrap();
+    let batch1_handle = ScheduledMutationHandle::new(prefix_a, 1);
+
+    // Batch 1: AddFactory with explicit handle.
+    let outputs = server.process(ServerInput::ClientMutation {
+        client: handle_a,
+        request: MutationRequest {
+            request_id: 10,
+            handle: Some(batch1_handle),
+            segment_id,
+            operations: vec![CoreMutationOp::AddFactory {
+                spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
+            }],
+            operation_metadata: vec![],
+        },
+    });
+    dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+
+    // Let batch1 apply (so its handle enters Applied terminal state in
+    // the server's handle_index). Drive ticks until the pending queue
+    // drains.
+    for _ in 0..6 {
+        let tick_outputs = server.force_tick();
+        dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
+    }
+
+    // Now submit batch 2 citing the applied handle via cross-batch ref.
+    // Bump min_apply_latency further so batch2 stays pending long
+    // enough for client B's late-join snapshot to include it.
+    server.set_min_apply_latency(Some(20));
+    let recipe = Recipe {
+        input_requirements: vec![],
+        output_products: vec![],
+        fluid_inputs: vec![],
+        fluid_outputs: vec![],
+        research_contributions: vec![],
+    };
+    let outputs = server.process(ServerInput::ClientMutation {
+        client: handle_a,
+        request: MutationRequest {
+            request_id: 11,
+            handle: None,
+            segment_id,
+            operations: vec![CoreMutationOp::SetFactoryRecipe {
+                factory: FactoryIdRef::pending_in_scheduled(batch1_handle, 0),
+                recipe,
+                ticks_per_cycle: 30,
+            }],
+            operation_metadata: vec![],
+        },
+    });
+    dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+
+    // Client B late-joins now — after batch1 applied but with batch2
+    // still pending. The snapshot must carry batch1's IdMappings so
+    // client B can resolve batch2's cross-batch ref locally.
+    let handle_b = ClientHandle(2);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    // Tick until batch2 applies on every participant. State_hash must
+    // converge — pre-fix, client B would fail resolution and diverge.
+    for _ in 0..25 {
+        let tick_outputs = server.force_tick();
+        dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
+        dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
+        let server_hash = server.universe().state_hash();
+        let a_hash = client_a.universe().state_hash();
+        let b_hash = client_b.universe().state_hash();
+        assert_eq!(a_hash, server_hash, "client A diverged post-late-join");
+        assert_eq!(
+            b_hash, server_hash,
+            "client B diverged post-late-join (snapshot missing handle_id_mappings?)",
+        );
+    }
 }

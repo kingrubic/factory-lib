@@ -9,13 +9,17 @@
 //! logic is exposed here as free functions that callers invoke with
 //! already-split borrows.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use factory_core::world::Universe;
 use factory_core::world::apply_power_topology_ops;
 use factory_core::world::mutation::{CommitResult, RecipeChangeInfo};
-use factory_protocol::mutation::{MutationScheduled, apply_ops_to_mutation};
+use factory_protocol::ScheduledMutationHandle;
+use factory_protocol::mutation::{
+    IdMappings, MutationOp, MutationScheduled, apply_ops_to_mutation,
+};
 use factory_protocol::power_topology::PowerTopologyScheduled;
+use factory_protocol::resolver::resolve_cross_batch_refs;
 use factory_types::{FactoryId, FluidTankRef, SegmentId, Ticks};
 
 use crate::services::ClientServices;
@@ -114,6 +118,31 @@ pub(crate) fn apply_commit_cache_effects_impl(
     }
 }
 
+/// Drop entries from `handle_mappings` whose `apply_at_tick +
+/// LIVENESS_TIMEOUT_TICKS < current_tick`. The retention window matches
+/// the server's liveness-timeout disconnect window, so anything older
+/// can't be reached by any still-connected participant's in-flight
+/// cross-batch ref.
+fn gc_handle_mappings(
+    handle_mappings: &mut HashMap<ScheduledMutationHandle, IdMappings>,
+    apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
+    current_tick: Ticks,
+) {
+    let cutoff = factory_protocol::handle_retention_cutoff(current_tick);
+    if cutoff == 0 {
+        // Current tick is still within the retention window from
+        // `tick = 0`; nothing is old enough to drop yet.
+        return;
+    }
+    apply_ticks.retain(|handle, apply_at_tick| {
+        let keep = *apply_at_tick >= cutoff;
+        if !keep {
+            handle_mappings.remove(handle);
+        }
+        keep
+    });
+}
+
 /// Drain all entries in `scheduled` whose key is `<= apply_tick`.
 ///
 /// Ordinary case: exactly the `apply_tick` bucket fires. But if snapshot
@@ -147,45 +176,135 @@ fn drain_due_scheduled<T>(
 ///
 /// Called from `ClientView::tick_local` before the local universe runs so
 /// the mutations are applied at their scheduled tick.
+///
+/// Runs the `factory-protocol` cross-batch resolver against the client's
+/// own `handle_mappings` mirror before forwarding each op to the builder
+/// — matches the server's pre-apply resolver pass. On a successful
+/// commit, the resulting `IdMappings` is inserted into `handle_mappings`
+/// keyed by the mutation's handle, so any subsequent batch in this
+/// session that cites that handle via `PendingInScheduled` can resolve.
 pub(crate) fn apply_scheduled_mutations_impl(
     universe: &mut Universe,
     services: &mut ClientServices,
     scheduled: &mut BTreeMap<Ticks, Vec<MutationScheduled>>,
+    handle_mappings: &mut HashMap<ScheduledMutationHandle, IdMappings>,
+    apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
 ) {
     let apply_tick = universe.current_tick() + 1;
+
+    // GC `handle_mappings` entries that are too old to be referenced by
+    // any still-in-flight batch. The retention window matches
+    // [`factory_protocol::LIVENESS_TIMEOUT_TICKS`] — the same bound the
+    // server uses to disconnect silent clients; anything older is
+    // unreachable because the owning participant has already been
+    // declared drifted. Runs before the drain so we don't hang on to
+    // mappings past the moment their referrer could plausibly apply.
+    gc_handle_mappings(handle_mappings, apply_ticks, apply_tick);
+
     let mutations = drain_due_scheduled(scheduled, apply_tick, "mutations");
     if mutations.is_empty() {
         return;
     }
 
-    for mutation in &mutations {
+    for mutation in mutations {
         let segment_id = mutation.segment_id;
+        let handle = mutation.handle;
+        let request_id = mutation.request_id;
+        let mut operations = mutation.operations;
+
+        // Cross-batch resolver pre-pass. Rewrites refs in place; uses
+        // the bare-map `HandleMappingLookup` impl on
+        // `HashMap<Handle, IdMappings>` so the mutable inserts after
+        // apply don't overlap a borrow of the full bookkeeping struct.
+        let unresolved_failures = resolve_cross_batch_refs(&mut operations, &*handle_mappings);
+        let unresolved_op_indices: HashSet<usize> = unresolved_failures
+            .iter()
+            .map(|(idx, _)| *idx as usize)
+            .collect();
+
+        // Wire-validation pre-pass — mirror server's
+        // `collect_wire_validation_failures` + `stale_op_indices` filter
+        // (`crates/factory-server/src/lib.rs` `apply_single_mutation`).
+        // Without this, stale `Existing { id, generation }` refs the
+        // server filters would reach the client's builder, whose
+        // `From<FooIdRef> for BuilderFooRef` drops the generation claim
+        // — applying to a reused slot and silently diverging state
+        // from the server. Load-bearing for Path A lockstep.
+        let wire_failures = factory_protocol::mutation::collect_wire_validation_failures(
+            universe,
+            segment_id,
+            &operations,
+        );
+        if wire_failures.iter().any(|e| {
+            matches!(
+                e,
+                factory_protocol::mutation::WireValidationError::SegmentMissing
+            )
+        }) {
+            tracing::warn!(
+                "Client mutation request_id={request_id}: segment {segment_id:?} missing at apply time",
+            );
+            continue;
+        }
+        let stale_op_indices: HashSet<usize> = wire_failures
+            .iter()
+            .filter_map(|e| match e {
+                factory_protocol::mutation::WireValidationError::StaleRef { op_index, .. } => {
+                    Some(*op_index)
+                }
+                factory_protocol::mutation::WireValidationError::SegmentMissing => None,
+            })
+            .collect();
+
+        let effective_ops: Vec<MutationOp> = operations
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| !unresolved_op_indices.contains(i) && !stale_op_indices.contains(i))
+            .map(|(_, op)| op)
+            .collect();
+
+        if !unresolved_failures.is_empty() || !stale_op_indices.is_empty() {
+            tracing::warn!(
+                "Client filter: request_id={} handle={:?} dropped {} unresolved + {} stale-ref ops",
+                request_id,
+                handle,
+                unresolved_failures.len(),
+                stale_op_indices.len(),
+            );
+        }
+
         let result = universe.mutate_segment(segment_id, |m| {
-            apply_ops_to_mutation(m, &mutation.operations);
+            apply_ops_to_mutation(m, &effective_ops);
         });
 
         match result {
             Some(Ok(commit)) => {
                 tracing::debug!(
-                    "Client applied mutation request_id={} on segment {:?} at tick {}",
-                    mutation.request_id,
-                    segment_id,
-                    apply_tick,
+                    "Client applied mutation request_id={request_id} on segment {segment_id:?} at tick {apply_tick}",
                 );
+                let id_mappings = factory_protocol::mutation::build_id_mappings(&commit);
+                handle_mappings.insert(handle, id_mappings);
+                apply_ticks.insert(handle, apply_tick);
                 apply_commit_cache_effects_impl(universe, services, segment_id, &commit);
             }
-            Some(Err(e)) => {
+            Some(Err(cf)) => {
+                // Partial commit: some ops committed, others failed.
+                // The committed part still populates `handle_mappings`
+                // so later cross-batch refs resolve — mirrors the
+                // server's behavior of building `id_mappings` from the
+                // partial `CommitResult`.
                 tracing::warn!(
-                    "Client failed to apply mutation request_id={}: {:?}",
-                    mutation.request_id,
-                    e,
+                    "Client mutation request_id={request_id} committed partially: {} failures",
+                    cf.failures.len(),
                 );
+                let id_mappings = factory_protocol::mutation::build_id_mappings(&cf.partial_result);
+                handle_mappings.insert(handle, id_mappings);
+                apply_ticks.insert(handle, apply_tick);
+                apply_commit_cache_effects_impl(universe, services, segment_id, &cf.partial_result);
             }
             None => {
                 tracing::warn!(
-                    "Client mutation request_id={}: segment {:?} not found",
-                    mutation.request_id,
-                    segment_id,
+                    "Client mutation request_id={request_id}: segment {segment_id:?} not found",
                 );
             }
         }
@@ -282,5 +401,39 @@ mod tests {
         let out = drain_due_scheduled(&mut map, 10, "test");
         assert!(out.is_empty());
         assert_eq!(map.len(), 1);
+    }
+
+    #[test]
+    fn gc_handle_mappings_keeps_recent_and_drops_stale() {
+        let mut mappings: HashMap<ScheduledMutationHandle, IdMappings> = HashMap::new();
+        let mut apply_ticks: HashMap<ScheduledMutationHandle, Ticks> = HashMap::new();
+        let recent = ScheduledMutationHandle::new(1, 1);
+        let stale = ScheduledMutationHandle::new(1, 2);
+        mappings.insert(recent, IdMappings::default());
+        apply_ticks.insert(recent, 700);
+        mappings.insert(stale, IdMappings::default());
+        apply_ticks.insert(stale, 100);
+
+        // current_tick = 800; cutoff = 800 - 480 = 320. Stale (100) < 320
+        // is dropped; recent (700) >= 320 is kept.
+        gc_handle_mappings(&mut mappings, &mut apply_ticks, 800);
+        assert!(mappings.contains_key(&recent));
+        assert!(!mappings.contains_key(&stale));
+        assert!(apply_ticks.contains_key(&recent));
+        assert!(!apply_ticks.contains_key(&stale));
+    }
+
+    #[test]
+    fn gc_handle_mappings_early_tick_keeps_everything() {
+        let mut mappings: HashMap<ScheduledMutationHandle, IdMappings> = HashMap::new();
+        let mut apply_ticks: HashMap<ScheduledMutationHandle, Ticks> = HashMap::new();
+        let h = ScheduledMutationHandle::new(1, 1);
+        mappings.insert(h, IdMappings::default());
+        apply_ticks.insert(h, 10);
+
+        // current_tick = 100 < LIVENESS_TIMEOUT_TICKS = 480; nothing
+        // should be dropped (cutoff saturating_sub to 0).
+        gc_handle_mappings(&mut mappings, &mut apply_ticks, 100);
+        assert!(mappings.contains_key(&h));
     }
 }

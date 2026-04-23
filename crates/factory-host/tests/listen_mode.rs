@@ -301,7 +301,7 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
 }
 
 /// Liveness sanity: run the listen-host for well past
-/// `LIVENESS_TIMEOUT_TICKS` (=600) without submitting any requests. The
+/// `LIVENESS_TIMEOUT_TICKS` (480) without submitting any requests. The
 /// in-process local client is auto-stamped live by `ListenHost::tick`,
 /// so the server's hard liveness timeout must never fire on it. No
 /// synthetic clients are registered — this is the pure loopback path.

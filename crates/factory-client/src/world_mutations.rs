@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use factory_core::world::{Universe, validate_power_topology_ops};
-use factory_protocol::mutation::{MutationOp, MutationRequest, MutationScheduled};
+use factory_protocol::mutation::{IdMappings, MutationOp, MutationRequest, MutationScheduled};
 use factory_protocol::power_topology::{
     PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRequest, PowerTopologyScheduled,
 };
@@ -52,6 +52,24 @@ pub(crate) struct ClientRequestBookkeeping {
     /// [`ScheduledMutationHandle`]s as `(handle_prefix << 32) | seq`.
     /// Starts at 0; panics on `u32` overflow.
     pub next_handle_seq: u32,
+    /// Mirrors the terminal `Applied { mappings }` slice of the server's
+    /// handle index — populated at local apply time (in
+    /// [`crate::mutation_pump::apply_scheduled_mutations_impl`]) from the
+    /// builder's `CommitResult`. Read by the
+    /// [`factory_protocol::resolver`] pre-pass that runs before every
+    /// wire-batch apply, letting a networked client resolve
+    /// `PendingInScheduled` refs without the server broadcasting
+    /// already-resolved ops. The `Path A` lockstep contract: each
+    /// participant applies the same ops in the same order from the same
+    /// state, so each participant's mirror converges by construction.
+    pub handle_mappings: HashMap<ScheduledMutationHandle, IdMappings>,
+    /// Apply tick per entry in [`handle_mappings`], used by the GC
+    /// sweep in `tick_local` to drop stale entries once `current_tick`
+    /// moves past the liveness window (see
+    /// [`factory_protocol::LIVENESS_TIMEOUT_TICKS`]). Stored alongside
+    /// rather than on `IdMappings` so the wire-format type stays
+    /// untouched.
+    pub handle_mapping_apply_ticks: HashMap<ScheduledMutationHandle, Ticks>,
 }
 
 impl ClientRequestBookkeeping {

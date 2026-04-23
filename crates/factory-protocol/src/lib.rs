@@ -9,6 +9,56 @@
 
 pub mod mutation;
 pub mod power_topology;
+pub mod resolver;
+
+/// Liveness / drift threshold: ticks of silence (no `ClientTickAck`)
+/// after which the server unilaterally disconnects a client, and the
+/// bound the client uses to garbage-collect its local
+/// [`resolver::HandleMappingLookup`] mirror.
+///
+/// Lives on the wire-contract layer so server and client share one
+/// source of truth. At 32 TPS, `480` ticks = 15 seconds. A client that
+/// drifts past this point is no longer supported — the server will
+/// disconnect it, and any still-live cross-batch ref the client is
+/// holding in its handle-mappings mirror is stale by definition.
+///
+/// # u16 generation sidecar precondition (#76)
+///
+/// The per-entity generation sidecars used for wire-ABA validation are
+/// `u16`. ABA correctness requires that no client's view can be stale
+/// enough for the generation field to wrap past the server's current
+/// value. Concretely:
+///
+/// ```text
+/// LIVENESS_TIMEOUT_TICKS × max_per_slot_reuse_per_tick < u16::MAX / 2 (= 32767)
+/// ```
+///
+/// At `480`, this allows up to ~68 reuses of the same slot per tick
+/// before the precondition breaks — wildly above any realistic
+/// factory-sim workload.
+///
+/// **If you raise `LIVENESS_TIMEOUT_TICKS`, re-check this math.** If
+/// the product ever approaches `u16::MAX / 2`, widen the affected
+/// sidecar fields (currently `Segment::fluid_network_generations:
+/// Vec<u16>`) and the matching wire types
+/// (`WireFluidNetworkRef::generation`) to `u32` *before* bumping the
+/// threshold.
+pub const LIVENESS_TIMEOUT_TICKS: Ticks = 480;
+
+/// Tick below which a terminal handle-index entry can be dropped.
+/// Returns the largest `apply_at_tick` that is old enough to be pruned
+/// under the [`LIVENESS_TIMEOUT_TICKS`] retention window. Shared between
+/// the server's handle-index GC and the client's `handle_mappings` GC
+/// so both participants retain for exactly the same window — any entry
+/// older than this can't be referenced by a still-connected participant
+/// (its originator, if any, would be past the liveness timeout).
+///
+/// `saturating_sub` keeps the cutoff at 0 during the first
+/// `LIVENESS_TIMEOUT_TICKS` ticks of a session (nothing is old enough
+/// to prune yet).
+pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
+    current_tick.saturating_sub(LIVENESS_TIMEOUT_TICKS)
+}
 
 use factory_types::{
     ActivePowerBufferId, BeltRef, ConnectionBufferRef, CyclicGeneratorId, DroneNetworkId,
@@ -140,8 +190,7 @@ pub struct ClientTickAck {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.
@@ -190,8 +239,7 @@ pub struct WireFluidProducerRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.
@@ -212,8 +260,7 @@ pub struct WireStorageRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.
@@ -233,8 +280,7 @@ pub struct WireConnectionBufferRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.
@@ -254,8 +300,7 @@ pub struct WireRouterRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.
@@ -275,8 +320,7 @@ pub struct WireBeltRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.
@@ -297,8 +341,7 @@ pub struct WireFactoryRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.
@@ -319,8 +362,7 @@ pub struct WireFluidTankRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.
@@ -341,8 +383,7 @@ pub struct WirePassiveFluidSourceRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. Clients today don't address
 /// power-buffer slots directly; this type exists for protocol shape
@@ -364,8 +405,7 @@ pub struct WirePowerConsumerRef {
 ///
 /// The sidecar is `u16` wide; ABA correctness requires that no client's
 /// view can be stale enough for the field to wrap past the server's
-/// value. This is enforced by the server's drift/resync threshold — see
-/// `DRIFT_RESYNC_THRESHOLD` in factory-server.
+/// value. This is enforced by [`LIVENESS_TIMEOUT_TICKS`].
 ///
 /// No wire handler consumes this type yet. It is defined so that the
 /// shape is nailed down for later protocol work.

@@ -1466,6 +1466,8 @@ pub enum TransportMode {
     Copy,
     PartialEq,
     Eq,
+    PartialOrd,
+    Ord,
     Hash,
 )]
 pub struct ScheduledMutationHandle(pub u64);

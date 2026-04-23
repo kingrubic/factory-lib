@@ -1754,6 +1754,7 @@ fn mutations_applied_output_forwarded_from_server() {
 
     let applied = AppliedMutation {
         request_id: 42,
+        handle: ScheduledMutationHandle::new(0, 1),
         segment_id,
         operations: vec![],
         operation_metadata: vec![],

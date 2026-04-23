@@ -48,10 +48,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use factory_core::world::{
-    BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef, FluidNodeIdRef,
-    FluidTankIdRef, PassiveFluidSourceIdRef, RouterIdRef, StationIdRef, StorageIdRef, WireRefKind,
-};
 use factory_core::world::{CommitResult, Universe, UniverseSnapshot, apply_power_topology_ops};
 use factory_protocol::mutation::{
     AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
@@ -62,6 +58,7 @@ use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRejected,
     PowerTopologyRequest, PowerTopologyScheduled,
 };
+use factory_protocol::resolver::collect_referenced_handles;
 use factory_protocol::{
     CancelScheduledMutation, CancellationReason, ClientId, DroneFlightSchedule, MutationCancelled,
     SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin,
@@ -111,8 +108,11 @@ pub enum ServerInput {
     /// diverged from a server-broadcast [`Universe::state_hash`] checksum (or
     /// for any other reason the client considers its local universe
     /// untrustworthy). The server responds with a [`ServerOutput::SendUniverseSnapshot`]
-    /// and marks the client [`ClientSyncState::AwaitingResync`] until the
-    /// next ack arrives or [`RESYNC_TIMEOUT`] elapses.
+    /// and marks the client [`ClientSyncState::AwaitingResync`] until
+    /// the next ack arrives. Snapshot delivery also resets
+    /// `acked_tick` to the current tick so the client gets a fresh
+    /// [`LIVENESS_TIMEOUT_TICKS`] window to process the snapshot
+    /// before the unified drift check fires.
     ///
     /// `at_tick` is the client's local tick at the time it noticed the
     /// mismatch; `local_checksum` is the client's hash at that tick.
@@ -183,6 +183,16 @@ pub enum ServerOutput {
         /// filtered to worlds the target client is assigned to. Sibling
         /// of `pending_mutations` for the power-topology wire family.
         pending_power_topology: Vec<PowerTopologyScheduled>,
+        /// Terminal `IdMappings` for handles that `pending_mutations`
+        /// references via `PendingInScheduled { handle, op_index }`.
+        /// Without this, a late-join / resync client with a pending
+        /// cross-batch ref to a pre-snapshot handle would surface
+        /// `UnresolvedHandle` and drop the op while the server (which
+        /// still holds the mapping) applies it — a Path A
+        /// lockstep divergence. Server scans `pending_mutations` for
+        /// cross-batch refs and ships the reachable subset of its
+        /// handle index.
+        handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>,
     },
     /// Reject a mutation request (sent only to originating client).
     RejectMutation {
@@ -223,8 +233,11 @@ pub enum ClientSyncState {
     /// Client is in normal operation. No resync in flight.
     Healthy,
     /// Client requested a resync and the server has shipped a snapshot.
-    /// Stays in this state until the client acks any tick post-snapshot
-    /// or hits [`RESYNC_TIMEOUT`] and is disconnected.
+    /// Stays in this state until the client acks any tick post-snapshot;
+    /// if the client fails to ack within [`LIVENESS_TIMEOUT_TICKS`] of
+    /// the snapshot send, the unified drift check (which the snapshot
+    /// send reset the grace window for via `acked_tick = current`)
+    /// disconnects it.
     AwaitingResync,
 }
 
@@ -239,8 +252,6 @@ struct ClientState {
     acked_tick: Ticks,
     /// Drift detection sync state.
     sync_state: ClientSyncState,
-    /// Tick at which a resync snapshot was sent (for timeout tracking).
-    resync_sent_at: Option<Ticks>,
     /// Server-assigned [`ScheduledMutationHandle`] prefix. Allocated from
     /// [`ServerSubsystem::next_client_prefix`] at registration time and
     /// never reused within a session. Client-supplied handles must carry
@@ -438,46 +449,12 @@ pub enum CancelError {
 /// accident.
 pub const LISTEN_HOST_LOCAL_CLIENT: ClientHandle = ClientHandle(u64::MAX);
 
-/// Ticks of silence (no `ClientTickAck`) after which the server
-/// unilaterally disconnects a client.
-///
-/// This is a pure liveness timeout: it is independent of drift-based
-/// resync (which is now client-initiated via
-/// [`ServerInput::ClientRequestResync`]). A client that is falling
-/// behind but still acking ticks will never hit this; a client that has
-/// gone silent for any reason (crash, network partition, buggy
-/// implementation) will.
-///
-/// # u16 generation sidecar precondition (#76)
-///
-/// The per-entity generation sidecars used for wire-ABA validation are
-/// `u16`. ABA correctness requires that no client's view can be stale
-/// enough for the generation field to wrap past the server's current
-/// value. Concretely:
-///
-/// ```text
-/// LIVENESS_TIMEOUT_TICKS × max_per_slot_reuse_per_tick < u16::MAX / 2 (= 32767)
-/// ```
-///
-/// At the current value `600`, this allows up to ~54 reuses of the
-/// same slot per tick before the precondition breaks — wildly above any
-/// realistic factory-sim workload.
-///
-/// **If you raise `LIVENESS_TIMEOUT_TICKS`, re-check this math.** If
-/// the product ever approaches `u16::MAX / 2`, widen the sidecar fields
-/// (currently `Segment::fluid_network_generations: Vec<u16>`) to
-/// `u32` — and the matching wire types
-/// (`factory_protocol::WireFluidNetworkRef::generation`) with them —
-/// *before* bumping the threshold.
-const LIVENESS_TIMEOUT_TICKS: Ticks = 600;
-
-/// Ticks to wait for resync ack before disconnecting a client that is
-/// in [`ClientSyncState::AwaitingResync`].
-///
-/// Distinct from [`LIVENESS_TIMEOUT_TICKS`]: a healthy-but-silent
-/// client hits the liveness timeout; a client that asked for resync but
-/// never acked the snapshot hits this one.
-const RESYNC_TIMEOUT: Ticks = 600;
+/// Re-export of the wire-contract liveness/drift threshold from
+/// [`factory_protocol::LIVENESS_TIMEOUT_TICKS`]. Lives in factory-protocol
+/// so both server (disconnect enforcement), client (`handle_mappings` GC
+/// in `factory-client`), and the `AwaitingResync` snapshot-ack deadline
+/// (via `acked_tick` reset on snapshot send) read the same value.
+const LIVENESS_TIMEOUT_TICKS: Ticks = factory_protocol::LIVENESS_TIMEOUT_TICKS;
 
 /// Synchronous factory simulation state machine.
 ///
@@ -534,10 +511,10 @@ pub struct ServerSubsystem {
     /// the entry's lifecycle state (Scheduled / Applied / Failed).
     /// Populated at schedule time for every family (segment + power-
     /// topology, client- and server-origin); transitions on apply;
-    /// removed on cancel. GC (see [`Self::gc_handle_index_for_ack`] and
-    /// [`Self::cancel_client_handles`]) prunes terminal entries once the
-    /// originator has acked past `applied_at_tick`, bounding memory even
-    /// for long-lived sessions.
+    /// removed on cancel. GC (see [`Self::gc_handle_index`] and
+    /// [`Self::cancel_client_handles`]) prunes terminal entries via a
+    /// per-tick tick-based retention window shared with the client's
+    /// `handle_mappings` mirror, bounding memory for long-lived sessions.
     handle_index: HashMap<ScheduledMutationHandle, HandleIndexEntry>,
 }
 
@@ -1114,34 +1091,41 @@ impl ServerSubsystem {
         };
     }
 
-    /// Prunes terminal (`Applied` / `Failed`) entries whose originator
-    /// has acked past `applied_at_tick`. Called from [`Self::handle_tick_ack`]
-    /// so the index tracks at most `ack_latency` ticks of history per
-    /// client. Server-origin terminal entries are not pruned here — they
-    /// have no originator to track; [`Self::gc_server_origin_handles`]
-    /// handles those on a bounded-age policy.
-    fn gc_handle_index_for_ack(&mut self, client: ClientHandle, acked_tick: Ticks) {
-        self.handle_index.retain(|_, entry| {
-            !matches!(
-                (entry.originator(), entry.terminal_tick()),
-                (Some(c), Some(t)) if c == client && t <= acked_tick
-            )
-        });
-    }
-
-    /// Prunes terminal server-origin entries older than `cutoff_tick`.
-    /// Called from [`execute_tick_impl`] so server-origin bookkeeping
-    /// stays bounded even when no client ever acks past them
-    /// (long-running single-player sessions, NPC-only ticks). The
-    /// ack-driven GC covers client-origin entries; this is the
-    /// server-origin sibling.
-    fn gc_server_origin_handles(&mut self, cutoff_tick: Ticks) {
-        self.handle_index.retain(|_, entry| {
-            !matches!(
-                (entry.originator(), entry.terminal_tick()),
-                (None, Some(t)) if t < cutoff_tick
-            )
-        });
+    /// Prunes terminal (`Applied` / `Failed`) entries older than the
+    /// shared [`factory_protocol::handle_retention_cutoff`] bound.
+    ///
+    /// Single tick-based GC covers both client-origin and server-origin
+    /// entries under one policy: anything applied more than
+    /// [`LIVENESS_TIMEOUT_TICKS`] ticks in the past is unreachable from
+    /// any still-connected participant (a client behind by more than
+    /// that window has already been disconnected by the liveness check).
+    /// Matches the client-side `handle_mappings` GC exactly — both
+    /// participants retain the same window, which is what lets the
+    /// cross-batch resolver stay consistent across them.
+    ///
+    /// Replaces the prior per-ack (`gc_handle_index_for_ack`) +
+    /// per-originator-server (`gc_server_origin_handles`) split. The
+    /// old split was tighter in the steady state but diverged from the
+    /// client policy under cross-client refs (item 2.4 of the phase-9b
+    /// follow-ups).
+    ///
+    /// TODO(cross-client refs): when cross-client refs become a
+    /// supported workflow, confirm this window is large enough to cover
+    /// the worst-case chain: client A submits a handle, client B
+    /// receives the broadcast, client B submits a batch referencing
+    /// A's handle. With `LIVENESS_TIMEOUT_TICKS` the upper bound on
+    /// this chain is network RTT + min_apply_latency, all of which are
+    /// << `LIVENESS_TIMEOUT_TICKS` in any realistic deployment.
+    fn gc_handle_index(&mut self, current_tick: Ticks) {
+        let cutoff = factory_protocol::handle_retention_cutoff(current_tick);
+        if cutoff == 0 {
+            return;
+        }
+        self.handle_index
+            .retain(|_, entry| match entry.terminal_tick() {
+                Some(t) => t >= cutoff,
+                None => true, // keep Scheduled entries until apply/cancel
+            });
     }
 
     /// Disconnect cleanup: cancels every *scheduled* entry the client
@@ -1340,7 +1324,6 @@ impl ServerSubsystem {
                 assigned_segments: Vec::new(),
                 acked_tick: current_tick,
                 sync_state: ClientSyncState::Healthy,
-                resync_sent_at: None,
                 handle_prefix,
             },
         );
@@ -1392,13 +1375,10 @@ impl ServerSubsystem {
         } else {
             false
         };
-        if advanced {
-            // Mirror `handle_tick_ack`'s GC hook so listen-host sessions
-            // don't leak client-origin terminal entries. Without this,
-            // a listen-host session that never drives the wire-ack path
-            // retains every applied mutation's handle forever.
-            self.gc_handle_index_for_ack(client, tick);
-        }
+        // Handle-index GC is tick-based and runs per-tick from
+        // `execute_tick_impl` via `gc_handle_index`; no per-ack call
+        // needed here.
+        let _ = advanced;
     }
 
     fn handle_tick_ack(&mut self, current: Ticks, client: ClientHandle, tick: Ticks) {
@@ -1426,15 +1406,10 @@ impl ServerSubsystem {
         if state.sync_state == ClientSyncState::AwaitingResync {
             info!("Client {:?} resynced at tick {}", client, tick);
             state.sync_state = ClientSyncState::Healthy;
-            state.resync_sent_at = None;
         }
-        if advanced {
-            // Bound the per-handle index — terminal entries the
-            // originator has now seen are safe to drop (no future batch
-            // can reference a handle whose `applied_at_tick` is already
-            // in the past from the originator's perspective).
-            self.gc_handle_index_for_ack(client, tick);
-        }
+        // Handle-index GC is tick-based and runs per-tick from
+        // `execute_tick_impl`; no per-ack call needed.
+        let _ = advanced;
     }
 }
 
@@ -1539,19 +1514,28 @@ impl<'a> ServerView<'a> {
     }
 }
 
-/// Builds a `UniverseSnapshot` + the subset of pending mutations that belong
-/// to `segments`. Shared between initial-assign (`handle_assign_client_impl`)
-/// and client-initiated resync (`handle_client_request_resync_impl`).
+/// Shape returned by [`build_snapshot_and_pending_mutations`]. Grouped as
+/// a struct rather than a tuple so adding wire-companion fields
+/// (`handle_id_mappings`) doesn't require every call site to unpack +
+/// re-pack arms.
+struct SnapshotBundle {
+    snapshot: factory_core::world::UniverseSnapshot,
+    pending_mutations: Vec<MutationScheduled>,
+    pending_power_topology: Vec<PowerTopologyScheduled>,
+    handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>,
+}
+
+/// Builds a `UniverseSnapshot` + the subset of pending mutations that
+/// belong to `segments`, plus the handle-index entries those pending
+/// mutations reference via cross-batch refs. Shared between
+/// initial-assign (`handle_assign_client_impl`) and client-initiated
+/// resync (`handle_client_request_resync_impl`).
 fn build_snapshot_and_pending_mutations(
     universe: &Universe,
     server: &ServerSubsystem,
     segments: &[SegmentId],
     worlds: &[WorldId],
-) -> (
-    factory_core::world::UniverseSnapshot,
-    Vec<MutationScheduled>,
-    Vec<PowerTopologyScheduled>,
-) {
+) -> SnapshotBundle {
     let snapshot = universe.snapshot();
     let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
     let world_set: std::collections::HashSet<WorldId> = worlds.iter().copied().collect();
@@ -1569,7 +1553,35 @@ fn build_snapshot_and_pending_mutations(
         .filter(|r| world_set.contains(&r.wire.world_id))
         .map(|r| r.wire.clone())
         .collect();
-    (snapshot, pending_mutations, pending_power_topology)
+
+    // Collect the set of handles referenced via cross-batch refs by the
+    // pending mutations we're shipping. Ship their `Applied` mappings
+    // with the snapshot so a late-join / resync client can resolve
+    // those refs without the server having to pre-rewrite ops on the
+    // wire.
+    let mut referenced_handles: Vec<ScheduledMutationHandle> = Vec::new();
+    for m in &pending_mutations {
+        collect_referenced_handles(&m.operations, &mut referenced_handles);
+    }
+    referenced_handles.sort();
+    referenced_handles.dedup();
+    let handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)> = referenced_handles
+        .into_iter()
+        .filter_map(|h| match server.handle_index.get(&h) {
+            Some(HandleIndexEntry::Applied {
+                mappings: AppliedMappings::Segment(m),
+                ..
+            }) => Some((h, m.clone())),
+            _ => None,
+        })
+        .collect();
+
+    SnapshotBundle {
+        snapshot,
+        pending_mutations,
+        pending_power_topology,
+        handle_id_mappings,
+    }
 }
 
 /// Free-function helper: assign a client and produce the welcome + snapshot outputs.
@@ -1619,13 +1631,11 @@ fn handle_assign_client_impl(
             assigned_segments: segments.clone(),
             acked_tick: current,
             sync_state: ClientSyncState::Healthy,
-            resync_sent_at: None,
             handle_prefix,
         },
     );
 
-    let (snapshot, pending_mutations, pending_power_topology) =
-        build_snapshot_and_pending_mutations(universe, server, &segments, &worlds);
+    let bundle = build_snapshot_and_pending_mutations(universe, server, &segments, &worlds);
 
     vec![
         ServerOutput::SendWelcome {
@@ -1636,9 +1646,10 @@ fn handle_assign_client_impl(
         },
         ServerOutput::SendUniverseSnapshot {
             client,
-            snapshot: Box::new(snapshot),
-            pending_mutations,
-            pending_power_topology,
+            snapshot: Box::new(bundle.snapshot),
+            pending_mutations: bundle.pending_mutations,
+            pending_power_topology: bundle.pending_power_topology,
+            handle_id_mappings: bundle.handle_id_mappings,
         },
     ]
 }
@@ -1693,13 +1704,12 @@ fn handle_client_request_resync_impl(
 
     let assigned_segments = state.assigned_segments.clone();
     let assigned_worlds = state.assigned_worlds.clone();
-    let (snapshot, pending_mutations, pending_power_topology) =
-        build_snapshot_and_pending_mutations(
-            universe,
-            server,
-            &assigned_segments,
-            &assigned_worlds,
-        );
+    let bundle = build_snapshot_and_pending_mutations(
+        universe,
+        server,
+        &assigned_segments,
+        &assigned_worlds,
+    );
 
     // Log after building the snapshot so we can hash the already-serialised
     // bytes cheaply, rather than calling state_hash() (which does a second
@@ -1710,19 +1720,28 @@ fn handle_client_request_resync_impl(
         client, at_tick, local_checksum, current,
     );
 
-    // Transition to AwaitingResync after the snapshot is built.
+    // Transition to AwaitingResync after the snapshot is built. Reset
+    // `acked_tick` to `current` so the unified drift check
+    // (`check_client_drift_impl`) gives the client a fresh
+    // `LIVENESS_TIMEOUT_TICKS` window to process the snapshot and ack
+    // a post-snapshot tick. Eliminates the parallel RESYNC_TIMEOUT
+    // constant + `resync_sent_at` tracking (prior code) in favor of
+    // one drift formula — the "client is silent for too long"
+    // semantic is the same in both states; only the time-of-reset
+    // differs.
     let state = server
         .clients
         .get_mut(&client)
         .expect("existence rechecked");
     state.sync_state = ClientSyncState::AwaitingResync;
-    state.resync_sent_at = Some(current);
+    state.acked_tick = current;
 
     vec![ServerOutput::SendUniverseSnapshot {
         client,
-        snapshot: Box::new(snapshot),
-        pending_mutations,
-        pending_power_topology,
+        snapshot: Box::new(bundle.snapshot),
+        pending_mutations: bundle.pending_mutations,
+        pending_power_topology: bundle.pending_power_topology,
+        handle_id_mappings: bundle.handle_id_mappings,
     }]
 }
 
@@ -2183,16 +2202,13 @@ fn execute_tick_impl(
     universe.run();
     let current = universe.current_tick();
 
-    // Bound server-origin terminal entries in the handle index: the
-    // ack-driven GC only prunes client-originator entries, so without
-    // this sweep every `handle: None` fallback + every
-    // `schedule_server_mutation` / `_power_topology` leaks a terminal
-    // mapping for the whole session. Two floors' worth of history is
-    // enough for same-tick and next-tick cross-batch refs to resolve;
-    // older entries are definitionally unreachable from in-flight
-    // client batches.
-    let cutoff = current.saturating_sub(2 * server.effective_floor());
-    server.gc_server_origin_handles(cutoff);
+    // Per-tick handle-index GC. One tick-based retention window
+    // ([`factory_protocol::LIVENESS_TIMEOUT_TICKS`]) covers both
+    // client-origin and server-origin terminal entries; same policy
+    // the client runs against its own `handle_mappings` mirror in
+    // `factory-client::mutation_pump::gc_handle_mappings`, so both
+    // participants prune identically.
+    server.gc_handle_index(current);
 
     // Build outputs
     let mut outputs = Vec::with_capacity(server.clients.len() + 1);
@@ -2282,14 +2298,21 @@ fn apply_pending_mutations_impl(
     let mut rejections: Vec<ServerOutput> = Vec::new();
 
     for mutation in mutations {
+        // Copy out the small per-mutation descriptors so the match arms
+        // below can still report context after `mutation` is moved into
+        // `apply_single_mutation` (which consumes the `operations` /
+        // `operation_metadata` Vecs to avoid a redundant clone).
         let handle = mutation.wire.handle;
-        let result = apply_single_mutation(universe, &server.handle_index, &mutation, cache_sink);
+        let request_id = mutation.wire.request_id;
+        let segment_id = mutation.wire.segment_id;
+        let originator = mutation.originator;
+        let result = apply_single_mutation(universe, &server.handle_index, mutation, cache_sink);
 
         match result {
             Ok(applied_mutation) => {
                 debug!(
                     "Applied mutation request_id={} on segment {:?} at tick {}",
-                    mutation.wire.request_id, mutation.wire.segment_id, apply_tick
+                    request_id, segment_id, apply_tick
                 );
                 // Clone is intentional: two independent owners with
                 // incompatible lifetimes — the broadcast (moved into
@@ -2320,15 +2343,15 @@ fn apply_pending_mutations_impl(
                 // for game-layer debug breadcrumbs).
                 debug!(
                     "Scheduled mutation request_id={} handle={:?} rejected at apply time: {:?}",
-                    mutation.wire.request_id, handle, error_kind
+                    request_id, handle, error_kind
                 );
                 server.index_transition_failed(handle, apply_tick);
-                match mutation.originator {
+                match originator {
                     Some(originator) => {
                         rejections.push(ServerOutput::RejectMutation {
                             client: originator,
                             rejection: MutationRejected {
-                                request_id: mutation.wire.request_id,
+                                request_id,
                                 error: error_kind,
                             },
                         });
@@ -2353,591 +2376,71 @@ fn apply_pending_mutations_impl(
 }
 
 // =============================================================================
-// Phase 9b B3 — cross-batch ref resolver
+// Phase 9b B3 — cross-batch ref resolver adapter
 // =============================================================================
 //
-// Walks the submitted ops and rewrites every `*IdRef::PendingInScheduled`
-// into `*IdRef::Existing { id, generation }` using the referenced
-// handle's stored `IdMappings`. Unresolvable refs (unknown handle,
-// non-Applied terminal state, `op_index` out of range, kind mismatch)
-// surface as per-op `UnresolvedHandle` failures; the containing op is
-// filtered from the effective batch by `apply_single_mutation`.
-//
-// Why it runs *before* `collect_wire_validation_failures`: after the
-// rewrite, cross-batch refs look identical to any other `Existing`
-// ref, so the wire validator's generation check covers them
-// uniformly. A race where the referenced entity was removed between
-// the creating batch's apply and the referencing batch's apply
-// surfaces here as a normal `StaleRef`, not as `UnresolvedHandle`.
+// The resolver itself lives in [`factory_protocol::resolver`] so both
+// server and client can run the same code against their own
+// handle-mappings mirror (Path A lockstep). The server's view bridges
+// the full per-handle lifecycle enum (`HandleIndexEntry`) to the
+// trait's narrower `Applied { Segment(..) }` projection.
 
-/// Rewrites `PendingInScheduled` refs to `Existing` where possible.
-/// Returns `(resolved_ops, per_op_failures)` — the caller filters ops
-/// in `per_op_failures` out of the effective batch.
-///
-/// Fast path: batches without any `PendingInScheduled` ref (the common
-/// case — most submissions don't use cross-batch refs) return
-/// `(ops.to_vec(), Vec::new())` without walking ref structure. The
-/// clone is still one allocation per op, but it skips the
-/// per-variant dispatch in `rewrite_op_refs`.
-fn resolve_cross_batch_refs(
-    ops: &[MutationOp],
-    handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
-) -> (Vec<MutationOp>, Vec<(u32, MutationErrorKind)>) {
-    if !has_cross_batch_refs(ops) {
-        return (ops.to_vec(), Vec::new());
-    }
-    let mut resolved = Vec::with_capacity(ops.len());
-    let mut failures: Vec<(u32, MutationErrorKind)> = Vec::new();
-    for (i, op) in ops.iter().enumerate() {
-        let mut op = op.clone();
-        let mut failed = false;
-        let op_idx = i as u32;
-        rewrite_op_refs(&mut op, op_idx, handle_index, &mut failures, &mut failed);
-        resolved.push(op);
-        // Note: we always push (even failed ops) so op_index stays
-        // stable; the caller filters on `unresolved_op_indices`.
-    }
-    (resolved, failures)
-}
+/// Narrow read-only view over the server's handle index, adapting it to
+/// the [`factory_protocol::resolver::HandleMappingLookup`] trait. Wraps
+/// `&HashMap<_, _>` rather than implementing the trait on the raw map
+/// directly (orphan rule: both `HashMap` and `ScheduledMutationHandle`
+/// are foreign; `HandleIndexEntry` alone doesn't satisfy coherence).
+struct HandleIndexView<'a>(&'a HashMap<ScheduledMutationHandle, HandleIndexEntry>);
 
-/// Cheap pre-scan for `PendingInScheduled` refs. Returns true iff any op
-/// carries a cross-batch ref that the resolver needs to rewrite.
-fn has_cross_batch_refs(ops: &[MutationOp]) -> bool {
-    ops.iter().any(op_has_cross_batch_ref)
-}
-
-fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
-    fn is_cb_factory(r: &FactoryIdRef) -> bool {
-        matches!(r, FactoryIdRef::PendingInScheduled { .. })
-    }
-    fn is_cb_storage(r: &StorageIdRef) -> bool {
-        matches!(r, StorageIdRef::PendingInScheduled { .. })
-    }
-    fn is_cb_router(r: &RouterIdRef) -> bool {
-        matches!(r, RouterIdRef::PendingInScheduled { .. })
-    }
-    fn is_cb_belt(r: &BeltIdRef) -> bool {
-        matches!(r, BeltIdRef::PendingInScheduled { .. })
-    }
-    fn is_cb_station(r: &StationIdRef) -> bool {
-        matches!(r, StationIdRef::PendingInScheduled { .. })
-    }
-    fn is_cb_fluid_node(r: &FluidNodeIdRef) -> bool {
-        matches!(r, FluidNodeIdRef::PendingInScheduled { .. })
-    }
-    fn is_cb_fluid_tank(r: &FluidTankIdRef) -> bool {
-        matches!(r, FluidTankIdRef::PendingInScheduled { .. })
-    }
-    fn is_cb_source(r: &PassiveFluidSourceIdRef) -> bool {
-        matches!(r, PassiveFluidSourceIdRef::PendingInScheduled { .. })
-    }
-    fn is_cb_buffered(n: &BufferedNodeRef) -> bool {
-        matches!(
-            n,
-            BufferedNodeRef::ScheduledFactory { .. }
-                | BufferedNodeRef::ScheduledStorage { .. }
-                | BufferedNodeRef::ScheduledStationSlot { .. }
-        )
-    }
-    fn endpoint_has_cb(ep: &BeltEndpointRef) -> bool {
-        let target = match ep {
-            BeltEndpointRef::Dangling => return false,
-            BeltEndpointRef::Connected(t) => t,
-        };
-        match target {
-            ConnectionTarget::Buffered { node, .. } => is_cb_buffered(node),
-            ConnectionTarget::Router { router, .. } => is_cb_router(router),
+impl factory_protocol::resolver::HandleMappingLookup for HandleIndexView<'_> {
+    fn get_applied_mappings(&self, handle: ScheduledMutationHandle) -> Option<&IdMappings> {
+        match self.0.get(&handle) {
+            Some(HandleIndexEntry::Applied {
+                mappings: AppliedMappings::Segment(m),
+                ..
+            }) => Some(m),
+            _ => None,
         }
-    }
-    match op {
-        MutationOp::AddFactory { .. }
-        | MutationOp::AddStorage { .. }
-        | MutationOp::AddRouter { .. }
-        | MutationOp::AddStation { .. }
-        | MutationOp::AddFluidNode
-        | MutationOp::AddPassiveFluidSource { .. } => false,
-        MutationOp::RemoveFactory { factory, .. }
-        | MutationOp::SetFactoryRecipe { factory, .. }
-        | MutationOp::ClearFactoryRecipe { factory }
-        | MutationOp::ResizeFactoryBuffers { factory, .. }
-        | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
-        | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::DisconnectFluidOutput { factory, .. } => is_cb_factory(factory),
-        MutationOp::RemoveStorage { storage, .. } => is_cb_storage(storage),
-        MutationOp::RemoveRouter { router, .. } => is_cb_router(router),
-        MutationOp::RemoveStation { station, .. } => is_cb_station(station),
-        MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
-            is_cb_belt(belt)
-        }
-        MutationOp::ConnectBeltToRouter { belt, router, .. } => {
-            is_cb_belt(belt) || is_cb_router(router)
-        }
-        MutationOp::RemoveFluidNode { node } | MutationOp::AddTank { node, .. } => {
-            is_cb_fluid_node(node)
-        }
-        MutationOp::ConnectFluidNodes { a, b } | MutationOp::DisconnectFluidNodes { a, b } => {
-            is_cb_fluid_node(a) || is_cb_fluid_node(b)
-        }
-        MutationOp::RemoveTank { tank } => is_cb_fluid_tank(tank),
-        MutationOp::RemovePassiveFluidSource { source }
-        | MutationOp::DetachPassiveFluidSource { source } => is_cb_source(source),
-        MutationOp::AttachPassiveFluidSource { source, node } => {
-            is_cb_source(source) || is_cb_fluid_node(node)
-        }
-        MutationOp::ConnectFluidInput { factory, node, .. }
-        | MutationOp::ConnectFluidOutput { factory, node, .. } => {
-            is_cb_factory(factory) || is_cb_fluid_node(node)
-        }
-        MutationOp::AddEdge { spec } => endpoint_has_cb(&spec.from) || endpoint_has_cb(&spec.to),
-    }
-}
-
-/// Looks up a cross-batch ref in the handle index and returns the
-/// (id, generation) for rewriting, or an `UnresolvedHandle` error.
-///
-/// The closure `project` extracts the kind-specific `(pending_index,
-/// real_id, generation)` list from the referenced handle's
-/// `IdMappings`.
-// NOTE on kind tagging: `IdMappings` stores one slice per entity kind
-// (`factories`, `storages`, `routers`, `belts`, `stations`,
-// `fluid_nodes`, `fluid_tanks`, `fluid_sources`), and `op_index` names
-// the N-th `Add{Kind}` op of that specific kind in the referenced
-// batch. A kind mismatch — e.g. wire ref is `FactoryIdRef::PendingInScheduled`
-// but `op_index` was the 0-th `AddRouter` — resolves against `factories`
-// and misses, surfacing as the same `UnresolvedHandle { op_index }`
-// failure as a genuine out-of-range `op_index`. This is intentional:
-// clients have no business distinguishing the two failure modes — both
-// mean "the cross-batch ref doesn't name what you thought it did."
-// The caller's `project` closure locks the kind in on the server
-// side so there's no risk of mis-resolving across kinds.
-fn resolve_by_handle<ID: Copy + std::fmt::Debug>(
-    handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
-    handle: ScheduledMutationHandle,
-    op_index: u16,
-    kind: WireRefKind,
-    project: impl Fn(&IdMappings) -> &[(u16, ID, u16)],
-) -> Result<(ID, u16), MutationErrorKind> {
-    match handle_index.get(&handle) {
-        Some(HandleIndexEntry::Applied {
-            mappings: AppliedMappings::Segment(m),
-            ..
-        }) => {
-            for (pi, id, generation) in project(m) {
-                if *pi == op_index {
-                    return Ok((*id, *generation));
-                }
-            }
-            Err(MutationErrorKind::UnresolvedHandle {
-                handle,
-                op_index,
-                kind,
-            })
-        }
-        // Not-Applied states (Scheduled, Failed, not in index,
-        // Applied-but-wrong-family) all surface the same per-op
-        // failure — the caller can't resolve any of them.
-        _ => Err(MutationErrorKind::UnresolvedHandle {
-            handle,
-            op_index,
-            kind,
-        }),
-    }
-}
-
-macro_rules! rewrite_ref {
-    ($r:expr, $kind:expr, $op_idx:expr, $handle_index:expr, $failures:expr, $failed:expr,
-     $wire_ty:ident, $id_ty:ty, $project:expr) => {{
-        // Short-circuit on prior failure in the same op: ops like
-        // `ConnectBeltToRouter` or `AddEdge` carry multiple refs; once
-        // one fails the op is already destined for
-        // `unresolved_op_indices`, and we don't want duplicate
-        // `(op_idx, UnresolvedHandle)` entries in `operation_failures`.
-        if !*$failed {
-            if let $wire_ty::PendingInScheduled { handle, op_index } = *$r {
-                match resolve_by_handle::<$id_ty>($handle_index, handle, op_index, $kind, $project)
-                {
-                    Ok((id, generation)) => {
-                        *$r = $wire_ty::Existing { id, generation };
-                    }
-                    Err(kind) => {
-                        $failures.push(($op_idx, kind));
-                        *$failed = true;
-                    }
-                }
-            }
-        }
-    }};
-}
-
-fn rewrite_op_refs(
-    op: &mut MutationOp,
-    op_idx: u32,
-    handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
-    failures: &mut Vec<(u32, MutationErrorKind)>,
-    failed: &mut bool,
-) {
-    use factory_types::{
-        BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId, StationId,
-        StorageId,
-    };
-    match op {
-        MutationOp::AddFactory { .. }
-        | MutationOp::AddStorage { .. }
-        | MutationOp::AddRouter { .. }
-        | MutationOp::AddStation { .. }
-        | MutationOp::AddFluidNode
-        | MutationOp::AddPassiveFluidSource { .. } => {
-            // No refs to rewrite.
-        }
-        MutationOp::RemoveFactory { factory, .. }
-        | MutationOp::SetFactoryRecipe { factory, .. }
-        | MutationOp::ClearFactoryRecipe { factory }
-        | MutationOp::ResizeFactoryBuffers { factory, .. }
-        | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
-        | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::DisconnectFluidOutput { factory, .. } => {
-            rewrite_ref!(
-                factory,
-                WireRefKind::Factory,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                FactoryIdRef,
-                FactoryId,
-                |m: &IdMappings| m.factories.as_slice()
-            );
-        }
-        MutationOp::RemoveStorage { storage, .. } => {
-            rewrite_ref!(
-                storage,
-                WireRefKind::Storage,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                StorageIdRef,
-                StorageId,
-                |m: &IdMappings| m.storages.as_slice()
-            );
-        }
-        MutationOp::RemoveRouter { router, .. } => {
-            rewrite_ref!(
-                router,
-                WireRefKind::Router,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                RouterIdRef,
-                RouterId,
-                |m: &IdMappings| m.routers.as_slice()
-            );
-        }
-        MutationOp::RemoveStation { station, .. } => {
-            rewrite_ref!(
-                station,
-                WireRefKind::Station,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                StationIdRef,
-                StationId,
-                |m: &IdMappings| m.stations.as_slice()
-            );
-        }
-        MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
-            rewrite_ref!(
-                belt,
-                WireRefKind::Belt,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                BeltIdRef,
-                BeltId,
-                |m: &IdMappings| m.belts.as_slice()
-            );
-        }
-        MutationOp::ConnectBeltToRouter { belt, router, .. } => {
-            rewrite_ref!(
-                belt,
-                WireRefKind::Belt,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                BeltIdRef,
-                BeltId,
-                |m: &IdMappings| m.belts.as_slice()
-            );
-            rewrite_ref!(
-                router,
-                WireRefKind::Router,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                RouterIdRef,
-                RouterId,
-                |m: &IdMappings| m.routers.as_slice()
-            );
-        }
-        MutationOp::RemoveFluidNode { node } | MutationOp::AddTank { node, .. } => {
-            rewrite_ref!(
-                node,
-                WireRefKind::FluidNode,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                FluidNodeIdRef,
-                FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
-            );
-        }
-        MutationOp::ConnectFluidNodes { a, b } | MutationOp::DisconnectFluidNodes { a, b } => {
-            rewrite_ref!(
-                a,
-                WireRefKind::FluidNode,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                FluidNodeIdRef,
-                FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
-            );
-            rewrite_ref!(
-                b,
-                WireRefKind::FluidNode,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                FluidNodeIdRef,
-                FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
-            );
-        }
-        MutationOp::RemoveTank { tank } => {
-            rewrite_ref!(
-                tank,
-                WireRefKind::FluidTank,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                FluidTankIdRef,
-                FluidTankId,
-                |m: &IdMappings| m.fluid_tanks.as_slice()
-            );
-        }
-        MutationOp::RemovePassiveFluidSource { source }
-        | MutationOp::DetachPassiveFluidSource { source } => {
-            rewrite_ref!(
-                source,
-                WireRefKind::PassiveFluidSource,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                PassiveFluidSourceIdRef,
-                PassiveFluidSourceId,
-                |m: &IdMappings| m.fluid_sources.as_slice()
-            );
-        }
-        MutationOp::AttachPassiveFluidSource { source, node } => {
-            rewrite_ref!(
-                source,
-                WireRefKind::PassiveFluidSource,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                PassiveFluidSourceIdRef,
-                PassiveFluidSourceId,
-                |m: &IdMappings| m.fluid_sources.as_slice()
-            );
-            rewrite_ref!(
-                node,
-                WireRefKind::FluidNode,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                FluidNodeIdRef,
-                FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
-            );
-        }
-        MutationOp::ConnectFluidInput { factory, node, .. }
-        | MutationOp::ConnectFluidOutput { factory, node, .. } => {
-            rewrite_ref!(
-                factory,
-                WireRefKind::Factory,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                FactoryIdRef,
-                FactoryId,
-                |m: &IdMappings| m.factories.as_slice()
-            );
-            rewrite_ref!(
-                node,
-                WireRefKind::FluidNode,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                FluidNodeIdRef,
-                FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
-            );
-        }
-        MutationOp::AddEdge { spec } => {
-            rewrite_edge_spec(spec, op_idx, handle_index, failures, failed);
-        }
-    }
-}
-
-fn rewrite_edge_spec(
-    spec: &mut factory_core::world::PendingEdgeSpec,
-    op_idx: u32,
-    handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
-    failures: &mut Vec<(u32, MutationErrorKind)>,
-    failed: &mut bool,
-) {
-    rewrite_endpoint(&mut spec.from, op_idx, handle_index, failures, failed);
-    rewrite_endpoint(&mut spec.to, op_idx, handle_index, failures, failed);
-}
-
-fn rewrite_endpoint(
-    ep: &mut BeltEndpointRef,
-    op_idx: u32,
-    handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
-    failures: &mut Vec<(u32, MutationErrorKind)>,
-    failed: &mut bool,
-) {
-    use factory_types::RouterId;
-    let target = match ep {
-        BeltEndpointRef::Dangling => return,
-        BeltEndpointRef::Connected(t) => t,
-    };
-    match target {
-        ConnectionTarget::Buffered { node, .. } => {
-            rewrite_buffered_node(node, op_idx, handle_index, failures, failed);
-        }
-        ConnectionTarget::Router { router, .. } => {
-            rewrite_ref!(
-                router,
-                WireRefKind::Router,
-                op_idx,
-                handle_index,
-                failures,
-                failed,
-                RouterIdRef,
-                RouterId,
-                |m: &IdMappings| m.routers.as_slice()
-            );
-        }
-    }
-}
-
-fn rewrite_buffered_node(
-    node: &mut BufferedNodeRef,
-    op_idx: u32,
-    handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
-    failures: &mut Vec<(u32, MutationErrorKind)>,
-    failed: &mut bool,
-) {
-    use factory_types::{FactoryId, StationId, StorageId};
-    // Mirror `rewrite_ref!`'s short-circuit — an `AddEdge`'s pair of
-    // endpoint refs share an op_idx; first failure wins.
-    if *failed {
-        return;
-    }
-    match *node {
-        BufferedNodeRef::ScheduledFactory { handle, op_index } => {
-            match resolve_by_handle::<FactoryId>(
-                handle_index,
-                handle,
-                op_index,
-                WireRefKind::Factory,
-                |m: &IdMappings| m.factories.as_slice(),
-            ) {
-                Ok((id, generation)) => {
-                    *node = BufferedNodeRef::ExistingFactory { id, generation };
-                }
-                Err(kind) => {
-                    failures.push((op_idx, kind));
-                    *failed = true;
-                }
-            }
-        }
-        BufferedNodeRef::ScheduledStorage { handle, op_index } => {
-            match resolve_by_handle::<StorageId>(
-                handle_index,
-                handle,
-                op_index,
-                WireRefKind::Storage,
-                |m: &IdMappings| m.storages.as_slice(),
-            ) {
-                Ok((id, generation)) => {
-                    *node = BufferedNodeRef::ExistingStorage { id, generation };
-                }
-                Err(kind) => {
-                    failures.push((op_idx, kind));
-                    *failed = true;
-                }
-            }
-        }
-        BufferedNodeRef::ScheduledStationSlot {
-            handle,
-            op_index,
-            slot,
-        } => {
-            match resolve_by_handle::<StationId>(
-                handle_index,
-                handle,
-                op_index,
-                WireRefKind::Station,
-                |m: &IdMappings| m.stations.as_slice(),
-            ) {
-                Ok((id, generation)) => {
-                    *node = BufferedNodeRef::ExistingStationSlot {
-                        id,
-                        slot,
-                        generation,
-                    };
-                }
-                Err(kind) => {
-                    failures.push((op_idx, kind));
-                    *failed = true;
-                }
-            }
-        }
-        // Existing* / Pending* already resolved or not cross-batch.
-        _ => {}
     }
 }
 
 fn apply_single_mutation(
     universe: &mut Universe,
     handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
-    mutation: &ScheduledMutation,
+    mutation: ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
+    let ScheduledMutation {
+        wire,
+        originator: _,
+    } = mutation;
+    let MutationScheduled {
+        request_id,
+        handle,
+        segment_id,
+        operations,
+        operation_metadata,
+        ..
+    } = wire;
+
+    // `AppliedMutation.operations` echoes the pre-rewrite ops back to
+    // clients so each participant can run the resolver independently
+    // against its own mirror (Path A lockstep). Clone once here so
+    // `operations` can be rewritten in place below without losing the
+    // pre-rewrite form.
+    let broadcast_operations = operations.clone();
+    let mut operations = operations;
+
     // Phase 9b B3 — cross-batch resolver pre-pass. Walks every op's
     // ref fields; for each `PendingInScheduled { handle, op_index }`,
     // looks up the referenced handle in the index and rewrites the ref
     // to `Existing { id, generation }` using the stored `IdMappings`.
     // Unresolvable refs surface as per-op `UnresolvedHandle` failures
     // and the containing op is filtered from the effective batch.
-    let (resolved_ops, unresolved_failures) =
-        resolve_cross_batch_refs(&mutation.wire.operations, handle_index);
+    let unresolved_failures = factory_protocol::resolver::resolve_cross_batch_refs(
+        &mut operations,
+        &HandleIndexView(handle_index),
+    );
     let unresolved_op_indices: std::collections::HashSet<usize> = unresolved_failures
         .iter()
         .map(|(idx, _)| *idx as usize)
@@ -2947,11 +2450,9 @@ fn apply_single_mutation(
     // the wire path's contract is to apply what succeeds and report
     // per-op failures. A single stale ref must not abort the whole batch.
     //
-    // Validator runs against `resolved_ops` so cross-batch refs that
-    // we just rewrote into `Existing { id, generation }` get their
-    // generation claim checked exactly like any other `Existing` ref.
-    let wire_failures =
-        collect_wire_validation_failures(universe, mutation.wire.segment_id, &resolved_ops);
+    // Validator runs against the now-rewritten ops so cross-batch refs
+    // get their generation claim checked like any other `Existing` ref.
+    let wire_failures = collect_wire_validation_failures(universe, segment_id, &operations);
 
     // `SegmentMissing` is not a per-op failure; it aborts regardless.
     if wire_failures
@@ -2960,7 +2461,7 @@ fn apply_single_mutation(
     {
         return Err(wire_validation_error_to_kind(
             WireValidationError::SegmentMissing,
-            mutation.wire.segment_id,
+            segment_id,
         ));
     }
 
@@ -2976,19 +2477,31 @@ fn apply_single_mutation(
         .copied()
         .collect();
 
-    // Filter ops to just the non-stale, resolved ones. The wire IR's
-    // pending numbering is by kind (`PendingFactoryId(N)` = N-th
-    // `AddFactory`), and neither stale-ref nor cross-batch-unresolved
-    // filtering can strike an `Add*` op (those carry no refs to
-    // validate), so filtering doesn't shift pending IDs.
-    let effective_ops: Vec<MutationOp> = resolved_ops
+    // Filter ops to just the non-stale, resolved ones.
+    //
+    // Pending-ID numbering caveat: wire pending IDs are per-kind
+    // (`PendingFactoryId(N)` = N-th `AddFactory` in the batch). Most
+    // `Add*` variants carry no refs to validate, so filtering can't
+    // strike them — pending IDs stay aligned. The exceptions are
+    // `AddEdge` (endpoint refs) and `AddTank` (fluid-node ref): the
+    // resolver *does* match those variants in `op_has_cross_batch_ref`
+    // (`factory_protocol::resolver`), so an unresolvable cross-batch ref
+    // on either will drop the op, shifting `PendingBeltId` /
+    // `PendingFluidTankId` numbering for every subsequent op that
+    // references them. Fix is tracked as followup item 1.1 in
+    // `.tmp/phase-9b-followups.md` (remap `Pending(N)` refs after the
+    // filter) — not done here because it belongs with the filter step,
+    // not the resolver move. Any NEW wire op that carries refs on its
+    // `Add*` variant must either update that remap or live with a
+    // known silent-renumbering hazard on partial failure.
+    let effective_ops: Vec<MutationOp> = operations
         .into_iter()
         .enumerate()
         .filter(|(i, _)| !stale_op_indices.contains(i) && !unresolved_op_indices.contains(i))
         .map(|(_, op)| op)
         .collect();
 
-    let result = universe.mutate_segment(mutation.wire.segment_id, |m| {
+    let result = universe.mutate_segment(segment_id, |m| {
         apply_ops_to_mutation(m, &effective_ops);
     });
 
@@ -3000,17 +2513,14 @@ fn apply_single_mutation(
         Some(Err(cf)) => (cf.partial_result, cf.failures),
         None => {
             return Err(MutationErrorKind::NodeNotFound {
-                description: format!(
-                    "segment {:?} not found at apply time",
-                    mutation.wire.segment_id
-                ),
+                description: format!("segment {:?} not found at apply time", segment_id),
             });
         }
     };
 
     // Fire the sink before extracting id_mappings/item_loss.
-    cache_sink(mutation.wire.segment_id, &commit_result);
-    let id_mappings = build_id_mappings(&commit_result);
+    cache_sink(segment_id, &commit_result);
+    let id_mappings = factory_protocol::mutation::build_id_mappings(&commit_result);
     // Collect per-op failures from both sources: wire-validation stale
     // refs (pre-pass) and builder-time commit failures (direct errors +
     // dependency cascades).
@@ -3053,10 +2563,11 @@ fn apply_single_mutation(
         )
     }));
     Ok(AppliedMutation {
-        request_id: mutation.wire.request_id,
-        segment_id: mutation.wire.segment_id,
-        operations: mutation.wire.operations.clone(),
-        operation_metadata: mutation.wire.operation_metadata.clone(),
+        request_id,
+        handle,
+        segment_id,
+        operations: broadcast_operations,
+        operation_metadata,
         id_mappings,
         item_loss: commit_result.item_loss,
         operation_failures,
@@ -3068,9 +2579,13 @@ fn collect_incoming_flights(_segments: &[SegmentId]) -> Vec<DroneFlightSchedule>
     vec![]
 }
 
-/// Liveness enforcement: check all clients against [`LIVENESS_TIMEOUT_TICKS`]
-/// and [`RESYNC_TIMEOUT`], emit `DisconnectClient` for those that have
-/// gone silent. No speculative resync — resync is strictly client-initiated
+/// Liveness enforcement: check all clients against
+/// [`LIVENESS_TIMEOUT_TICKS`] and emit `DisconnectClient` for those that
+/// have gone silent. Single drift formula regardless of sync state:
+/// `AwaitingResync` clients had their `acked_tick` reset to the
+/// snapshot-send tick in [`handle_client_request_resync_impl`], so the
+/// grace window for snapshot-apply flows through the same liveness
+/// check. No speculative resync — resync is strictly client-initiated
 /// via [`ServerInput::ClientRequestResync`].
 fn check_client_drift_impl(
     _universe: &Universe,
@@ -3081,38 +2596,22 @@ fn check_client_drift_impl(
 
     for (&handle, state) in &server.clients {
         let drift = current.saturating_sub(state.acked_tick);
-        match state.sync_state {
-            ClientSyncState::Healthy => {
-                if drift > LIVENESS_TIMEOUT_TICKS {
-                    warn!(
-                        "Client {:?} silent for {} ticks, exceeding liveness timeout {}; \
-                         disconnecting",
-                        handle, drift, LIVENESS_TIMEOUT_TICKS
-                    );
-                    outputs.push(ServerOutput::DisconnectClient {
-                        client: handle,
-                        reason: format!(
-                            "liveness timeout: no ack within {} ticks",
-                            LIVENESS_TIMEOUT_TICKS
-                        ),
-                    });
-                }
-            }
-            ClientSyncState::AwaitingResync => {
-                if let Some(sent_at) = state.resync_sent_at
-                    && current.saturating_sub(sent_at) > RESYNC_TIMEOUT
-                {
-                    warn!(
-                        "Client {:?} failed to ack resync snapshot within {} ticks, \
-                         disconnecting",
-                        handle, RESYNC_TIMEOUT
-                    );
-                    outputs.push(ServerOutput::DisconnectClient {
-                        client: handle,
-                        reason: format!("resync timeout: no ack within {} ticks", RESYNC_TIMEOUT),
-                    });
-                }
-            }
+        if drift > LIVENESS_TIMEOUT_TICKS {
+            let reason_detail = match state.sync_state {
+                ClientSyncState::Healthy => "no ack",
+                ClientSyncState::AwaitingResync => "no post-snapshot ack",
+            };
+            warn!(
+                "Client {:?} silent for {} ticks ({}), exceeding liveness timeout {}; \
+                 disconnecting",
+                handle, drift, reason_detail, LIVENESS_TIMEOUT_TICKS
+            );
+            outputs.push(ServerOutput::DisconnectClient {
+                client: handle,
+                reason: format!(
+                    "liveness timeout: {reason_detail} within {LIVENESS_TIMEOUT_TICKS} ticks",
+                ),
+            });
         }
     }
 
@@ -3133,110 +2632,6 @@ fn check_client_drift_impl(
     }
 
     outputs
-}
-
-/// Build `IdMappings` from a `CommitResult`, pairing each real id with the
-/// generation the sidecar held at allocation time.
-///
-/// Missing generations (shouldn't happen post-Phase 3 but defensive) fall
-/// back to 0 so a client that never reused the slot still validates.
-fn build_id_mappings(result: &CommitResult) -> IdMappings {
-    // Every pending id in a `{kind}_id_map` must have a matching entry in
-    // `{kind}_generations`, populated in the same `add_*_to_segment`
-    // helper. A missing entry is a bug — it produces wire `IdMappings` with
-    // `generation = 0` that clients would then cite in subsequent wire
-    // ops, defeating ABA validation the moment the slot is reused. Loud
-    // panic so the test suite catches drift; defensive `unwrap_or(0)` was
-    // the silent failure mode.
-    const MISSING_GEN: &str = "pending id in id_map has no matching generations entry";
-    IdMappings {
-        factories: result
-            .factory_id_map
-            .iter()
-            .map(|(pending, actual)| {
-                let generation = *result.factory_generations.get(pending).expect(MISSING_GEN);
-                (pending.0, *actual, generation)
-            })
-            .collect(),
-        storages: result
-            .storage_id_map
-            .iter()
-            .map(|(pending, actual)| {
-                let generation = *result.storage_generations.get(pending).expect(MISSING_GEN);
-                (pending.0, *actual, generation)
-            })
-            .collect(),
-        routers: result
-            .router_id_map
-            .iter()
-            .map(|(pending, actual)| {
-                let generation = *result.router_generations.get(pending).expect(MISSING_GEN);
-                (pending.0, *actual, generation)
-            })
-            .collect(),
-        belts: result
-            .belt_id_map
-            .iter()
-            .map(|(pending, actual)| {
-                let generation = *result.belt_generations.get(pending).expect(MISSING_GEN);
-                (pending.0, *actual, generation)
-            })
-            .collect(),
-        stations: result
-            .station_id_map
-            .iter()
-            .map(|(pending, actual)| {
-                let generation = *result.station_generations.get(pending).expect(MISSING_GEN);
-                (pending.0, *actual, generation)
-            })
-            .collect(),
-        fluid_nodes: result
-            .fluid_node_id_map
-            .iter()
-            .map(|(pending, actual)| {
-                // Fluid nodes: no per-slot sidecar yet; the
-                // `fluid_node_generations` value is always 0 today. The
-                // `expect` still fires if a future code path forgets to
-                // populate the parallel map (same invariant as other kinds).
-                let generation = *result
-                    .fluid_node_generations
-                    .get(pending)
-                    .expect(MISSING_GEN);
-                (pending.0, *actual, generation)
-            })
-            .collect(),
-        fluid_tanks: result
-            .fluid_tank_id_map
-            .iter()
-            .map(|(pending, actual)| {
-                // Fluid tanks: first fluid-kind id map with a real
-                // per-slot sidecar (`FluidTankArrays.generations`). Clients
-                // cite this generation on subsequent wire ops that reference
-                // the tank — `validate_wire_ops` checks it via
-                // `Universe::validate_fluid_tank_ref`.
-                let generation = *result
-                    .fluid_tank_generations
-                    .get(pending)
-                    .expect(MISSING_GEN);
-                (pending.0, *actual, generation)
-            })
-            .collect(),
-        fluid_sources: result
-            .fluid_source_id_map
-            .iter()
-            .map(|(pending, actual)| {
-                // Passive fluid sources: second fluid-kind id map with a
-                // real sidecar (`PassiveFluidSourceArrays.generations`).
-                // Consumed by `{Remove,Attach,Detach}PassiveFluidSource`
-                // via `Universe::validate_passive_fluid_source_ref`.
-                let generation = *result
-                    .fluid_source_generations
-                    .get(pending)
-                    .expect(MISSING_GEN);
-                (pending.0, *actual, generation)
-            })
-            .collect(),
-    }
 }
 
 /// Convert a wire-validation failure into a protocol `MutationErrorKind`.
@@ -3375,11 +2770,13 @@ mod tests {
                 snapshot,
                 pending_mutations,
                 pending_power_topology,
+                handle_id_mappings,
             } => {
                 assert_eq!(*client, ClientHandle(1));
                 assert_eq!(snapshot.current_tick, 0);
                 assert!(pending_mutations.is_empty());
                 assert!(pending_power_topology.is_empty());
+                assert!(handle_id_mappings.is_empty());
             }
             _ => panic!("Expected SendUniverseSnapshot"),
         }
@@ -4684,7 +4081,12 @@ mod tests {
     }
 
     #[test]
-    fn handle_index_gc_on_ack() {
+    fn handle_index_gc_on_tick() {
+        // Handle-index GC is now per-tick against a shared
+        // `LIVENESS_TIMEOUT_TICKS` retention window (was ack-driven
+        // before review 1.2). Verify: an applied handle survives
+        // ticks within the window and gets pruned once we advance
+        // past it.
         let (mut subsystem, segment_id, _cfg) = setup_with_segment();
 
         let outputs = subsystem.process(ServerInput::ClientMutation {
@@ -4703,21 +4105,34 @@ mod tests {
         };
 
         let _ = subsystem.force_tick();
-        // Applied state retained until originator acks past applied_at_tick.
         assert!(matches!(
             subsystem.sidecar().handle_index_entry(handle),
             Some(HandleIndexEntry::Applied { .. })
         ));
 
-        // Force-tick advanced to tick 1; entry's applied_at_tick is 1.
-        // Ack tick 1 → entry should GC.
+        // Still within retention window (< LIVENESS_TIMEOUT_TICKS past
+        // applied_at_tick). Even with acks, the entry stays.
         subsystem.process(ServerInput::ClientTickAck {
             client: ClientHandle(1),
             tick: 1,
         });
         assert!(
+            matches!(
+                subsystem.sidecar().handle_index_entry(handle),
+                Some(HandleIndexEntry::Applied { .. })
+            ),
+            "retention window protects the entry regardless of ack state"
+        );
+
+        // Advance past the retention window. GC runs at the end of
+        // `execute_tick_impl`, so ticking forward past
+        // `LIVENESS_TIMEOUT_TICKS` drops the entry.
+        for _ in 0..(factory_protocol::LIVENESS_TIMEOUT_TICKS + 2) {
+            let _ = subsystem.force_tick();
+        }
+        assert!(
             subsystem.sidecar().handle_index_entry(handle).is_none(),
-            "GC on ack should drop terminal entries past applied_at_tick"
+            "tick-based GC should drop terminal entries past retention window"
         );
     }
 
