@@ -25,9 +25,9 @@
 //!    + `tick()` + `world(sole).factory_status(f)` succeeds end-to-end through
 //!      the new facade with no flat-method fallback.
 //!
-//! See `.tmp/phase4-session-log.md` for the multi-session implementation
-//! trail and `.tmp/api-design-original.md` §A.2 for the observation-decoupling
-//! design rationale.
+//! See `.tmp/api-design-refactor.md` (the living design doc) for the
+//! observation-decoupling rationale and the Phase 4 status row for the
+//! multi-session implementation trail.
 
 use factory_client::factory_core::power::PowerNodeError;
 use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};

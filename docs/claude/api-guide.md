@@ -24,12 +24,13 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
 | Single-process / game engine integration | `factory-host` | `ListenHost::new()`, `tick(inputs)`, `services_mut().belt_cache_mut(seg)` |
-| All mutations (game client) | `NetworkedClient` | `client.world_mut(w)?.mutate_segment(...)`, `client.world_mut(w)?.add_power_node()`, `client.world_mut(w)?.add_segment(seg)` |
+| All mutations (game client) | `NetworkedClient` | `client.world_mut(w)?.mutate_segment(...)`, `client.world_mut(w)?.mutations().request_power_topology(ops, metadata)`, `client.world_mut(w)?.add_segment(seg)` |
 | Add/remove segments | `NetworkedClient` | `client.world_mut(w)?.add_segment(seg)`, `client.world_mut(w)?.insert_segment(id, seg)`, `client.world_mut(w)?.remove_segment(id)` |
-| Power infrastructure | `NetworkedClient` | `client.world_mut(w)?.add_power_node()`, `client.world_mut(w)?.add_passive_generator(...)`, `client.world_mut(w)?.attach_passive_generator(...)` |
+| Power infrastructure (wire) | `NetworkedClient` | `client.world_mut(w)?.mutations().request_power_topology(vec![PowerTopologyOp::AddPowerNode, PowerTopologyOp::AddPassiveGenerator { .. }, PowerTopologyOp::AttachPassiveGenerator { .. }], metadata)` |
+| Power infrastructure (listen-host setup) | `ListenHost` | `client.add_power_node(w)`, `client.add_passive_generator(w, ...)`, `client.attach_passive_generator(id, node)` |
 | Fluid networks | `NetworkedClient` | `client.world_mut(w)?.add_fluid_node(seg, ...)`, `client.world_mut(w)?.connect_fluid_nodes(a, b)`, `client.world_mut(w)?.add_tank(node, cap)` |
 | Drone networks | `NetworkedClient` | `client.add_drone_network()` (session-scoped), `client.world_mut(w)?.set_station_coords(...)` |
-| Energy buffers | `NetworkedClient` | `client.world_mut(w)?.add_energy_buffer(cap)`, `client.world_mut(w)?.attach_energy_buffer(id, node)` |
+| Energy buffers | `NetworkedClient` | `client.world_mut(w)?.mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::AttachEnergyBuffer { id, node }], metadata)` |
 | Research accumulation | `NetworkedClient` | `client.drain_research()`, `client.research_points(rt)` (session-scoped, flat) |
 | Research caps | `NetworkedClient` | `client.set_research_cap(rt, n)`, `client.remove_research_cap(rt)`, `client.is_research_capped(rt)` (session-scoped, flat) |
 | Query entity counts | `NetworkedClient` | `client.world(w)?.factory_count(seg)`, `client.world(w)?.belt_count(seg)`, `client.world(w)?.storage_count(seg)` |
@@ -501,20 +502,10 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Add segment (auto-ID) | factory-client | `client.world_mut(world).unwrap().add_segment(seg)` |
 | Insert segment (fixed ID) | factory-client | `client.world_mut(world).unwrap().insert_segment(id, seg)` |
 | Remove segment | factory-client | `client.world_mut(world).unwrap().remove_segment(id)` |
-| Add power node | factory-client | `client.world_mut(world).unwrap().add_power_node()` → `PowerNodeId` |
-| Remove power node | factory-client | `client.world_mut(world).unwrap().remove_power_node(node)` |
-| Add generator | factory-client | `client.world_mut(world).unwrap().add_passive_generator(output_per_tick)` |
-| Attach generator | factory-client | `client.world_mut(node.world).unwrap().attach_passive_generator(id, node)` |
-| Detach generator | factory-client | `client.world_mut(world).unwrap().detach_passive_generator(id)` |
-| Remove generator | factory-client | `client.world_mut(world).unwrap().remove_passive_generator(id)` |
+| **Power topology (wire)** — game clients | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::...], metadata)` (see `PowerTopologyOp` variants: `AddPowerNode`, `RemovePowerNode`, `ConnectPowerNodes`, `DisconnectPowerNodes`, `AttachToPowerNode`, `DetachFromPower`, `AddPassiveGenerator`, `RemovePassiveGenerator`, `AttachPassiveGenerator`, `DetachPassiveGenerator`, `AddEnergyBuffer`, `RemoveEnergyBuffer`, `AttachEnergyBuffer`, `DetachEnergyBuffer`) |
+| **Power topology (listen-host setup)** — single-process | factory-host | `client.add_power_node(w)`, `client.remove_passive_generator(w, id)`, `client.add_passive_generator(w, out)`, `client.attach_passive_generator(id, node)`, `client.attach_to_power_node(entity, node)`, `client.detach_from_power(w, entity)`, `client.connect_power_nodes(a, b)`, `client.disconnect_power_nodes(a, b)` |
 | Add power cycle | factory-core | `universe.add_power_cycle(cycle)` |
-| Add cyclic generator | factory-client | `client.world_mut(world).unwrap().add_cyclic_generator(node, cycle_id, peak_power)` |
-| Remove cyclic generator | factory-client | `client.world_mut(world).unwrap().remove_cyclic_generator(id)` |
-| Add consumer | factory-client | `client.world_mut(world).unwrap().add_passive_consumer(power)` |
-| Remove consumer | factory-client | `client.world_mut(world).unwrap().remove_passive_consumer(id)` |
 | Mutate segment | factory-client | `client.world_mut(world).unwrap().mutate_segment(id, \|m\| { ... })` |
-| Attach to power | factory-client | `client.world_mut(node.world).unwrap().attach_to_power_node(entity, node)` |
-| Connect power nodes | factory-client | `client.world_mut(a.world).unwrap().connect_power_nodes(a, b)` |
 | Query power satisfaction | factory-client | `client.world(world).unwrap().power_satisfaction(network)` |
 | Query network stats | factory-client | `client.world(world).unwrap().network_stats(network)` |
 | Query node stats | factory-client | `client.world(node.world).unwrap().power_node_stats(node)` |
@@ -561,7 +552,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Fluid network stats | factory-client | `client.world(world).unwrap().fluid_network_stats(network)` |
 | Flush fluid network | factory-client | `client.world_mut(world).unwrap().flush_fluid_network(network)` |
 | **Fluid Nodes** | | |
-| Add fluid node | factory-client | `client.world_mut(world).unwrap().add_fluid_node(segment_id, spec, entity)` → `FluidNodeRef` |
+| Add fluid node | factory-client | `client.world_mut(world).unwrap().add_fluid_node(segment_id)` → `(FluidNodeRef, FluidNetworkRef)` |
 | Remove fluid node | factory-client | `client.world_mut(world).unwrap().remove_fluid_node(node)` |
 | Connect fluid nodes | factory-client | `client.world_mut(world).unwrap().connect_fluid_nodes(a, b)` |
 | Disconnect fluid nodes | factory-client | `client.world_mut(world).unwrap().disconnect_fluid_nodes(a, b)` |
@@ -595,10 +586,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Get station coords | factory-client | `client.world(world).unwrap().station_coords(station)` |
 | Set drone count | factory-client | `client.world_mut(world).unwrap().set_station_drone_count(station, mode, count)` |
 | **Energy Buffers** | | |
-| Add energy buffer | factory-client | `client.world_mut(world).unwrap().add_energy_buffer(capacity)` |
-| Remove energy buffer | factory-client | `client.world_mut(world).unwrap().remove_energy_buffer(id)` |
-| Attach energy buffer | factory-client | `client.world_mut(world).unwrap().attach_energy_buffer(id, node)` |
-| Detach energy buffer | factory-client | `client.world_mut(world).unwrap().detach_energy_buffer(id)` |
+| Energy buffer lifecycle (wire) | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::RemoveEnergyBuffer { id }, PowerTopologyOp::AttachEnergyBuffer { id, node }, PowerTopologyOp::DetachEnergyBuffer { id }], metadata)` |
 | Query buffer info | factory-client | `client.world(world).unwrap().energy_buffer_info(id)` |
 | Query buffer charge | factory-client | `client.world(world).unwrap().energy_buffer_charge(id)` |
 | **Rendering** | | |

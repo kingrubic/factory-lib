@@ -92,7 +92,7 @@ This is the deliberate inverse of classical lockstep, where the slowest client p
 - A client that's slightly behind catches up by simulating faster (it has more compute headroom because the simulation is the same code, just running on the local machine).
 - A client that's persistently behind enough to risk falling out of the broadcast window (`world_checksums` mismatch or liveness timeout) gets disconnected. Optionally a future enhancement: drop them to spectator first, give them a chance to recover.
 
-**Open**: liveness timeout values (`LIVENESS_TIMEOUT_TICKS`, `RESYNC_TIMEOUT_TICKS`) — currently arbitrary; should be calibrated against real-world residential RTT distributions before first multiplayer playtest. Also: spectator demotion as a softer fallback before outright disconnection. Not blocking initial multiplayer; can land as a hardening pass once the basic flow is shipping.
+**Open**: the single liveness timeout `LIVENESS_TIMEOUT_TICKS` (currently 480 ticks = 15s @ 32 TPS, defined in `factory-protocol`) should be calibrated against real-world residential RTT distributions before first multiplayer playtest. Also: spectator demotion as a softer fallback before outright disconnection. Not blocking initial multiplayer; can land as a hardening pass once the basic flow is shipping.
 
 ## Client-side prediction
 
@@ -134,7 +134,7 @@ Phase 2 of #67 (incremental cached hash with per-subsystem dirty tracking) is fi
 
 1. **Factory tickrate**: 16 TPS or 8 TPS? Pick before first multiplayer playtest.
 2. **RTT-observed floor** (folds into the Phase 8 `min_apply_latency` knob): land when a consumer needs it. Today `set_min_apply_latency(None)` means a 1-tick default; auto-derivation from `max_rtt_in_ticks` across healthy clients is deferred greenfield work. Not blocking initial multiplayer.
-3. **Liveness + resync timeout tuning**: current `LIVENESS_TIMEOUT_TICKS` / `RESYNC_TIMEOUT_TICKS` values are arbitrary. Calibrate against measured residential RTT distributions before first playtest.
+3. **Liveness timeout tuning**: current `LIVENESS_TIMEOUT_TICKS = 480` (15s @ 32 TPS) is a placeholder. Calibrate against measured residential RTT distributions before first playtest. Single timeout covers both Healthy and AwaitingResync drift (snapshot delivery resets `acked_tick` so the resync grace window flows through the same check).
 4. **Spectator demotion as a softer fallback before disconnect**: nice-to-have hardening pass.
 5. **Combat subsystem architecture**: not yet designed. Probably a sibling crate (`factory-combat`?) that owns its own state, ticks at 64 Hz, and uses the same `MutationRequest` channel to deliver settlement events into the factory `World`.
 6. **Pause / time controls in multiplayer**: server-authoritative, but UX needs thinking through (host-only? voted? paused-only-for-requestor?). Not blocking initial rollout.

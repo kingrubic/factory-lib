@@ -15,7 +15,7 @@ tests/
 ├── logistics/           # Belt + buffer interactions (backpressure, travel times, routers)
 ├── power/               # Power systems (fuel bootstrap, partial satisfaction)
 ├── production/          # Factory + buffer chains (factory_arrays, simple_chain, recipe_change)
-├── universe/               # Universe orchestration (orchestrator, fluid integration)
+├── world/                  # World orchestration (orchestrator, fluid integration, snapshots, station management, mutation integration)
 └── *.rs                 # Entry point files declaring submodules
 ```
 
@@ -26,6 +26,11 @@ Integration-style tests that need `pub(crate)` methods or internal helpers to se
 ```
 src/tests/
 ├── mod.rs               # Declares submodules
+├── belt/                # Belt integration tests needing pub(crate) access
+│   ├── connection_io.rs # Belt↔router/factory connection IO behavior
+│   ├── group_size.rs    # Belt group sizing
+│   ├── shrink_group.rs  # Group shrink on structural change
+│   └── travel_times.rs  # End-to-end travel-time verification
 ├── factory/             # Factory integration tests needing pub(crate) access
 │   ├── brownout.rs      # Power brownout scenarios (factory + power network interaction)
 │   ├── batch_execution.rs # Batch scheduling (classify, emit, consume-start)

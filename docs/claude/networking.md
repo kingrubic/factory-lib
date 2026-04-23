@@ -30,7 +30,7 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 4. **Unified broadcast** — server broadcasts `MutationScheduled` to all clients with an `origin: Client(ClientId) | Server` tag. Originator matches by `request_id` and treats it as its own ack; other clients queue the entry by `handle` for deterministic apply at `apply_at_tick`. Server-origin entries have no `request_id` to ack.
 5. **Deterministic local simulation** — clients simulate their assigned segments locally. The per-tick stream carries drone arrivals, mutation broadcasts, and the periodic checksum — not per-entity state deltas.
 6. **Client-initiated resync** — the server never speculates about drift-based snapshot delivery. Clients notice a checksum mismatch against the server's broadcast, emit `RequestResync`, and the server responds with a fresh `UniverseSnapshot`.
-7. **Liveness is a separate concern from resync** — a single hard timeout (`LIVENESS_TIMEOUT_TICKS`) on the last observed ack. No intermediate Drifting/NeedsResync states.
+7. **Liveness is a single hard timeout** (`LIVENESS_TIMEOUT_TICKS`, defined in `factory-protocol`, currently 480 ticks = 15s @ 32 TPS). Healthy and AwaitingResync clients share the same drift check; snapshot delivery resets `acked_tick = current` so the resyncing client gets a fresh window. No separate `RESYNC_TIMEOUT`, no intermediate Drifting/NeedsResync states.
 
 ## Protocol Messages (`factory-protocol`)
 
@@ -61,6 +61,8 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 
 Maps 1:1 to `SegmentMutation` API methods:
 
+Field types use `*IdRef` wire references (generation-validated at ingress) unless noted. Canonical definition: [`crates/factory-core/src/world/wire_ops.rs`](../../crates/factory-core/src/world/wire_ops.rs).
+
 | Variant | Effect |
 |---------|--------|
 | `AddFactory { spec }` | Add factory |
@@ -68,16 +70,31 @@ Maps 1:1 to `SegmentMutation` API methods:
 | `AddRouter { spec }` | Add router |
 | `AddStation { spec }` | Add station |
 | `AddEdge { spec }` | Add belt edge |
-| `RemoveFactory { id, cascade }` | Remove factory (optionally cascade belts) |
-| `RemoveStorage { id, cascade }` | Remove storage |
-| `RemoveRouter { id, cascade }` | Remove router |
-| `RemoveBelt { id }` | Remove belt |
-| `SetFactoryRecipe { factory_id, recipe, ticks_per_cycle }` | Set recipe |
-| `ClearFactoryRecipe { factory_id }` | Clear recipe |
-| `ResizeFactoryBuffers { factory_id, target_inputs, target_outputs }` | Resize buffers |
-| `SetFactoryRecipeWithBuffers { factory_id, recipe, ticks_per_cycle }` | Set recipe + auto-resize |
-| `ConnectBeltToRouter { belt_id, belt_end, router_id, port_slot }` | Connect belt to router |
-| `DisconnectBeltEnd { belt_id, belt_end }` | Disconnect belt |
+| `RemoveFactory { factory, cascade }` | Remove factory (optionally cascade belts) |
+| `RemoveStorage { storage, cascade }` | Remove storage |
+| `RemoveRouter { router, cascade }` | Remove router |
+| `RemoveStation { station, cascade }` | Remove station (cascades every slot) |
+| `RemoveBelt { belt }` | Remove belt |
+| `SetFactoryRecipe { factory, recipe, ticks_per_cycle }` | Set recipe |
+| `ClearFactoryRecipe { factory }` | Clear recipe |
+| `ResizeFactoryBuffers { factory, target_inputs, target_outputs }` | Resize buffers |
+| `SetFactoryRecipeWithBuffers { factory, recipe, ticks_per_cycle }` | Set recipe + auto-resize |
+| `ConnectBeltToRouter { belt, belt_end, router, port_slot }` | Connect belt to router |
+| `DisconnectBeltEnd { belt, belt_end }` | Disconnect belt |
+| `AddFluidNode` | Add fluid node as its own singleton network |
+| `RemoveFluidNode { node }` | Remove fluid node (splits network on bridge removal) |
+| `ConnectFluidNodes { a, b }` | Merge two fluid nodes (networks merge on cross-network connect) |
+| `DisconnectFluidNodes { a, b }` | Disconnect fluid nodes (splits network proportionally if severed) |
+| `AddTank { node, capacity }` | Add fluid tank to node; capacity joins enclosing network's pool |
+| `RemoveTank { tank }` | Remove fluid tank |
+| `AddPassiveFluidSource { rate }` | Allocate unattached passive fluid source |
+| `RemovePassiveFluidSource { source }` | Remove passive fluid source (detaches first if attached) |
+| `AttachPassiveFluidSource { source, node }` | Bind passive fluid source to a node |
+| `DetachPassiveFluidSource { source }` | Unbind passive fluid source |
+| `ConnectFluidInput { factory, port, node }` | Connect factory fluid input port to a node |
+| `DisconnectFluidInput { factory, port }` | Disconnect factory fluid input port |
+| `ConnectFluidOutput { factory, port, node }` | Connect factory fluid output port to a node |
+| `DisconnectFluidOutput { factory, port }` | Disconnect factory fluid output port |
 
 ### MutationErrorKind
 
@@ -121,8 +138,7 @@ The `cache_sink: &mut dyn FnMut(SegmentId, &CommitResult)` parameter fires for e
 **Client management:**
 - `AssignClient { client, worlds: Vec<WorldId> }` → server resolves each world's segments, emits `SendWelcome { assigned_segments, ... }` + `SendUniverseSnapshot` (with pending mutations). Inserts the client into the registry with `sync_state = Healthy` and `acked_tick = current`.
 - `ClientRequestResync` → emits `SendUniverseSnapshot` (with pending mutations for the client's assigned segments), transitions to `AwaitingResync`.
-- Liveness timeout → emits `DisconnectClient` when `current - acked_tick > LIVENESS_TIMEOUT_TICKS`.
-- Resync timeout → emits `DisconnectClient` when a client has been `AwaitingResync` for more than `RESYNC_TIMEOUT` ticks.
+- Liveness timeout → emits `DisconnectClient` when `current - acked_tick > LIVENESS_TIMEOUT_TICKS` regardless of `sync_state`. Snapshot delivery resets `acked_tick = current` so an `AwaitingResync` client gets a fresh window to apply the snapshot and ack; there is no separate `RESYNC_TIMEOUT`.
 
 ### Mutation Flow
 
@@ -186,7 +202,7 @@ The state enum has exactly two variants:
 | State | Condition | Action |
 |-------|-----------|--------|
 | `Healthy` | No resync in flight | Normal operation. Disconnect if `current - acked_tick > LIVENESS_TIMEOUT_TICKS`. |
-| `AwaitingResync` | Server shipped a snapshot in response to `ClientRequestResync` | Wait for any ack → `Healthy`. Disconnect if more than `RESYNC_TIMEOUT` ticks pass with no ack. |
+| `AwaitingResync` | Server shipped a snapshot in response to `ClientRequestResync` | Wait for any ack → `Healthy`. Disconnect under the same `LIVENESS_TIMEOUT_TICKS` drift formula — snapshot send reset `acked_tick = current`, so the grace window restarts at snapshot time. |
 
 Drift-based intermediate states (`Drifting`, `NeedsResync`) from the pre-Refactor-A server-initiated model are gone. The server no longer speculates about when a client needs resync — the client knows better, because only the client has the actual local state to hash.
 
@@ -197,7 +213,9 @@ On every `CHECKSUM_INTERVAL_TICKS`-th tick (currently `32`, defined in `factory_
 - Match → nothing happens; the client is deterministically in sync.
 - Mismatch on any World → the client emits `ClientOutput::RequestResync { at_tick, local_checksum }`. The game layer forwards it to the server as `ClientRequestResync { world, at_tick, local_checksum }`. The server ships a fresh `UniverseSnapshot` + the pending-mutation subset for the client's assigned segments, and marks the client `AwaitingResync`. The next ack after the client applies the snapshot transitions it back to `Healthy`.
 
-Client-side rate-limit: after emitting a `RequestResync`, the client sets an internal `awaiting_resync` flag and suppresses further resync outputs until the snapshot arrives. This prevents a persistent desync from spamming the server every cadence tick. The fallback if the snapshot never arrives is the server-side `RESYNC_TIMEOUT` hard disconnect.
+Client-side rate-limit: after emitting a `RequestResync`, the client sets an internal `awaiting_resync` flag and suppresses further resync outputs until the snapshot arrives. This prevents a persistent desync from spamming the server every cadence tick. The fallback if the snapshot never arrives is the unified `LIVENESS_TIMEOUT_TICKS` drift timeout — snapshot send resets `acked_tick = current`, so a client that never acks after that will disconnect on the same drift formula as any silent client.
+
+**Faster drift detection via id_mappings cross-check**: each `AppliedMutation` carries its `handle`, and the client compares the authoritative `id_mappings` against the entry it locally populated in `handle_mappings` at apply time. A mismatch is a certain Path A lockstep divergence and triggers `RequestResync` immediately, without waiting for the next `CHECKSUM_INTERVAL_TICKS` cadence. Catches drift ≤1 tick after the offending batch applies instead of ≤32.
 
 Today the single default World lets the server compute `Universe::state_hash()` once and emit a single-entry vec. When multi-World support lands, checksums become per-World hashes computed from each `World`'s segments + power state. Drone state is Universe-level and excluded from per-World checksums (server broadcasts drone arrivals explicitly via `incoming_drone_flights`).
 
@@ -205,11 +223,14 @@ Today the single default World lets the server compute `Universe::state_hash()` 
 
 ```
 ServerInput                             ServerOutput
-├── ClientTickAck { client, tick }       ├── SendTick { client, tick, flights, mutations_applied, world_checksums }
-├── ClientDisconnected { client }        ├── SendWelcome { client, segments, initial_tick }
+├── ClientTickAck { client, tick }       ├── SendTick { client, tick, flights, mutations_applied, ..., world_checksums }
+├── ClientDisconnected { client }        ├── SendWelcome { client, segments, initial_tick, handle_prefix }
 ├── AssignClient { client, worlds }      ├── BroadcastMutationScheduled(MutationScheduled)
-├── ClientMutation { client, req }       ├── SendUniverseSnapshot { client, snapshot, pending_mutations }
-└── ClientRequestResync {                ├── RejectMutation { client, rejection }
+├── ClientMutation { client, req }       ├── BroadcastMutationCancelled(MutationCancelled)
+├── ClientPowerTopology { client, req }  ├── SendUniverseSnapshot { client, snapshot, pending_mutations,
+├── ClientCancelScheduledMutation {      │     pending_power_topology, handle_id_mappings }
+│     client, cancel }                   ├── RejectMutation { client, rejection }
+└── ClientRequestResync {                ├── RejectPowerTopology { client, rejection }
       client, world, at_tick,            ├── DisconnectClient { client, reason }
       local_checksum }                   └── TickCompleted { tick }
 ```
@@ -247,12 +268,17 @@ ClientInput                                    ClientOutput
 ├── ReceiveWelcome { segments, initial_tick }  ├── NeedSegment { segment_id }
 ├── LoadSegment { segment_id, segment }        ├── Ready
 ├── ReceiveTick { tick, flights, applied,      ├── SendTickAck { tick }
-│     world_checksums }                         ├── SendMutationRequest(MutationRequest)
+│     power_topology_applied, world_checksums }├── SendMutationRequest(MutationRequest)
 ├── ReceiveMutationScheduled(MutationScheduled)├── MutationAccepted { request_id, apply_at_tick }
 ├── ReceiveMutationRejected(MutationRejected)  ├── MutationRejected { request_id, error }
-├── ReceiveUniverseSnapshot { snapshot, pending } ├── MutationApplied(AppliedMutation)
-└── Disconnected                               ├── TickCompleted { tick }
-                                               └── RequestResync { at_tick, local_checksum }
+├── ReceivePowerTopologyScheduled(...)         ├── MutationApplied(AppliedMutation)  // carries handle
+├── ReceivePowerTopologyRejected(...)          ├── PowerTopologyApplied(...)
+├── ReceiveMutationCancelled(MutationCancelled)├── MutationCancelled { handle, reason }
+├── ReceiveUniverseSnapshot {                  ├── TickCompleted { tick }
+│     snapshot, pending_mutations,              └── RequestResync { at_tick, local_checksum }
+│     pending_power_topology,
+│     handle_id_mappings }
+└── Disconnected
 ```
 
 ### Opaque Metadata
@@ -261,18 +287,34 @@ ClientInput                                    ClientOutput
 
 ## ID Mappings
 
-When mutations add entities, the server assigns actual IDs. `AppliedMutation::id_mappings` maps pending operation indices to actual entity IDs:
+When mutations add entities, the server assigns actual IDs. `AppliedMutation::id_mappings` maps pending operation indices to `(actual_id, generation)` tuples, one per supported entity kind:
 
 ```rust
-IdMappings {
-    factories: Vec<(u32, FactoryId)>,  // (pending_index, actual_id)
-    storages: Vec<(u32, StorageId)>,
-    routers: Vec<(u32, RouterId)>,
-    belts: Vec<(u32, BeltId)>,
+pub struct IdMappings {
+    pub factories: Vec<(u16, FactoryId, u16)>,   // (pending_index, actual_id, generation)
+    pub storages: Vec<(u16, StorageId, u16)>,
+    pub routers: Vec<(u16, RouterId, u16)>,
+    pub belts: Vec<(u16, BeltId, u16)>,
+    pub stations: Vec<(u16, StationId, u16)>,
+    pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,     // generation always 0 today
+    pub fluid_tanks: Vec<(u16, FluidTankId, u16)>,
+    pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
 }
 ```
 
-The `pending_index` is the 0-based index within the operations list for add operations of that type. Clients use this to update their local references.
+The `pending_index` is the 0-based index within the operations list for `Add*` operations of that kind. The `generation` is the per-array sidecar value at allocation time — clients cite it back on subsequent wire refs so `validate_wire_ops` can ABA-check.
+
+`IdMappings` is built by `factory_protocol::mutation::build_id_mappings(&CommitResult)` — a pure function shared by the server's broadcast path and the client's local-apply mirror. The per-kind Vecs are sorted by `pending_index` on output so the structure is byte-identical across participants (the underlying `CommitResult.*_id_map` HashMaps use `RandomState` with process-local seeds, so raw iteration order is nondeterministic).
+
+## Cross-batch refs (Phase 9b)
+
+A submission can reference entities allocated by an earlier still-pending batch. Any `*IdRef` enum (`FactoryIdRef`, `BeltIdRef`, etc.) supports a `PendingInScheduled { handle, op_index }` variant; `BufferedNodeRef` carries parallel `ScheduledFactory` / `ScheduledStorage` / `ScheduledStationSlot` variants.
+
+At apply time every participant (server + every networked client) runs `factory_protocol::resolver::resolve_cross_batch_refs` against its own handle-mappings mirror before forwarding ops to the builder. The resolver rewrites `PendingInScheduled` refs to `Existing { id, generation }` in place; unresolvable refs surface as per-op `MutationErrorKind::UnresolvedHandle` failures and the containing op is filtered from the effective batch. Each participant then runs `collect_wire_validation_failures` to filter stale-generation refs — this pass is identical on server and client to preserve Path A lockstep under slot-reuse races.
+
+Handle-mapping retention is tick-based with a shared `LIVENESS_TIMEOUT_TICKS` window: entries older than that are unreachable (the originator, if any, would already be past the liveness timeout). The server's `gc_handle_index` and the client's `gc_handle_mappings` both call `factory_protocol::handle_retention_cutoff(current_tick)` so the windows match exactly.
+
+Late-join / resync clients receive `SendUniverseSnapshot.handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>` carrying terminal mappings for every handle their `pending_mutations` cite via cross-batch refs. The server scans pending batches with `factory_protocol::resolver::collect_referenced_handles` and ships only the reachable subset. Without this, a resyncing client would `UnresolvedHandle` the first batch after snapshot while the server applied it cleanly — a guaranteed divergence.
 
 ## Listen-host deployment (`factory-host`)
 
