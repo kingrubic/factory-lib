@@ -314,4 +314,15 @@ pub enum PowerTopologyErrorKind {
     ApplyFailed { op_index: u32, reason: String },
     /// Client is not subscribed to the target world.
     WorldNotAssigned { world_id: WorldId },
+    /// Client supplied a `ScheduledMutationHandle` whose prefix doesn't
+    /// match the submitting client's assigned prefix. Mirrors
+    /// `factory_protocol::mutation::MutationErrorKind::HandleUnauthorized`.
+    HandleUnauthorized {
+        claimed_prefix: u32,
+        expected_prefix: u32,
+    },
+    /// Client submitted a handle whose prefix is correct but whose value
+    /// is already live in the server's handle index. Mirrors
+    /// `factory_protocol::mutation::MutationErrorKind::HandleInUse`.
+    HandleInUse,
 }

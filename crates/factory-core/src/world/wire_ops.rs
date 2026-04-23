@@ -789,10 +789,17 @@ fn validate_endpoint(
             }
             // Pending* variants reference entities created by this same
             // batch — the builder's pending→real map resolves them at
-            // apply time, no ingress check needed.
+            // apply time, no ingress check needed. Scheduled* cross-
+            // batch refs are likewise opaque here — the server's
+            // apply-time resolver pre-pass rewrites them into
+            // `Existing*` (or fails the op with `UnresolvedHandle`)
+            // before this validator runs for the effective op set.
             BufferedNodeRef::PendingFactory(_)
             | BufferedNodeRef::PendingStorage(_)
-            | BufferedNodeRef::PendingStationSlot(_, _) => {}
+            | BufferedNodeRef::PendingStationSlot(_, _)
+            | BufferedNodeRef::ScheduledFactory { .. }
+            | BufferedNodeRef::ScheduledStorage { .. }
+            | BufferedNodeRef::ScheduledStationSlot { .. } => {}
         },
         ConnectionTarget::Router { router, .. } => match *router {
             RouterIdRef::Existing { id, generation } => {
@@ -805,7 +812,7 @@ fn validate_endpoint(
                     }
                 })?;
             }
-            RouterIdRef::Pending(_) => {}
+            RouterIdRef::Pending(_) | RouterIdRef::PendingInScheduled { .. } => {}
         },
     }
     Ok(())

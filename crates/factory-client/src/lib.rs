@@ -103,7 +103,7 @@ pub use render_tick::RenderTick;
 pub use services::ClientServices;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
 use world_mutations::ClientRequestBookkeeping;
-pub use world_mutations::{WorldMutationClient, WorldMutationError};
+pub use world_mutations::{CancelError, SubmissionAck, WorldMutationClient, WorldMutationError};
 
 // Full crate re-exports — game clients should depend only on factory-client
 pub use factory_core;
@@ -148,7 +148,8 @@ use factory_protocol::power_topology::{
     PowerTopologyScheduled,
 };
 use factory_protocol::{
-    CancellationReason, DroneFlightSchedule, MutationCancelled, ScheduledMutationHandle,
+    CancelScheduledMutation, CancellationReason, DroneFlightSchedule, MutationCancelled,
+    ScheduledMutationHandle,
 };
 use factory_types::{
     ActivePowerBufferId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId, Ticks,
@@ -260,6 +261,12 @@ pub enum ClientOutput {
     MutationApplied(Box<AppliedMutation>),
     /// Send a power-topology request to the server.
     SendPowerTopologyRequest(PowerTopologyRequest),
+    /// Withdraw a previously-scheduled mutation (segment or
+    /// power-topology family — the handle distinguishes). Emitted by
+    /// [`crate::WorldMutationClient::cancel`]. Server gates the wire
+    /// cancel on originator ownership (see Phase 9a) and broadcasts
+    /// `MutationCancelled` on success.
+    SendCancelScheduledMutation(CancelScheduledMutation),
     /// A power-topology request we submitted was accepted and scheduled.
     PowerTopologyAccepted {
         request_id: u64,
@@ -416,6 +423,34 @@ impl NetworkedClient {
     /// [`Self::set_client_id`].
     pub fn client_id(&self) -> Option<factory_protocol::ClientId> {
         self.client.my_client_id
+    }
+
+    /// Records the server-assigned [`factory_protocol::ScheduledMutationHandle`]
+    /// prefix for this client. Transports should call this after
+    /// receiving `ServerWelcome` (field `handle_prefix`) so the client
+    /// can compose pre-assigned handles at submit time for cross-batch
+    /// entity refs + client-side cancel. Until set, submissions ride the
+    /// `handle: None` fallback (server allocates from the reserved
+    /// server-origin range and the client only learns the handle via the
+    /// subsequent broadcast).
+    ///
+    /// Listen-host sets this automatically at bootstrap using the
+    /// server-side `client_handle_prefix(LISTEN_HOST_LOCAL_CLIENT)`
+    /// value.
+    ///
+    /// Panics if `prefix == 0` — zero is reserved for server-origin
+    /// handles and must never be assigned to a client.
+    pub fn set_handle_prefix(&mut self, prefix: u32) {
+        assert!(
+            prefix != factory_protocol::SERVER_ORIGIN_PREFIX,
+            "prefix 0 is reserved for server-origin handles; server should never assign it"
+        );
+        self.client.requests.handle_prefix = Some(prefix);
+    }
+
+    /// Returns this client's server-assigned handle prefix, if set.
+    pub fn handle_prefix(&self) -> Option<u32> {
+        self.client.requests.handle_prefix
     }
 
     /// Returns a transient `ClientView` bundling `&mut Universe` with the sidecar.

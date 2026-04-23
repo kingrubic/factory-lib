@@ -51,6 +51,16 @@ pub struct MutationRequest {
     /// Client-local ID for matching the server's response.
     /// Monotonically increasing per client session.
     pub request_id: u64,
+    /// Optional client-pre-assigned [`ScheduledMutationHandle`]. When
+    /// `Some`, the top 32 bits must equal the submitting client's
+    /// assigned prefix (see [`crate::ScheduledMutationHandle`] for the
+    /// layout); the server rejects mismatched prefixes with
+    /// [`MutationErrorKind::HandleUnauthorized`]. When `None`, the server
+    /// allocates a handle from the reserved server-origin range
+    /// ([`crate::SERVER_ORIGIN_PREFIX`]) — the fallback used by
+    /// pre-welcome / offline / test call paths that don't need
+    /// cross-batch ref continuity.
+    pub handle: Option<ScheduledMutationHandle>,
     /// Which segment to mutate.
     pub segment_id: SegmentId,
     /// The requested mutation operations.
@@ -224,6 +234,61 @@ pub enum MutationErrorKind {
     },
     /// Another mutation is pending on overlapping entities.
     ConcurrentModification,
+    /// Client supplied a [`ScheduledMutationHandle`] whose prefix doesn't
+    /// match the submitting client's assigned prefix. Covers both "client
+    /// spoofed another client's prefix" and "client submitted a handle
+    /// with `prefix == 0` (reserved for server-allocated handles)". The
+    /// client should fall back to `handle = None` and let the server
+    /// allocate, or wait for its welcome-time prefix assignment to
+    /// propagate.
+    HandleUnauthorized {
+        handle: ScheduledMutationHandle,
+        expected_prefix: u32,
+    },
+    /// Client submitted a handle whose prefix is correct, but the handle
+    /// is already present in the server's handle index (either the
+    /// client reused a sequence number it previously submitted, or two
+    /// in-flight submissions collided). The correct client behavior is
+    /// to advance its seq and retry with a fresh handle.
+    HandleInUse { handle: ScheduledMutationHandle },
+    /// A `PendingInScheduled { handle, op_index }` cross-batch ref in
+    /// the submitted batch could not be resolved at apply time.
+    ///
+    /// Surfaces as a per-op failure in
+    /// [`AppliedMutation::operation_failures`]; the rest of the batch
+    /// applies normally per best-effort commit semantics.
+    ///
+    /// Causes:
+    ///
+    /// - The referenced handle never existed (stale client state or
+    ///   forgery).
+    /// - The referenced batch was rejected, cancelled, or its apply
+    ///   failed — no `IdMappings` entry exists.
+    /// - **Same-tick forward ref**: the referenced batch sits later in
+    ///   the tick's apply vec than the referencing batch. The server
+    ///   drains the vec in insertion order without topological sorting,
+    ///   so same-tick resolution depends on the ordering the server
+    ///   observed submissions in — not something the submitting client
+    ///   can reason about from its own perspective. Clients expecting
+    ///   a cross-batch ref to resolve should space the referencing
+    ///   batch to a later `apply_at_tick` (natural consequence of the
+    ///   default 1-tick floor: resubmit the next tick).
+    /// - `op_index` is out of range for the referenced handle's
+    ///   `Add{Kind}` count.
+    /// - `kind` doesn't match the actual entity kind the ref is used as
+    ///   (e.g. a `FactoryIdRef::PendingInScheduled` pointing at an
+    ///   op_index that named an `AddRouter`). The resolver reads the
+    ///   kind-specific slice of `IdMappings` and reports the miss as an
+    ///   out-of-range op_index — kind mismatch is indistinguishable
+    ///   from op_index OOR from the failure payload.
+    UnresolvedHandle {
+        handle: ScheduledMutationHandle,
+        /// Position within the referenced batch's `operations` of the
+        /// `Add{Kind}` the caller wanted to reference.
+        op_index: u16,
+        /// Which entity kind the cross-batch ref was used as.
+        kind: WireRefKind,
+    },
     /// Internal mutation error from the segment.
     MutationFailed { reason: String },
 }
@@ -259,6 +324,7 @@ mod tests {
     fn mutation_request_roundtrip_empty() {
         let req = MutationRequest {
             request_id: 42,
+            handle: None,
             segment_id: SegmentId::new(1, 0),
             operations: vec![],
             operation_metadata: vec![],
@@ -267,12 +333,30 @@ mod tests {
         assert_eq!(rt.request_id, 42);
         assert_eq!(rt.segment_id.index, 1);
         assert!(rt.operations.is_empty());
+        assert!(rt.handle.is_none());
+    }
+
+    #[test]
+    fn mutation_request_roundtrip_with_handle() {
+        // Client-supplied handle survives serialization intact.
+        let req = MutationRequest {
+            request_id: 99,
+            handle: Some(crate::ScheduledMutationHandle::new(7, 42)),
+            segment_id: SegmentId::new(0, 0),
+            operations: vec![],
+            operation_metadata: vec![],
+        };
+        let rt = roundtrip!(req, MutationRequest);
+        let h = rt.handle.expect("handle preserved");
+        assert_eq!(h.prefix(), 7);
+        assert_eq!(h.seq(), 42);
     }
 
     #[test]
     fn mutation_request_roundtrip_with_ops() {
         let req = MutationRequest {
             request_id: 1,
+            handle: None,
             segment_id: SegmentId::new(0, 0),
             operations: vec![
                 MutationOp::AddStorage {

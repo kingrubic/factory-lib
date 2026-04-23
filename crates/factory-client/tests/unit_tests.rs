@@ -23,7 +23,8 @@ use factory_client::factory_core::utils::builders::SegmentBuilder;
 use factory_client::factory_core::world::StorageSpec;
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::{
-    ClientInput, ClientOutput, ClientState, NetworkedClient, RenderTick, SlotLimitConfig,
+    CancelError, ClientInput, ClientOutput, ClientState, NetworkedClient, RenderTick,
+    SlotLimitConfig,
 };
 use factory_host::{ListenHost, LocalClientEvent};
 use factory_protocol::mutation::{
@@ -1357,7 +1358,7 @@ fn request_mutation_emits_send_request() {
     let (mut client, segment_id) = setup_networked_client();
     let world_id = client.host().universe().sole_world().unwrap();
 
-    let (request_id, outputs) = client
+    let ack = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
@@ -1369,6 +1370,7 @@ fn request_mutation_emits_send_request() {
             vec![None],
         )
         .unwrap();
+    let (request_id, outputs) = (ack.request_id, ack.outputs);
 
     assert_eq!(request_id, 0);
     assert_eq!(outputs.len(), 1);
@@ -1391,24 +1393,27 @@ fn request_mutation_increments_ids() {
     let (mut client, segment_id) = setup_networked_client();
     let world_id = client.host().universe().sole_world().unwrap();
 
-    let (id1, _) = client
+    let id1 = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
         .request_segment(segment_id, vec![], vec![])
-        .unwrap();
-    let (id2, _) = client
+        .unwrap()
+        .request_id;
+    let id2 = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
         .request_segment(segment_id, vec![], vec![])
-        .unwrap();
-    let (id3, _) = client
+        .unwrap()
+        .request_id;
+    let id3 = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
         .request_segment(segment_id, vec![], vec![])
-        .unwrap();
+        .unwrap()
+        .request_id;
 
     assert_eq!(id1, 0);
     assert_eq!(id2, 1);
@@ -1428,12 +1433,13 @@ fn mutation_scheduled_emits_accepted_for_own_request() {
     let (mut client, segment_id) = setup_networked_client();
     let world_id = client.host().universe().sole_world().unwrap();
 
-    let (request_id, _) = client
+    let request_id = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
         .request_segment(segment_id, vec![], vec![])
-        .unwrap();
+        .unwrap()
+        .request_id;
 
     let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
         request_id,
@@ -1505,12 +1511,13 @@ fn mutation_scheduled_does_not_match_pending_from_other_client_when_id_set() {
     // the normal submission path without matching id-allocation, so
     // force-mirror via a direct submit — first submission allocates 0).
     let world_id = client.host().universe().sole_world().unwrap();
-    let (request_id, _) = client
+    let request_id = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
         .request_segment(segment_id, vec![], vec![])
-        .unwrap();
+        .unwrap()
+        .request_id;
     assert_eq!(
         request_id, 0,
         "first submit should get request_id = 0 from the fresh counter"
@@ -1554,12 +1561,13 @@ fn mutation_rejected_emits_rejected_output() {
     let (mut client, segment_id) = setup_networked_client();
     let world_id = client.host().universe().sole_world().unwrap();
 
-    let (request_id, _) = client
+    let request_id = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
         .request_segment(segment_id, vec![], vec![])
-        .unwrap();
+        .unwrap()
+        .request_id;
 
     let outputs = client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
         request_id,
@@ -1721,6 +1729,7 @@ fn scheduled_mutation_applied_at_correct_tick() {
         client: handle,
         request: MutationRequest {
             request_id: 0,
+            handle: None,
             segment_id,
             operations: vec![MutationOp::AddStorage {
                 spec: StorageSpec::new(500, cfg),
@@ -1765,5 +1774,123 @@ fn mutations_applied_output_forwarded_from_server() {
         outputs
             .iter()
             .any(|o| matches!(o, ClientOutput::MutationApplied(a) if a.request_id == 42))
+    );
+}
+
+// =============================================================================
+// Phase 9b — B4: WorldMutationClient::cancel
+// =============================================================================
+
+#[test]
+fn cancel_unknown_handle_returns_error_and_emits_no_wire() {
+    let (mut client, _segment_id) = setup_networked_client();
+    let world_id = client.host().universe().sole_world().unwrap();
+
+    let result = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .cancel(ScheduledMutationHandle(0xdead_beef));
+
+    match result {
+        Err(CancelError::UnknownHandle { handle }) => {
+            assert_eq!(handle, ScheduledMutationHandle(0xdead_beef));
+        }
+        other => panic!("expected UnknownHandle, got {other:?}"),
+    }
+}
+
+#[test]
+fn cancel_known_handle_emits_wire_envelope() {
+    // Submit a mutation, fake a ReceiveMutationScheduled with a known
+    // handle so the client's scheduled queue is populated, then cancel.
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = client.host().universe().sole_world().unwrap();
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![], vec![])
+        .unwrap()
+        .request_id;
+
+    let handle = ScheduledMutationHandle::new(7, 1);
+    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id,
+        handle,
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
+        segment_id,
+        operations: vec![],
+        operation_metadata: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 5,
+    }));
+
+    let outputs = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .cancel(handle)
+        .expect("known handle, cancel succeeds");
+
+    assert_eq!(outputs.len(), 1);
+    match &outputs[0] {
+        ClientOutput::SendCancelScheduledMutation(msg) => {
+            assert_eq!(msg.handle, handle);
+        }
+        other => panic!("expected SendCancelScheduledMutation, got {other:?}"),
+    }
+}
+
+#[test]
+fn cancel_does_not_optimistically_clear_local_queue() {
+    // The local scheduled queue stays populated after cancel — the
+    // server's broadcast `MutationCancelled` is the authoritative
+    // teardown signal (tested separately).
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = client.host().universe().sole_world().unwrap();
+
+    let _ = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![], vec![])
+        .unwrap();
+
+    let handle = ScheduledMutationHandle::new(7, 2);
+    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id: 0,
+        handle,
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
+        segment_id,
+        operations: vec![],
+        operation_metadata: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 5,
+    }));
+
+    let scheduled_count_before = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .scheduled_segment_count();
+    assert_eq!(scheduled_count_before, 1);
+
+    let _ = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .cancel(handle)
+        .expect("cancel emits wire");
+
+    let scheduled_count_after = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .scheduled_segment_count();
+    assert_eq!(
+        scheduled_count_after, 1,
+        "cancel must not optimistically clear local queue"
     );
 }

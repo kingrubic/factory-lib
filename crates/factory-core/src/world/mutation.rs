@@ -82,8 +82,8 @@ use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
     FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
     FluidTankId, FluidVolume, GlobalPosition, ItemBatch, NodeId, PassiveFluidSourceId, Power,
-    PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId, SlotLimitConfigId,
-    StationId, StationSlotId, StorageId, TransportMode,
+    PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
+    ScheduledMutationHandle, SlotLimitConfigId, StationId, StationSlotId, StorageId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -187,6 +187,23 @@ macro_rules! id_ref {
                 generation: u16,
             },
             Pending($pending),
+            /// References an entity created by an earlier scheduled batch
+            /// (Phase 9b cross-batch refs). Resolved at the server's
+            /// apply-time pre-pass by projecting the referenced handle's
+            /// `IdMappings` at `op_index` of this entity kind; the pre-pass
+            /// rewrites the ref into `Existing { id, generation }` before
+            /// the builder ever sees it. If resolution fails (unknown
+            /// handle, handle Failed/cancelled, `op_index` out of range,
+            /// kind mismatch) the op surfaces as `UnresolvedHandle` in
+            /// `AppliedMutation::operation_failures`.
+            PendingInScheduled {
+                /// The handle of the scheduled batch that created the
+                /// referenced entity.
+                handle: ScheduledMutationHandle,
+                /// 0-based index of the referenced entity within the
+                /// `Add{Kind}` ops of the referenced batch.
+                op_index: u16,
+            },
         }
 
         // No `From<$id>` on the wire ref — forcing callers to supply a
@@ -214,14 +231,32 @@ macro_rules! id_ref {
                 Self::Existing { id, generation }
             }
 
+            /// Construct a `PendingInScheduled` cross-batch reference.
+            pub fn pending_in_scheduled(
+                handle: ScheduledMutationHandle,
+                op_index: u16,
+            ) -> Self {
+                Self::PendingInScheduled { handle, op_index }
+            }
+
             /// Resolve against the pending→real map built during `commit()`.
             ///
             /// Returns `None` when the ref names a pending entity whose add op
             /// failed as a Direct failure or has not been processed yet.
+            /// Panics on `PendingInScheduled` — by invariant, the apply-time
+            /// pre-pass rewrites cross-batch refs into `Existing` before
+            /// `commit()` runs. If this fires, the pre-pass bypassed a code
+            /// path.
             pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
                 match self {
                     Self::Existing { id, .. } => Some(*id),
                     Self::Pending(p) => map.get(p).copied(),
+                    Self::PendingInScheduled { .. } => {
+                        panic!(
+                            "resolve() on PendingInScheduled — apply-time pre-pass \
+                             must rewrite cross-batch refs before commit"
+                        );
+                    }
                 }
             }
         }
@@ -322,10 +357,22 @@ macro_rules! builder_ref {
         impl From<$wire> for $builder {
             /// Wire -> builder conversion. Drops the generation claim (which
             /// `validate_wire_ops` has already consumed by this point).
+            /// Panics on `PendingInScheduled` — the apply-time resolver
+            /// pre-pass rewrites cross-batch refs to `Existing` before
+            /// this conversion ever runs.
             fn from(r: $wire) -> Self {
                 match r {
                     $wire::Existing { id, .. } => Self::Existing(id),
                     $wire::Pending(p) => Self::Pending(p),
+                    $wire::PendingInScheduled { .. } => {
+                        panic!(
+                            "From<{wire}> for {builder} saw PendingInScheduled — \
+                             the apply-time resolver must rewrite cross-batch \
+                             refs before wire->builder conversion.",
+                            wire = stringify!($wire),
+                            builder = stringify!($builder),
+                        );
+                    }
                 }
             }
         }
@@ -417,6 +464,24 @@ pub enum BufferedNodeRef {
     PendingStorage(PendingStorageId),
     /// A station slot on a station that will be created by this mutation.
     PendingStationSlot(PendingStationId, StationSlotId),
+    /// A factory created by an earlier scheduled batch (Phase 9b cross-
+    /// batch ref). Apply-time resolver rewrites this into
+    /// `ExistingFactory { id, generation }`.
+    ScheduledFactory {
+        handle: ScheduledMutationHandle,
+        op_index: u16,
+    },
+    /// A storage created by an earlier scheduled batch.
+    ScheduledStorage {
+        handle: ScheduledMutationHandle,
+        op_index: u16,
+    },
+    /// A station slot on a station created by an earlier scheduled batch.
+    ScheduledStationSlot {
+        handle: ScheduledMutationHandle,
+        op_index: u16,
+        slot: StationSlotId,
+    },
 }
 
 impl BufferedNodeRef {
@@ -708,7 +773,9 @@ impl From<PendingStorageId> for BuilderBufferedNodeRef {
 
 impl From<BufferedNodeRef> for BuilderBufferedNodeRef {
     /// Wire -> builder. Drops `generation` claims on the three `Existing*`
-    /// variants; `validate_wire_ops` has already consumed them.
+    /// variants; `validate_wire_ops` has already consumed them. Panics on
+    /// `Scheduled*` variants — the apply-time resolver must rewrite
+    /// cross-batch refs to `Existing*` before this conversion runs.
     fn from(r: BufferedNodeRef) -> Self {
         match r {
             BufferedNodeRef::ExistingFactory { id, .. } => Self::ExistingFactory(id),
@@ -719,6 +786,15 @@ impl From<BufferedNodeRef> for BuilderBufferedNodeRef {
             BufferedNodeRef::PendingFactory(p) => Self::PendingFactory(p),
             BufferedNodeRef::PendingStorage(p) => Self::PendingStorage(p),
             BufferedNodeRef::PendingStationSlot(p, slot) => Self::PendingStationSlot(p, slot),
+            BufferedNodeRef::ScheduledFactory { .. }
+            | BufferedNodeRef::ScheduledStorage { .. }
+            | BufferedNodeRef::ScheduledStationSlot { .. } => {
+                panic!(
+                    "From<BufferedNodeRef> for BuilderBufferedNodeRef saw a \
+                     Scheduled* variant — the apply-time resolver must rewrite \
+                     cross-batch refs before wire->builder conversion."
+                );
+            }
         }
     }
 }

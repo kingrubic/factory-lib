@@ -93,6 +93,13 @@ pub struct ServerWelcome {
     pub assigned_segments: Vec<SegmentId>,
     /// Current tick when client joins.
     pub initial_tick: Ticks,
+    /// Server-assigned [`ScheduledMutationHandle`] prefix. The client
+    /// composes client-pre-assigned handles as `(prefix << 32) | seq` and
+    /// stamps them onto `MutationRequest.handle` / `PowerTopologyRequest.handle`
+    /// to support cross-batch entity refs without waiting for
+    /// `MutationScheduled` ack. Never zero (zero is reserved for
+    /// [`SERVER_ORIGIN_PREFIX`]).
+    pub handle_prefix: u32,
 }
 
 // =============================================================================
@@ -476,20 +483,12 @@ pub const PROTOCOL_VERSION: u32 = 1;
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientId(pub u64);
 
-/// Names a scheduled-but-not-yet-applied mutation (either segment-family
-/// [`MutationScheduled`](mutation::MutationScheduled) or world-family
-/// [`PowerTopologyScheduled`](power_topology::PowerTopologyScheduled)).
-/// Assigned at schedule time; unique within a server session across both
-/// wire families. Used for cancel (Phase 8) and — in Phase 9 — cross-batch
-/// entity-ref resolution.
-///
-/// Server-origin scheduled mutations have server-allocated handles. Phase 9
-/// extends this so client-origin requests can carry a client-assigned
-/// handle on submission, but Phase 8's wire shape only covers the
-/// server-assigned case; clients receive handles through broadcasts and
-/// echo them back via [`CancelScheduledMutation`] to cancel.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ScheduledMutationHandle(pub u64);
+// `ScheduledMutationHandle` + `SERVER_ORIGIN_PREFIX` moved to
+// `factory-types` in Phase 9b B3 so `factory-core` can name the type
+// from `FactoryIdRef::PendingInScheduled { handle, op_index }` and the
+// siblings. Re-exported here so existing `factory_protocol::{…}` import
+// paths keep working.
+pub use factory_types::{SERVER_ORIGIN_PREFIX, ScheduledMutationHandle};
 
 /// Origin of a scheduled mutation, carried on every broadcast so
 /// non-originators can distinguish player-driven mutations from server-

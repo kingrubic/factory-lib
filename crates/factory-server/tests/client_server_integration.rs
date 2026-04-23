@@ -104,6 +104,7 @@ impl TestHarness {
 
         let request = MutationRequest {
             request_id,
+            handle: None,
             segment_id: self.segment_id,
             operations: ops,
             operation_metadata: vec![],
@@ -261,6 +262,7 @@ fn invalid_mutation_rejected_no_state_change() {
     let fake_segment = SegmentId::new(99, 0);
     let request = MutationRequest {
         request_id: 0,
+        handle: None,
         segment_id: fake_segment,
         operations: vec![MutationOp::AddStorage {
             spec: StorageSpec::new(500, h.cfg),
@@ -569,6 +571,7 @@ fn snapshot_includes_pending_mutations() {
     // Submit a mutation (will be scheduled for tick 0 + 5 = 5)
     let request = MutationRequest {
         request_id: 42,
+        handle: None,
         segment_id,
         operations: vec![MutationOp::AddStorage {
             spec: StorageSpec::new(500, cfg),
@@ -657,6 +660,7 @@ fn snapshot_includes_pending_power_topology() {
     // Submit a power-topology request (apply_at_tick = current + 1).
     let request = PowerTopologyRequest {
         request_id: 77,
+        handle: None,
         world_id: server.universe().sole_world().unwrap(),
         ops: vec![
             PowerTopologyOp::AddPowerNode,
@@ -969,6 +973,7 @@ fn snapshot_sync_after_mutations_applied() {
     for i in 0..3 {
         let request = MutationRequest {
             request_id: i,
+            handle: None,
             segment_id,
             operations: vec![MutationOp::AddStorage {
                 spec: StorageSpec::new(500, cfg),
@@ -1464,6 +1469,7 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
         client: client_handle,
         request: MutationRequest {
             request_id,
+            handle: None,
             segment_id: h.segment_id,
             operations: vec![
                 CoreMutationOp::RemoveFactory {
@@ -1569,6 +1575,7 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
         client: client_handle,
         request: MutationRequest {
             request_id: bad_request_id,
+            handle: None,
             segment_id: h.segment_id,
             operations: vec![CoreMutationOp::AddEdge {
                 spec: PendingEdgeSpec {

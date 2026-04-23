@@ -245,6 +245,13 @@ impl ListenHost {
         // strictly match origin when a `MutationScheduled` echoes back
         // (see `NetworkedClient::set_client_id`).
         client.set_client_id(factory_protocol::ClientId(LISTEN_HOST_LOCAL_CLIENT.0));
+        // Plumb the server-assigned handle prefix so client-side submits
+        // can pre-compose `ScheduledMutationHandle`s (enables cross-batch
+        // entity refs + client-side cancel).
+        let listen_host_prefix = server
+            .client_handle_prefix(LISTEN_HOST_LOCAL_CLIENT)
+            .expect("register_listen_host_local_client just assigned a prefix");
+        client.set_handle_prefix(listen_host_prefix);
         Self { client, server }
     }
 

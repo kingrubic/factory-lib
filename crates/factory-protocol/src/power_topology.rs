@@ -48,6 +48,21 @@ pub struct PowerTopologyRequest {
     /// increasing per client session. Shares the `u64` id space with
     /// `MutationRequest::request_id` so collisions are impossible.
     pub request_id: u64,
+    /// Optional client-pre-assigned [`ScheduledMutationHandle`]. See
+    /// [`crate::mutation::MutationRequest::handle`] for the shared
+    /// allocation contract (prefix ownership, fallback semantics on
+    /// `None`).
+    ///
+    /// The handle enables [`crate::CancelScheduledMutation`] on
+    /// power-topology entries. Cross-batch entity refs
+    /// (`*IdRef::PendingInScheduled`) are **NOT** supported for
+    /// `PowerTopologyOp` as of Phase 9b — the B3 cross-batch-ref
+    /// variant only lives on the segment-scoped wire ref enums
+    /// (`FactoryIdRef`, `StorageIdRef`, `RouterIdRef`, `BeltIdRef`,
+    /// `StationIdRef`, `FluidNodeIdRef`, `FluidTankIdRef`,
+    /// `PassiveFluidSourceIdRef`). `PowerNodeIdRef` and its siblings
+    /// support only `Existing` and `PendingInBatch`.
+    pub handle: Option<ScheduledMutationHandle>,
     /// World whose power topology is being mutated.
     pub world_id: WorldId,
     /// The ops to apply.
@@ -148,6 +163,7 @@ mod tests {
     fn power_topology_request_roundtrip_empty() {
         let req = PowerTopologyRequest {
             request_id: 7,
+            handle: None,
             world_id: WorldId(0),
             ops: vec![],
             op_metadata: vec![],
@@ -155,12 +171,29 @@ mod tests {
         let rt = roundtrip!(req, PowerTopologyRequest);
         assert_eq!(rt.request_id, 7);
         assert!(rt.ops.is_empty());
+        assert!(rt.handle.is_none());
+    }
+
+    #[test]
+    fn power_topology_request_roundtrip_with_handle() {
+        let req = PowerTopologyRequest {
+            request_id: 2,
+            handle: Some(crate::ScheduledMutationHandle::new(3, 11)),
+            world_id: WorldId(0),
+            ops: vec![],
+            op_metadata: vec![],
+        };
+        let rt = roundtrip!(req, PowerTopologyRequest);
+        let h = rt.handle.expect("handle preserved");
+        assert_eq!(h.prefix(), 3);
+        assert_eq!(h.seq(), 11);
     }
 
     #[test]
     fn power_topology_request_roundtrip_with_ops() {
         let req = PowerTopologyRequest {
             request_id: 1,
+            handle: None,
             world_id: WorldId(0),
             ops: vec![
                 PowerTopologyOp::AddPowerNode,

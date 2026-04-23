@@ -1435,3 +1435,66 @@ pub enum TransportMode {
     /// Global transport: any global position, fixed energy cost.
     Global,
 }
+
+// =============================================================================
+// Scheduled-mutation handle (shared across wire + core + server crates)
+// =============================================================================
+
+/// Names a scheduled-but-not-yet-applied mutation. Originally defined in
+/// `factory-protocol`, relocated here so `factory-core` can reference the
+/// type from `FactoryIdRef::PendingInScheduled { handle, op_index }` and
+/// the siblings.
+///
+/// # Layout
+///
+/// The u64 is split into a 32-bit `prefix` (top bits) and 32-bit `seq`
+/// (bottom bits). The prefix identifies the allocator:
+/// - `prefix == SERVER_ORIGIN_PREFIX (0)` — server-allocated (server-
+///   origin entries *and* the `MutationRequest.handle = None` fallback
+///   for clients that haven't received their welcome-time prefix yet).
+/// - `prefix > 0` — one-per-client, assigned at client registration and
+///   reflected back to the client so it can compose handles for
+///   submit-time pre-assignment. Never reused within a server session.
+#[derive(
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+)]
+pub struct ScheduledMutationHandle(pub u64);
+
+/// Handle prefix reserved for server-allocated handles. Clients are
+/// never assigned this prefix; requests that supply a handle with
+/// `prefix == SERVER_ORIGIN_PREFIX` are rejected as unauthorized.
+pub const SERVER_ORIGIN_PREFIX: u32 = 0;
+
+impl ScheduledMutationHandle {
+    /// Composes a handle from an allocator prefix + local sequence value.
+    pub const fn new(prefix: u32, seq: u32) -> Self {
+        Self(((prefix as u64) << 32) | (seq as u64))
+    }
+
+    /// Returns the 32-bit allocator prefix (top bits).
+    pub const fn prefix(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+
+    /// Returns the 32-bit sequence value (bottom bits).
+    pub const fn seq(self) -> u32 {
+        self.0 as u32
+    }
+
+    /// True if this handle was allocated by the server (either via
+    /// `schedule_server_mutation` or as a `MutationRequest.handle = None`
+    /// fallback).
+    pub const fn is_server_allocated(self) -> bool {
+        self.prefix() == SERVER_ORIGIN_PREFIX
+    }
+}

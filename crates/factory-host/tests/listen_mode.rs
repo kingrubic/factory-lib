@@ -60,6 +60,7 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
     // delay).
     let request = MutationRequest {
         request_id: 1,
+        handle: None,
         segment_id,
         operations: vec![MutationOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
@@ -128,6 +129,7 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
     // Submit one add-factory mutation up front.
     let request = MutationRequest {
         request_id: 1,
+        handle: None,
         segment_id,
         operations: vec![MutationOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
@@ -143,6 +145,7 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
         let inputs = if tick.is_multiple_of(25) {
             vec![LocalClientRequest::Mutation(MutationRequest {
                 request_id: tick as u64 + 10,
+                handle: None,
                 segment_id,
                 operations: vec![MutationOp::AddFactory {
                     spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
@@ -346,6 +349,7 @@ fn listen_mode_mutation_applied_event_observed() {
     for request_id in [1u64, 2, 3] {
         let events = listen.tick(vec![LocalClientRequest::Mutation(MutationRequest {
             request_id,
+            handle: None,
             segment_id,
             operations: vec![MutationOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
@@ -390,6 +394,7 @@ fn power_topology_request_add_add_connect_applied() {
 
     let request = PowerTopologyRequest {
         request_id: 1,
+        handle: None,
         world_id,
         ops: vec![
             PowerTopologyOp::AddPowerNode,
@@ -460,6 +465,7 @@ fn power_topology_cross_world_connect_surfaces_as_op_failure() {
     // Cross-world connect targeted at world A (ref b belongs to world B).
     let request = PowerTopologyRequest {
         request_id: 1,
+        handle: None,
         world_id: world_a,
         ops: vec![PowerTopologyOp::ConnectPowerNodes {
             a: PowerNodeIdRef::Existing {
@@ -577,6 +583,7 @@ fn power_topology_disconnect_roundtrip_splits_network() {
     // Setup: two nodes in one world, connect them via a single wire request.
     let connect_req = PowerTopologyRequest {
         request_id: 1,
+        handle: None,
         world_id,
         ops: vec![
             PowerTopologyOp::AddPowerNode,
@@ -619,6 +626,7 @@ fn power_topology_disconnect_roundtrip_splits_network() {
     // Now disconnect via a second wire request.
     let disconnect_req = PowerTopologyRequest {
         request_id: 2,
+        handle: None,
         world_id,
         ops: vec![PowerTopologyOp::DisconnectPowerNodes {
             a: PowerNodeIdRef::Existing {
@@ -682,6 +690,7 @@ fn power_topology_creation_chain_attaches_generator() {
 
     let request = PowerTopologyRequest {
         request_id: 1,
+        handle: None,
         world_id,
         ops: vec![
             PowerTopologyOp::AddPassiveGenerator {
@@ -750,6 +759,7 @@ fn power_topology_best_effort_partial_success() {
 
     let request = PowerTopologyRequest {
         request_id: 1,
+        handle: None,
         world_id,
         ops: vec![
             // 0: succeeds — allocates a new power node.
@@ -776,6 +786,7 @@ fn power_topology_best_effort_partial_success() {
 
     let partial = PowerTopologyRequest {
         request_id: 2,
+        handle: None,
         world_id,
         ops: vec![
             // 0: succeeds — fresh node allocation.
@@ -850,6 +861,7 @@ fn power_topology_attach_syncs_observed_factory_cache() {
     // Tick 1: create a power-consuming factory via the wire.
     let add_factory = MutationRequest {
         request_id: 10,
+        handle: None,
         segment_id,
         operations: vec![MutationOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::Consumer { power: 1000 }, 0, 0, cfg),
@@ -864,6 +876,7 @@ fn power_topology_attach_syncs_observed_factory_cache() {
     // attach generator to node, attach factory to node.
     let attach_req = PowerTopologyRequest {
         request_id: 11,
+        handle: None,
         world_id,
         ops: vec![
             PowerTopologyOp::AddPowerNode,
