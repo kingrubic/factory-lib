@@ -45,7 +45,7 @@
 //! }
 //! ```
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use factory_core::world::{CommitResult, Universe, UniverseSnapshot, apply_power_topology_ops};
@@ -96,10 +96,10 @@ pub enum ServerInput {
         request: PowerTopologyRequest,
     },
     /// Client requests cancellation of a previously submitted scheduled
-    /// mutation or power-topology request. Ownership scoping (only the
-    /// originating client may cancel) lands alongside the Phase 9
-    /// client-side `WorldMutationClient::cancel` API; Phase 8 accepts
-    /// cancel from any registered client as a temporary relaxation.
+    /// mutation or power-topology request. The wire-cancel gate in
+    /// [`handle_client_cancel_scheduled_impl`] enforces originator
+    /// ownership — non-originator / server-origin / unknown handles all
+    /// silently drop (see the branch docstrings there for details).
     ClientCancelScheduledMutation {
         client: ClientHandle,
         cancel: CancelScheduledMutation,
@@ -393,6 +393,36 @@ struct ScheduledPowerTopology {
     originator: Option<ClientHandle>,
 }
 
+/// Alias entry for a client-originated [`ScheduledMutationHandle`] that
+/// the upper layer redirected through server-origin scheduling via
+/// [`ServerSubsystem::schedule_server_mutation`]'s `handle_bindings` (or
+/// the power-topology sibling). Each alias is a single-hop pointer to the
+/// authoritative server-origin entry in [`ServerSubsystem::handle_index`];
+/// the resolver's [`HandleIndexView`] follows aliases on a direct-lookup
+/// miss so `PendingInScheduled { handle }` refs resolve as if the
+/// originating client's batch 1 had landed directly.
+///
+/// Aliases never participate in the main lifecycle enum
+/// ([`HandleIndexEntry`]) — all state transitions live on the target —
+/// but are swept under three conditions:
+///   1. Target GC'd (post-terminal retention window elapses) — see
+///      [`ServerSubsystem::gc_handle_index`].
+///   2. Target cancelled in-process via
+///      [`ServerSubsystem::cancel_scheduled`].
+///   3. Bound client disconnects — see
+///      [`ServerSubsystem::cancel_client_handles`].
+struct HandleAliasEntry {
+    /// Server-origin handle this alias indirects to. Lookups follow this
+    /// into [`ServerSubsystem::handle_index`] to reach the authoritative
+    /// entry. Single-hop only (install-time validation forbids alias→alias).
+    target: ScheduledMutationHandle,
+    /// Which client's prefix this alias was bound under. Tracked so
+    /// disconnect cleanup can sweep stale aliases originated on behalf of
+    /// the leaving client (the server-origin target itself lives on —
+    /// upper-layer owns its lifecycle).
+    bound_client: ClientHandle,
+}
+
 /// Failures when the upper layer injects a server-origin scheduled
 /// mutation via [`ServerSubsystem::schedule_server_mutation`] or
 /// [`ServerSubsystem::schedule_server_power_topology`].
@@ -401,7 +431,7 @@ struct ScheduledPowerTopology {
 /// an error — it's silently clamped up, preserving the network-propagation
 /// invariant without forcing the caller to know the floor. If the caller
 /// genuinely needs a shorter delay, they lower the global floor.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScheduleError {
     /// Requested `world_id` is unknown to the universe.
     WorldNotFound { world_id: WorldId },
@@ -422,6 +452,25 @@ pub enum ScheduleError {
         current_tick: Ticks,
         requested_delay: Ticks,
     },
+    /// A `handle_bindings` entry named a [`ClientId`] with no active
+    /// session on this server. The upper layer passed a stale / made-up
+    /// id. The call aborts with no side effects.
+    BindingUnknownClient { client_id: ClientId },
+    /// A `handle_bindings` entry's [`ScheduledMutationHandle`] does not
+    /// carry the named client's assigned prefix in its top 32 bits. Also
+    /// reject for `got_prefix == SERVER_ORIGIN_PREFIX` (no client is
+    /// assigned the server prefix). The call aborts with no side effects.
+    BindingPrefixMismatch {
+        handle: ScheduledMutationHandle,
+        expected_prefix: u32,
+        got_prefix: u32,
+    },
+    /// A `handle_bindings` entry's handle is already live — either in the
+    /// per-handle index (another scheduled / applied / failed entry), in
+    /// the alias map (another active binding), or duplicated within the
+    /// current `handle_bindings` vec. Installing would shadow the live
+    /// entry. The call aborts with no side effects.
+    BindingInUse { handle: ScheduledMutationHandle },
 }
 
 /// Failures when cancelling a scheduled mutation via
@@ -440,9 +489,9 @@ pub enum CancelError {
 
 /// Reserved [`ClientHandle`] for `factory_host::ListenHost`'s in-process
 /// local client. Listen-host registers exactly one client via this handle
-/// on construction; Phase 5 of Refactor A routes every
-/// `LocalClientRequest` through `ServerView::process` under this identity
-/// so the loopback exercises the same pipeline as a networked client.
+/// on construction; every `LocalClientRequest` is routed through
+/// `ServerView::process` under this identity so the loopback exercises
+/// the same pipeline as a networked client.
 ///
 /// Picked at the far end of the `u64` range so sequential test handles
 /// (`ClientHandle(1)`, `ClientHandle(2)`, …) never collide with it by
@@ -488,10 +537,10 @@ pub struct ServerSubsystem {
     /// [`ScheduledMutationHandle`] allocation. Combined with
     /// [`SERVER_ORIGIN_PREFIX`](factory_protocol::SERVER_ORIGIN_PREFIX) at
     /// allocation time so the top 32 bits stay zero — prevents silent
-    /// collision with client handle prefixes after 2³² allocations
-    /// (discovered during Phase 9b review). Used for
-    /// `schedule_server_mutation` / `schedule_server_power_topology` *and*
-    /// for `MutationRequest.handle = None` fallbacks. Panics on overflow.
+    /// collision with client handle prefixes after 2³² allocations.
+    /// Used for `schedule_server_mutation` / `schedule_server_power_topology`
+    /// *and* for `MutationRequest.handle = None` fallbacks. Panics on
+    /// overflow.
     next_server_handle_seq: u32,
     /// Monotonic counter allocating per-client handle prefixes. Starts at
     /// 1; zero is reserved for server-origin handles
@@ -516,6 +565,14 @@ pub struct ServerSubsystem {
     /// per-tick tick-based retention window shared with the client's
     /// `handle_mappings` mirror, bounding memory for long-lived sessions.
     handle_index: HashMap<ScheduledMutationHandle, HandleIndexEntry>,
+    /// Bound-handle aliases installed by `handle_bindings` on
+    /// [`Self::schedule_server_mutation`] /
+    /// [`Self::schedule_server_power_topology`]. Maps a client-supplied
+    /// handle to the server-origin handle it piggybacks on, so a client's
+    /// batch-2 `PendingInScheduled { handle }` ref resolves via the
+    /// upper-layer-deferred batch's [`IdMappings`] at apply time. See
+    /// [`HandleAliasEntry`] for lifecycle.
+    handle_alias: HashMap<ScheduledMutationHandle, HandleAliasEntry>,
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
@@ -562,6 +619,7 @@ impl DedicatedServer {
                 next_client_prefix: 1,
                 unauthorized_cancel_count: 0,
                 handle_index: HashMap::new(),
+                handle_alias: HashMap::new(),
             },
         }
     }
@@ -606,12 +664,11 @@ impl DedicatedServer {
     /// The floor applies to both the segment [`MutationRequest`] family and
     /// the world-scoped power-topology family uniformly, and is also the
     /// lower bound that clamps server-origin
-    /// [`ServerSubsystem::schedule_server_mutation`] delays. A per-request
-    /// construction delay (the pre-Phase-8 `apply_delay_fn` callback) is
-    /// no longer available at this layer — upper layers that need a
-    /// content-aware delay should intercept at their own protocol layer
-    /// and inject the resulting mutation through the server-origin
-    /// scheduling primitive with a caller-chosen delay.
+    /// [`ServerSubsystem::schedule_server_mutation`] delays. A
+    /// per-request content-aware construction delay is not exposed at
+    /// this layer — upper layers that need one intercept at their own
+    /// protocol layer and inject the resulting mutation through the
+    /// server-origin scheduling primitive with a caller-chosen delay.
     ///
     /// Passing `Some(0)` is a caller bug — a floor of 0 would schedule at
     /// `current_tick`, which the drain (at `current_tick + 1`) never
@@ -698,7 +755,7 @@ impl DedicatedServer {
 
     /// Injects a server-origin scheduled mutation. Forwards to
     /// [`ServerSubsystem::schedule_server_mutation`]; see there for the
-    /// full contract.
+    /// full contract (including `handle_bindings` semantics).
     pub fn schedule_server_mutation(
         &mut self,
         world_id: WorldId,
@@ -706,6 +763,7 @@ impl DedicatedServer {
         ops: Vec<MutationOp>,
         metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
+        handle_bindings: Vec<(ClientId, ScheduledMutationHandle)>,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
         self.server.schedule_server_mutation(
             self.host.universe(),
@@ -714,6 +772,7 @@ impl DedicatedServer {
             ops,
             metadata,
             delay,
+            handle_bindings,
         )
     }
 
@@ -725,6 +784,7 @@ impl DedicatedServer {
         ops: Vec<PowerTopologyOp>,
         metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
+        handle_bindings: Vec<(ClientId, ScheduledMutationHandle)>,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
         self.server.schedule_server_power_topology(
             self.host.universe(),
@@ -732,6 +792,7 @@ impl DedicatedServer {
             ops,
             metadata,
             delay,
+            handle_bindings,
         )
     }
 
@@ -770,6 +831,7 @@ impl ServerSubsystem {
             next_client_prefix: 1,
             unauthorized_cancel_count: 0,
             handle_index: HashMap::new(),
+            handle_alias: HashMap::new(),
         }
     }
 
@@ -822,6 +884,62 @@ impl ServerSubsystem {
         self.min_apply_latency.unwrap_or(1).max(1)
     }
 
+    /// Validates a `handle_bindings` vec ahead of a server-origin schedule.
+    /// Each `(client_id, bound_handle)` must (a) name an active client,
+    /// (b) carry that client's assigned prefix in `bound_handle`, and
+    /// (c) not collide with any entry already in the index, the alias map,
+    /// or an earlier binding in the same vec. The whole vec is rejected on
+    /// first failure — server-origin scheduling is transactional, no
+    /// partial aliasing.
+    fn validate_handle_bindings(
+        &self,
+        bindings: &[(ClientId, ScheduledMutationHandle)],
+    ) -> Result<(), ScheduleError> {
+        let mut seen: HashSet<ScheduledMutationHandle> = HashSet::new();
+        for &(client_id, bound_handle) in bindings {
+            let client_handle = ClientHandle(client_id.0);
+            let Some(expected_prefix) = self.client_handle_prefix(client_handle) else {
+                return Err(ScheduleError::BindingUnknownClient { client_id });
+            };
+            let got_prefix = bound_handle.prefix();
+            if got_prefix != expected_prefix {
+                return Err(ScheduleError::BindingPrefixMismatch {
+                    handle: bound_handle,
+                    expected_prefix,
+                    got_prefix,
+                });
+            }
+            if self.handle_index.contains_key(&bound_handle)
+                || self.handle_alias.contains_key(&bound_handle)
+                || !seen.insert(bound_handle)
+            {
+                return Err(ScheduleError::BindingInUse {
+                    handle: bound_handle,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs validated bindings as single-hop aliases pointing at
+    /// `target`. Caller must have run [`Self::validate_handle_bindings`]
+    /// first and confirmed the server-origin schedule succeeded.
+    fn install_handle_bindings(
+        &mut self,
+        bindings: Vec<(ClientId, ScheduledMutationHandle)>,
+        target: ScheduledMutationHandle,
+    ) {
+        for (client_id, bound_handle) in bindings {
+            self.handle_alias.insert(
+                bound_handle,
+                HandleAliasEntry {
+                    target,
+                    bound_client: ClientHandle(client_id.0),
+                },
+            );
+        }
+    }
+
     /// Injects a server-origin scheduled mutation targeting `segment` in
     /// `world_id`, to apply at `current_tick + max(delay, effective_floor())`.
     ///
@@ -843,6 +961,31 @@ impl ServerSubsystem {
     /// `BroadcastMutationScheduled` with `origin: Server`). No
     /// `MutationAccepted` unicast is emitted — there's no originating
     /// client to ack.
+    ///
+    /// `handle_bindings` preserves client-originated handle continuity
+    /// when the upper layer intercepts a client's batch 1 and redirects
+    /// it through server-origin scheduling (e.g. construction-drone
+    /// defer). Each `(client_id, bound_handle)` installs a single-hop
+    /// alias in the handle index so the same client's batch 2 with
+    /// `PendingInScheduled { handle: bound_handle, op_index }` resolves
+    /// via this call's target at apply time. Pass `vec![]` when the
+    /// server-origin mutation has no client-side continuity to preserve
+    /// (NPC actions, world events, timed research, etc.). Aliases are
+    /// swept on target GC, target cancel, or bound-client disconnect;
+    /// bound handles behave as server-origin for wire-cancel ownership
+    /// (upper layer owns cancel, not the bound client).
+    ///
+    /// Same-tick ordering: if `delay` and the bound client's batch-2
+    /// delay resolve to the same `apply_at_tick`, resolution depends on
+    /// enqueue order within that tick's drain — and that ordering is
+    /// not a contract. Orchestrators must schedule the bound client's
+    /// follow-up batch at a strictly later `apply_at_tick` than this
+    /// call's target, or accept that same-tick forward refs are
+    /// orchestration bugs that may surface as `UnresolvedHandle`.
+    // too_many_arguments allow: every param is a distinct axis of the
+    // schedule primitive (target world/segment, ops+metadata payload,
+    // timing, binding continuity); bundling would obscure the call shape.
+    #[allow(clippy::too_many_arguments)]
     pub fn schedule_server_mutation(
         &mut self,
         universe: &Universe,
@@ -851,6 +994,7 @@ impl ServerSubsystem {
         ops: Vec<MutationOp>,
         metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
+        handle_bindings: Vec<(ClientId, ScheduledMutationHandle)>,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
         if universe.world(world_id).is_none() {
             return Err(ScheduleError::WorldNotFound { world_id });
@@ -866,6 +1010,7 @@ impl ServerSubsystem {
             }
             Some(_) => {}
         }
+        self.validate_handle_bindings(&handle_bindings)?;
 
         let current = universe.current_tick();
         let floor = self.effective_floor();
@@ -906,6 +1051,7 @@ impl ServerSubsystem {
                 originator: None,
             });
         self.index_scheduled(handle, HandleFamily::Segment, apply_at_tick, None);
+        self.install_handle_bindings(handle_bindings, handle);
 
         debug!(
             "Server-origin mutation handle={:?} scheduled for tick {} (delay={})",
@@ -921,6 +1067,14 @@ impl ServerSubsystem {
     /// Power-topology sibling of [`Self::schedule_server_mutation`].
     /// Semantics are identical: upper layer chooses the delay, factory-lib
     /// enforces the floor, schedules, and broadcasts.
+    ///
+    /// `handle_bindings` carries the same continuity contract as the
+    /// segment variant. Exists on this family for API symmetry and to
+    /// reserve the slot for future cross-family ref resolution — today
+    /// the cross-batch resolver only rewrites segment refs, so a power-
+    /// topology binding primarily affects wire-cancel ownership (bound
+    /// handle treated as server-origin for wire cancels) and the server
+    /// accounts for the alias in GC/disconnect paths.
     pub fn schedule_server_power_topology(
         &mut self,
         universe: &Universe,
@@ -928,10 +1082,12 @@ impl ServerSubsystem {
         ops: Vec<PowerTopologyOp>,
         metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
+        handle_bindings: Vec<(ClientId, ScheduledMutationHandle)>,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
         if universe.world(world_id).is_none() {
             return Err(ScheduleError::WorldNotFound { world_id });
         }
+        self.validate_handle_bindings(&handle_bindings)?;
 
         let current = universe.current_tick();
         let floor = self.effective_floor();
@@ -972,6 +1128,7 @@ impl ServerSubsystem {
                 originator: None,
             });
         self.index_scheduled(handle, HandleFamily::PowerTopology, apply_at_tick, None);
+        self.install_handle_bindings(handle_bindings, handle);
 
         debug!(
             "Server-origin power-topology handle={:?} scheduled for tick {} (world {:?}, delay={})",
@@ -1009,6 +1166,15 @@ impl ServerSubsystem {
     /// already committed).
     fn find_handle_originator(&self, handle: ScheduledMutationHandle) -> HandleLookup {
         let Some(entry) = self.handle_index.get(&handle) else {
+            // Alias hit: the handle is a client-supplied binding the
+            // upper layer redirected through server-origin scheduling.
+            // Ownership lives with the upper layer, not the bound
+            // client — report as server-origin so the wire-cancel gate
+            // silently drops the request (same branch that handles
+            // non-aliased server-origin handles).
+            if self.handle_alias.contains_key(&handle) {
+                return HandleLookup::ServerOrigin;
+            }
             return HandleLookup::NotFound;
         };
         match entry {
@@ -1103,11 +1269,10 @@ impl ServerSubsystem {
     /// participants retain the same window, which is what lets the
     /// cross-batch resolver stay consistent across them.
     ///
-    /// Replaces the prior per-ack (`gc_handle_index_for_ack`) +
+    /// Replaces a prior per-ack (`gc_handle_index_for_ack`) +
     /// per-originator-server (`gc_server_origin_handles`) split. The
     /// old split was tighter in the steady state but diverged from the
-    /// client policy under cross-client refs (item 2.4 of the phase-9b
-    /// follow-ups).
+    /// client policy under cross-client refs.
     ///
     /// TODO(cross-client refs): when cross-client refs become a
     /// supported workflow, confirm this window is large enough to cover
@@ -1126,6 +1291,14 @@ impl ServerSubsystem {
                 Some(t) => t >= cutoff,
                 None => true, // keep Scheduled entries until apply/cancel
             });
+        // Aliases are only useful while their target is live. After
+        // the index retain above drops terminal targets past the
+        // retention window, sweep aliases that now point at nothing.
+        // Disjoint field borrows: immutable read of `handle_index`,
+        // mutable retain on `handle_alias` (separate fields).
+        let live_targets = &self.handle_index;
+        self.handle_alias
+            .retain(|_, alias| live_targets.contains_key(&alias.target));
     }
 
     /// Disconnect cleanup: cancels every *scheduled* entry the client
@@ -1140,8 +1313,7 @@ impl ServerSubsystem {
     /// early-return path that in release silently skipped lifecycle
     /// bookkeeping. Worse, apply-time failures for those entries routed
     /// `RejectMutation` at a stale client handle instead of broadcasting
-    /// a terminal cancel. See `.tmp/phase-9b-followups.md` (1.3
-    /// disconnect race) for the full write-up.
+    /// a terminal cancel.
     fn cancel_client_handles(&mut self, client: ClientHandle) -> Vec<ServerOutput> {
         // Collect scheduled handles first so we aren't mutating
         // handle_index during the iteration that sources them.
@@ -1172,6 +1344,12 @@ impl ServerSubsystem {
         // Scheduled ones.
         self.handle_index
             .retain(|_, entry| entry.originator() != Some(client));
+        // Retire aliases bound on behalf of the leaving client. The
+        // server-origin target lives on — upper-layer owns its
+        // lifecycle and may cancel separately — but the alias no longer
+        // has a client-side referent to serve.
+        self.handle_alias
+            .retain(|_, alias| alias.bound_client != client);
         outputs
     }
 
@@ -1244,6 +1422,13 @@ impl ServerSubsystem {
             }
         }
         self.handle_index.remove(&handle);
+        // Sweep any aliases that pointed at the cancelled target.
+        // Bound handles become stale once the target's `IdMappings`
+        // are gone; leaving them would let a later `PendingInScheduled`
+        // ref silently hit a dead alias. Redundant with
+        // `gc_handle_index`'s alias retain but makes the invariant
+        // observable at the cancel site.
+        self.handle_alias.retain(|_, alias| alias.target != handle);
         debug!(
             "Cancelled scheduled entry handle={:?} family={:?} tick={} (reason={:?})",
             handle, family, tick, reason
@@ -1559,6 +1744,14 @@ fn build_snapshot_and_pending_mutations(
     // with the snapshot so a late-join / resync client can resolve
     // those refs without the server having to pre-rewrite ops on the
     // wire.
+    //
+    // Alias-backed handles (upper-layer-intercept bindings) do not have
+    // their own index entry — they alias a server-origin target's
+    // `IdMappings`. Materialize the indirection at export time: the
+    // client rehydrates its plain `handle_mappings` map from this vec,
+    // and by emitting `(bound_handle, target_mappings)` we keep the
+    // client's bare-map resolver working without teaching it about
+    // aliases.
     let mut referenced_handles: Vec<ScheduledMutationHandle> = Vec::new();
     for m in &pending_mutations {
         collect_referenced_handles(&m.operations, &mut referenced_handles);
@@ -1567,12 +1760,26 @@ fn build_snapshot_and_pending_mutations(
     referenced_handles.dedup();
     let handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)> = referenced_handles
         .into_iter()
-        .filter_map(|h| match server.handle_index.get(&h) {
-            Some(HandleIndexEntry::Applied {
+        .filter_map(|h| {
+            // Direct hit: handle lives in the index (typical case —
+            // client-origin or server-origin without binding).
+            if let Some(HandleIndexEntry::Applied {
                 mappings: AppliedMappings::Segment(m),
                 ..
-            }) => Some((h, m.clone())),
-            _ => None,
+            }) = server.handle_index.get(&h)
+            {
+                return Some((h, m.clone()));
+            }
+            // Alias hit: follow once to the target's entry.
+            if let Some(alias) = server.handle_alias.get(&h)
+                && let Some(HandleIndexEntry::Applied {
+                    mappings: AppliedMappings::Segment(m),
+                    ..
+                }) = server.handle_index.get(&alias.target)
+            {
+                return Some((h, m.clone()));
+            }
+            None
         })
         .collect();
 
@@ -1824,12 +2031,14 @@ fn handle_client_mutation_impl(
                 }];
             }
             // Collision check: client-supplied handles can collide with
-            // their own in-flight handles (reused seq) or terminal index
-            // entries the ack-GC hasn't pruned yet. Reject explicitly
-            // rather than silently overwriting the existing entry.
-            if server.handle_index.contains_key(&h) {
+            // their own in-flight handles (reused seq), terminal index
+            // entries the ack-GC hasn't pruned yet, or an active alias
+            // installed by an upper-layer `schedule_server_mutation`
+            // binding. Reject explicitly rather than silently
+            // shadowing the existing entry.
+            if server.handle_index.contains_key(&h) || server.handle_alias.contains_key(&h) {
                 warn!(
-                    "Client {:?} submitted handle {:?} but it's already in the server index",
+                    "Client {:?} submitted handle {:?} but it's already in the server index or alias map",
                     client, h
                 );
                 return vec![ServerOutput::RejectMutation {
@@ -1940,9 +2149,9 @@ fn handle_client_power_topology_impl(
                     },
                 }];
             }
-            if server.handle_index.contains_key(&h) {
+            if server.handle_index.contains_key(&h) || server.handle_alias.contains_key(&h) {
                 warn!(
-                    "Client {:?} submitted power-topology handle {:?} but it's already in the server index",
+                    "Client {:?} submitted power-topology handle {:?} but it's already in the server index or alias map",
                     client, h
                 );
                 return vec![ServerOutput::RejectPowerTopology {
@@ -2306,7 +2515,13 @@ fn apply_pending_mutations_impl(
         let request_id = mutation.wire.request_id;
         let segment_id = mutation.wire.segment_id;
         let originator = mutation.originator;
-        let result = apply_single_mutation(universe, &server.handle_index, mutation, cache_sink);
+        let result = apply_single_mutation(
+            universe,
+            &server.handle_index,
+            &server.handle_alias,
+            mutation,
+            cache_sink,
+        );
 
         match result {
             Ok(applied_mutation) => {
@@ -2376,7 +2591,7 @@ fn apply_pending_mutations_impl(
 }
 
 // =============================================================================
-// Phase 9b B3 — cross-batch ref resolver adapter
+// Cross-batch ref resolver adapter
 // =============================================================================
 //
 // The resolver itself lives in [`factory_protocol::resolver`] so both
@@ -2390,23 +2605,48 @@ fn apply_pending_mutations_impl(
 /// `&HashMap<_, _>` rather than implementing the trait on the raw map
 /// directly (orphan rule: both `HashMap` and `ScheduledMutationHandle`
 /// are foreign; `HandleIndexEntry` alone doesn't satisfy coherence).
-struct HandleIndexView<'a>(&'a HashMap<ScheduledMutationHandle, HandleIndexEntry>);
+///
+/// Carries the alias map alongside the index so cross-batch refs against a
+/// bound handle (see `handle_bindings` on `schedule_server_mutation`)
+/// resolve via a single indirection to the authoritative server-origin
+/// entry. Single-hop only; install-time validation forbids alias→alias
+/// chains.
+struct HandleIndexView<'a> {
+    index: &'a HashMap<ScheduledMutationHandle, HandleIndexEntry>,
+    aliases: &'a HashMap<ScheduledMutationHandle, HandleAliasEntry>,
+}
 
 impl factory_protocol::resolver::HandleMappingLookup for HandleIndexView<'_> {
     fn get_applied_mappings(&self, handle: ScheduledMutationHandle) -> Option<&IdMappings> {
-        match self.0.get(&handle) {
-            Some(HandleIndexEntry::Applied {
+        // Direct hit: the handle is the authoritative index key (client-
+        // origin handle, or server-origin not indirected through an alias).
+        if let Some(HandleIndexEntry::Applied {
+            mappings: AppliedMappings::Segment(m),
+            ..
+        }) = self.index.get(&handle)
+        {
+            return Some(m);
+        }
+        // Alias hit: bound handle → follow to the server-origin target
+        // and re-project its Applied mappings. Target may still be
+        // Scheduled/Failed or already GC'd; both return None here and
+        // surface as `UnresolvedHandle` at the ref's apply time.
+        if let Some(alias) = self.aliases.get(&handle)
+            && let Some(HandleIndexEntry::Applied {
                 mappings: AppliedMappings::Segment(m),
                 ..
-            }) => Some(m),
-            _ => None,
+            }) = self.index.get(&alias.target)
+        {
+            return Some(m);
         }
+        None
     }
 }
 
 fn apply_single_mutation(
     universe: &mut Universe,
     handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
+    handle_alias: &HashMap<ScheduledMutationHandle, HandleAliasEntry>,
     mutation: ScheduledMutation,
     cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
@@ -2431,15 +2671,18 @@ fn apply_single_mutation(
     let broadcast_operations = operations.clone();
     let mut operations = operations;
 
-    // Phase 9b B3 — cross-batch resolver pre-pass. Walks every op's
-    // ref fields; for each `PendingInScheduled { handle, op_index }`,
-    // looks up the referenced handle in the index and rewrites the ref
-    // to `Existing { id, generation }` using the stored `IdMappings`.
+    // Cross-batch resolver pre-pass. Walks every op's ref fields; for
+    // each `PendingInScheduled { handle, op_index }`, looks up the
+    // referenced handle in the index and rewrites the ref to
+    // `Existing { id, generation }` using the stored `IdMappings`.
     // Unresolvable refs surface as per-op `UnresolvedHandle` failures
     // and the containing op is filtered from the effective batch.
     let unresolved_failures = factory_protocol::resolver::resolve_cross_batch_refs(
         &mut operations,
-        &HandleIndexView(handle_index),
+        &HandleIndexView {
+            index: handle_index,
+            aliases: handle_alias,
+        },
     );
     let unresolved_op_indices: std::collections::HashSet<usize> = unresolved_failures
         .iter()
@@ -2488,12 +2731,10 @@ fn apply_single_mutation(
     // (`factory_protocol::resolver`), so an unresolvable cross-batch ref
     // on either will drop the op, shifting `PendingBeltId` /
     // `PendingFluidTankId` numbering for every subsequent op that
-    // references them. Fix is tracked as followup item 1.1 in
-    // `.tmp/phase-9b-followups.md` (remap `Pending(N)` refs after the
-    // filter) — not done here because it belongs with the filter step,
-    // not the resolver move. Any NEW wire op that carries refs on its
-    // `Add*` variant must either update that remap or live with a
-    // known silent-renumbering hazard on partial failure.
+    // references them. TODO: remap `Pending(N)` refs after the filter
+    // so dropped ops don't renumber survivors. Any NEW wire op that
+    // carries refs on its `Add*` variant must either update that remap
+    // or live with a known silent-renumbering hazard on partial failure.
     let effective_ops: Vec<MutationOp> = operations
         .into_iter()
         .enumerate()
@@ -3044,7 +3285,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Server-origin scheduling (Phase 8)
+    // Server-origin scheduling
     // =========================================================================
 
     #[test]
@@ -3103,6 +3344,7 @@ mod tests {
                 }],
                 vec![None],
                 3,
+                vec![],
             )
             .unwrap();
 
@@ -3125,7 +3367,7 @@ mod tests {
         let current = subsystem.current_tick();
 
         let (handle, outputs) = subsystem
-            .schedule_server_power_topology(factory_types::WorldId(0), vec![], vec![], 2)
+            .schedule_server_power_topology(factory_types::WorldId(0), vec![], vec![], 2, vec![])
             .unwrap();
 
         assert_eq!(outputs.len(), 1);
@@ -3155,6 +3397,7 @@ mod tests {
                 }],
                 vec![None],
                 1, // below floor
+                vec![],
             )
             .unwrap();
 
@@ -3171,7 +3414,14 @@ mod tests {
     fn server_origin_unknown_world_errors() {
         let (mut subsystem, segment_id, _cfg) = setup_with_segment();
         let err = subsystem
-            .schedule_server_mutation(factory_types::WorldId(99), segment_id, vec![], vec![], 1)
+            .schedule_server_mutation(
+                factory_types::WorldId(99),
+                segment_id,
+                vec![],
+                vec![],
+                1,
+                vec![],
+            )
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3191,6 +3441,7 @@ mod tests {
                 vec![],
                 vec![],
                 1,
+                vec![],
             )
             .unwrap_err();
         assert!(matches!(err, ScheduleError::SegmentNotFound { .. }));
@@ -3211,6 +3462,7 @@ mod tests {
                 }],
                 vec![None],
                 5,
+                vec![],
             )
             .unwrap();
         assert_eq!(subsystem.pending_mutation_count(), 1);
@@ -3253,6 +3505,7 @@ mod tests {
                 }],
                 vec![None],
                 1,
+                vec![],
             )
             .unwrap();
         // Advance past apply_at_tick so the scheduled entry drains.
@@ -3266,7 +3519,7 @@ mod tests {
         let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
         subsystem.set_min_apply_latency(Some(3));
         let (handle, _) = subsystem
-            .schedule_server_power_topology(factory_types::WorldId(0), vec![], vec![], 3)
+            .schedule_server_power_topology(factory_types::WorldId(0), vec![], vec![], 3, vec![])
             .unwrap();
         let outputs = subsystem.cancel_scheduled(handle).unwrap();
         match &outputs[0] {
@@ -3279,11 +3532,11 @@ mod tests {
 
     #[test]
     fn server_origin_apply_failure_broadcasts_apply_failed_cancel() {
-        // Schedule a server-origin mutation, then remove the segment out
-        // from under it via direct universe access. At apply time
+        // Schedule a server-origin mutation, then remove the segment
+        // out from under it via direct universe access. At apply time
         // `apply_single_mutation` returns `Err(SegmentMissing)`; the
-        // Phase 8 path emits `BroadcastMutationCancelled(ApplyFailed)`
-        // for every client instead of the (absent) originator
+        // apply path emits `BroadcastMutationCancelled(ApplyFailed)` for
+        // every client instead of the (absent) originator
         // `RejectMutation` route.
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
         // Default floor = 1, so delay=1 schedules for apply_at_tick = 1
@@ -3298,6 +3551,7 @@ mod tests {
                 }],
                 vec![None],
                 1,
+                vec![],
             )
             .unwrap();
 
@@ -3369,9 +3623,9 @@ mod tests {
 
     #[test]
     fn wire_cancel_from_non_originator_silently_drops() {
-        // Client A schedules a mutation; client B attempts to cancel it via
-        // the wire. Phase 9a gate rejects: empty outputs, entry retained,
-        // diagnostic counter bumped.
+        // Client A schedules a mutation; client B attempts to cancel
+        // it via the wire. The ownership gate rejects: empty outputs,
+        // entry retained, diagnostic counter bumped.
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
         subsystem.set_min_apply_latency(Some(5));
         // setup_with_segment registers ClientHandle(1); add a second client.
@@ -3434,6 +3688,7 @@ mod tests {
                 }],
                 vec![None],
                 5,
+                vec![],
             )
             .unwrap();
         assert_eq!(subsystem.pending_mutation_count(), 1);
@@ -3633,9 +3888,9 @@ mod tests {
         // The sink exists so that listen-host mode can observe the full
         // CommitResult (recipe_changes / belt_modifications / id_mappings)
         // before it's partially extracted into AppliedMutation and dropped.
-        // On the dedicated-server path the sink is a no-op, so this test is
-        // the only place the wiring is exercised. If this test breaks, Phase 4's
-        // ListenHost correctness story breaks with it.
+        // On the dedicated-server path the sink is a no-op, so this
+        // test is the only place the wiring is exercised. If this test
+        // breaks, ListenHost's cache-sync correctness breaks with it.
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
 
         subsystem.process(ServerInput::ClientMutation {
@@ -3820,7 +4075,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Phase 9b — B1: client-origin handle assignment
+    // Client-origin handle assignment
     // =========================================================================
 
     #[test]
@@ -3930,9 +4185,9 @@ mod tests {
 
     #[test]
     fn client_handle_none_falls_back_to_server_allocation() {
-        // None keeps the pre-Phase-9b behavior: server allocates a
-        // handle from the reserved server-origin (prefix 0) range. Every
-        // pre-welcome / test / standalone call path relies on this.
+        // `None` is the fallback path: server allocates a handle from
+        // the reserved server-origin (prefix 0) range. Every pre-welcome
+        // / test / standalone call path relies on this.
         let (mut subsystem, segment_id, _cfg) = setup_with_segment();
 
         let outputs = subsystem.process(ServerInput::ClientMutation {
@@ -4019,7 +4274,7 @@ mod tests {
     }
 
     // =========================================================================
-    // Phase 9b — B2: per-handle index lifecycle
+    // Per-handle index lifecycle
     // =========================================================================
 
     #[test]
@@ -4168,10 +4423,10 @@ mod tests {
             client: ClientHandle(1),
         });
         // Every scheduled handle must emit a BroadcastMutationCancelled
-        // so non-originator clients tear down pre-apply animations
-        // (fixes Phase 9b review finding 1.3 — pre-fix the disconnect
-        // path silently dropped index entries but left pending_mutations
-        // entries, triggering apply-time "unknown handle" paths).
+        // so non-originator clients tear down pre-apply animations. A
+        // prior shape silently dropped index entries but left
+        // `pending_mutations` entries, triggering apply-time "unknown
+        // handle" paths — the broadcast is the regression guard.
         let cancel_broadcasts: Vec<_> = outputs
             .iter()
             .filter_map(|o| match o {
@@ -4197,8 +4452,9 @@ mod tests {
 
     #[test]
     fn duplicate_handle_submission_rejected() {
-        // Fixes Phase 9b review finding 2.2: pre-fix the server silently
-        // overwrote the existing index entry in release builds.
+        // Regression guard: a prior shape silently overwrote the
+        // existing index entry in release builds on duplicate handle
+        // submission.
         let (mut subsystem, segment_id, _cfg) = setup_with_segment();
         let prefix = subsystem
             .sidecar()
@@ -4242,15 +4498,15 @@ mod tests {
     }
 
     // Note: the "server-origin handles can't alias client prefixes"
-    // invariant (Phase 9b review 1.2) is covered by
+    // invariant is covered by
     // `client_handle_none_falls_back_to_server_allocation` plus the
-    // fact that `allocate_handle` now constructs handles as
+    // fact that `allocate_handle` constructs handles as
     // `ScheduledMutationHandle::new(SERVER_ORIGIN_PREFIX, seq)` with a
     // `u32` seq counter. A 2^32-allocation test is impractical; the
     // type-level construction is the enforcement mechanism.
 
     // =========================================================================
-    // Phase 9b — B3: cross-batch refs via PendingInScheduled
+    // Cross-batch refs via PendingInScheduled
     // =========================================================================
 
     /// Happy path: batch 1 adds a factory; batch 2 (submitted before the
@@ -4575,6 +4831,620 @@ mod tests {
                 .1
                 .reason
                 .contains("UnresolvedHandle"),
+        );
+    }
+
+    // =========================================================================
+    // handle_bindings — upper-layer-intercept continuity for server-origin
+    // scheduling (alias map + validation + lifecycle sweeps)
+    // =========================================================================
+
+    /// Happy path: upper layer intercepts a client's conceptual batch 1 and
+    /// defers it via `schedule_server_mutation` with a `handle_bindings`
+    /// entry preserving the client's handle. The same client submits
+    /// batch 2 (an `AddEdge` attaching a belt to the pending factory) via
+    /// `ScheduledFactory { handle: h, op_index: 0 }`. At apply time the
+    /// alias follows to the server-origin target's `IdMappings` and
+    /// rewrites the belt's endpoint to the real `FactoryId` — matching
+    /// the belt-on-pending-factory cascade pattern, extended across the
+    /// upper-layer defer.
+    #[test]
+    fn server_origin_binding_resolves_cross_batch_ref() {
+        use factory_core::world::mutation::{
+            BeltEndpointRef, BufferedNodeRef, ConnectionTarget, PendingEdgeSpec,
+        };
+        use factory_types::PowerRole;
+
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 7);
+
+        // Batch 1 goes through the server-origin path with a binding on
+        // client 1's handle `bound`. Default floor=1 → applies next tick.
+        let (_server_handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddFactory {
+                    spec: factory_core::world::FactorySpec::without_recipe(
+                        PowerRole::None,
+                        0,
+                        1,
+                        cfg,
+                    ),
+                }],
+                vec![None],
+                1,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+        assert!(
+            subsystem.sidecar().handle_alias.contains_key(&bound),
+            "alias must be installed under the bound handle"
+        );
+
+        // Drain batch 1; the server-origin entry transitions to Applied.
+        let _ = subsystem.force_tick();
+
+        // Client 1 now submits batch 2 referencing `bound` via the
+        // scheduled-factory cross-batch ref, with a belt whose `from`
+        // attaches to the (just-applied) factory.
+        subsystem.process(ServerInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 101,
+                handle: None,
+                segment_id,
+                operations: vec![MutationOp::AddEdge {
+                    spec: PendingEdgeSpec {
+                        from: BeltEndpointRef::Connected(ConnectionTarget::Buffered {
+                            node: BufferedNodeRef::ScheduledFactory {
+                                handle: bound,
+                                op_index: 0,
+                            },
+                            index: 0,
+                        }),
+                        to: BeltEndpointRef::Dangling,
+                        belt_length: 64,
+                        belt_speed: 1,
+                    },
+                }],
+                operation_metadata: vec![None],
+            },
+        });
+        let tick_outputs = subsystem.force_tick();
+        let applied = get_applied_mutations(&tick_outputs);
+        assert_eq!(applied.len(), 1, "batch 2 must apply");
+        assert!(
+            applied[0].operation_failures.is_empty(),
+            "cross-batch ref through binding should resolve cleanly, got failures: {:?}",
+            applied[0].operation_failures
+        );
+    }
+
+    /// When a bound server-origin batch fails at apply (the segment
+    /// vanished before drain), the target transitions to `Failed` in
+    /// the handle index. A later `PendingInScheduled { handle: bound }`
+    /// ref against the now-`Failed` target's alias would surface
+    /// `UnresolvedHandle` at its own apply time — the "rejected batch 1"
+    /// cascade shape, extended across the upper-layer defer. We can't
+    /// submit that follow-up batch here (the segment is gone, so
+    /// ingress rejects any op targeting it), so this test asserts the
+    /// precondition — target is `Failed`, alias is preserved pointing
+    /// at it — and relies on the resolver's `get_applied_mappings`
+    /// returning `None` for a non-`Applied` target (covered by the
+    /// resolver's direct-hit and alias-hit unit behavior).
+    #[test]
+    fn server_origin_binding_target_transitions_to_failed_on_apply_failure() {
+        use factory_types::PowerRole;
+
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 8);
+
+        // Batch 1 bound + scheduled against the real segment.
+        let (server_handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddFactory {
+                    spec: factory_core::world::FactorySpec::without_recipe(
+                        PowerRole::None,
+                        0,
+                        1,
+                        cfg,
+                    ),
+                }],
+                vec![None],
+                1,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+
+        // Force batch 1 to fail at apply time: drop the target segment
+        // from the universe before the drain.
+        assert!(
+            subsystem.view_mut().universe.remove_segment(segment_id),
+            "segment still present"
+        );
+
+        let _ = subsystem.force_tick();
+        // Batch 1 transitioned to Failed (via the SegmentMissing
+        // branch); the alias maps to a target whose mappings are gone,
+        // so any later `PendingInScheduled { handle: bound }` ref
+        // surfaces `UnresolvedHandle` — the same cascade shape as a
+        // direct client→client cross-batch ref against a rejected
+        // batch.
+        match subsystem.sidecar().handle_index_entry(server_handle) {
+            Some(HandleIndexEntry::Failed { .. }) => {}
+            other => panic!("expected Failed state for batch 1, got {other:?}"),
+        }
+        // Alias is preserved — sweep happens only on target GC or
+        // explicit cancel, not on apply-failure transition.
+        assert!(
+            subsystem.sidecar().handle_alias.contains_key(&bound),
+            "alias should survive target's Failed transition"
+        );
+    }
+
+    /// Power-topology sibling: bindings on `schedule_server_power_topology`
+    /// install an alias, broadcast with `origin: Server`, and a wire
+    /// cancel from the bound client is silently dropped (server-origin
+    /// ownership — upper layer only). Power-topology doesn't run the
+    /// cross-batch resolver today; this verifies the structural parity
+    /// with the segment family.
+    #[test]
+    fn server_origin_power_topology_binding_install_and_wire_cancel() {
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 11);
+
+        let (_server_handle, outputs) = subsystem
+            .schedule_server_power_topology(
+                factory_types::WorldId(0),
+                vec![],
+                vec![],
+                2,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+        assert!(matches!(
+            &outputs[0],
+            ServerOutput::BroadcastPowerTopologyScheduled(s) if matches!(s.origin, ScheduledMutationOrigin::Server),
+        ));
+        assert!(subsystem.sidecar().handle_alias.contains_key(&bound));
+
+        let counter_before = subsystem.unauthorized_cancel_count();
+        let cancel_outputs = subsystem.process(ServerInput::ClientCancelScheduledMutation {
+            client: ClientHandle(1),
+            cancel: CancelScheduledMutation { handle: bound },
+        });
+        assert!(
+            cancel_outputs.is_empty(),
+            "wire cancel of a bound handle must be silently dropped, got {cancel_outputs:?}"
+        );
+        assert_eq!(
+            subsystem.unauthorized_cancel_count(),
+            counter_before + 1,
+            "bound-handle cancel bumps unauthorized counter"
+        );
+    }
+
+    /// Binding with an unknown `ClientId` is rejected up-front; no side
+    /// effects on the handle index, pending queue, or alias map.
+    #[test]
+    fn binding_unknown_client_rejected() {
+        let (mut subsystem, segment_id, _cfg) = setup_with_segment();
+        let unknown = factory_protocol::ClientId(ClientHandle(9999).0);
+        let some_handle = factory_protocol::ScheduledMutationHandle::new(1, 1);
+        let pending_before = subsystem.pending_mutation_count();
+        let index_len_before = subsystem.sidecar().handle_index.len();
+        let alias_len_before = subsystem.sidecar().handle_alias.len();
+
+        let err = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![],
+                vec![],
+                1,
+                vec![(unknown, some_handle)],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ScheduleError::BindingUnknownClient { client_id: unknown }
+        );
+        assert_eq!(subsystem.pending_mutation_count(), pending_before);
+        assert_eq!(subsystem.sidecar().handle_index.len(), index_len_before);
+        assert_eq!(subsystem.sidecar().handle_alias.len(), alias_len_before);
+    }
+
+    /// Binding with a handle whose prefix doesn't match the named client's
+    /// assigned prefix is rejected. Covers the prefix-spoofing guard and
+    /// the reserved `SERVER_ORIGIN_PREFIX == 0` case (no client has
+    /// prefix 0).
+    #[test]
+    fn binding_prefix_mismatch_rejected() {
+        let (mut subsystem, segment_id, _cfg) = setup_with_segment();
+        let expected = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let wrong = factory_protocol::ScheduledMutationHandle::new(expected + 42, 0);
+
+        let err = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![],
+                vec![],
+                1,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), wrong)],
+            )
+            .unwrap_err();
+        assert_eq!(
+            err,
+            ScheduleError::BindingPrefixMismatch {
+                handle: wrong,
+                expected_prefix: expected,
+                got_prefix: expected + 42,
+            }
+        );
+    }
+
+    /// Binding a handle that already exists in the per-handle index
+    /// (from a live client-origin mutation) is rejected — would shadow
+    /// the live entry.
+    #[test]
+    fn binding_in_use_rejected() {
+        let (mut subsystem, segment_id, _cfg) = setup_with_segment();
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let live = factory_protocol::ScheduledMutationHandle::new(prefix, 3);
+        // Live client-origin entry installed via the wire ingress.
+        subsystem.process(ServerInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 1,
+                handle: Some(live),
+                segment_id,
+                operations: vec![],
+                operation_metadata: vec![],
+            },
+        });
+        assert!(subsystem.sidecar().handle_index.contains_key(&live));
+
+        let err = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![],
+                vec![],
+                1,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), live)],
+            )
+            .unwrap_err();
+        assert_eq!(err, ScheduleError::BindingInUse { handle: live });
+    }
+
+    /// Wire-cancel of a bound handle from the bound client silently drops
+    /// (server-origin ownership gate). The underlying server-origin
+    /// mutation still applies at its scheduled tick.
+    #[test]
+    fn binding_wire_cancel_silent_drop() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 12);
+        let (server_handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                5,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+
+        let counter_before = subsystem.unauthorized_cancel_count();
+        let outputs = subsystem.process(ServerInput::ClientCancelScheduledMutation {
+            client: ClientHandle(1),
+            cancel: CancelScheduledMutation { handle: bound },
+        });
+        assert!(
+            outputs.is_empty(),
+            "wire cancel of bound handle must be silently dropped"
+        );
+        assert_eq!(
+            subsystem.unauthorized_cancel_count(),
+            counter_before + 1,
+            "bound-handle cancel bumps unauthorized counter"
+        );
+        // Target still scheduled — bound client's cancel did nothing.
+        assert!(
+            subsystem
+                .sidecar()
+                .handle_index
+                .contains_key(&server_handle),
+            "server-origin target must remain after bound-handle wire cancel",
+        );
+        assert_eq!(subsystem.pending_mutation_count(), 1);
+    }
+
+    /// Bound client disconnect sweeps the alias but leaves the server-
+    /// origin target intact — upper layer retains ownership of its
+    /// scheduled work.
+    #[test]
+    fn binding_disconnect_sweeps_alias() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 13);
+        let (server_handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                5,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+        assert!(subsystem.sidecar().handle_alias.contains_key(&bound));
+
+        subsystem.process(ServerInput::ClientDisconnected {
+            client: ClientHandle(1),
+        });
+
+        assert!(
+            !subsystem.sidecar().handle_alias.contains_key(&bound),
+            "alias must be swept on bound-client disconnect"
+        );
+        assert!(
+            subsystem
+                .sidecar()
+                .handle_index
+                .contains_key(&server_handle),
+            "server-origin target survives bound-client disconnect (upper-layer owns it)",
+        );
+    }
+
+    /// Client-ingress collision: once an alias is installed for a bound
+    /// handle, a later wire-submitted `ClientMutation` naming that same
+    /// handle must be rejected with `HandleInUse` — otherwise the
+    /// handle would live as both an alias and a client-origin index
+    /// entry, giving cross-batch refs two possible lookup targets.
+    #[test]
+    fn client_mutation_ingress_rejects_handle_already_aliased() {
+        let (mut subsystem, segment_id, _cfg) = setup_with_segment();
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 21);
+        subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![],
+                vec![],
+                3,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+
+        let outputs = subsystem.process(ServerInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 99,
+                handle: Some(bound),
+                segment_id,
+                operations: vec![],
+                operation_metadata: vec![],
+            },
+        });
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ServerOutput::RejectMutation { client, rejection } => {
+                assert_eq!(*client, ClientHandle(1));
+                assert!(matches!(
+                    rejection.error,
+                    MutationErrorKind::HandleInUse { handle } if handle == bound
+                ));
+            }
+            other => panic!("expected RejectMutation, got {other:?}"),
+        }
+    }
+
+    /// Sibling for the power-topology ingress: client submits a
+    /// `PowerTopologyRequest` naming an already-aliased handle → rejected
+    /// with `HandleInUse` at the power-topology error enum.
+    #[test]
+    fn client_power_topology_ingress_rejects_handle_already_aliased() {
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 22);
+        subsystem
+            .schedule_server_power_topology(
+                factory_types::WorldId(0),
+                vec![],
+                vec![],
+                3,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+
+        let outputs = subsystem.process(ServerInput::ClientPowerTopology {
+            client: ClientHandle(1),
+            request: PowerTopologyRequest {
+                request_id: 77,
+                handle: Some(bound),
+                world_id: factory_types::WorldId(0),
+                ops: vec![],
+                op_metadata: vec![],
+            },
+        });
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ServerOutput::RejectPowerTopology { client, rejection } => {
+                assert_eq!(*client, ClientHandle(1));
+                assert!(matches!(
+                    rejection.error,
+                    PowerTopologyErrorKind::HandleInUse
+                ));
+            }
+            other => panic!("expected RejectPowerTopology, got {other:?}"),
+        }
+    }
+
+    /// Snapshot export materializes alias indirection: if a pending
+    /// batch references a bound handle, the snapshot bundle includes
+    /// `(bound_handle, target_mappings)` so a late-join / resync client
+    /// rehydrates its bare-map `handle_mappings` with the right key.
+    #[test]
+    fn snapshot_materializes_alias_backed_referenced_handles() {
+        use factory_core::world::mutation::{
+            BeltEndpointRef, BufferedNodeRef, ConnectionTarget, PendingEdgeSpec,
+        };
+        use factory_types::PowerRole;
+
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 31);
+        subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddFactory {
+                    spec: factory_core::world::FactorySpec::without_recipe(
+                        PowerRole::None,
+                        0,
+                        1,
+                        cfg,
+                    ),
+                }],
+                vec![None],
+                1,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+        // Apply batch 1. Server-origin target transitions to `Applied`;
+        // alias preserved.
+        let _ = subsystem.force_tick();
+
+        // Queue batch 2 referencing the bound handle. Delay up so it
+        // stays pending across the snapshot.
+        subsystem.set_min_apply_latency(Some(10));
+        subsystem.process(ServerInput::ClientMutation {
+            client: ClientHandle(1),
+            request: MutationRequest {
+                request_id: 200,
+                handle: None,
+                segment_id,
+                operations: vec![MutationOp::AddEdge {
+                    spec: PendingEdgeSpec {
+                        from: BeltEndpointRef::Connected(ConnectionTarget::Buffered {
+                            node: BufferedNodeRef::ScheduledFactory {
+                                handle: bound,
+                                op_index: 0,
+                            },
+                            index: 0,
+                        }),
+                        to: BeltEndpointRef::Dangling,
+                        belt_length: 64,
+                        belt_speed: 1,
+                    },
+                }],
+                operation_metadata: vec![None],
+            },
+        });
+
+        // New client B triggers a snapshot export that includes the
+        // pending batch 2 and its referenced handles.
+        let outputs = subsystem.process(ServerInput::AssignClient {
+            client: ClientHandle(2),
+            worlds: vec![factory_types::WorldId(0)],
+        });
+        let snapshot_output = outputs
+            .iter()
+            .find_map(|o| match o {
+                ServerOutput::SendUniverseSnapshot {
+                    client,
+                    handle_id_mappings,
+                    ..
+                } if *client == ClientHandle(2) => Some(handle_id_mappings),
+                _ => None,
+            })
+            .expect("snapshot for client 2");
+        assert!(
+            snapshot_output.iter().any(|(h, _)| *h == bound),
+            "snapshot must export mappings under the bound handle so \
+             the client's bare-map resolver can find them; got keys {:?}",
+            snapshot_output.iter().map(|(h, _)| h).collect::<Vec<_>>()
+        );
+    }
+
+    /// Cancelling the server-origin target via the in-process cancel path
+    /// sweeps any aliases pointing at it — no dead alias left behind.
+    #[test]
+    fn binding_cancel_target_sweeps_alias() {
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+        let prefix = subsystem
+            .sidecar()
+            .client_handle_prefix(ClientHandle(1))
+            .expect("registered");
+        let bound = factory_protocol::ScheduledMutationHandle::new(prefix, 14);
+        let (server_handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                vec![None],
+                5,
+                vec![(factory_protocol::ClientId(ClientHandle(1).0), bound)],
+            )
+            .unwrap();
+        assert!(subsystem.sidecar().handle_alias.contains_key(&bound));
+
+        subsystem
+            .cancel_scheduled(server_handle)
+            .expect("cancel of live server-origin handle");
+
+        assert!(
+            !subsystem.sidecar().handle_alias.contains_key(&bound),
+            "alias pointing at cancelled target must be swept"
         );
     }
 

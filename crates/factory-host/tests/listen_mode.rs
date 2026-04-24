@@ -1,6 +1,6 @@
 //! Targeted listen-host integration tests.
 //!
-//! Validate the Refactor A Phase 5 loopback: a `ListenHost` exposes a
+//! Validate the listen-host loopback: a `ListenHost` exposes a
 //! `tick(Vec<LocalClientRequest>) -> Vec<LocalClientEvent>` boundary,
 //! routes every request through the authoritative server pipeline under
 //! the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, and translates the
@@ -34,7 +34,7 @@ fn empty_segment() -> Segment {
 /// one `tick`, and asserts the new factory is visible in the shared
 /// universe AND the client's factory cache observes it without any
 /// explicit client-side `mutate_segment` call. This is the central
-/// correctness claim of Refactor A Phases 2–5: server-originated
+/// correctness claim of the listen-host loopback: server-originated
 /// commits must flow into the client cache layer via the cache-sink
 /// wired through `ListenHost::tick`.
 #[test]
@@ -172,8 +172,8 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
     assert_eq!(listen.current_tick(), 100);
 }
 
-/// Server-origin schedule → tick → MutationApplied round-trip via the
-/// Phase 8 primitive. Confirms:
+/// Server-origin schedule → tick → MutationApplied round-trip via
+/// `ServerSubsystem::schedule_server_mutation`. Confirms:
 /// (a) `schedule_server_mutation` with a delay of 2 lands `apply_at_tick = current + 2`
 /// (b) the local client sees no `MutationAccepted` (server-origin has no originator)
 /// (c) `tick()` at apply_at_tick fires `MutationApplied` via the normal path
@@ -198,6 +198,7 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
             }],
             vec![None],
             2,
+            vec![],
         )
         .unwrap();
 
@@ -270,6 +271,7 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
             }],
             vec![None],
             3,
+            vec![],
         )
         .unwrap();
 
@@ -327,11 +329,10 @@ fn listen_mode_local_client_stays_live_across_long_run() {
     );
 }
 
-/// Regression for the Phase 4 review finding about `MutationApplied`
-/// events not flowing through `ListenHost::tick`. Under the Phase 5
-/// loopback the server's per-client `SendTick` payload is translated
-/// into `LocalClientEvent::MutationApplied`, so callers observe
-/// applied mutations without cache spelunking.
+/// Regression: `MutationApplied` events must flow through
+/// `ListenHost::tick`. The server's per-client `SendTick` payload is
+/// translated into `LocalClientEvent::MutationApplied`, so callers
+/// observe applied mutations without cache spelunking.
 #[test]
 fn listen_mode_mutation_applied_event_observed() {
     let mut listen = ListenHost::new();
@@ -380,7 +381,7 @@ fn listen_mode_mutation_applied_event_observed() {
     assert_eq!(applied_ids, vec![1, 2, 3]);
 }
 
-/// Smoke test for Phase 7 `PowerTopologyRequest` end-to-end:
+/// Smoke test for `PowerTopologyRequest` end-to-end:
 /// add two power nodes via pending-in-batch refs, connect them in the
 /// same request, and verify the resulting `AppliedPowerTopology`
 /// carries id mappings for both nodes and no op failures.

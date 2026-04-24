@@ -44,7 +44,7 @@
 //! `ReceiveUniverseSnapshot`, `Disconnected`) are all "the server sent me
 //! something", which is meaningless in a single-process loopback. A
 //! `ClientInput::ReceiveTick` hypothetically routed through listen-host
-//! would double-tick the universe (the original Phase 4 review finding).
+//! would double-tick the universe.
 //!
 //! Setup-time universe construction (`add_segment`, `add_slot_limit_config`,
 //! initial power/fluid topology, …) stays on [`ListenHost`] as direct
@@ -91,7 +91,7 @@ use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationReq
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyRequest,
 };
-use factory_protocol::{CancellationReason, ScheduledMutationHandle};
+use factory_protocol::{CancellationReason, ClientId, ScheduledMutationHandle};
 use factory_server::{
     CancelError, LISTEN_HOST_LOCAL_CLIENT, ScheduleError, ServerInput, ServerOutput,
     ServerSubsystem, ServerView,
@@ -120,8 +120,7 @@ use std::sync::{Arc, Mutex};
 /// all "the server sent me something," which is meaningless in a
 /// single-process loopback where the server's output feeds directly
 /// back in. Reusing `ClientInput` would be an invitation to call
-/// `process(ReceiveTick)` and double-tick the universe (one of the
-/// review findings from Phase 4).
+/// `process(ReceiveTick)` and double-tick the universe.
 #[derive(Debug)]
 pub enum LocalClientRequest {
     /// Request a gameplay mutation. Routed through
@@ -365,7 +364,7 @@ impl ListenHost {
     }
 
     // -----------------------------------------------------------------------
-    // Server-origin scheduling (Phase 8)
+    // Server-origin scheduling
     //
     // Upper-layer game rules running in-process can inject scheduled
     // mutations with a caller-chosen delay without routing through the
@@ -386,6 +385,8 @@ impl ListenHost {
     /// [`ServerSubsystem::schedule_server_mutation`] and routes the
     /// resulting broadcast through the listen-host translator so the
     /// in-process event stream mirrors what a networked client would see.
+    /// See [`ServerSubsystem::schedule_server_mutation`] for the full
+    /// `handle_bindings` contract.
     pub fn schedule_server_mutation(
         &mut self,
         world_id: WorldId,
@@ -393,6 +394,7 @@ impl ListenHost {
         ops: Vec<factory_protocol::mutation::MutationOp>,
         metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
+        handle_bindings: Vec<(ClientId, ScheduledMutationHandle)>,
     ) -> Result<
         (
             factory_protocol::ScheduledMutationHandle,
@@ -401,9 +403,15 @@ impl ListenHost {
         ScheduleError,
     > {
         let universe = self.client.universe();
-        let (handle, outputs) = self
-            .server
-            .schedule_server_mutation(universe, world_id, segment, ops, metadata, delay)?;
+        let (handle, outputs) = self.server.schedule_server_mutation(
+            universe,
+            world_id,
+            segment,
+            ops,
+            metadata,
+            delay,
+            handle_bindings,
+        )?;
         Ok((handle, translate_server_outputs(outputs)))
     }
 
@@ -415,6 +423,7 @@ impl ListenHost {
         ops: Vec<factory_protocol::power_topology::PowerTopologyOp>,
         metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
+        handle_bindings: Vec<(ClientId, ScheduledMutationHandle)>,
     ) -> Result<
         (
             factory_protocol::ScheduledMutationHandle,
@@ -423,9 +432,14 @@ impl ListenHost {
         ScheduleError,
     > {
         let universe = self.client.universe();
-        let (handle, outputs) = self
-            .server
-            .schedule_server_power_topology(universe, world_id, ops, metadata, delay)?;
+        let (handle, outputs) = self.server.schedule_server_power_topology(
+            universe,
+            world_id,
+            ops,
+            metadata,
+            delay,
+            handle_bindings,
+        )?;
         Ok((handle, translate_server_outputs(outputs)))
     }
 
@@ -624,9 +638,9 @@ impl ListenHost {
             .set_observed_factories(segment, ids);
     }
 
-    /// Observes every currently-alive belt in the segment. Preserves the
-    /// pre-Phase-5.5 "all belts stay cached for free" default when called once
-    /// at segment-load time.
+    /// Observes every currently-alive belt in the segment. Preserves
+    /// the "all belts stay cached for free" default when called once at
+    /// segment-load time.
     pub fn observe_segment_belts(&mut self, segment: SegmentId) {
         let world = self.client.sole_world().expect("listen-host single world");
         self.observation_mut_unchecked(world)
