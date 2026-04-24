@@ -24,13 +24,13 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
 | Single-process / game engine integration | `factory-host` | `ListenHost::new()`, `tick(inputs)`, `services_mut().belt_cache_mut(seg)` |
-| All mutations (game client) | `NetworkedClient` | `client.world_mut(w)?.mutate_segment(...)`, `client.world_mut(w)?.mutations().request_power_topology(ops, metadata)`, `client.world_mut(w)?.add_segment(seg)` |
+| All mutations (game client) | `NetworkedClient` | `client.world_mut(w)?.mutate_segment(...)`, `client.world_mut(w)?.mutations().request_power_topology(ops)`, `client.world_mut(w)?.add_segment(seg)` |
 | Add/remove segments | `NetworkedClient` | `client.world_mut(w)?.add_segment(seg)`, `client.world_mut(w)?.insert_segment(id, seg)`, `client.world_mut(w)?.remove_segment(id)` |
-| Power infrastructure (wire) | `NetworkedClient` | `client.world_mut(w)?.mutations().request_power_topology(vec![PowerTopologyOp::AddPowerNode, PowerTopologyOp::AddPassiveGenerator { .. }, PowerTopologyOp::AttachPassiveGenerator { .. }], metadata)` |
+| Power infrastructure (wire) | `NetworkedClient` | `client.world_mut(w)?.mutations().request_power_topology(vec![PowerTopologyOp::AddPowerNode, PowerTopologyOp::AddPassiveGenerator { .. }, PowerTopologyOp::AttachPassiveGenerator { .. }])` |
 | Power infrastructure (listen-host setup) | `ListenHost` | `client.add_power_node(w)`, `client.add_passive_generator(w, ...)`, `client.attach_passive_generator(id, node)` |
 | Fluid networks | `NetworkedClient` | `client.world_mut(w)?.add_fluid_node(seg, ...)`, `client.world_mut(w)?.connect_fluid_nodes(a, b)`, `client.world_mut(w)?.add_tank(node, cap)` |
 | Drone networks | `NetworkedClient` | `client.add_drone_network()` (session-scoped), `client.world_mut(w)?.set_station_coords(...)` |
-| Energy buffers | `NetworkedClient` | `client.world_mut(w)?.mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::AttachEnergyBuffer { id, node }], metadata)` |
+| Energy buffers | `NetworkedClient` | `client.world_mut(w)?.mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::AttachEnergyBuffer { id, node }])` |
 | Research accumulation | `NetworkedClient` | `client.drain_research()`, `client.research_points(rt)` (session-scoped, flat) |
 | Research caps | `NetworkedClient` | `client.set_research_cap(rt, n)`, `client.remove_research_cap(rt)`, `client.is_research_capped(rt)` (session-scoped, flat) |
 | Query entity counts | `NetworkedClient` | `client.world(w)?.factory_count(seg)`, `client.world(w)?.belt_count(seg)`, `client.world(w)?.storage_count(seg)` |
@@ -133,7 +133,7 @@ loop {
 
 - **Setup-time direct forwarders** (`add_segment`, `add_slot_limit_config`, `add_power_node`, `add_passive_generator`, `add_fluid_node`, …): mutate the shared `Universe` directly. Use these when building the initial universe before gameplay starts.
 - **Gameplay mutations** via `LocalClientRequest::Mutation(MutationRequest { ... })` through `tick`: route through the authoritative server pipeline under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, produce `MutationAccepted` / `MutationApplied` / `MutationRejected` / `MutationCancelled` events, and exercise the exact code path a networked client would. Use this for anything the player does during play.
-- **Server-origin scheduled mutations** via `ListenHost::schedule_server_mutation(world_id, segment, ops, metadata, delay)` (and the power-topology / cancel siblings): inject a scheduled mutation that no client requested — useful when an upper-layer game rule (construction-drone arrival, NPC action, timed unlock) needs to apply a sim mutation at a chosen future tick. Returns a `ScheduledMutationHandle` so the caller can cancel before the apply tick fires.
+- **Server-origin scheduled mutations** via `ListenHost::schedule_server_mutation(world_id, segment, ops, delay)` (and the power-topology / cancel siblings): inject a scheduled mutation that no client requested — useful when an upper-layer game rule (construction-drone arrival, NPC action, timed unlock) needs to apply a sim mutation at a chosen future tick. Returns a `ScheduledMutationHandle` so the caller can cancel before the apply tick fires.
 
 Mixing the two is allowed but intentional: setup-time mutators are for "build the starting universe," not for "the player placed a factory."
 
@@ -545,7 +545,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Add segment (auto-ID) | factory-client | `client.world_mut(world).unwrap().add_segment(seg)` |
 | Insert segment (fixed ID) | factory-client | `client.world_mut(world).unwrap().insert_segment(id, seg)` |
 | Remove segment | factory-client | `client.world_mut(world).unwrap().remove_segment(id)` |
-| **Power topology (wire)** — game clients | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::...], metadata)` (see `PowerTopologyOp` variants: `AddPowerNode`, `RemovePowerNode`, `ConnectPowerNodes`, `DisconnectPowerNodes`, `AttachToPowerNode`, `DetachFromPower`, `AddPassiveGenerator`, `RemovePassiveGenerator`, `AttachPassiveGenerator`, `DetachPassiveGenerator`, `AddEnergyBuffer`, `RemoveEnergyBuffer`, `AttachEnergyBuffer`, `DetachEnergyBuffer`) |
+| **Power topology (wire)** — game clients | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::...])` (see `PowerTopologyOp` variants: `AddPowerNode`, `RemovePowerNode`, `ConnectPowerNodes`, `DisconnectPowerNodes`, `AttachToPowerNode`, `DetachFromPower`, `AddPassiveGenerator`, `RemovePassiveGenerator`, `AttachPassiveGenerator`, `DetachPassiveGenerator`, `AddEnergyBuffer`, `RemoveEnergyBuffer`, `AttachEnergyBuffer`, `DetachEnergyBuffer`) |
 | **Power topology (listen-host setup)** — single-process | factory-host | `client.add_power_node(w)`, `client.remove_passive_generator(w, id)`, `client.add_passive_generator(w, out)`, `client.attach_passive_generator(id, node)`, `client.attach_to_power_node(entity, node)`, `client.detach_from_power(w, entity)`, `client.connect_power_nodes(a, b)`, `client.disconnect_power_nodes(a, b)` |
 | Add power cycle | factory-core | `universe.add_power_cycle(cycle)` |
 | Mutate segment | factory-client | `client.world_mut(world).unwrap().mutate_segment(id, \|m\| { ... })` |
@@ -629,7 +629,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Get station coords | factory-client | `client.world(world).unwrap().station_coords(station)` |
 | Set drone count | factory-client | `client.world_mut(world).unwrap().set_station_drone_count(station, mode, count)` |
 | **Energy Buffers** | | |
-| Energy buffer lifecycle (wire) | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::RemoveEnergyBuffer { id }, PowerTopologyOp::AttachEnergyBuffer { id, node }, PowerTopologyOp::DetachEnergyBuffer { id }], metadata)` |
+| Energy buffer lifecycle (wire) | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::RemoveEnergyBuffer { id }, PowerTopologyOp::AttachEnergyBuffer { id, node }, PowerTopologyOp::DetachEnergyBuffer { id }])` |
 | Query buffer info | factory-client | `client.world(world).unwrap().energy_buffer_info(id)` |
 | Query buffer charge | factory-client | `client.world(world).unwrap().energy_buffer_charge(id)` |
 | **Rendering** | | |

@@ -67,7 +67,6 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
             vec![MutationOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 1, cfg),
             }],
-            vec![None],
             8,
         )
         .expect("schedule_server_mutation succeeds");
@@ -109,7 +108,6 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
                 belt_speed: 1,
             },
         }],
-        operation_metadata: vec![None],
     })]);
     all_events.extend(submit_events);
 

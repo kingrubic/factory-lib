@@ -106,7 +106,6 @@ impl TestHarness {
             request_id,
             segment_id: self.segment_id,
             operations: ops,
-            operation_metadata: vec![],
         };
 
         let outputs = self.server.process(ServerInput::ClientMutation {
@@ -267,7 +266,6 @@ fn invalid_mutation_rejected_no_state_change() {
         operations: vec![MutationOp::AddStorage {
             spec: StorageSpec::new(500, h.cfg),
         }],
-        operation_metadata: vec![],
     };
 
     let outputs = h.server.process(ServerInput::ClientMutation {
@@ -577,7 +575,6 @@ fn snapshot_includes_pending_mutations() {
         operations: vec![MutationOp::AddStorage {
             spec: StorageSpec::new(500, cfg),
         }],
-        operation_metadata: vec![None],
     };
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
@@ -670,7 +667,6 @@ fn snapshot_includes_pending_power_topology() {
                 b: PowerNodeIdRef::PendingInBatch(1),
             },
         ],
-        op_metadata: vec![None, None, None],
     };
     let outputs = server.process(ServerInput::ClientPowerTopology {
         client: handle_a,
@@ -981,7 +977,6 @@ fn snapshot_sync_after_mutations_applied() {
             operations: vec![MutationOp::AddStorage {
                 spec: StorageSpec::new(500, cfg),
             }],
-            operation_metadata: vec![],
         };
         let outputs = server.process(ServerInput::ClientMutation {
             client: handle_a,
@@ -1489,7 +1484,6 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
                     cascade: true,
                 },
             ],
-            operation_metadata: vec![],
         },
     });
     let tick_outputs = h.server.force_tick();
@@ -1596,7 +1590,6 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
                     belt_speed: 1,
                 },
             }],
-            operation_metadata: vec![],
         },
     });
     let tick_outputs = h.server.force_tick();
@@ -1695,7 +1688,6 @@ fn determinism_two_clients_agree_on_state_hash() {
                 request_id,
                 segment_id,
                 operations: ops,
-                operation_metadata: vec![],
             },
         });
         // Broadcast MutationScheduled to both clients so each
@@ -1839,7 +1831,6 @@ fn cross_batch_refs_resolve_on_networked_clients() {
             operations: vec![CoreMutationOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
             }],
-            operation_metadata: vec![],
         },
     });
     let batch1_handle = outputs
@@ -1873,7 +1864,6 @@ fn cross_batch_refs_resolve_on_networked_clients() {
                 recipe,
                 ticks_per_cycle: 30,
             }],
-            operation_metadata: vec![],
         },
     });
     dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
@@ -1994,7 +1984,6 @@ fn stale_generation_filter_matches_across_server_and_clients() {
                 request_id,
                 segment_id,
                 operations: ops,
-                operation_metadata: vec![],
             },
         });
         dispatch_to_client(server, &outputs, handle_a, a);
@@ -2125,7 +2114,6 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
             operations: vec![CoreMutationOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 1, 1, cfg),
             }],
-            operation_metadata: vec![],
         },
     });
     let real_handle = outputs
@@ -2168,7 +2156,6 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
                     belt_speed: 1,
                 },
             }],
-            operation_metadata: vec![],
         },
     });
     dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
@@ -2250,7 +2237,6 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
             operations: vec![CoreMutationOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
             }],
-            operation_metadata: vec![],
         },
     });
     let batch1_handle = outputs
@@ -2291,7 +2277,6 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
                 recipe,
                 ticks_per_cycle: 30,
             }],
-            operation_metadata: vec![],
         },
     });
     dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);

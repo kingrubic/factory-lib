@@ -64,7 +64,6 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
         operations: vec![MutationOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
         }],
-        operation_metadata: vec![None],
     };
     let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
 
@@ -132,7 +131,6 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
         operations: vec![MutationOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
         }],
-        operation_metadata: vec![None],
     };
     listen.tick(vec![LocalClientRequest::Mutation(request)]);
 
@@ -147,7 +145,6 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
                 operations: vec![MutationOp::AddFactory {
                     spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
                 }],
-                operation_metadata: vec![None],
             })]
         } else {
             vec![]
@@ -193,7 +190,6 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
             vec![MutationOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
-            vec![None],
             2,
         )
         .unwrap();
@@ -265,7 +261,6 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
             vec![MutationOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
-            vec![None],
             3,
         )
         .unwrap();
@@ -349,7 +344,6 @@ fn listen_mode_mutation_applied_event_observed() {
             operations: vec![MutationOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
-            operation_metadata: vec![None],
         })]);
         for e in &events {
             match e {
@@ -398,7 +392,6 @@ fn power_topology_request_add_add_connect_applied() {
                 b: PowerNodeIdRef::PendingInBatch(1),
             },
         ],
-        op_metadata: vec![None, None, None],
     };
 
     // One tick does it all (same pattern as AddFactory test above): the
@@ -470,7 +463,6 @@ fn power_topology_cross_world_connect_surfaces_as_op_failure() {
                 generation: 0,
             },
         }],
-        op_metadata: vec![None],
     };
 
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
@@ -532,7 +524,7 @@ fn client_side_validator_rejects_cross_world_pre_submission() {
         .world_mut(world_a)
         .unwrap()
         .mutations()
-        .request_power_topology(ops, vec![None]);
+        .request_power_topology(ops);
 
     match result {
         Err(WorldMutationError::InvalidPowerTopology {
@@ -585,7 +577,6 @@ fn power_topology_disconnect_roundtrip_splits_network() {
                 b: PowerNodeIdRef::PendingInBatch(1),
             },
         ],
-        op_metadata: vec![None, None, None],
     };
     let connect_events = listen.tick(vec![LocalClientRequest::PowerTopology(connect_req)]);
     let connect_applied = connect_events
@@ -629,7 +620,6 @@ fn power_topology_disconnect_roundtrip_splits_network() {
                 generation: 0,
             },
         }],
-        op_metadata: vec![None],
     };
     let disc_events = listen.tick(vec![LocalClientRequest::PowerTopology(disconnect_req)]);
     let disc_applied = disc_events
@@ -694,7 +684,6 @@ fn power_topology_creation_chain_attaches_generator() {
                 },
             },
         ],
-        op_metadata: vec![None, None],
     };
 
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
@@ -757,7 +746,6 @@ fn power_topology_best_effort_partial_success() {
             //    not auto-attach), so DetachPassiveConsumer returns NotAttached.
             PowerTopologyOp::AddPassiveConsumer { power: 500 },
         ],
-        op_metadata: vec![None, None],
     };
 
     // Setup: create the consumer first, then a second request performs the
@@ -789,7 +777,6 @@ fn power_topology_best_effort_partial_success() {
             // 2: succeeds — another fresh node allocation.
             PowerTopologyOp::AddPowerNode,
         ],
-        op_metadata: vec![None, None, None],
     };
 
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(partial)]);
@@ -853,7 +840,6 @@ fn power_topology_attach_syncs_observed_factory_cache() {
         operations: vec![MutationOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::Consumer { power: 1000 }, 0, 0, cfg),
         }],
-        operation_metadata: vec![None],
     };
     listen.tick(vec![LocalClientRequest::Mutation(add_factory)]);
 
@@ -878,7 +864,6 @@ fn power_topology_attach_syncs_observed_factory_cache() {
                 node: PowerNodeIdRef::PendingInBatch(0),
             },
         ],
-        op_metadata: vec![None, None, None, None],
     };
     let events = listen.tick(vec![LocalClientRequest::PowerTopology(attach_req)]);
     let applied = events

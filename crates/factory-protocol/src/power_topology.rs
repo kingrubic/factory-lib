@@ -7,7 +7,7 @@
 //!
 //! # Message Flow
 //!
-//! 1. Client sends [`PowerTopologyRequest`] with ops + metadata.
+//! 1. Client sends [`PowerTopologyRequest`] with ops.
 //! 2. Server validates world-membership of every ref, schedules, and broadcasts
 //!    [`PowerTopologyScheduled`] to all clients (or sends
 //!    [`PowerTopologyRejected`] to the originating client).
@@ -52,9 +52,6 @@ pub struct PowerTopologyRequest {
     pub world_id: WorldId,
     /// The ops to apply.
     pub ops: Vec<PowerTopologyOp>,
-    /// Per-op opaque metadata (indexed parallel to `ops`). Core protocol
-    /// treats as opaque bytes; game layer encodes/decodes game-specific data.
-    pub op_metadata: Vec<Option<Vec<u8>>>,
 }
 
 // =============================================================================
@@ -85,8 +82,6 @@ pub struct PowerTopologyScheduled {
     pub world_id: WorldId,
     /// The ops (same as request, possibly normalized).
     pub ops: Vec<PowerTopologyOp>,
-    /// Passthrough op metadata from the request.
-    pub op_metadata: Vec<Option<Vec<u8>>>,
     /// Tick when the server validated and accepted the request.
     pub accepted_at_tick: Ticks,
     /// Tick when all clients apply the ops.
@@ -105,7 +100,6 @@ pub struct AppliedPowerTopology {
     pub request_id: u64,
     pub world_id: WorldId,
     pub ops: Vec<PowerTopologyOp>,
-    pub op_metadata: Vec<Option<Vec<u8>>>,
     /// Pending→real id mappings for each creation op.
     pub id_mappings: PowerIdMappings,
     /// Per-op failures. Each entry is `(op_index, error)` where
@@ -150,7 +144,6 @@ mod tests {
             request_id: 7,
             world_id: WorldId(0),
             ops: vec![],
-            op_metadata: vec![],
         };
         let rt = roundtrip!(req, PowerTopologyRequest);
         assert_eq!(rt.request_id, 7);
@@ -170,11 +163,9 @@ mod tests {
                     b: PowerNodeIdRef::PendingInBatch(1),
                 },
             ],
-            op_metadata: vec![None, None, Some(vec![42])],
         };
         let rt = roundtrip!(req, PowerTopologyRequest);
         assert_eq!(rt.ops.len(), 3);
-        assert_eq!(rt.op_metadata[2].as_deref(), Some(&[42u8][..]));
     }
 
     #[test]
@@ -196,7 +187,6 @@ mod tests {
                     0,
                 ),
             }],
-            op_metadata: vec![None],
             accepted_at_tick: 100,
             apply_at_tick: 101,
         };
@@ -220,7 +210,6 @@ mod tests {
             origin: ScheduledMutationOrigin::Server,
             world_id: WorldId(0),
             ops: vec![],
-            op_metadata: vec![],
             accepted_at_tick: 100,
             apply_at_tick: 105,
         };
@@ -235,7 +224,6 @@ mod tests {
             request_id: 42,
             world_id: WorldId(0),
             ops: vec![PowerTopologyOp::AddPowerNode],
-            op_metadata: vec![None],
             id_mappings: PowerIdMappings {
                 power_nodes: vec![(0, PowerNodeId(5), 0)],
                 ..Default::default()

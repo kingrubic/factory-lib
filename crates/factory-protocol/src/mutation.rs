@@ -137,10 +137,6 @@ pub struct MutationRequest {
     pub segment_id: SegmentId,
     /// The requested mutation operations.
     pub operations: Vec<MutationOp>,
-    /// Per-operation opaque metadata (indexed parallel to operations).
-    /// Core protocol treats as opaque bytes; game layer encodes/decodes
-    /// positions, visuals, and other game-specific data.
-    pub operation_metadata: Vec<Option<Vec<u8>>>,
 }
 
 // `MutationOp` lives in `factory_core::world::wire_ops`; re-exported at the
@@ -178,8 +174,6 @@ pub struct MutationScheduled {
     pub segment_id: SegmentId,
     /// The operations being performed (same as request, possibly normalized).
     pub operations: Vec<MutationOp>,
-    /// Passthrough metadata from the request.
-    pub operation_metadata: Vec<Option<Vec<u8>>>,
     /// Tick when the server validated and accepted the mutation.
     pub accepted_at_tick: Ticks,
     /// Tick when all clients apply the mutation.
@@ -210,8 +204,6 @@ pub struct AppliedMutation {
     pub segment_id: SegmentId,
     /// The operations that were applied.
     pub operations: Vec<MutationOp>,
-    /// Passthrough metadata from the request.
-    pub operation_metadata: Vec<Option<Vec<u8>>>,
     /// Mapping from pending indices to actual entity IDs.
     pub id_mappings: IdMappings,
     /// Report of any items lost during removal operations.
@@ -390,7 +382,6 @@ mod tests {
             request_id: 42,
             segment_id: SegmentId::new(1, 0),
             operations: vec![],
-            operation_metadata: vec![],
         };
         let rt = roundtrip!(req, MutationRequest);
         assert_eq!(rt.request_id, 42);
@@ -411,13 +402,9 @@ mod tests {
                     belt: BeltIdRef::existing(BeltId::new(5), 0),
                 },
             ],
-            operation_metadata: vec![None, Some(vec![1, 2, 3])],
         };
         let rt = roundtrip!(req, MutationRequest);
         assert_eq!(rt.operations.len(), 2);
-        assert_eq!(rt.operation_metadata.len(), 2);
-        assert!(rt.operation_metadata[0].is_none());
-        assert_eq!(rt.operation_metadata[1].as_ref().unwrap(), &[1, 2, 3]);
     }
 
     // =========================================================================
@@ -602,7 +589,6 @@ mod tests {
             operations: vec![MutationOp::ClearFactoryRecipe {
                 factory: FactoryIdRef::existing(FactoryId::new(0), 0),
             }],
-            operation_metadata: vec![None],
             accepted_at_tick: 100,
             apply_at_tick: 101,
         };
@@ -628,7 +614,6 @@ mod tests {
             origin: ScheduledMutationOrigin::Server,
             segment_id: SegmentId::new(2, 0),
             operations: vec![],
-            operation_metadata: vec![],
             accepted_at_tick: 50,
             apply_at_tick: 55,
         };
@@ -651,7 +636,6 @@ mod tests {
                     rr_output_count: 1,
                 },
             }],
-            operation_metadata: vec![Some(vec![42])],
             id_mappings: IdMappings {
                 fluid_sources: vec![],
                 fluid_tanks: vec![],

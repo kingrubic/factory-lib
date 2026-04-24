@@ -40,7 +40,7 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 |---------|---------|
 | `ClientHello` | Connection request with `requested_home_segment` and `protocol_version` |
 | `ClientTickAck` | Acknowledges tick completion (`tick`). Used by the server as the liveness signal. |
-| `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`, `operation_metadata`). Commit semantics are best-effort per-op; per-op failures surface in `AppliedMutation::operation_failures`. |
+| `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`). Commit semantics are best-effort per-op; per-op failures surface in `AppliedMutation::operation_failures`. |
 | `PowerTopologyRequest` | Requests world-scoped power-topology ops (connect / disconnect / attach / detach). Parallel to `MutationRequest` for the world-scoped wire family. |
 | `CancelScheduledMutation` | Asks the server to withdraw a scheduled entry by `handle` before its `apply_at_tick`. Best-effort (no ack); if the handle already applied or never existed, the server drops the message silently. Emitted client-side via `WorldMutationClient::cancel(request_id)`, which resolves the local request id to its server-allocated handle through `request_to_handle` bookkeeping. |
 | `ClientRequestResync` | Client notices a `world_checksums` mismatch and asks the server to ship a fresh `UniverseSnapshot`. Carries `at_tick` and `local_checksum` for diagnostics. |
@@ -125,7 +125,7 @@ Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsy
 - `DedicatedServer::set_min_apply_latency(floor)` / `ServerSubsystem::set_min_apply_latency(floor)` — server-wide apply-latency floor (default: `None` → auto, today meaning 1 tick; future RTT-observed). Applies uniformly to both wire families.
 
 **Server-origin scheduling:**
-- `DedicatedServer::schedule_server_mutation(world_id, segment, ops, metadata, delay)` → `(ScheduledMutationHandle, Vec<ServerOutput>)` — inject a scheduled mutation with caller-chosen delay (clamped up against the floor). Upper-layer game rules (construction drones, NPC actions, timed events) use this instead of routing through a synthetic client. Returns a handle the caller can later pass to `cancel_scheduled`.
+- `DedicatedServer::schedule_server_mutation(world_id, segment, ops, delay)` → `(ScheduledMutationHandle, Vec<ServerOutput>)` — inject a scheduled mutation with caller-chosen delay (clamped up against the floor). Upper-layer game rules (construction drones, NPC actions, timed events) use this instead of routing through a synthetic client. Returns a handle the caller can later pass to `cancel_scheduled`.
 - `DedicatedServer::schedule_server_power_topology(...)` — sibling for the world-scoped wire family.
 - `DedicatedServer::cancel_scheduled(handle)` — withdraw a scheduled entry (segment or power-topology) before its `apply_at_tick`. Emits `BroadcastMutationCancelled` on success; `CancelError::NotFound` if the handle is unknown OR already applied (storage cannot distinguish drained-past-apply from never-existed; both collapse to the same variant).
 
@@ -254,7 +254,7 @@ Alternative path via universe snapshot:
 
 ### Mutation Request Flow
 
-1. `client.world_mut(world).unwrap().mutations().request_segment(segment_id, ops, metadata)` → allocates `request_id`, emits `SendMutationRequest`. Commit semantics are best-effort per-op.
+1. `client.world_mut(world).unwrap().mutations().request_segment(segment_id, ops)` → allocates `request_id`, emits `SendMutationRequest`. Commit semantics are best-effort per-op.
 2. `ReceiveMutationScheduled` → matches `request_id`, queues for `apply_at_tick`, emits `MutationAccepted`.
 3. At tick N: drain `scheduled_mutations`, apply to local universe, emit `MutationApplied` with `IdMappings`.
 
@@ -281,9 +281,9 @@ ClientInput                                    ClientOutput
 └── Disconnected
 ```
 
-### Opaque Metadata
+### No opaque metadata channel
 
-`operation_metadata: Vec<Option<Vec<u8>>>` travels alongside `operations` in all mutation messages. The core protocol passes it through without interpreting. Game layer uses it for positions, visuals, scores, etc. Indexed parallel to the operations list.
+The wire carries mechanism only — ops, IDs, origin, scheduling ticks, and the `ScheduledMutationHandle`. There is no per-op or per-batch metadata field anywhere in the mutation or power-topology families; an earlier `operation_metadata: Vec<Option<Vec<u8>>>` channel was removed because it was pure passthrough (no in-tree producer, no consumer) and invited upper-layer state into factory-lib's pipeline. Game-specific payload (placement prefab id, player id for attribution, visuals) rides in the **upper layer's own envelope**, correlated with our wire entries by `ScheduledMutationHandle`. The handle is broadcast in every `MutationScheduled` / `AppliedMutation` / `MutationCancelled` (and power-topology siblings), so a consumer envelope can key off it without embedding factory-lib's wire inside its own. Same scope-boundary rationale that removed `apply_delay_fn` in Phase 8 — see [scope-boundaries.md](scope-boundaries.md).
 
 ## ID Mappings
 

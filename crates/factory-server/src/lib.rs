@@ -250,9 +250,8 @@ struct ScheduledMutation {
     /// entry. Server-side storage shares this struct with the wire
     /// output, avoiding a field-by-field duplication between the queue
     /// entry and the `BroadcastMutationScheduled(...)` output. The
-    /// broadcast clones `wire` (one `Vec` clone for `operations` +
-    /// `operation_metadata`); the stored entry retains its own copy for
-    /// the eventual apply.
+    /// broadcast clones `wire` (one `Vec` clone for `operations`); the
+    /// stored entry retains its own copy for the eventual apply.
     wire: MutationScheduled,
     /// Originating client for client-origin entries; carried as `None` for
     /// server-origin. Read by [`ServerSubsystem::find_handle_originator`]
@@ -679,17 +678,10 @@ impl DedicatedServer {
         world_id: WorldId,
         segment: SegmentId,
         ops: Vec<MutationOp>,
-        metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
-        self.server.schedule_server_mutation(
-            self.host.universe(),
-            world_id,
-            segment,
-            ops,
-            metadata,
-            delay,
-        )
+        self.server
+            .schedule_server_mutation(self.host.universe(), world_id, segment, ops, delay)
     }
 
     /// Injects a server-origin scheduled power-topology request. Forwards
@@ -698,16 +690,10 @@ impl DedicatedServer {
         &mut self,
         world_id: WorldId,
         ops: Vec<PowerTopologyOp>,
-        metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
-        self.server.schedule_server_power_topology(
-            self.host.universe(),
-            world_id,
-            ops,
-            metadata,
-            delay,
-        )
+        self.server
+            .schedule_server_power_topology(self.host.universe(), world_id, ops, delay)
     }
 
     /// Cancels a scheduled mutation or power-topology request by handle.
@@ -817,7 +803,6 @@ impl ServerSubsystem {
         world_id: WorldId,
         segment: SegmentId,
         ops: Vec<MutationOp>,
-        metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
         if universe.world(world_id).is_none() {
@@ -860,7 +845,6 @@ impl ServerSubsystem {
             origin,
             segment_id: segment,
             operations: ops,
-            operation_metadata: metadata,
             accepted_at_tick: current,
             apply_at_tick,
         };
@@ -894,7 +878,6 @@ impl ServerSubsystem {
         universe: &Universe,
         world_id: WorldId,
         ops: Vec<PowerTopologyOp>,
-        metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
         if universe.world(world_id).is_none() {
@@ -926,7 +909,6 @@ impl ServerSubsystem {
             origin,
             world_id,
             ops,
-            op_metadata: metadata,
             accepted_at_tick: current,
             apply_at_tick,
         };
@@ -1771,7 +1753,6 @@ fn handle_client_mutation_impl(
         origin,
         segment_id: request.segment_id,
         operations: request.operations,
-        operation_metadata: request.operation_metadata,
         accepted_at_tick: current,
         apply_at_tick,
     };
@@ -1840,7 +1821,6 @@ fn handle_client_power_topology_impl(
         origin,
         world_id: request.world_id,
         ops: request.ops,
-        op_metadata: request.op_metadata,
         accepted_at_tick: current,
         apply_at_tick,
     };
@@ -2035,7 +2015,6 @@ fn apply_pending_power_topology_impl(
             request_id: req.wire.request_id,
             world_id: req.wire.world_id,
             ops: req.wire.ops,
-            op_metadata: req.wire.op_metadata,
             id_mappings: result.id_mappings,
             op_failures,
         });
@@ -2175,8 +2154,8 @@ fn apply_pending_mutations_impl(
     for mutation in mutations {
         // Copy out the small per-mutation descriptors so the match arms
         // below can still report context after `mutation` is moved into
-        // `apply_single_mutation` (which consumes the `operations` /
-        // `operation_metadata` Vecs to avoid a redundant clone).
+        // `apply_single_mutation` (which consumes the `operations` Vec
+        // to avoid a redundant clone).
         let handle = mutation.wire.handle;
         let request_id = mutation.wire.request_id;
         let segment_id = mutation.wire.segment_id;
@@ -2298,7 +2277,6 @@ fn apply_single_mutation(
         handle,
         segment_id,
         operations,
-        operation_metadata,
         ..
     } = wire;
 
@@ -2446,7 +2424,6 @@ fn apply_single_mutation(
         handle,
         segment_id,
         operations: broadcast_operations,
-        operation_metadata,
         id_mappings,
         item_loss: commit_result.item_loss,
         operation_failures,
@@ -2809,7 +2786,6 @@ mod tests {
                 request_id: 1,
                 segment_id: SegmentId::new(0, 0),
                 operations: vec![],
-                operation_metadata: vec![],
             },
         });
         assert!(outputs.is_empty());
@@ -2829,7 +2805,6 @@ mod tests {
                 request_id: 1,
                 segment_id: SegmentId::new(99, 0), // Not assigned
                 operations: vec![],
-                operation_metadata: vec![],
             },
         });
 
@@ -2873,7 +2848,6 @@ mod tests {
                 request_id: 1,
                 segment_id: seg,
                 operations: vec![],
-                operation_metadata: vec![],
             },
         });
 
@@ -2897,7 +2871,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                operation_metadata: vec![None],
             },
         });
 
@@ -2933,7 +2906,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                operation_metadata: vec![None],
             },
         });
         match &mutation_outputs[0] {
@@ -2949,7 +2921,6 @@ mod tests {
                 request_id: 2,
                 world_id: factory_types::WorldId(0),
                 ops: vec![],
-                op_metadata: vec![],
             },
         });
         match &power_outputs[0] {
@@ -2972,7 +2943,6 @@ mod tests {
                 vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                vec![None],
                 3,
             )
             .unwrap();
@@ -2996,7 +2966,7 @@ mod tests {
         let current = subsystem.current_tick();
 
         let (handle, outputs) = subsystem
-            .schedule_server_power_topology(factory_types::WorldId(0), vec![], vec![], 2)
+            .schedule_server_power_topology(factory_types::WorldId(0), vec![], 2)
             .unwrap();
 
         assert_eq!(outputs.len(), 1);
@@ -3024,7 +2994,6 @@ mod tests {
                 vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                vec![None],
                 1, // below floor
             )
             .unwrap();
@@ -3042,7 +3011,7 @@ mod tests {
     fn server_origin_unknown_world_errors() {
         let (mut subsystem, segment_id, _cfg) = setup_with_segment();
         let err = subsystem
-            .schedule_server_mutation(factory_types::WorldId(99), segment_id, vec![], vec![], 1)
+            .schedule_server_mutation(factory_types::WorldId(99), segment_id, vec![], 1)
             .unwrap_err();
         assert!(matches!(
             err,
@@ -3056,13 +3025,7 @@ mod tests {
     fn server_origin_unknown_segment_errors() {
         let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
         let err = subsystem
-            .schedule_server_mutation(
-                factory_types::WorldId(0),
-                SegmentId::new(123, 0),
-                vec![],
-                vec![],
-                1,
-            )
+            .schedule_server_mutation(factory_types::WorldId(0), SegmentId::new(123, 0), vec![], 1)
             .unwrap_err();
         assert!(matches!(err, ScheduleError::SegmentNotFound { .. }));
     }
@@ -3080,7 +3043,6 @@ mod tests {
                 vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                vec![None],
                 5,
             )
             .unwrap();
@@ -3122,7 +3084,6 @@ mod tests {
                 vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                vec![None],
                 1,
             )
             .unwrap();
@@ -3137,7 +3098,7 @@ mod tests {
         let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
         subsystem.set_min_apply_latency(Some(3));
         let (handle, _) = subsystem
-            .schedule_server_power_topology(factory_types::WorldId(0), vec![], vec![], 3)
+            .schedule_server_power_topology(factory_types::WorldId(0), vec![], 3)
             .unwrap();
         let outputs = subsystem.cancel_scheduled(handle).unwrap();
         match &outputs[0] {
@@ -3167,7 +3128,6 @@ mod tests {
                 vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                vec![None],
                 1,
             )
             .unwrap();
@@ -3213,7 +3173,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                operation_metadata: vec![None],
             },
         });
         let handle = match &scheduled_outputs[0] {
@@ -3258,7 +3217,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                operation_metadata: vec![None],
             },
         });
         let handle = match &scheduled_outputs[0] {
@@ -3301,7 +3259,6 @@ mod tests {
                 vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                vec![None],
                 5,
             )
             .unwrap();
@@ -3360,7 +3317,6 @@ mod tests {
                 request_id: 1,
                 world_id: factory_types::WorldId(0),
                 ops: vec![],
-                op_metadata: vec![],
             },
         });
         let handle = match &scheduled_outputs[0] {
@@ -3401,7 +3357,6 @@ mod tests {
                 request_id: 1,
                 world_id: factory_types::WorldId(0),
                 ops: vec![],
-                op_metadata: vec![],
             },
         });
         let handle = match &scheduled_outputs[0] {
@@ -3443,7 +3398,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                operation_metadata: vec![None],
             },
         });
 
@@ -3512,7 +3466,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                operation_metadata: vec![None],
             },
         });
 
@@ -3583,7 +3536,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                operation_metadata: vec![None],
             },
         });
 
@@ -3613,7 +3565,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(100, cfg),
                 }],
-                operation_metadata: vec![],
             },
         });
         subsystem.process(ServerInput::ClientMutation {
@@ -3624,7 +3575,6 @@ mod tests {
                 operations: vec![MutationOp::AddStorage {
                     spec: StorageSpec::new(200, cfg),
                 }],
-                operation_metadata: vec![],
             },
         });
 
@@ -3667,7 +3617,6 @@ mod tests {
                         },
                     },
                 ],
-                operation_metadata: vec![],
             },
         });
 
@@ -3694,7 +3643,6 @@ mod tests {
                 request_id: 1,
                 segment_id,
                 operations: vec![],
-                operation_metadata: vec![],
             },
         });
         let handle = match &outputs[0] {
@@ -3726,7 +3674,6 @@ mod tests {
                 request_id: 1,
                 segment_id,
                 operations: vec![],
-                operation_metadata: vec![],
             },
         });
         let handle = match &outputs[0] {
@@ -3755,7 +3702,6 @@ mod tests {
                 request_id: 1,
                 segment_id,
                 operations: vec![],
-                operation_metadata: vec![],
             },
         });
         let handle = match &outputs[0] {
@@ -3809,7 +3755,6 @@ mod tests {
                     request_id: rid,
                     segment_id,
                     operations: vec![],
-                    operation_metadata: vec![],
                 },
             });
             if let ServerOutput::BroadcastMutationScheduled(m) = &outputs[0] {
@@ -3882,7 +3827,6 @@ mod tests {
                         cfg,
                     ),
                 }],
-                operation_metadata: vec![None],
             },
         });
         let batch1_handle = match &outputs[0] {
@@ -3923,7 +3867,6 @@ mod tests {
                     recipe,
                     ticks_per_cycle: 30,
                 }],
-                operation_metadata: vec![None],
             },
         });
         let tick_outputs = subsystem.force_tick();
@@ -3962,7 +3905,6 @@ mod tests {
                     },
                     ticks_per_cycle: 30,
                 }],
-                operation_metadata: vec![None],
             },
         });
         let outputs = subsystem.force_tick();
@@ -4006,7 +3948,6 @@ mod tests {
                         cfg,
                     ),
                 }],
-                operation_metadata: vec![None],
             },
         });
         let batch1 = match &outputs[0] {
@@ -4031,7 +3972,6 @@ mod tests {
                     },
                     ticks_per_cycle: 30,
                 }],
-                operation_metadata: vec![None],
             },
         });
         let outputs = subsystem.force_tick();
@@ -4068,7 +4008,6 @@ mod tests {
                         rr_output_count: 1,
                     },
                 }],
-                operation_metadata: vec![None],
             },
         });
         let batch1 = match &outputs[0] {
@@ -4093,7 +4032,6 @@ mod tests {
                     },
                     ticks_per_cycle: 30,
                 }],
-                operation_metadata: vec![None],
             },
         });
         let outputs = subsystem.force_tick();
@@ -4131,7 +4069,6 @@ mod tests {
                         cfg,
                     ),
                 }],
-                operation_metadata: vec![None],
             },
         });
         let batch1 = match &outputs[0] {
@@ -4159,7 +4096,6 @@ mod tests {
                     },
                     ticks_per_cycle: 30,
                 }],
-                operation_metadata: vec![None],
             },
         });
         let outputs = subsystem.force_tick();

@@ -384,7 +384,6 @@ impl ListenHost {
         world_id: WorldId,
         segment: SegmentId,
         ops: Vec<factory_protocol::mutation::MutationOp>,
-        metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
     ) -> Result<
         (
@@ -396,7 +395,7 @@ impl ListenHost {
         let universe = self.client.universe();
         let (handle, outputs) = self
             .server
-            .schedule_server_mutation(universe, world_id, segment, ops, metadata, delay)?;
+            .schedule_server_mutation(universe, world_id, segment, ops, delay)?;
         Ok((handle, translate_server_outputs(outputs)))
     }
 
@@ -406,7 +405,6 @@ impl ListenHost {
         &mut self,
         world_id: WorldId,
         ops: Vec<factory_protocol::power_topology::PowerTopologyOp>,
-        metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
     ) -> Result<
         (
@@ -418,7 +416,7 @@ impl ListenHost {
         let universe = self.client.universe();
         let (handle, outputs) = self
             .server
-            .schedule_server_power_topology(universe, world_id, ops, metadata, delay)?;
+            .schedule_server_power_topology(universe, world_id, ops, delay)?;
         Ok((handle, translate_server_outputs(outputs)))
     }
 

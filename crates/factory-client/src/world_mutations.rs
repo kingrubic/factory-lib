@@ -171,7 +171,6 @@ impl<'a> WorldMutationClient<'a> {
         &mut self,
         segment: SegmentId,
         operations: Vec<MutationOp>,
-        metadata: Vec<Option<Vec<u8>>>,
     ) -> Result<SubmissionAck, WorldMutationError> {
         match self.universe.world_for_segment(segment) {
             None => return Err(WorldMutationError::SegmentNotFound { segment }),
@@ -195,7 +194,6 @@ impl<'a> WorldMutationClient<'a> {
             request_id,
             segment_id: segment,
             operations,
-            operation_metadata: metadata,
         };
         Ok(SubmissionAck {
             request_id,
@@ -213,7 +211,6 @@ impl<'a> WorldMutationClient<'a> {
     pub fn request_power_topology(
         &mut self,
         ops: Vec<PowerTopologyOp>,
-        op_metadata: Vec<Option<Vec<u8>>>,
     ) -> Result<SubmissionAck, WorldMutationError> {
         // World existence is guaranteed by `ClientWorldMut` construction,
         // but we re-check through `universe.world()` so the early-validator
@@ -240,7 +237,6 @@ impl<'a> WorldMutationClient<'a> {
             request_id,
             world_id: self.world_id,
             ops,
-            op_metadata,
         };
         Ok(SubmissionAck {
             request_id,

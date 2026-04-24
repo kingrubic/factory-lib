@@ -1367,7 +1367,6 @@ fn request_mutation_emits_send_request() {
             vec![MutationOp::AddStorage {
                 spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
             }],
-            vec![None],
         )
         .unwrap();
     let (request_id, outputs) = (ack.request_id, ack.outputs);
@@ -1397,21 +1396,21 @@ fn request_mutation_increments_ids() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
     let id2 = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
     let id3 = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
 
@@ -1437,7 +1436,7 @@ fn mutation_scheduled_emits_accepted_for_own_request() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
 
@@ -1447,7 +1446,6 @@ fn mutation_scheduled_emits_accepted_for_own_request() {
         origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
         segment_id,
         operations: vec![],
-        operation_metadata: vec![],
         accepted_at_tick: 0,
         apply_at_tick: 2,
     }));
@@ -1477,7 +1475,6 @@ fn mutation_scheduled_no_output_for_others_request() {
         origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
         segment_id,
         operations: vec![],
-        operation_metadata: vec![],
         accepted_at_tick: 0,
         apply_at_tick: 2,
     }));
@@ -1515,7 +1512,7 @@ fn mutation_scheduled_does_not_match_pending_from_other_client_when_id_set() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
     assert_eq!(
@@ -1531,7 +1528,6 @@ fn mutation_scheduled_does_not_match_pending_from_other_client_when_id_set() {
         origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
         segment_id,
         operations: vec![],
-        operation_metadata: vec![],
         accepted_at_tick: 0,
         apply_at_tick: 2,
     }));
@@ -1565,7 +1561,7 @@ fn mutation_rejected_emits_rejected_output() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
 
@@ -1613,7 +1609,6 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
         origin: factory_protocol::ScheduledMutationOrigin::Server,
         segment_id,
         operations: vec![],
-        operation_metadata: vec![],
         accepted_at_tick: 0,
         apply_at_tick: 5,
     }));
@@ -1733,7 +1728,6 @@ fn scheduled_mutation_applied_at_correct_tick() {
             operations: vec![MutationOp::AddStorage {
                 spec: StorageSpec::new(500, cfg),
             }],
-            operation_metadata: vec![None],
         },
     });
 
@@ -1756,7 +1750,6 @@ fn mutations_applied_output_forwarded_from_server() {
         handle: ScheduledMutationHandle::new(0, 1),
         segment_id,
         operations: vec![],
-        operation_metadata: vec![],
         id_mappings: IdMappings::default(),
         item_loss: factory_client::factory_core::world::ItemLossReport::default(),
         operation_failures: vec![],
@@ -1813,7 +1806,7 @@ fn cancel_before_scheduled_broadcast_returns_not_yet_scheduled() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
 
@@ -1843,7 +1836,7 @@ fn cancel_known_request_id_emits_wire_envelope() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
 
@@ -1854,7 +1847,6 @@ fn cancel_known_request_id_emits_wire_envelope() {
         origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
         segment_id,
         operations: vec![],
-        operation_metadata: vec![],
         accepted_at_tick: 0,
         apply_at_tick: 5,
     }));
@@ -1887,7 +1879,7 @@ fn cancel_does_not_optimistically_clear_local_queue() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .request_segment(segment_id, vec![], vec![])
+        .request_segment(segment_id, vec![])
         .unwrap()
         .request_id;
 
@@ -1898,7 +1890,6 @@ fn cancel_does_not_optimistically_clear_local_queue() {
         origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
         segment_id,
         operations: vec![],
-        operation_metadata: vec![],
         accepted_at_tick: 0,
         apply_at_tick: 5,
     }));

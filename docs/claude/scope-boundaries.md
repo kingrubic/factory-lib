@@ -37,6 +37,18 @@ library and owns everything outside the sim.
 - **Blueprints / copy-paste.** Segment-level batching is supported through
   the mutation API's op vectors; framing those ops as a player-facing
   "blueprint" is an upper-layer concern.
+- **Payload shape on the wire.** The wire carries mechanism only: ops +
+  IDs + origin + scheduling ticks + handle. Game-specific metadata
+  (placement prefab id, player id for attribution, build-intent
+  blob, visuals) is the upper layer's concern and travels in *its*
+  envelope, not ours. Correlation across the two streams is via
+  `ScheduledMutationHandle` — the server-allocated id is broadcast in
+  every `MutationScheduled` / `AppliedMutation` / `MutationCancelled`
+  and in their power-topology siblings, so an external envelope can
+  key off it without needing to embed our wire inside theirs. This is
+  the same scope-tightening rationale that removed `apply_delay_fn`
+  in Phase 8 (§M): anything that invites upper-layer state into
+  factory-lib's pipeline should live outside it.
 
 ## Cross-boundary interactions that *are* in scope
 
