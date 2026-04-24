@@ -143,13 +143,6 @@ pub struct ServerWelcome {
     pub assigned_segments: Vec<SegmentId>,
     /// Current tick when client joins.
     pub initial_tick: Ticks,
-    /// Server-assigned [`ScheduledMutationHandle`] prefix. The client
-    /// composes client-pre-assigned handles as `(prefix << 32) | seq` and
-    /// stamps them onto `MutationRequest.handle` / `PowerTopologyRequest.handle`
-    /// to support cross-batch entity refs without waiting for
-    /// `MutationScheduled` ack. Never zero (zero is reserved for
-    /// [`SERVER_ORIGIN_PREFIX`]).
-    pub handle_prefix: u32,
 }
 
 // =============================================================================

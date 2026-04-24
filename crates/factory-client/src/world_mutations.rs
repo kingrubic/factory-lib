@@ -40,18 +40,13 @@ pub(crate) struct ClientRequestBookkeeping {
     /// Power-topology requests scheduled for future application, keyed by
     /// `apply_at_tick`.
     pub scheduled_power_topology: BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
-    /// Server-assigned [`ScheduledMutationHandle`] prefix. Populated by
-    /// [`crate::NetworkedClient::set_handle_prefix`] when the transport
-    /// relays the welcome message (or directly by the listen-host
-    /// bootstrap). `None` until assigned — in that case, submissions
-    /// ride the `MutationRequest.handle = None` fallback and the server
-    /// allocates a server-origin-range handle (which the client does not
-    /// learn until the broadcast round-trip).
-    pub handle_prefix: Option<u32>,
-    /// Per-session monotonic counter for composing
-    /// [`ScheduledMutationHandle`]s as `(handle_prefix << 32) | seq`.
-    /// Starts at 0; panics on `u32` overflow.
-    pub next_handle_seq: u32,
+    /// `request_id → server-allocated handle` map, populated on
+    /// [`MutationScheduled`] / [`PowerTopologyScheduled`] broadcast
+    /// receipt. Used by [`WorldMutationClient::cancel`] to look up the
+    /// handle for a cancellation by `request_id`. Entries are removed
+    /// when the corresponding scheduled entry transitions out of the
+    /// local queue (apply / cancel), keeping the map tightly bounded.
+    pub request_to_handle: HashMap<u64, ScheduledMutationHandle>,
     /// Mirrors the terminal `Applied { mappings }` slice of the server's
     /// handle index — populated at local apply time (in
     /// [`crate::mutation_pump::apply_scheduled_mutations_impl`]) from the
@@ -72,49 +67,19 @@ pub(crate) struct ClientRequestBookkeeping {
     pub handle_mapping_apply_ticks: HashMap<ScheduledMutationHandle, Ticks>,
 }
 
-impl ClientRequestBookkeeping {
-    /// Composes the next client-origin [`ScheduledMutationHandle`] if a
-    /// `handle_prefix` has been assigned; otherwise returns `None` and the
-    /// caller must fall through to the `MutationRequest.handle = None`
-    /// server-allocation path.
-    pub fn allocate_client_handle(&mut self) -> Option<ScheduledMutationHandle> {
-        let prefix = self.handle_prefix?;
-        let seq = self.next_handle_seq;
-        self.next_handle_seq = self
-            .next_handle_seq
-            .checked_add(1)
-            .expect("client handle seq u32 counter overflow");
-        Some(ScheduledMutationHandle::new(prefix, seq))
-    }
-}
-
 /// Ack for a submission that made it to the wire. Carries the
 /// client-local `request_id` (for matching future `AppliedMutation` /
-/// `MutationRejected`), the `ScheduledMutationHandle` assigned to the
-/// submission, and the outputs to dispatch on the transport.
+/// `MutationRejected`) and the outputs to dispatch on the transport.
 ///
-/// The handle is usable **immediately** as a cross-batch reference in a
-/// subsequent submission (`FactoryIdRef::PendingInScheduled { handle,
-/// op_index }` and siblings) — the server resolves cross-batch refs at
-/// apply time against its own handle index, which the client doesn't
-/// need to mirror.
-///
-/// For [`WorldMutationClient::cancel`], the handle is only usable
-/// **after** the client has processed the matching
-/// `ReceiveMutationScheduled` broadcast: `cancel()` looks up handles in
-/// the locally-mirrored `scheduled_mutations` / `scheduled_power_topology`
-/// queues populated from inbound broadcasts, and returns
-/// [`CancelError::UnknownHandle`] for handles the broadcast hasn't
-/// populated yet. In a healthy transport this window is one server tick.
+/// The server-allocated handle is not known at submit time — it arrives
+/// later via the [`MutationScheduled`] broadcast. Callers that need the
+/// handle (e.g. to reference a pending entity in a follow-up batch via
+/// [`factory_core::world::FactoryIdRef::PendingInScheduled`], or to
+/// cancel) observe the broadcast through the normal client-output
+/// stream. Cancel is by `request_id`; see [`WorldMutationClient::cancel`].
 #[derive(Debug, Clone)]
 pub struct SubmissionAck {
     pub request_id: u64,
-    /// The submission's handle. `Some` iff the client had a
-    /// server-assigned `handle_prefix` at submit time; `None` on the
-    /// pre-welcome / offline / standalone fallback path where the server
-    /// allocates a server-origin-range handle that only reaches the
-    /// client via the subsequent `MutationScheduled` broadcast.
-    pub handle: Option<ScheduledMutationHandle>,
     pub outputs: Vec<ClientOutput>,
 }
 
@@ -126,12 +91,16 @@ pub struct SubmissionAck {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CancelError {
-    /// The handle isn't in any locally-tracked scheduled queue. Either
-    /// it never existed, was already cancelled by a broadcast we already
-    /// processed, or has already drained past `apply_at_tick`. Sending
-    /// the wire cancel anyway would race the server's own `NotFound`
-    /// behavior; reject fast at the client instead.
-    UnknownHandle { handle: ScheduledMutationHandle },
+    /// No submission carries this `request_id`. Either it was never
+    /// submitted, has already drained past `apply_at_tick`, or was
+    /// previously cancelled.
+    UnknownRequestId { request_id: u64 },
+    /// The submission is known (its `request_id` is still in
+    /// `pending`) but the `MutationScheduled` broadcast carrying the
+    /// server-allocated handle hasn't arrived yet. Callers can retry
+    /// after one transport RTT or drop the cancel if the user's intent
+    /// no longer applies.
+    NotYetScheduled { request_id: u64 },
 }
 
 /// Errors produced by [`WorldMutationClient`] during local-side request
@@ -221,18 +190,15 @@ impl<'a> WorldMutationClient<'a> {
         self.requests
             .pending
             .insert(request_id, self.universe.current_tick());
-        let handle = self.requests.allocate_client_handle();
 
         let request = MutationRequest {
             request_id,
-            handle,
             segment_id: segment,
             operations,
             operation_metadata: metadata,
         };
         Ok(SubmissionAck {
             request_id,
-            handle,
             outputs: vec![ClientOutput::SendMutationRequest(request)],
         })
     }
@@ -269,23 +235,26 @@ impl<'a> WorldMutationClient<'a> {
         self.requests
             .pending
             .insert(request_id, self.universe.current_tick());
-        let handle = self.requests.allocate_client_handle();
 
         let request = PowerTopologyRequest {
             request_id,
-            handle,
             world_id: self.world_id,
             ops,
             op_metadata,
         };
         Ok(SubmissionAck {
             request_id,
-            handle,
             outputs: vec![ClientOutput::SendPowerTopologyRequest(request)],
         })
     }
 
-    /// Withdraw a previously-scheduled mutation by handle.
+    /// Withdraw a previously-submitted mutation by `request_id`.
+    ///
+    /// The client doesn't know the server-allocated handle at submit
+    /// time — it's learned from the [`MutationScheduled`] /
+    /// [`PowerTopologyScheduled`] broadcast. This method resolves the
+    /// `request_id` to that handle via the client's
+    /// `request_to_handle` bookkeeping and emits the wire envelope.
     ///
     /// Returns the [`ClientOutput`] stream to dispatch on the transport
     /// (a single `SendCancelScheduledMutation` envelope). This method
@@ -299,28 +268,21 @@ impl<'a> WorldMutationClient<'a> {
     /// simpler and observable.
     ///
     /// Errors:
-    /// - [`CancelError::UnknownHandle`] when `handle` isn't in either
-    ///   locally-tracked scheduled queue.
-    pub fn cancel(
-        &mut self,
-        handle: ScheduledMutationHandle,
-    ) -> Result<Vec<ClientOutput>, CancelError> {
-        let known_segment = self
-            .requests
-            .scheduled_mutations
-            .values()
-            .any(|v| v.iter().any(|m| m.handle == handle));
-        let known_power = self
-            .requests
-            .scheduled_power_topology
-            .values()
-            .any(|v| v.iter().any(|r| r.handle == handle));
-        if !known_segment && !known_power {
-            return Err(CancelError::UnknownHandle { handle });
+    /// - [`CancelError::UnknownRequestId`] when `request_id` isn't
+    ///   tracked at all.
+    /// - [`CancelError::NotYetScheduled`] when the submission is still
+    ///   awaiting the `MutationScheduled` broadcast that carries the
+    ///   handle.
+    pub fn cancel(&mut self, request_id: u64) -> Result<Vec<ClientOutput>, CancelError> {
+        if let Some(&handle) = self.requests.request_to_handle.get(&request_id) {
+            return Ok(vec![ClientOutput::SendCancelScheduledMutation(
+                CancelScheduledMutation { handle },
+            )]);
         }
-        Ok(vec![ClientOutput::SendCancelScheduledMutation(
-            CancelScheduledMutation { handle },
-        )])
+        if self.requests.pending.contains_key(&request_id) {
+            return Err(CancelError::NotYetScheduled { request_id });
+        }
+        Err(CancelError::UnknownRequestId { request_id })
     }
 
     /// Total pending request count (both families share the `u64` id space).

@@ -435,34 +435,6 @@ impl NetworkedClient {
         self.client.my_client_id
     }
 
-    /// Records the server-assigned [`factory_protocol::ScheduledMutationHandle`]
-    /// prefix for this client. Transports should call this after
-    /// receiving `ServerWelcome` (field `handle_prefix`) so the client
-    /// can compose pre-assigned handles at submit time for cross-batch
-    /// entity refs + client-side cancel. Until set, submissions ride the
-    /// `handle: None` fallback (server allocates from the reserved
-    /// server-origin range and the client only learns the handle via the
-    /// subsequent broadcast).
-    ///
-    /// Listen-host sets this automatically at bootstrap using the
-    /// server-side `client_handle_prefix(LISTEN_HOST_LOCAL_CLIENT)`
-    /// value.
-    ///
-    /// Panics if `prefix == 0` — zero is reserved for server-origin
-    /// handles and must never be assigned to a client.
-    pub fn set_handle_prefix(&mut self, prefix: u32) {
-        assert!(
-            prefix != factory_protocol::SERVER_ORIGIN_PREFIX,
-            "prefix 0 is reserved for server-origin handles; server should never assign it"
-        );
-        self.client.requests.handle_prefix = Some(prefix);
-    }
-
-    /// Returns this client's server-assigned handle prefix, if set.
-    pub fn handle_prefix(&self) -> Option<u32> {
-        self.client.requests.handle_prefix
-    }
-
     /// Returns a transient `ClientView` bundling `&mut Universe` with the sidecar.
     pub fn view_mut(&mut self) -> ClientView<'_> {
         ClientView {
@@ -903,6 +875,17 @@ impl NetworkedClient {
             (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
         } && self.client.requests.pending.remove(&request_id).is_some();
 
+        // Record the server-allocated handle under our local request_id
+        // so `WorldMutationClient::cancel(request_id)` can resolve it.
+        // Entries are cleaned up in the apply / rejected / cancelled
+        // paths below.
+        if is_ours {
+            self.client
+                .requests
+                .request_to_handle
+                .insert(request_id, handle);
+        }
+
         // Deduplicate by handle (unique across both families and origins,
         // replacing the pre-Phase-8 request_id-based dedup which would
         // collide across multiple server-origin entries that share
@@ -966,6 +949,13 @@ impl NetworkedClient {
             (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
         } && self.client.requests.pending.remove(&request_id).is_some();
 
+        if is_ours {
+            self.client
+                .requests
+                .request_to_handle
+                .insert(request_id, handle);
+        }
+
         let already_queued = self
             .client
             .requests
@@ -994,6 +984,14 @@ impl NetworkedClient {
     fn handle_mutation_cancelled(&mut self, msg: MutationCancelled) -> Vec<ClientOutput> {
         let handle = msg.handle;
         let reason = msg.reason;
+
+        // Drop the request_id → handle mapping so `cancel(request_id)`
+        // reports `UnknownRequestId` for an entry that's terminally
+        // cancelled.
+        self.client
+            .requests
+            .request_to_handle
+            .retain(|_, h| *h != handle);
 
         // Find the handle in the segment-scheduled queue and remove it.
         let mutation_tick =
@@ -1393,6 +1391,7 @@ impl<'a> ClientView<'a> {
             &mut self.client.requests.scheduled_mutations,
             &mut self.client.requests.handle_mappings,
             &mut self.client.requests.handle_mapping_apply_ticks,
+            &mut self.client.requests.request_to_handle,
         );
         // Power-topology ops apply in the same pre-tick slot as segment
         // mutations. Segment mutations first so connect/disconnect ops
@@ -1402,6 +1401,7 @@ impl<'a> ClientView<'a> {
             self.universe,
             &mut self.client.services,
             &mut self.client.requests.scheduled_power_topology,
+            &mut self.client.requests.request_to_handle,
         );
 
         let world_run_span =

@@ -189,6 +189,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
     scheduled: &mut BTreeMap<Ticks, Vec<MutationScheduled>>,
     handle_mappings: &mut HashMap<ScheduledMutationHandle, IdMappings>,
     apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
+    request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
 ) {
     let apply_tick = universe.current_tick() + 1;
 
@@ -210,6 +211,10 @@ pub(crate) fn apply_scheduled_mutations_impl(
         let segment_id = mutation.segment_id;
         let handle = mutation.handle;
         let request_id = mutation.request_id;
+        // Drop the request_id → handle mapping — the scheduled entry
+        // has terminally transitioned and a later `cancel(request_id)`
+        // would silently hit the server's already-applied branch.
+        request_to_handle.remove(&request_id);
         let mut operations = mutation.operations;
 
         // Cross-batch resolver pre-pass. Rewrites refs in place; uses
@@ -322,6 +327,7 @@ pub(crate) fn apply_scheduled_power_topology_impl(
     universe: &mut Universe,
     services: &mut ClientServices,
     scheduled: &mut BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+    request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
 ) {
     let apply_tick = universe.current_tick() + 1;
     let requests = drain_due_scheduled(scheduled, apply_tick, "power-topology requests");
@@ -330,6 +336,7 @@ pub(crate) fn apply_scheduled_power_topology_impl(
     }
 
     for req in &requests {
+        request_to_handle.remove(&req.request_id);
         let Some(mut world_mut) = universe.world_mut(req.world_id) else {
             tracing::warn!(
                 "Client power-topology request_id={}: world {:?} not found at tick {}",

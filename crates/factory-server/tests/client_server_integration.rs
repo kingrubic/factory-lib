@@ -104,7 +104,6 @@ impl TestHarness {
 
         let request = MutationRequest {
             request_id,
-            handle: None,
             segment_id: self.segment_id,
             operations: ops,
             operation_metadata: vec![],
@@ -264,7 +263,6 @@ fn invalid_mutation_rejected_no_state_change() {
     let fake_segment = SegmentId::new(99, 0);
     let request = MutationRequest {
         request_id: 0,
-        handle: None,
         segment_id: fake_segment,
         operations: vec![MutationOp::AddStorage {
             spec: StorageSpec::new(500, h.cfg),
@@ -448,10 +446,8 @@ fn join_client_via_snapshot(
             ServerOutput::SendWelcome {
                 assigned_segments,
                 initial_tick,
-                handle_prefix,
                 ..
             } => {
-                client.set_handle_prefix(*handle_prefix);
                 client.process(ClientInput::ReceiveWelcome {
                     assigned_segments: assigned_segments.clone(),
                     initial_tick: *initial_tick,
@@ -577,7 +573,6 @@ fn snapshot_includes_pending_mutations() {
     // Submit a mutation (will be scheduled for tick 0 + 5 = 5)
     let request = MutationRequest {
         request_id: 42,
-        handle: None,
         segment_id,
         operations: vec![MutationOp::AddStorage {
             spec: StorageSpec::new(500, cfg),
@@ -666,7 +661,6 @@ fn snapshot_includes_pending_power_topology() {
     // Submit a power-topology request (apply_at_tick = current + 1).
     let request = PowerTopologyRequest {
         request_id: 77,
-        handle: None,
         world_id: server.universe().sole_world().unwrap(),
         ops: vec![
             PowerTopologyOp::AddPowerNode,
@@ -983,7 +977,6 @@ fn snapshot_sync_after_mutations_applied() {
     for i in 0..3 {
         let request = MutationRequest {
             request_id: i,
-            handle: None,
             segment_id,
             operations: vec![MutationOp::AddStorage {
                 spec: StorageSpec::new(500, cfg),
@@ -1483,7 +1476,6 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
         client: client_handle,
         request: MutationRequest {
             request_id,
-            handle: None,
             segment_id: h.segment_id,
             operations: vec![
                 CoreMutationOp::RemoveFactory {
@@ -1589,7 +1581,6 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
         client: client_handle,
         request: MutationRequest {
             request_id: bad_request_id,
-            handle: None,
             segment_id: h.segment_id,
             operations: vec![CoreMutationOp::AddEdge {
                 spec: PendingEdgeSpec {
@@ -1702,7 +1693,6 @@ fn determinism_two_clients_agree_on_state_hash() {
             client: originator,
             request: MutationRequest {
                 request_id,
-                handle: None,
                 segment_id,
                 operations: ops,
                 operation_metadata: vec![],
@@ -1807,7 +1797,6 @@ fn cross_batch_refs_resolve_on_networked_clients() {
     use factory_core::world::FactoryIdRef;
     use factory_core::world::MutationOp as CoreMutationOp;
     use factory_core::world::mutation::FactorySpec;
-    use factory_protocol::ScheduledMutationHandle;
 
     let (mut server, segment_id, cfg) = setup_production_server();
     // Bump the apply-latency floor so batch1 and batch2 are both
@@ -1840,20 +1829,12 @@ fn cross_batch_refs_resolve_on_networked_clients() {
 
     check("post-join", &server, &client_a, &client_b);
 
-    // Client A composes an explicit handle for batch1 so batch2 can
-    // name it. In a real client this comes from
-    // `WorldMutationClient::request_segment` / the handle-allocation
-    // path; here we construct it directly against the assigned
-    // prefix.
-    let prefix_a = server.sidecar().client_handle_prefix(handle_a).unwrap();
-    let batch1_handle = ScheduledMutationHandle::new(prefix_a, 1);
-
-    // Batch 1: AddFactory with explicit handle.
+    // Batch 1: AddFactory. Server allocates the handle; we read it back
+    // from the `MutationScheduled` broadcast so batch 2 can name it.
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
         request: MutationRequest {
             request_id: 100,
-            handle: Some(batch1_handle),
             segment_id,
             operations: vec![CoreMutationOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
@@ -1861,6 +1842,13 @@ fn cross_batch_refs_resolve_on_networked_clients() {
             operation_metadata: vec![],
         },
     });
+    let batch1_handle = outputs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::BroadcastMutationScheduled(s) if s.request_id == 100 => Some(s.handle),
+            _ => None,
+        })
+        .expect("batch 1 broadcast carries server-allocated handle");
     dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
     dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
 
@@ -1879,7 +1867,6 @@ fn cross_batch_refs_resolve_on_networked_clients() {
         client: handle_a,
         request: MutationRequest {
             request_id: 101,
-            handle: None,
             segment_id,
             operations: vec![CoreMutationOp::SetFactoryRecipe {
                 factory: FactoryIdRef::pending_in_scheduled(batch1_handle, 0),
@@ -2005,7 +1992,6 @@ fn stale_generation_filter_matches_across_server_and_clients() {
             client: handle_a,
             request: MutationRequest {
                 request_id,
-                handle: None,
                 segment_id,
                 operations: ops,
                 operation_metadata: vec![],
@@ -2125,19 +2111,16 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
     let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
     let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
 
-    let prefix_a = server.sidecar().client_handle_prefix(handle_a).unwrap();
-    let real_handle = ScheduledMutationHandle::new(prefix_a, 1);
-    // Bogus handle: correct prefix but unallocated seq — will fail
-    // resolution with `UnresolvedHandle`.
-    let bogus_handle = ScheduledMutationHandle::new(prefix_a, 9999);
+    // Bogus handle: unallocated seq — will fail resolution with
+    // `UnresolvedHandle`. Server-only allocation: prefix is always 0.
+    let bogus_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 9999);
 
-    // Batch 1: AddFactory so real_handle's IdMappings will contain a
+    // Batch 1: AddFactory so `real_handle`'s IdMappings will contain a
     // resolvable FactoryIdRef::PendingInScheduled { handle, op_index: 0 }.
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
         request: MutationRequest {
             request_id: 50,
-            handle: Some(real_handle),
             segment_id,
             operations: vec![CoreMutationOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 1, 1, cfg),
@@ -2145,6 +2128,13 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
             operation_metadata: vec![],
         },
     });
+    let real_handle = outputs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::BroadcastMutationScheduled(s) if s.request_id == 50 => Some(s.handle),
+            _ => None,
+        })
+        .expect("batch 1 broadcast carries server-allocated handle");
     dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
     dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
 
@@ -2157,7 +2147,6 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
         client: handle_a,
         request: MutationRequest {
             request_id: 51,
-            handle: None,
             segment_id,
             operations: vec![CoreMutationOp::AddEdge {
                 spec: PendingEdgeSpec {
@@ -2241,7 +2230,6 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     use factory_core::world::FactoryIdRef;
     use factory_core::world::MutationOp as CoreMutationOp;
     use factory_core::world::mutation::FactorySpec;
-    use factory_protocol::ScheduledMutationHandle;
 
     let (mut server, segment_id, cfg) = setup_production_server();
     // 4-tick floor so batch1 and batch2 can both be submitted before
@@ -2251,15 +2239,13 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     let handle_a = ClientHandle(1);
     let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
 
-    let prefix_a = server.sidecar().client_handle_prefix(handle_a).unwrap();
-    let batch1_handle = ScheduledMutationHandle::new(prefix_a, 1);
-
-    // Batch 1: AddFactory with explicit handle.
+    // Batch 1: AddFactory. Capture the server-allocated handle from
+    // the `MutationScheduled` broadcast so batch 2 can name it via
+    // cross-batch ref.
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
         request: MutationRequest {
             request_id: 10,
-            handle: Some(batch1_handle),
             segment_id,
             operations: vec![CoreMutationOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
@@ -2267,6 +2253,13 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
             operation_metadata: vec![],
         },
     });
+    let batch1_handle = outputs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::BroadcastMutationScheduled(s) if s.request_id == 10 => Some(s.handle),
+            _ => None,
+        })
+        .expect("batch 1 broadcast carries server-allocated handle");
     dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
 
     // Let batch1 apply (so its handle enters Applied terminal state in
@@ -2292,7 +2285,6 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
         client: handle_a,
         request: MutationRequest {
             request_id: 11,
-            handle: None,
             segment_id,
             operations: vec![CoreMutationOp::SetFactoryRecipe {
                 factory: FactoryIdRef::pending_in_scheduled(batch1_handle, 0),

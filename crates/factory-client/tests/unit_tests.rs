@@ -1729,7 +1729,6 @@ fn scheduled_mutation_applied_at_correct_tick() {
         client: handle,
         request: MutationRequest {
             request_id: 0,
-            handle: None,
             segment_id,
             operations: vec![MutationOp::AddStorage {
                 spec: StorageSpec::new(500, cfg),
@@ -1779,11 +1778,11 @@ fn mutations_applied_output_forwarded_from_server() {
 }
 
 // =============================================================================
-// Phase 9b — B4: WorldMutationClient::cancel
+// WorldMutationClient::cancel — Shape 1 (cancel by request_id)
 // =============================================================================
 
 #[test]
-fn cancel_unknown_handle_returns_error_and_emits_no_wire() {
+fn cancel_unknown_request_id_returns_error_and_emits_no_wire() {
     let (mut client, _segment_id) = setup_networked_client();
     let world_id = client.host().universe().sole_world().unwrap();
 
@@ -1791,20 +1790,22 @@ fn cancel_unknown_handle_returns_error_and_emits_no_wire() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .cancel(ScheduledMutationHandle(0xdead_beef));
+        .cancel(0xdead_beef);
 
     match result {
-        Err(CancelError::UnknownHandle { handle }) => {
-            assert_eq!(handle, ScheduledMutationHandle(0xdead_beef));
+        Err(CancelError::UnknownRequestId { request_id }) => {
+            assert_eq!(request_id, 0xdead_beef);
         }
-        other => panic!("expected UnknownHandle, got {other:?}"),
+        other => panic!("expected UnknownRequestId, got {other:?}"),
     }
 }
 
 #[test]
-fn cancel_known_handle_emits_wire_envelope() {
-    // Submit a mutation, fake a ReceiveMutationScheduled with a known
-    // handle so the client's scheduled queue is populated, then cancel.
+fn cancel_before_scheduled_broadcast_returns_not_yet_scheduled() {
+    // Submit a mutation, then attempt to cancel before the server's
+    // `MutationScheduled` broadcast arrives — the client can't know the
+    // handle yet, so cancel returns `NotYetScheduled` and emits no
+    // wire envelope.
     let (mut client, segment_id) = setup_networked_client();
     let world_id = client.host().universe().sole_world().unwrap();
 
@@ -1816,7 +1817,37 @@ fn cancel_known_handle_emits_wire_envelope() {
         .unwrap()
         .request_id;
 
-    let handle = ScheduledMutationHandle::new(7, 1);
+    let result = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .cancel(request_id);
+
+    match result {
+        Err(CancelError::NotYetScheduled { request_id: rid }) => {
+            assert_eq!(rid, request_id);
+        }
+        other => panic!("expected NotYetScheduled, got {other:?}"),
+    }
+}
+
+#[test]
+fn cancel_known_request_id_emits_wire_envelope() {
+    // Submit a mutation, fake a ReceiveMutationScheduled with a
+    // server-allocated handle so the client's scheduled queue and
+    // request_to_handle map are populated, then cancel by request_id.
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = client.host().universe().sole_world().unwrap();
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![], vec![])
+        .unwrap()
+        .request_id;
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 1);
     client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
         request_id,
         handle,
@@ -1832,8 +1863,8 @@ fn cancel_known_handle_emits_wire_envelope() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .cancel(handle)
-        .expect("known handle, cancel succeeds");
+        .cancel(request_id)
+        .expect("known request_id, cancel succeeds");
 
     assert_eq!(outputs.len(), 1);
     match &outputs[0] {
@@ -1852,16 +1883,17 @@ fn cancel_does_not_optimistically_clear_local_queue() {
     let (mut client, segment_id) = setup_networked_client();
     let world_id = client.host().universe().sole_world().unwrap();
 
-    let _ = client
+    let request_id = client
         .world_mut(world_id)
         .unwrap()
         .mutations()
         .request_segment(segment_id, vec![], vec![])
-        .unwrap();
+        .unwrap()
+        .request_id;
 
-    let handle = ScheduledMutationHandle::new(7, 2);
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 2);
     client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id: 0,
+        request_id,
         handle,
         origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
         segment_id,
@@ -1882,7 +1914,7 @@ fn cancel_does_not_optimistically_clear_local_queue() {
         .world_mut(world_id)
         .unwrap()
         .mutations()
-        .cancel(handle)
+        .cancel(request_id)
         .expect("cancel emits wire");
 
     let scheduled_count_after = client

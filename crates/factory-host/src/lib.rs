@@ -91,7 +91,7 @@ use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationReq
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyRequest,
 };
-use factory_protocol::{CancellationReason, ClientId, ScheduledMutationHandle};
+use factory_protocol::{CancellationReason, ScheduledMutationHandle};
 use factory_server::{
     CancelError, LISTEN_HOST_LOCAL_CLIENT, ScheduleError, ServerInput, ServerOutput,
     ServerSubsystem, ServerView,
@@ -244,13 +244,6 @@ impl ListenHost {
         // strictly match origin when a `MutationScheduled` echoes back
         // (see `NetworkedClient::set_client_id`).
         client.set_client_id(factory_protocol::ClientId(LISTEN_HOST_LOCAL_CLIENT.0));
-        // Plumb the server-assigned handle prefix so client-side submits
-        // can pre-compose `ScheduledMutationHandle`s (enables cross-batch
-        // entity refs + client-side cancel).
-        let listen_host_prefix = server
-            .client_handle_prefix(LISTEN_HOST_LOCAL_CLIENT)
-            .expect("register_listen_host_local_client just assigned a prefix");
-        client.set_handle_prefix(listen_host_prefix);
         Self { client, server }
     }
 
@@ -385,8 +378,6 @@ impl ListenHost {
     /// [`ServerSubsystem::schedule_server_mutation`] and routes the
     /// resulting broadcast through the listen-host translator so the
     /// in-process event stream mirrors what a networked client would see.
-    /// See [`ServerSubsystem::schedule_server_mutation`] for the full
-    /// `handle_bindings` contract.
     pub fn schedule_server_mutation(
         &mut self,
         world_id: WorldId,
@@ -394,7 +385,6 @@ impl ListenHost {
         ops: Vec<factory_protocol::mutation::MutationOp>,
         metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
-        handle_bindings: Vec<(ClientId, ScheduledMutationHandle)>,
     ) -> Result<
         (
             factory_protocol::ScheduledMutationHandle,
@@ -403,15 +393,9 @@ impl ListenHost {
         ScheduleError,
     > {
         let universe = self.client.universe();
-        let (handle, outputs) = self.server.schedule_server_mutation(
-            universe,
-            world_id,
-            segment,
-            ops,
-            metadata,
-            delay,
-            handle_bindings,
-        )?;
+        let (handle, outputs) = self
+            .server
+            .schedule_server_mutation(universe, world_id, segment, ops, metadata, delay)?;
         Ok((handle, translate_server_outputs(outputs)))
     }
 
@@ -423,7 +407,6 @@ impl ListenHost {
         ops: Vec<factory_protocol::power_topology::PowerTopologyOp>,
         metadata: Vec<Option<Vec<u8>>>,
         delay: Ticks,
-        handle_bindings: Vec<(ClientId, ScheduledMutationHandle)>,
     ) -> Result<
         (
             factory_protocol::ScheduledMutationHandle,
@@ -432,14 +415,9 @@ impl ListenHost {
         ScheduleError,
     > {
         let universe = self.client.universe();
-        let (handle, outputs) = self.server.schedule_server_power_topology(
-            universe,
-            world_id,
-            ops,
-            metadata,
-            delay,
-            handle_bindings,
-        )?;
+        let (handle, outputs) = self
+            .server
+            .schedule_server_power_topology(universe, world_id, ops, metadata, delay)?;
         Ok((handle, translate_server_outputs(outputs)))
     }
 
