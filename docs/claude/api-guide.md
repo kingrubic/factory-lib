@@ -377,7 +377,7 @@ if result.item_loss.has_losses() {
 
 `?` propagates the boxed `CommitFailures` directly; `.unwrap()` panics with a `Display`-formatted summary of every direct failure. Tests that want the root cause can use `cf.expect_direct() -> &MutationError`, which panics if the batch had only dependency cascades (shouldn't happen in well-formed test fixtures).
 
-The **wire protocol** layer (server `apply_single_mutation`) wraps the result into `AppliedMutation::operation_failures`, also typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`. Clients that want all-or-nothing submission pre-validate locally (via `validate_power_topology_ops` for power-topology, or by trial-committing a segment clone for mutations) and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
+The **wire protocol** layer (server `apply_single_mutation`) wraps the result into `AppliedMutation::operation_failures`, also typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`. Clients that want all-or-nothing submission pre-validate locally (see [Speculative / pre-submit validation](#speculative--pre-submit-validation) below) and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
 
 ```rust
 let mut mutation = segment.begin_mutation();
@@ -403,6 +403,49 @@ match mutation.commit(&registry) {
     }
 }
 ```
+
+### Speculative / pre-submit validation
+
+Consumers that want to check whether a batch *would* apply — e.g. to gate ghost placement, drive a "valid / invalid" highlight, or catch obvious authoring errors before hitting the wire — should use the ref validators, not a dry-run of the apply pipeline. The library does not ship a dedicated `dry_run`; the apply pipeline runs exactly once, on the server, and clients lockstep-mirror it locally. The validators below are the blessed speculative-check path:
+
+| Family | Entry point | Return |
+|---|---|---|
+| Segment mutations | `Universe::validate_wire_ops(segment, &ops)` | `Result<(), WireValidationError>` (first failure) |
+| Segment mutations, all failures | `Universe::collect_wire_validation_failures(segment, &ops)` | `Vec<WireValidationError>` |
+| Power topology | `validate_power_topology_ops(&world_ref, &ops)` | `Result<(), (op_index, PowerTopologyErrorKind)>` |
+
+Reach them from a `ClientWorldRef` via `client.world(id)?.universe().validate_wire_ops(...)` or the free `validate_power_topology_ops(&world_ref, ...)`. Both are read-only, allocation-free in the happy path, and share their checks with the server's ingress — whatever they accept on the client's mirror of `Universe` will also pass server ingress, modulo races.
+
+**`WorldMutationClient::request_power_topology` already runs `validate_power_topology_ops` for you** and returns `WorldMutationError::InvalidPowerTopology` on failure — you only need to call the validator manually for pre-submit / ghost-time checks. `request_segment` does **not** pre-validate the mutation-family ops today (other than the cross-world segment check); ghost-time callers must invoke `Universe::validate_wire_ops` explicitly.
+
+**What they catch:**
+- Stale `*IdRef::Existing { id, generation }` (ABA via per-array generation sidecars).
+- Cross-world refs (segment not in the request's world; entities not in the world the request targets).
+- Pending-ref bounds (a `Pending(N)` that outruns the batch's `Add{Kind}` count).
+- Structural double-moves within one batch (double-Connect / double-Attach / double-Detach on the same endpoint, via the in-batch attach-map projection).
+- Monotonic existence for `PowerNodeId`.
+
+**What they do NOT catch:**
+- `PendingInScheduled { handle, op_index }` cross-batch refs. Both validators deliberately skip these the same way they skip intra-batch `Pending(N)` — ref validity is a resolver concern, not an ingress concern. Cross-batch unresolvability surfaces at apply time (see *Cross-batch refs* below).
+- Apply-time cascade failures (a dependency op fails, so its dependent op reports `DependencyFailed`). These surface at apply time in `AppliedMutation::operation_failures`, not at validation.
+- Races from concurrently-applied batches that invalidate a ref between your validator call and server ingress. The server re-runs the same validators pre-schedule and pre-apply, so these surface as a `MutationRejected` or as per-op `operation_failures`.
+- Anything positional, spatial, or visual. The library has no factory positions; collision, road-clearance, blueprint-footprint etc. are consumer-layer concerns.
+
+#### Cross-batch refs: wait for the server ack
+
+Two separate timing constraints kick in as soon as batch 2 references entities allocated by batch 1 via `PendingInScheduled { handle, op_index }`:
+
+1. **Construction.** The client does not pick the handle — the server does, at batch 1's ingress. The client learns the value only when the `MutationScheduled` broadcast for batch 1 arrives as `ClientOutput::MutationScheduled { handle: h, .. }` matched by `request_id`. Batch 2 literally cannot be built until that event lands.
+2. **Local resolution.** The handle-to-`IdMappings` lookup used to rewrite `PendingInScheduled` → `Existing { id, generation }` lives in the client's `handle_mappings` mirror, which is only populated when batch 1 *applies locally* (at its `apply_at_tick`), not when it's scheduled. `validate_wire_ops` / `validate_power_topology_ops` skip `PendingInScheduled` refs, so they will not error even if `h` is still unknown — but a consumer that wants full pre-submit coverage can run the resolver itself via `factory_protocol::resolver::resolve_cross_batch_refs(&mut ops_copy, &handle_mappings)` against the mirror; that pass returns `UnresolvedHandle` failures for refs whose handle isn't known yet.
+
+Correct ordering for a two-batch submission:
+
+1. Client submits batch 1 via `WorldMutationClient::request_segment` (or `request_power_topology`).
+2. Client waits for `ClientOutput::MutationScheduled { handle: h, .. }` for batch 1's `request_id`. This is the earliest point at which batch 2's `PendingInScheduled { handle: h, .. }` ref can be constructed.
+3. Client constructs and submits batch 2 referencing `h`. Submission is safe now — `validate_wire_ops` passes (skips the ref), and the server's own resolver + `handle_index` will resolve `h` at batch 2's apply tick regardless of whether batch 1 has applied on the client yet.
+4. If the client wants *local* pre-submit confirmation that `h` is resolvable, it additionally waits for `ClientOutput::MutationApplied` for batch 1 before running `resolve_cross_batch_refs` against its mirror. This is an extra RTT vs. step 3 and is only worthwhile for rare workloads that want to avoid a post-apply `UnresolvedHandle` surface.
+
+Intra-batch refs (`PendingInBatch(N)`) have no such constraint — they resolve against the batch itself, so a single submission can freely self-reference without waiting for anything.
 
 ## Test Setup with Builders
 
