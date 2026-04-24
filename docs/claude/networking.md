@@ -105,6 +105,7 @@ Field types use `*IdRef` wire references (generation-validated at ingress) unles
 | `SegmentNotAssigned` | Client unauthorized for segment |
 | `StaleReference` | Generation mismatch |
 | `ConcurrentModification` | Overlapping pending mutations |
+| `UnresolvedHandle { handle, op_index, kind }` | Cross-batch `PendingInScheduled` ref named a `ScheduledMutationHandle` the resolver couldn't resolve (unknown handle, out-of-range `op_index`, or kind mismatch between the ref and the referenced `Add{Kind}`). |
 | `MutationFailed` | Internal segment error |
 
 ### Universe Snapshots

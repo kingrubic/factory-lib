@@ -1,414 +1,160 @@
 # factory-core
 
-Deterministic simulation engine for factory game logistics. This crate contains the core simulation logic for segments, factories, belts, power systems, and drone logistics.
+Deterministic simulation engine for factory game logistics: segments, factories, belts, routers, power networks, fluid networks, drone logistics. Pure simulation — no networking, no rendering.
 
-## Usage: Prefer High-Level APIs
+**If you're integrating a game, do not depend on `factory-core` directly.** Use [`factory-client`](../factory-client/) (multiplayer) or [`factory-host`](../factory-host/) (single-player / listen host); both re-export the core types you need and keep render caches in sync with mutations.
 
-**Use `World` and `Segment` methods rather than accessing internal SoA arrays directly.**
+Depend on `factory-core` directly only when:
+- Writing tests that need to exercise `Universe` without any client layer
+- Implementing new execution features inside factory-core itself
 
-For game engine integration, use [`factory-client`](../factory-client/README.md) which provides rendering caches and sub-tick interpolation on top of this crate.
+## Layer Hierarchy
 
-### World API (Recommended)
+```
+Universe              ← Session-level state: research, drone networks, registries,
+  │                     current_tick, thread pool, DenseMap<WorldId, World>
+  ▼
+  World               ← Power-closed segment group: power graphs, fluid topology,
+  │                     DenseMap<SegmentId, Arc<Mutex<Segment>>>, WorldCoords
+  ▼
+  Segment             ← Self-contained execution unit: belts, factories, routers,
+                        storage, fluid nodes, stations, per-tick execution order
+```
+
+`SimHost` owns the single `Universe` per process. `ClientView` / `ServerView` hand out `&mut Universe` transiently — only one subsystem mutates at a time, enforced at compile time.
+
+Cross-world power connections are a type error (the `WorldId` mismatches `PowerNodeRef`/`PowerNetworkRef`). Cross-world segment references are rejected at the facade boundary (`ClientWorldMut::request_segment` returns `WorldMutationError::CrossWorldSegment`).
+
+## Usage (Direct)
 
 ```rust
-use factory_core::{World, utils::builders::{FactoryBuilder, SegmentBuilder}};
+use factory_core::world::Universe;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::logistics::SlotLimitConfig;
+use factory_types::{PowerNodeRef, StorageRef, StorageId, FactoryRef, FactoryId};
 
-let mut world = World::new_sequential();
+let mut universe = Universe::new_sequential();
+let w = universe.sole_world().unwrap();
 
-// Power setup
-let power_node = world.add_power_node();
-let network = world.network_for_node(power_node).unwrap();
-let pg = world.add_passive_generator(1000);
-world.attach_passive_generator(pg, power_node).unwrap();
+// Power: per-world, route through the WorldMut facade.
+let node = {
+    let mut wm = universe.world_mut(w).unwrap();
+    let local = wm.add_power_node();
+    let pg    = wm.add_passive_generator(1_000);
+    wm.attach_passive_generator(pg, PowerNodeRef::new(w, local)).unwrap();
+    PowerNodeRef::new(w, local)
+};
 
-// Slot limit config (registered in World so segments can reference it)
-let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
+// Slot limit config: session-scoped (stays flat on Universe).
+let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-// Add segment
+// Build and register a segment. `build_for_world` snapshots the world's
+// coordinate space so cross-world drone routing works.
 let segment = SegmentBuilder::new()
-    .factory(FactoryBuilder::source(1, 2, 60)
-        .with_power_consumer(power_node, 100))
-    .storage(1000, cfg)
+    .factory(FactoryBuilder::source(1, 2, 60).with_power_consumer(node, 100))
+    .storage(1_000, cfg)
     .connect_factory_to_storage(0, 0)
-    .build_with_world(&world);
-let segment_id = world.add_segment(segment).unwrap();
+    .build_for_world(&universe, w);
+let segment_id = universe.add_segment(w, segment).unwrap();
 
-// Run simulation
-for _ in 0..100 {
-    world.run();
-}
+// Run: Universe::run ticks every world/segment for one tick.
+for _ in 0..100 { universe.run(); }
 
-// Query via World methods (preferred)
-let items = world.storage_item_count(StorageRef::new(segment_id, StorageId::new(0))).unwrap();
-let satisfaction = world.power_satisfaction(network).unwrap();  // 0-1024
-let factory_power = world.factory_satisfaction(FactoryRef::new(segment_id, FactoryId::new(0))).unwrap();
+// Query via WorldRef.
+let items = universe.world(w).unwrap()
+    .storage_item_count(StorageRef::new(segment_id, StorageId::new(0))).unwrap();
+let satisfaction = universe.world(w).unwrap()
+    .power_satisfaction(universe.world(w).unwrap().network_for_node(node).unwrap());
 ```
 
-### Segment Mutation (Runtime Changes)
+### Per-world vs session-scoped APIs
 
-```rust
-world.mutate_segment(segment_id, |mutation| {
-    let factory = mutation.add_factory(FactorySpec { ... });
-    let storage = mutation.add_storage(StorageSpec { ... });
-    mutation.add_edge(PendingEdgeSpec { ... });
-});
-```
+| Scope | Reached from | Examples |
+|---|---|---|
+| Session | `Universe` directly | `add_slot_limit_config`, `add_drone_network`, `current_tick`, `run` |
+| Per-world | `universe.world(w)` / `universe.world_mut(w)` | `add_power_node`, `add_passive_generator`, `add_segment`, `storage_item_count`, `power_satisfaction`, `fluid_network_stats` |
+| Segment | `segment.begin_mutation().commit(&registry)` or `universe.mutate_segment(id, \|m\| ...)` | `add_factory`, `add_edge`, `add_router`, `add_storage`, `add_station` |
 
-### When to Access Internals
-
-Only access `FactoryArrays`, `RouterArrays`, etc. directly when:
-- Implementing new execution features in factory-core
-- You need access that no high-level API provides (consider adding one)
+Segment-scoped mutation via `mutate_segment` bypasses render cache invalidation, which is fine for core tests but wrong for game code — integrate via `factory-client` instead.
 
 ## Module Structure
 
 ```
 src/
-├── logistics/          # Item transport: belts, buffers, routers, storage
-│   ├── belt.rs              # Belt implementation (FIFO conveyor)
-│   ├── belt_endpoints.rs    # BeltEndpoints (pub(crate), testing-only export)
-│   ├── belt_sleep.rs        # BeltSleepArrays SoA
-│   ├── buffer.rs            # ConnectionBufferArrays pool
-│   ├── config.rs            # SlotLimitConfig, StackSizeConfig, registries
-│   ├── router.rs            # RouterArrays, Router, port types
-│   ├── stack.rs             # Stack, MultiStack
-│   └── storage.rs           # Storage struct
-├── production/         # Factory systems with SoA layout
-├── power/              # Power networks and distribution
-├── drone/              # Point-to-point drone logistics
-│   ├── config.rs            # StationConfig, TransportCostConfig, SlotMode
-│   ├── flight.rs            # FlightArrays (in-flight drone tracking)
-│   ├── network.rs           # DroneNetwork (supply/demand matching)
-│   ├── queues.rs            # DroneQueues (double-buffered IPC)
-│   └── station.rs           # SegmentStationArrays (segment-local stations)
-├── execution/          # Lazy eval, batch scheduling
-├── world/              # Segment orchestration
-│   ├── segment.rs           # Segment struct, topology caches
-│   ├── segment/             # Execution submodules
-│   │   ├── batch_exec.rs         # Batch execution core
-│   │   ├── scalar_exec.rs        # Scalar component execution
-│   │   ├── topology.rs           # Graph building, node indices
-│   │   └── graph_algorithms.rs   # SCC, Tarjan's algorithm
-│   ├── compiled_state.rs   # Compiled (mega-factory) execution mode
-│   ├── graph.rs             # GraphNode, GraphEdge, GraphEndpoint
-│   ├── mutation.rs          # SegmentMutation, RouterSpec
-│   ├── orchestrator.rs      # World orchestrator
-│   └── ...
-└── utils/              # Builders, metrics, and test helpers
-    ├── builders.rs          # SegmentBuilder, FactoryBuilder
-    ├── metrics.rs           # Batch execution metrics printing
-    ├── packed_bitmap.rs     # PackedBitmap
-    ├── simd.rs              # SIMD helpers
-    └── soa_lifecycle.rs     # TombstonedArrays, WakeableArrays traits
+├── logistics/      belt, buffer, router, storage, stack, slot/stack config
+├── production/     factory (FactoryArrays SoA), recipes, power params, research
+├── power/          PowerNetwork, StationPowerBuffers, active power buffers
+├── fluid/          FluidNetwork, FluidNodeArrays, tanks, passive sources, factory fluid ports
+├── drone/          station (SegmentStationArrays), flight, network, queues
+├── execution/      BatchSchedule, ExecutionStep, compiled (mega-factory) mode, ThreadPool
+├── world/          Universe, World, Segment, SimHost, mutation, snapshot, wire ops
+└── utils/          builders (SegmentBuilder, FactoryBuilder), metrics, SoA lifecycle helpers
 ```
 
-### logistics
-
-Item transport primitives for conveyor belt systems:
-
-| Type | Description |
-|------|-------------|
-| `Stack` | Batch of homogeneous items with `multiplicity` for efficient repeated stacks |
-| `Belt` | FIFO conveyor tracking items with gaps; merges adjacent identical stacks |
-| `BeltSleepArrays` | SoA storage for belt sleep/wake state (in `belt_sleep.rs`) |
-| `ConnectionBufferArrays` | Unified SoA storage for all connection buffers |
-| `Router` | Routes items from priority inputs to priority outputs, then round-robin |
-| `RouterArrays` | SoA storage for router configuration and state |
-| `RouterPortKind` | Priority or RoundRobin port classification |
-| `PortDirection` | Input or Output direction |
-| `Storage` | Item storage containers with configurable capacity |
-| `SlotLimitConfig` | Per-item-type slot limits for storage (in `config.rs`) |
-| `StackSizeConfig` | Global stack size configuration (in `config.rs`) |
-| `SlotLimitConfigRegistry` | Registry of shared `SlotLimitConfig` entries (in `config.rs`) |
-
-### production
-
-Factory systems using Structure-of-Arrays (SoA) layout:
-
-| Type | Description |
-|------|-------------|
-| `FactoryArrays` | SoA storage for all factory data (hot/warm/cold paths) |
-| `FactoryConfig` | Recipe definition: inputs, outputs, cycle time, power, research |
-| `FactoryPowerParams` | Power requirements for powered factories |
-| `ResearchContribution` | Research points accumulated per completed cycle |
-
-**Factory execution**: Consumes inputs per cycle, produces outputs after `ticks_per_cycle`, emits to connection buffers. Stalls when inputs insufficient, outputs full, or power unavailable. Factories with `ResearchContribution` accumulate research points on each cycle completion (segment-local counters merged by World each tick).
-
-### power
-
-Power generation and distribution:
-
-| Type | Description |
-|------|-------------|
-| `PowerNetwork` | Generates energy and tracks satisfaction ratios |
-| `StationPowerBuffers` | Segment-local SoA storage for station energy buffers |
-
-**Three-phase execution** in `World::run`:
-1. Generate energy on each network
-2. Distribute energy from networks into segment-local station buffers
-3. Run segments independently using satisfaction ratios and local power buffers
-
-### drone
-
-Point-to-point drone logistics between stations (inspired by Dyson Sphere Program). Uses queue-based IPC with three-phase execution:
-
-1. **Network phase** (sequential): Ingest capacity/demand, schedule trips, advance flights, route notifications
-2. **Segment phase** (parallel): Process dispatches, pickups, deliveries, returns; generate capacity/demand broadcasts
-3. **Prepare next tick**
-
-| Type | Description |
-|------|-------------|
-| `SegmentStationArrays` | Segment-local station state (SoA) |
-| `SlotStateArrays` | Flat SoA for slot state (item counts, reservations, connections) |
-| `FlightArrays` | Active drone flight tracking and cargo |
-| `DroneNetwork` | Network-scoped supply/demand matching |
-| `DroneQueues` | Double-buffered IPC between segments and networks |
-| `StationConfig` | Station configuration (in `config.rs`) |
-| `TransportCostConfig` | Distance-based transport cost config (in `config.rs`) |
-
-**Transport modes**: `Local` (same-position stations) and `Global` (cross-position, coordinate-based distance matching). Closest supplier is preferred; dispatch failures are re-scheduled.
-
-### execution
-
-Lazy evaluation and batch scheduling:
-
-| Type | Description |
-|------|-------------|
-| `BatchSchedule` | Pre-computed batch groups for layer-based execution |
-| `ExecutionStep` | Individual execution step in topological order |
-| `CompiledSegmentState` | Compiled (mega-factory) mode for balanced steady-state segments |
-
-### world
-
-Segment orchestration and graph structure:
-
-| Type | Description |
-|------|-------------|
-| `World` | Contains segments, power networks, drone networks |
-| `Segment` | Self-contained execution unit (see below) |
-| `GraphEdge` | Unified edge type: belt + optional `GraphEndpoint` (handle + buffer) at each end |
-| `GraphEndpoint` | Pairs `GraphConnectionHandle` with `BufferRef` (enforces invariant) |
+See [`docs/claude/architecture.md`](../../docs/claude/architecture.md) for the system-level walkthrough.
 
 ## Key Types
 
-### Segment
+| Type | Purpose |
+|---|---|
+| `Universe` | Session-level owner. Holds `DenseMap<WorldId, World>`, research accumulator, drone-network registry, slot-limit configs, thread pool, `current_tick`. |
+| `World` | Power-closed segment group. Owns `DenseMap<SegmentId, Arc<Mutex<Segment>>>`, power SoA arrays, power cycles, fluid topology, `WorldCoords`. Reached through `Universe::world(id)` / `world_mut(id)`. |
+| `Segment` | Execution unit. Owns belts, storages, factories (SoA), routers (SoA), connection buffers (SoA), stations (SoA), topology caches, compiled state. |
+| `SimHost` | Sole `Universe` owner. Hands out `&mut Universe` via `universe_mut()`. |
+| `WorldRef` / `WorldMut` | Per-world facades the client tier extends. |
+| `SegmentMutation` | In-progress mutation buffer. `commit(&registry)` returns `Result<CommitResult, CommitFailures>` with best-effort per-op semantics. |
 
-The `Segment` is the core execution unit containing:
-
-```rust
-pub struct Segment {
-    id: SegmentId,
-
-    // Components (all fields are pub(super), not externally accessible)
-    belts: Vec<Belt>,
-    storages: Vec<Storage>,
-
-    // SoA arrays
-    factory_arrays: FactoryArrays,
-    router_arrays: RouterArrays,
-    belt_sleep_arrays: BeltSleepArrays,
-    connection_buffers: ConnectionBufferArrays,
-    power_buffers: StationPowerBuffers,
-    current_tick: Ticks,
-
-    // Execution order and scheduling
-    execution_order: Vec<ExecutionStep>,
-    batch_schedule: BatchSchedule,
-
-    // Segment-local drone logistics
-    drone_state: SegmentDroneState,
-
-    // Pre-computed neighbor indices (O(1) adjacency lookups)
-    factory_to_upstream_belts: Vec<Vec<BeltId>>,
-    factory_to_downstream_belts: Vec<Vec<BeltId>>,
-    storage_to_upstream_belts: Vec<Vec<BeltId>>,
-    storage_to_downstream_belts: Vec<Vec<BeltId>>,
-    router_to_upstream_belts: Vec<Vec<BeltId>>,
-    router_to_downstream_belts: Vec<Vec<BeltId>>,
-
-    // Reusable scratch buffers (zero per-tick allocation)
-    ff_completed_scratch: FixedBitSet,
-    belt_classification: BeltClassificationResult,
-    belt_io_results: Vec<(BeltId, BeltRunResult)>,
-    factory_completing_scratch: Vec<FactoryId>,
-    factory_idle_scratch: Vec<FactoryId>,
-    factory_mid_cycle_scratch: Vec<FactoryId>,
-    // ... additional factory partition scratch vectors
-
-    // Power satisfaction (updated by World before each run())
-    network_satisfactions: Vec<u64>,
-    network_power_delivered: Vec<u64>,
-
-    // Unified graph representation
-    graph_edges: Vec<GraphEdge>,
-    belt_to_graph_edge: Vec<usize>,       // O(1) dense index (NO_EDGE sentinel)
-
-    // Topology-time caches (rebuilt on mutation)
-    belt_has_input_cache: PackedBitmap,
-    belt_has_output_cache: PackedBitmap,
-    belt_io_topology_cache: Vec<BeltIoTopologyCacheEntry>,
-
-    // Compiled execution
-    compiled_state: Option<CompiledSegmentState>,
-}
-```
-
-### Type Aliases
+## Type Aliases
 
 ```rust
-pub type ItemType = u16;   // Item identifier
-pub type Energy = u64;     // Joules
-pub type Power = u64;      // Joules per tick (J/tick)
-pub type Ticks = u32;      // Simulation time
-pub const ITEM_SIZE: u16 = 128;  // Size of one item slot on a belt
+pub type Ticks = u32;              // ~4.29B ticks, ~4.25 years at 32 TPS
+pub type Energy = u64;             // Joules
+pub type Power = u64;              // Joules per tick (watts = power * TPS)
+pub type ItemType = u16;
+pub type FluidType = u16;
+pub type FluidVolume = u32;        // millibuckets
+pub const ITEM_SIZE: u16 = 128;
 ```
 
-### Node IDs
-
-```rust
-pub enum NodeId {
-    Factory(FactoryId),
-    Storage(StorageId),
-    StationSlot(StationId, StationSlotId),
-    Router(RouterId),
-}
-```
+ID types provide `NONE` / `is_none()` / `to_option()` sentinels to avoid `Option<T>` in SoA arrays (halves cache width on small IDs). See [`docs/claude/id-generation.md`](../../docs/claude/id-generation.md) for the narrow-ID + generation-sidecar pattern.
 
 ## Design Principles
 
-### SoA over AoS
+- **SoA over AoS** for hot execution data. Partitioned by access pattern: hot (`is_awake[]`, `wake_at_tick[]`), warm (static per-entity config), cold (recipe / power params).
+- **Lazy evaluation via sleep/wake.** Components don't tick unless they have work. Sleep triggers: factories waiting on inputs/outputs/power; belts empty with no input or blocked at the front; routers with no input or all outputs full.
+- **Segment-local mutable state.** Every segment runs on the same worker every tick (bin by `segment_id % worker_count`) for L1/L2 residency. Power buffers stay segment-local so the per-segment tick doesn't touch world-scoped state.
+- **Safe borrowing.** `#![deny(unsafe_code)]` crate-wide with exactly one `#[allow(unsafe_code)]` opt-out on `ThreadPool::run_per_worker` (a lifetime transmute for persistent workers, same pattern as `std::thread::scope`). Any new `unsafe` requires explicit review.
+- **Sentinel over `Option` in SoA arrays.** `PowerNetworkId::NONE`, `FactoryId::NONE`, etc. — `Option<FactoryId>` would double the struct width and halve cache efficiency.
+- **Data-oriented design.** `World` orchestrates phases but doesn't absorb storage; each domain (`logistics`, `power`, `fluid`, `drone`) owns its SoA.
 
-Hot execution data uses Structure-of-Arrays for cache efficiency:
-
-```
-FactoryArrays:
-  Hot path:  is_awake[], wake_at_tick[], remaining_ticks_in_cycle[]
-  Warm path: ticks_per_cycle[], input/output connections
-  Cold path: FactoryConfig[] (recipes, power params)
-```
-
-### Lazy Evaluation
-
-Components skip execution when idle via sleep/wake:
-
-- **Sleep state fields**: Each SoA type tracks `wake_at_tick` (timed wake) and `last_computed_tick`
-- **Wake events**: Items arriving, space available, power availability
-- **Deferred wakes**: All wakes deferred to next tick for consistency
-
-Sleep conditions:
-- **Factories**: Sleep mid-cycle until completion; sleep when waiting for inputs/outputs/power
-- **Belts**: Sleep when empty with no input; sleep when items blocked at front
-- **Routers**: Sleep when inputs empty or outputs full
-
-### Segment-Local Data
-
-All mutable state lives in segments for future parallelism. Power buffers are segment-local to preserve parallel execution opportunities.
-
-### Safe Borrowing
-
-Never use `unsafe` for multiple mutable borrows. Use `split_at_mut` or dedicated methods like `get_pair_mut`.
-
-## SoA Type Placement
-
-SoA types belong in their domain module, not in `world/segment.rs`:
-
-| Entity | SoA Type | Location |
-|--------|----------|----------|
-| Factory | `FactoryArrays` | `production/factory.rs` |
-| Router | `RouterArrays` | `logistics/router.rs` |
-| Belt | `BeltSleepArrays` | `logistics/belt_sleep.rs` |
-| Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
-| Station Power | `StationPowerBuffers` | `power/buffers.rs` |
-| Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
-| Flight | `FlightArrays` | `drone/flight.rs` |
-| Drone Queues | `DroneQueues` | `drone/queues.rs` |
-
-## Buffer Design
-
-Buffers are per-belt-connection, not per-recipe-slot:
-
-- `ConnectionBufferId` allocated only when a belt connects to a factory slot
-- Factory `input_buffer_ids` / `output_buffer_ids` are ordered lists matching recipe slots
-- Item type matching happens at runtime via iteration
-- Belt connection = buffer allocation; recipe change = filter update only
-
-**Buffer filters** control which item types a buffer accepts:
-- `BufferFilter::Typed(ItemType)` = accepts only this item type
-- `BufferFilter::RejectAll` = accepts nothing
-
-New buffers default to reject-all. `set_recipe()` opens used buffers to their recipe types and locks unused buffers to reject-all. `clear_recipe()` sets all buffers back to reject-all.
-
-## Test Organization
-
-### External tests (`tests/`)
-
-Tests compiled as a separate crate using only the public API:
+## Testing
 
 ```
-tests/
-├── common/           # Shared test utilities (assertions, segment helpers)
-├── drone/            # Drone logistics (inter-segment, coordinates)
-├── execution/        # Batch scheduling, compiled mode, determinism
-├── logistics/        # Belt + buffer interactions (backpressure, routers, dangling belts)
-├── power/            # Power systems (fuel bootstrap, partial satisfaction)
-├── production/       # Factory + buffer chains (recipe change, stress test)
-├── world/            # World orchestration (orchestrator)
+tests/                         # external tests (public API only)
+├── common/                    # shared helpers, assertions
+├── drone/ execution/          # domain-specific integration tests
+├── fluid/ logistics/ power/
+├── production/ world/
 ├── mutation_coverage.rs
 ├── validation_coverage.rs
 └── full_factory_manifold.rs
+
+src/tests/                     # internal tests (need pub(crate) access)
 ```
 
-### Internal tests (`src/tests/`)
+Inline `#[cfg(test)]` modules live alongside the code they test. See [`docs/claude/test-organization.md`](../../docs/claude/test-organization.md).
 
-Tests needing `pub(crate)` access:
+### Build and Test Commands
 
-```
-src/tests/
-├── belt/             # Belt connection I/O, shrink group tests
-└── factory/          # Brownout, batch execution, recipe change
-```
-
-### Inline tests
-
-Simple, focused tests of a single struct or function stay inline in their source file.
-
-## Building Segments
-
-Use the builders in `utils` for constructing segments:
-
-```rust
-use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-
-let cfg = world.add_slot_limit_config(SlotLimitConfig::unlimited());
-let segment = SegmentBuilder::new()
-    // Source: produces item type 1, qty 2, every 60 ticks
-    .factory(FactoryBuilder::source(1, 2, 60)
-        .with_power_consumer(power_node, 100))
-    // Processor: consumes item 1, produces item 2
-    .factory(FactoryBuilder::processor(
-        vec![(ItemType(1), 1)],  // inputs
-        vec![(ItemType(2), 1)],  // outputs
-        120,                      // ticks per cycle
-    ).with_power_consumer(power_node, 100))
-    .storage(1000, cfg)
-    .connect_factories(0, 0, 1, 0)  // factory 0 output 0 → factory 1 input 0
-    .connect_factory_to_storage(1, 0)  // factory 1 → storage 0
-    .build_with_world(&world);
+```bash
+cargo nextest run --features sanity-check   # fast per-commit
+cargo nextest run --all-features            # full stress-test scale
+cargo test --doc
+cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-### Builder Convenience Methods
-
-```rust
-SegmentBuilder::new()
-    .connect_chain(&[0, 1, 2, 3])           // Linear chain: 0 → 1 → 2 → 3
-    .connect_one_to_many(0, 0, &[1, 2, 3])  // Fan-out
-    .connect_many_to_one(&[0, 1], 2)        // Fan-in
-    .splitter(src, router, &[d1, d2])       // Source → router → destinations
-    .merger(&[s1, s2], router, dest)        // Sources → router → destination
-    .balancer(&[s1, s2], router, &[d1, d2]) // Load balancing
-```
+The `sanity-check` feature enables runtime invariant checks (`debug_assert!` inside `sanity_check()` methods on SoA types) — **always run tests with it**.
 
 ## License
 
-See repository root for license information.
+See repository root.

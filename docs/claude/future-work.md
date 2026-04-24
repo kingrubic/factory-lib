@@ -10,7 +10,7 @@ Currently wake state is stored in SoA arrays (`FactoryArrays`, `BeltSleepArrays`
 
 ## Networking
 
-All core networking phases (1-7) are complete. See [networking.md](networking.md) for current architecture. Remaining work:
+Core networking is complete through Phase 10 (server as sole handle allocator, cross-batch refs, typed per-op failures, power-topology wire family, opaque metadata channel removed). See [networking.md](networking.md) for current architecture. Remaining work:
 
 - **Segment-granularity snapshots**: Currently using universe-level `UniverseSnapshot` for initial sync and resync. For large worlds, segment-level delta sync would reduce bandwidth. Defer until universe snapshots prove too expensive.
 - **Command batching**: Multiple mutations in rapid succession could be batched into a single protocol message to reduce per-message overhead. Not needed for alpha.

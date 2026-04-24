@@ -96,8 +96,8 @@ Universe            ← global state: research, registries, power cycles, drone 
 
 - **`Universe`**: Top-level container holding worlds + global state.
   - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, `drone_networks`, research state, config registries (slot_limit, transport_cost, stack_size), `current_tick`, `pool: Arc<dyn SimulationPool>` (default `ThreadPool`, caller-injectable via `new_with_pool`).
-  - **Key methods**: `run()`, `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment()` (convenience → default world), `add_segment_to(world_id, ...)`, `segment(id)` (transparent lookup via reverse index), `mutate_segment()`, `state_hash()`, `snapshot()`.
-  - **Power API forwarding**: `add_power_node()`, `connect_power_nodes()`, `add_passive_generator()`, `power_satisfaction()`, etc. are forwarded to the default world for backward-compatible single-World code (see `world/power_forwarding.rs`).
+  - **Key methods**: `run()`, `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment(world_id, segment)`, `segment(id)` (transparent lookup via reverse index), `mutate_segment()`, `state_hash()`, `snapshot()`.
+  - **Power API forwarding**: `add_power_node()`, `connect_power_nodes()`, `add_passive_generator()`, `power_satisfaction()`, etc. are forwarded to the default world for backward-compatible single-world code. Forwarding lives inline in `world/orchestrator.rs` (the standalone `power_forwarding.rs` file was folded in; see commit `01f6c08`).
   - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the owning segment. No Universe-level fluid state exists.
 
 - **`World`**: Power-closed segment group. Cross-World power connections are a type error.
@@ -171,7 +171,7 @@ Invariant checks backing the `unsafe`:
 
 ## SoA Type Placement Guidelines
 
-SoA (Structure-of-Arrays) types belong in their domain module, not in `universe/segment.rs`:
+SoA (Structure-of-Arrays) types belong in their domain module, not in `world/segment.rs`:
 
 | Entity | SoA Type | Location |
 |--------|----------|----------|
@@ -180,14 +180,14 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `universe/
 | Belt | `BeltSleepArrays` | `logistics/belt.rs` |
 | Connection Buffers | `ConnectionBufferArrays` | `logistics/buffer.rs` |
 | Station Power | `StationPowerBuffers` | `power/buffers.rs` |
-| Energy Buffers | `EnergyBufferArrays` | `universe/power_api.rs` |
-| Passive Consumers | `PassiveConsumerArrays` | `universe/power_api.rs` |
-| Passive Generators | `PassiveGeneratorArrays` | `universe/power_api.rs` |
-| Cyclic Generators | `CyclicGeneratorArrays` | `universe/power_api.rs` |
-| Active Power Buffers | `ActivePowerBufferArrays` | `universe/power_api.rs` |
+| Energy Buffers | `EnergyBufferArrays` | `world/power_api.rs` |
+| Passive Consumers | `PassiveConsumerArrays` | `world/power_api.rs` |
+| Passive Generators | `PassiveGeneratorArrays` | `world/power_api.rs` |
+| Cyclic Generators | `CyclicGeneratorArrays` | `world/power_api.rs` |
+| Active Power Buffers | `ActivePowerBufferArrays` | `world/power_api.rs` |
 | Fluid Buffers | `FluidBufferArrays` | `fluid/buffers.rs` |
 | Fluid Node Graph | `FluidNodeGraph` | `fluid/node_graph.rs` (segment-owned) |
-| Fluid Networks | `HashMap<FluidNetworkId, FluidNetwork>` | `universe/segment.rs` (segment-owned) |
+| Fluid Networks | `HashMap<FluidNetworkId, FluidNetwork>` | `world/segment.rs` (segment-owned) |
 | Fluid Tanks | `FluidTankArrays` | `fluid/tanks.rs` (segment-owned) |
 | Passive Fluid Sources | `PassiveFluidSourceArrays` | `fluid/sources.rs` (segment-owned) |
 | Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
@@ -196,7 +196,7 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `universe/
 | Drone Queues | `DroneQueues` | `drone/queues.rs` |
 | Storage | `StorageId` | `logistics/storage.rs` |
 
-**`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `universe/graph.rs`.)
+**`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `world/graph.rs`.)
 
 When adding new SoA types, place them alongside their primary entity type (e.g., `FooArrays` goes in the same file as `Foo`).
 

@@ -370,12 +370,12 @@ if result.item_loss.has_losses() {
 
 ### Commit Semantics
 
-`SegmentMutation::commit(&registry)` returns `Result<CommitResult, Box<CommitFailures>>`. Every op in the batch runs independently: ops that succeed apply to the segment, ops that fail directly land in `failures` with `FailureKind::Direct`, and ops whose pending ref depends on an earlier failed add cascade as `FailureKind::DependencyFailed`. The segment always ends in a valid state — partial on `Err`, fully-committed on `Ok`.
+`SegmentMutation::commit(&registry)` returns `Result<CommitResult, CommitFailures>`. Every op in the batch runs independently: ops that succeed apply to the segment, ops that fail directly land in `failures` with `FailureKind::Direct`, and ops whose pending ref depends on an earlier failed add cascade as `FailureKind::DependencyFailed`. The segment always ends in a valid state — partial on `Err`, fully-committed on `Ok`.
 
 - `Ok(CommitResult)` — every op committed; the result carries id-mappings, affected factories, item-loss, etc.
-- `Err(Box<CommitFailures>)` — at least one op failed. `CommitFailures::failures` lists every per-op failure; `CommitFailures::partial_result` is the `CommitResult` for the ops that *did* commit (used by clients to construct inverse-op batches or to sync caches).
+- `Err(CommitFailures)` — at least one op failed. `CommitFailures::failures` lists every per-op failure; `CommitFailures::partial_result` is the `CommitResult` for the ops that *did* commit (used by clients to construct inverse-op batches or to sync caches).
 
-`?` propagates the boxed `CommitFailures` directly; `.unwrap()` panics with a `Display`-formatted summary of every direct failure. Tests that want the root cause can use `cf.expect_direct() -> &MutationError`, which panics if the batch had only dependency cascades (shouldn't happen in well-formed test fixtures).
+`?` propagates `CommitFailures` directly; `.unwrap()` panics with a `Display`-formatted summary of every direct failure. Tests that want the root cause can use `cf.expect_direct() -> &MutationError`, which panics if the batch had only dependency cascades (shouldn't happen in well-formed test fixtures).
 
 The **wire protocol** layer (server `apply_single_mutation`) wraps the result into `AppliedMutation::operation_failures`, also typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`. Clients that want all-or-nothing submission pre-validate locally (see [Speculative / pre-submit validation](#speculative--pre-submit-validation) below) and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
 
