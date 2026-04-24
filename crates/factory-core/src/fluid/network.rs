@@ -1672,7 +1672,7 @@ mod tests {
     }
 
     // =========================================================================
-    // pool_rate_per_tick parity tests (Phase 5.5)
+    // pool_rate_per_tick parity tests
     //
     // Used by client-side tank cache interpolation. The rate must match actual
     // observable pool-level motion across a tick, summing passive production,

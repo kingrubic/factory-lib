@@ -59,9 +59,8 @@ pub struct ClientServices {
     ///
     /// APBs are world-local entities (each world has its own power graph), so
     /// the cache partitions by [`WorldId`] to keep observation state scoped to
-    /// the world a consumer is viewing. Closed the cross-world observation
-    /// leak identified in the Phase 4 post-merge review (see commit `592ba3b`
-    /// and `.tmp/api-design-refactor.md` Phase 4 notes).
+    /// the world a consumer is viewing. Cross-world observation would leak
+    /// state across worlds; partitioning prevents that.
     active_power_buffer_caches:
         HashMap<WorldId, EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>>,
     /// Per-world fluid network pool caches.
@@ -481,7 +480,7 @@ impl ClientServices {
         }
     }
 
-    // === Fluid Network Pool Cache Operations (Phase 5.5) ===
+    // === Fluid Network Pool Cache Operations ===
 
     /// Returns the fluid network pool cache for a world, or `None` if none
     /// has been created (lazy creation — a world with no observed tanks

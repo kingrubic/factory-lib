@@ -143,12 +143,13 @@ impl std::fmt::Display for AddSegmentError {
 
 impl std::error::Error for AddSegmentError {}
 
-/// A power-closed segment group. All segments within a World share power
-/// networks (moved to World in Phase 3) and can contain stations in the
-/// same drone networks. Cross-World power connections are a type error.
+/// A power-closed segment group. All segments within a World share
+/// power networks and can contain stations in the same drone networks.
+/// Cross-World power connections are a type error.
 ///
-/// In Phase 2 the World holds only segments. Power networks, drone networks,
-/// and other state remain on Universe until later phases move them.
+/// World owns segments and power networks; drone networks live on
+/// `Universe` (cross-world by design). See `docs/claude/multiplayer.md`
+/// for the deployment model.
 pub struct World {
     /// Unique identifier for this world within the universe.
     /// Set by [`DenseMap::allocate_with`] at construction; immutable thereafter.
@@ -165,7 +166,7 @@ pub struct World {
     pub(super) segment_ids_cache: BTreeSet<SegmentId>,
 
     // =========================================================================
-    // Power networks (moved from Universe in Phase 3)
+    // Power networks (world-scoped — Universe holds only the world map).
     // =========================================================================
     pub(super) power_networks: DenseMap<PowerNetworkId, PowerNetwork>,
     pub(super) power_network_generations: Vec<u16>,
@@ -2038,8 +2039,9 @@ impl Universe {
         segment_arc: &Arc<Mutex<Segment>>,
         commit_result: &super::mutation::CommitResult,
     ) {
-        // Resolve the segment's owning world — power state is segment-local-to-world
-        // as of Phase 3. All power bookkeeping below must go through this world.
+        // Resolve the segment's owning world — power state is world-
+        // scoped, so all power bookkeeping below must go through this
+        // world.
         let world_id = *self
             .segment_to_world
             .get(&segment)
@@ -2193,8 +2195,8 @@ impl Universe {
             return false;
         };
 
-        // Unregister power for all factories in this segment.
-        // Power networks live on the segment's owning world (Phase 3).
+        // Unregister power for all factories in this segment. Power
+        // networks live on the segment's owning world.
         {
             let world = self.worlds.get_mut(world_id).expect("world not found");
             let segment_arc = world.segments.get(&segment).unwrap().clone();
@@ -2262,9 +2264,10 @@ impl Universe {
     /// - `satisfaction_changed_bitmap()` — factories with power or fluid satisfaction changes
     pub fn run(&mut self) {
         // Multi-world is supported. Power networks are world-local
-        // (`Cross-World power connections are a type error` — see World docs);
-        // drone networks span worlds and live on `Universe`. Phase 1 / 1a iterate
-        // worlds; Phase 2 routes per-segment power lookups via `segment_to_world`.
+        // (`Cross-World power connections are a type error` — see World
+        // docs); drone networks span worlds and live on `Universe`.
+        // Phase 1 / 1a iterate worlds; Phase 2 routes per-segment power
+        // lookups via `segment_to_world`.
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
@@ -2698,17 +2701,16 @@ impl Universe {
 
     /// Returns a 64-bit hash of the canonical universe state.
     ///
-    /// Phase 1 implementation: serializes a [`UniverseSnapshot`] via rkyv and
+    /// MVP implementation: serializes a [`UniverseSnapshot`] via rkyv and
     /// hashes the resulting bytes with xxh3. Correct by construction —
     /// anything excluded from `UniverseSnapshot` (e.g. `#[rkyv(with = Skip)]`
     /// fields and state rebuilt by `rebuild_derived_state`) is correctly
     /// excluded from the hash.
     ///
-    /// Intended for determinism tests and lockstep desync detection. This
-    /// is the *canonical-but-slow* implementation: it allocates the full
-    /// serialized buffer on every call. A future Phase 2 will replace the
-    /// body with an incremental cached hash without changing this signature.
-    /// See gh #67.
+    /// Intended for determinism tests and lockstep desync detection.
+    /// *Canonical-but-slow*: allocates the full serialized buffer on
+    /// every call. An incremental cached-hash follow-up that preserves
+    /// this signature is tracked in gh #67.
     ///
     /// [`UniverseSnapshot`]: super::snapshot::UniverseSnapshot
     pub fn state_hash(&self) -> u64 {

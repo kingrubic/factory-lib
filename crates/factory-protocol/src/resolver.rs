@@ -16,9 +16,9 @@
 //! - Client: implements the trait on `ClientRequestBookkeeping` (which
 //!   owns `handle_mappings: HashMap<Handle, IdMappings>`).
 //!
-//! The `Path A` lockstep model (Phase 9b follow-up) hinges on every
-//! participant running this same resolver against a byte-identical
-//! mapping set — see `docs/claude/networking.md` for the invariant.
+//! The lockstep model hinges on every participant running this same
+//! resolver against a byte-identical mapping set — see
+//! `docs/claude/networking.md` for the invariant.
 
 use std::collections::HashMap;
 

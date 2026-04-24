@@ -180,8 +180,8 @@ pub enum ServerOutput {
         /// Without this, a late-join / resync client with a pending
         /// cross-batch ref to a pre-snapshot handle would surface
         /// `UnresolvedHandle` and drop the op while the server (which
-        /// still holds the mapping) applies it — a Path A
-        /// lockstep divergence. Server scans `pending_mutations` for
+        /// still holds the mapping) applies it — a lockstep
+        /// divergence. Server scans `pending_mutations` for
         /// cross-batch refs and ships the reachable subset of its
         /// handle index.
         handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>,
@@ -214,10 +214,8 @@ pub enum ServerOutput {
 /// is "we've shipped a snapshot in response to a `ClientRequestResync`
 /// and are waiting for the next ack to confirm recovery."
 ///
-/// Drift-based intermediate states (`Drifting` / `NeedsResync`) from the
-/// pre-Refactor-A server-initiated resync machine are gone. Resync is
-/// now client-initiated via [`ServerInput::ClientRequestResync`], so the
-/// server no longer speculates about when a client should resync — it
+/// Resync is client-initiated via [`ServerInput::ClientRequestResync`]:
+/// the server does not speculate about when a client should resync, it
 /// only responds when asked. Liveness enforcement is a single hard
 /// timeout ([`LIVENESS_TIMEOUT_TICKS`]) on the last observed ack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -729,14 +727,15 @@ impl ServerSubsystem {
     /// Used by `factory-host::ListenHost` which owns the shared `SimHost`
     /// externally.
     ///
-    /// The minimum apply latency floor defaults to `None` (auto — effective
-    /// floor of 1 tick). `execute_tick_impl` drains the pending-mutations
-    /// queue at `current_tick + 1`, so a floor of 1 is the smallest value
-    /// that causes the mutation to apply during the very next `tick()`
-    /// call (a floor of 0 would land at `current_tick` which the drain
-    /// never revisits, stranding the mutation forever). This preserves the
-    /// synchronous-mutation feel of the old `ClientSubsystem::new_offline`
-    /// path. Override via [`Self::set_min_apply_latency`].
+    /// The minimum apply latency floor defaults to `None` (auto —
+    /// effective floor of 1 tick). `execute_tick_impl` drains the
+    /// pending-mutations queue at `current_tick + 1`, so a floor of 1
+    /// is the smallest value that causes the mutation to apply during
+    /// the very next `tick()` call (a floor of 0 would land at
+    /// `current_tick` which the drain never revisits, stranding the
+    /// mutation forever). Preserves the synchronous-mutation feel
+    /// single-player code expects. Override via
+    /// [`Self::set_min_apply_latency`].
     pub fn new_bare() -> Self {
         Self {
             clients: HashMap::new(),
@@ -954,10 +953,14 @@ impl ServerSubsystem {
     }
 
     /// Returns the count of wire `ClientCancelScheduledMutation` inputs
-    /// the server has silently dropped because the cancelling client did
-    /// not originate the handle (or the handle is server-origin and not
-    /// cancellable from the wire). Diagnostic — exposed for tests and ops
-    /// visibility ahead of real metrics infrastructure.
+    /// the server has silently dropped. The wire-cancel gate routes by
+    /// the entry's `originator`: `Some(c)` is client-origin (cancellable
+    /// only by `c`); `None` is server-origin (only cancellable via the
+    /// in-process [`Self::cancel_scheduled`] path, never from the wire).
+    /// Both "non-originator client tried to cancel a peer's handle" and
+    /// "any client tried to cancel a server-origin handle" bump this
+    /// counter. Diagnostic — exposed for tests and ops visibility ahead
+    /// of real metrics infrastructure.
     pub fn unauthorized_cancel_count(&self) -> u64 {
         self.unauthorized_cancel_count
     }
@@ -995,13 +998,11 @@ impl ServerSubsystem {
     /// four schedule paths (client-origin + server-origin × segment +
     /// power-topology) call this after pushing to the pending-tick vec.
     ///
-    /// By the time this runs, the caller has already ensured the handle
-    /// is collision-free: client-supplied handles pass through the
-    /// `HandleInUse` reject path in `handle_client_{mutation,power_topology}_impl`,
-    /// and server-origin handles come from `allocate_handle()` which
-    /// monotonically increments inside `SERVER_ORIGIN_PREFIX`. A
-    /// collision here means one of those invariants broke — panic
-    /// loudly rather than silently overwriting a live entry.
+    /// Every handle comes from [`Self::allocate_handle`], which is the
+    /// sole allocator and monotonically increments a `u32` sequence
+    /// inside [`SERVER_ORIGIN_PREFIX`]. A collision here means the
+    /// allocator invariant broke — panic loudly rather than silently
+    /// overwriting a live entry.
     fn index_scheduled(
         &mut self,
         handle: ScheduledMutationHandle,
@@ -1621,12 +1622,14 @@ fn handle_assign_client_impl(
 
 /// Free-function helper: handle a [`ServerInput::ClientRequestResync`].
 ///
-/// Ships a fresh `UniverseSnapshot` for the client's assigned segments plus
-/// the subset of `pending_mutations` that target those segments, and
-/// marks the client [`ClientSyncState::AwaitingResync`]. The next ack
-/// from the client clears the flag (handled in
+/// Ships a fresh `UniverseSnapshot` for the client's assigned segments
+/// plus the subset of `pending_mutations` that target those segments,
+/// and marks the client [`ClientSyncState::AwaitingResync`]. The next
+/// ack from the client clears the flag (handled in
 /// [`ServerSubsystem::handle_tick_ack`]); if the client never acks,
-/// [`check_client_drift_impl`] disconnects it after [`RESYNC_TIMEOUT`].
+/// [`check_client_drift_impl`] disconnects it after the snapshot's
+/// `LIVENESS_TIMEOUT_TICKS` window (snapshot delivery resets
+/// `acked_tick = current` so the client gets a fresh window).
 ///
 /// Requests from clients already in `AwaitingResync` are rate-limited:
 /// we do not ship another snapshot until the current one is acked or
@@ -1689,11 +1692,9 @@ fn handle_client_request_resync_impl(
     // `acked_tick` to `current` so the unified drift check
     // (`check_client_drift_impl`) gives the client a fresh
     // `LIVENESS_TIMEOUT_TICKS` window to process the snapshot and ack
-    // a post-snapshot tick. Eliminates the parallel RESYNC_TIMEOUT
-    // constant + `resync_sent_at` tracking (prior code) in favor of
-    // one drift formula — the "client is silent for too long"
-    // semantic is the same in both states; only the time-of-reset
-    // differs.
+    // a post-snapshot tick. One drift formula handles both Healthy and
+    // AwaitingResync — the "client is silent for too long" semantic is
+    // the same in both states; only the time-of-reset differs.
     let state = server
         .clients
         .get_mut(&client)
@@ -2255,7 +2256,7 @@ fn apply_pending_mutations_impl(
 //
 // The resolver itself lives in [`factory_protocol::resolver`] so both
 // server and client can run the same code against their own
-// handle-mappings mirror (Path A lockstep). The server's view bridges
+// handle-mappings mirror (lockstep). The server's view bridges
 // the full per-handle lifecycle enum (`HandleIndexEntry`) to the
 // trait's narrower `Applied { Segment(..) }` projection.
 
@@ -2303,7 +2304,7 @@ fn apply_single_mutation(
 
     // `AppliedMutation.operations` echoes the pre-rewrite ops back to
     // clients so each participant can run the resolver independently
-    // against its own mirror (Path A lockstep). Clone once here so
+    // against its own mirror (lockstep). Clone once here so
     // `operations` can be rewritten in place below without losing the
     // pre-rewrite form.
     let broadcast_operations = operations.clone();

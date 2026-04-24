@@ -133,7 +133,7 @@ The simulation runs segments in parallel with **sticky segment→thread affinity
 - **Caller injection**: `Universe::new_with_pool(Arc<dyn SimulationPool>)`. Any pool that can broadcast one closure per worker works — notably `rayon::ThreadPool::broadcast`. Pools that only expose work-stealing `spawn` cannot preserve affinity and should use the default.
 - **Partitioning**: The orchestrator bins segments by `segment_id % worker_count` (deterministic, stable across ticks unless segments are added/removed). Bins are rebuilt per tick; the stable modulo guarantees the same segment→worker mapping.
 - **Drone phase**: Runs inside the same `run_per_worker` pass as segments. Drone work is assigned to the worker with the smallest segment bin (tiebreak: lowest index) — deterministic, load-balancing, and gives drone networks thread affinity too. `collect_pending_from_segments` drains segment outgoing queues into a snapshot *before* the pool dispatch, so drones reading the snapshot and segments refilling the queues do not observe each other; the 1-tick pipeline latency (segment writes tick N → drones pick up tick N+1) is inherent to the snapshot and independent of parallelism.
-- **Power network update (Phase 1)**: Same pattern — networks are binned by `network_id % worker_count` and updated through `run_per_worker`.
+- **Power network update**: Same pattern — networks are binned by `network_id % worker_count` and updated through `run_per_worker`.
 - **Determinism**: Data structure ordering (BTreeMap/BTreeSet) and index-based network lookup preserve determinism. Thread scheduling does not affect simulation state. Bin partitioning and drone-worker selection are both deterministic functions of the current topology.
 
 ### The single `unsafe`

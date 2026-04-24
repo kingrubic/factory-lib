@@ -60,7 +60,7 @@ let stats = universe.world(world).unwrap()
 
 ## ListenHost Usage (Single-Player / Game Engines)
 
-`ListenHost` is the single-process deployment that hosts both the authoritative server and an in-process local client against a shared `Universe`. It replaces the old "offline" `ClientSubsystem::new_offline()` shortcut and exercises the same server pipeline that networked play uses, so single-player and multiplayer behave identically.
+`ListenHost` is the single-process deployment that hosts both the authoritative server and an in-process local client against a shared `Universe`. It exercises the same server pipeline that networked play uses, so single-player and multiplayer behave identically.
 
 ```rust
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
@@ -141,7 +141,7 @@ Mixing the two is allowed but intentional: setup-time mutators are for "build th
 
 The client provides caches for smooth rendering with sub-tick interpolation:
 
-**Belt Cache** - For animating items on belts. Belt sync is **gated on per-belt observation** (Phase 5.5): only observed belts populate the cache, bounding memory in sessions with many loaded segments. To opt into the pre-5.5 "all belts in a loaded segment stay cached for free" default, call `observe_segment_belts(seg)` once at segment-load time:
+**Belt Cache** - For animating items on belts. Belt sync is **gated on per-belt observation**: only observed belts populate the cache, bounding memory in sessions with many loaded segments. To opt into the "all belts in a loaded segment stay cached for free" default, call `observe_segment_belts(seg)` once at segment-load time:
 ```rust
 // Opt in at segment-load time — enumerates alive belts via
 // Segment::alive_belts() so tombstoned slots are skipped correctly.
@@ -237,7 +237,7 @@ if let Some(cache) = obs.fluid_network_pool_cache()
 ```
 The pool rate is signed (positive = filling, negative = draining), sourced from `FluidNetwork::pool_rate_per_tick`, so passive-fill and consumer-drain both interpolate smoothly without freezing in the opposite regime.
 
-**Declarative observation (Phase 5).** Instead of per-segment `set_observed_factories(seg, ids)` calls, you can hand the library a full [`ObservationSet`](../../crates/factory-client/src/world.rs) every frame and it diffs against the current state:
+**Declarative observation.** Instead of per-segment `set_observed_factories(seg, ids)` calls, you can hand the library a full [`ObservationSet`](../../crates/factory-client/src/world.rs) every frame and it diffs against the current state:
 ```rust
 use factory_client::ObservationSet;
 
@@ -254,7 +254,7 @@ client.observation_mut(world).unwrap().extend_observation(&delta_set);
 // Drop every observation in this world:
 client.observation_mut(world).unwrap().clear_observation();
 ```
-`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_belts()` / `with_active_power_buffers()` / `with_fluid_tanks()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention from Phase 4).
+`ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_belts()` / `with_active_power_buffers()` / `with_fluid_tanks()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention applied throughout the per-world facades).
 
 **Important:** Caches are synced automatically during `tick()`. Belt caches sync for the intersection of executed belts and observed belts (segments with no observed belts skip belt sync entirely); factory caches sync for executed factories and those with power/fluid satisfaction changes (observed only). Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches and fluid network pool caches sync per world, for all observed entries every tick.
 
@@ -488,7 +488,7 @@ Game clients use `NetworkedClient` (or its single-process wrapper `ListenHost`) 
 - `client.world_mut(w).unwrap().foo(...)` — world-scoped mutations with automatic render-cache invalidation (`ClientWorldMut`).
 - `client.observation(w).unwrap().foo(...)` / `client.observation_mut(w).unwrap().foo(...)` — observation reads/writes (`ObservationRef` / `ObservationMut`); deliberately decoupled from mutation.
 
-The handful of session-scoped APIs that are not world-scoped (research, drone-network registry, slot-limit / stack-size configs, APB cache + observation) stay flat on `NetworkedClient`. APB observation will fold into per-world observation in Phase 5.
+The handful of session-scoped APIs that are not world-scoped (research, drone-network registry, slot-limit / stack-size configs, APB cache + observation) stay flat on `NetworkedClient`. APB observation is a known follow-up to fold into per-world observation.
 
 `ListenHost` exposes flat forwarders that take `world: WorldId` as the first argument (or infer it from a `*Ref` parameter); internally each forwarder routes through `client.world_mut(world)`. Use the listen-host form in single-process / single-player code; use the raw-`NetworkedClient` form in tests and in networked-client code.
 

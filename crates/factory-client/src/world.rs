@@ -665,7 +665,7 @@ impl<'a> ClientWorldMut<'a> {
 ///
 /// Cross-world refs (factory refs whose segment belongs to a different world)
 /// are silently skipped by the facade, matching the convention documented on
-/// the `ObservationMut` type — matching the Phase 4 review D3 rule.
+/// the `ObservationMut` type.
 ///
 /// Active power buffer ids are world-scoped through the enclosing
 /// [`ObservationMut`]'s `world_id`, not carried on the id itself.
@@ -865,9 +865,8 @@ impl<'a> ObservationRef<'a> {
 /// wakeups still have populated entries.
 ///
 /// Every segment-keyed method validates that `segment` belongs to this world.
-/// Cross-world segments are silently ignored on mutators (matching pre-Phase-4
-/// behavior where unknown segments were a no-op) and return `None` from
-/// `*_mut` accessors.
+/// Cross-world segments are silently ignored on mutators (unknown
+/// segments are a no-op) and return `None` from `*_mut` accessors.
 pub struct ObservationMut<'a> {
     services: &'a mut ClientServices,
     universe: &'a mut Universe,
@@ -955,7 +954,7 @@ impl<'a> ObservationMut<'a> {
     // set — segments with no observed belts skip the belt path entirely. This
     // bounds cache growth to belts the renderer watches.
     //
-    // To preserve the pre-Phase-5.5 "every belt in a loaded segment is cached
+    // To preserve the "every belt in a loaded segment is cached
     // automatically" default, call [`observe_segment_belts`] once at
     // segment-load time.
     // -------------------------------------------------------------------------
@@ -990,11 +989,11 @@ impl<'a> ObservationMut<'a> {
 
     /// Observes every currently-alive belt in `segment`.
     ///
-    /// Preserves the pre-Phase-5.5 "all belts in a loaded segment stay cached
-    /// for free" default — call once at segment-load time if the renderer
-    /// wants whole-segment smooth belts. Uses [`Segment::alive_belts`] to
-    /// enumerate correctly across tombstones (so deleted belt slots are
-    /// skipped and high-indexed alive slots aren't missed).
+    /// Preserves the "all belts in a loaded segment stay cached for
+    /// free" default — call once at segment-load time if the renderer
+    /// wants whole-segment smooth belts. Uses [`Segment::alive_belts`]
+    /// to enumerate correctly across tombstones (so deleted belt slots
+    /// are skipped and high-indexed alive slots aren't missed).
     ///
     /// Silently no-ops if the segment doesn't belong to this world.
     pub fn observe_segment_belts(&mut self, segment: SegmentId) {
@@ -1043,8 +1042,8 @@ impl<'a> ObservationMut<'a> {
     // APB ids are globally unique (`u32`) but the underlying cache partitions
     // by `WorldId` — so observing an APB through a world-B facade observes it
     // in world B's cache only. If the APB isn't actually hosted by this world,
-    // the next `sync_*` simply removes the unresolved entry, closing the
-    // cross-world observation leak flagged by the Phase 4 review.
+    // the next `sync_*` simply removes the unresolved entry, preventing
+    // cross-world observation leaks.
     // -------------------------------------------------------------------------
 
     /// Replaces the observed APB set for this world and immediately syncs
@@ -1080,7 +1079,7 @@ impl<'a> ObservationMut<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Fluid tank observation (Phase 5.5).
+    // Fluid tank observation.
     //
     // Observation is keyed by FluidTankRef (authoritative game handle); the
     // cache is keyed by the tank's currently-resolved FluidNetworkRef.
@@ -1129,13 +1128,13 @@ impl<'a> ObservationMut<'a> {
     }
 
     // -------------------------------------------------------------------------
-    // Declarative observation (Phase 5).
+    // Declarative observation.
     //
     // `set_observation` does a full replace: every segment in this world whose
     // current factory-observation set isn't represented in `set` is cleared,
     // every segment represented in `set` has its set replaced.
     // `extend_observation` is additive. `clear_observation` drops everything.
-    // Cross-world refs are silently skipped (matches Phase 4 review D3).
+    // Cross-world refs are silently skipped.
     // -------------------------------------------------------------------------
 
     /// Returns `true` if this world already has an APB cache partition (i.e.

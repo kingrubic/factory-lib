@@ -1092,9 +1092,9 @@ fn two_worlds_run_basic() {
 }
 
 /// Cross-world isolation: starving world A's network must not affect
-/// world B's network. This catches per-world `PowerNetworkId` collisions —
-/// pre-Phase 2 fix, world B's factory would see world A's starved
-/// satisfaction because both worlds allocate network id 0.
+/// world B's network. Catches per-world `PowerNetworkId` collisions —
+/// without per-world routing, both worlds would allocate network id 0
+/// and world B's factory would see world A's starved satisfaction.
 #[test]
 fn two_worlds_isolation_under_starvation() {
     let mut universe = Universe::new_sequential();

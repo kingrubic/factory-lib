@@ -1662,8 +1662,7 @@ impl Universe {
     ///
     /// See `validate_fluid_network_ref` for the general shape and error
     /// semantics. Consumed by `validate_wire_ops` for the `RemoveTank`
-    /// variant — first fluid-kind ABA check on the wire (Phase 3b
-    /// Bundle 2).
+    /// variant.
     pub(super) fn validate_fluid_tank_ref(
         &self,
         r: FluidTankRef,
@@ -1688,8 +1687,7 @@ impl Universe {
     /// See `validate_fluid_network_ref` for the general shape and error
     /// semantics. Consumed by `validate_wire_ops` for
     /// `RemovePassiveFluidSource`, `AttachPassiveFluidSource`, and
-    /// `DetachPassiveFluidSource` — second fluid-kind ABA check on the
-    /// wire (Phase 3b Bundle 3).
+    /// `DetachPassiveFluidSource`.
     pub(super) fn validate_passive_fluid_source_ref(
         &self,
         r: PassiveFluidSourceRef,

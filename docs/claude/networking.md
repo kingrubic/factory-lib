@@ -25,12 +25,12 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 ## Design Principles
 
 1. **Server never waits on clients** — ticks regardless of client state. A client that can't keep up asks for a resync; a client that goes silent gets disconnected by the liveness timeout.
-2. **Min-apply-latency floor absorbs latency** — server-wide `set_min_apply_latency(Option<Ticks>)` (replaces the pre-Phase-8 per-mutation `apply_delay_fn` callback). Floor applies uniformly to both wire families; upper layers that want per-mutation variable delays (construction drones, timed events) inject via the server-origin primitive `schedule_server_mutation` with their own delay.
+2. **Min-apply-latency floor absorbs latency** — server-wide `set_min_apply_latency(Option<Ticks>)`. Floor applies uniformly to both wire families; upper layers that want per-mutation variable delays (construction drones, timed events) inject via the server-origin primitive `schedule_server_mutation` with their own delay.
 3. **Drone flights mask inter-segment latency** — flights take many ticks, arrival is deterministic. Drones are the only cross-segment traffic the server has to stream each tick.
 4. **Unified broadcast** — server broadcasts `MutationScheduled` to all clients with an `origin: Client(ClientId) | Server` tag. Originator matches by `request_id` and treats it as its own ack; other clients queue the entry by `handle` for deterministic apply at `apply_at_tick`. Server-origin entries have no `request_id` to ack.
 5. **Deterministic local simulation** — clients simulate their assigned segments locally. The per-tick stream carries drone arrivals, mutation broadcasts, and the periodic checksum — not per-entity state deltas.
 6. **Client-initiated resync** — the server never speculates about drift-based snapshot delivery. Clients notice a checksum mismatch against the server's broadcast, emit `RequestResync`, and the server responds with a fresh `UniverseSnapshot`.
-7. **Liveness is a single hard timeout** (`LIVENESS_TIMEOUT_TICKS`, defined in `factory-protocol`, currently 480 ticks = 15s @ 32 TPS). Healthy and AwaitingResync clients share the same drift check; snapshot delivery resets `acked_tick = current` so the resyncing client gets a fresh window. No separate `RESYNC_TIMEOUT`, no intermediate Drifting/NeedsResync states.
+7. **Liveness is a single hard timeout** (`LIVENESS_TIMEOUT_TICKS`, defined in `factory-protocol`, currently 480 ticks = 15s @ 32 TPS). Healthy and AwaitingResync clients share the same drift check; snapshot delivery resets `acked_tick = current` so the resyncing client gets a fresh window.
 
 ## Protocol Messages (`factory-protocol`)
 
@@ -42,7 +42,7 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 | `ClientTickAck` | Acknowledges tick completion (`tick`). Used by the server as the liveness signal. |
 | `MutationRequest` | Requests mutation on a segment (`request_id`, `segment_id`, `operations: Vec<MutationOp>`, `operation_metadata`). Commit semantics are best-effort per-op; per-op failures surface in `AppliedMutation::operation_failures`. |
 | `PowerTopologyRequest` | Requests world-scoped power-topology ops (connect / disconnect / attach / detach). Parallel to `MutationRequest` for the world-scoped wire family. |
-| `CancelScheduledMutation` | Asks the server to withdraw a scheduled entry by `handle` before its `apply_at_tick`. Best-effort (no ack); if the handle already applied or never existed, the server drops the message silently. Phase 9 adds the client-side `WorldMutationClient::cancel` API that emits this. |
+| `CancelScheduledMutation` | Asks the server to withdraw a scheduled entry by `handle` before its `apply_at_tick`. Best-effort (no ack); if the handle already applied or never existed, the server drops the message silently. Emitted client-side via `WorldMutationClient::cancel(request_id)`, which resolves the local request id to its server-allocated handle through `request_to_handle` bookkeeping. |
 | `ClientRequestResync` | Client notices a `world_checksums` mismatch and asks the server to ship a fresh `UniverseSnapshot`. Carries `at_tick` and `local_checksum` for diagnostics. |
 
 ### Server → Client
@@ -124,7 +124,7 @@ Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsy
 **Config:**
 - `DedicatedServer::set_min_apply_latency(floor)` / `ServerSubsystem::set_min_apply_latency(floor)` — server-wide apply-latency floor (default: `None` → auto, today meaning 1 tick; future RTT-observed). Applies uniformly to both wire families.
 
-**Server-origin scheduling (Phase 8):**
+**Server-origin scheduling:**
 - `DedicatedServer::schedule_server_mutation(world_id, segment, ops, metadata, delay)` → `(ScheduledMutationHandle, Vec<ServerOutput>)` — inject a scheduled mutation with caller-chosen delay (clamped up against the floor). Upper-layer game rules (construction drones, NPC actions, timed events) use this instead of routing through a synthetic client. Returns a handle the caller can later pass to `cancel_scheduled`.
 - `DedicatedServer::schedule_server_power_topology(...)` — sibling for the world-scoped wire family.
 - `DedicatedServer::cancel_scheduled(handle)` — withdraw a scheduled entry (segment or power-topology) before its `apply_at_tick`. Emits `BroadcastMutationCancelled` on success; `CancelError::NotFound` if the handle is unknown OR already applied (storage cannot distinguish drained-past-apply from never-existed; both collapse to the same variant).
@@ -138,7 +138,7 @@ The `cache_sink: &mut dyn FnMut(SegmentId, &CommitResult)` parameter fires for e
 **Client management:**
 - `AssignClient { client, worlds: Vec<WorldId> }` → server resolves each world's segments, emits `SendWelcome { assigned_segments, ... }` + `SendUniverseSnapshot` (with pending mutations). Inserts the client into the registry with `sync_state = Healthy` and `acked_tick = current`.
 - `ClientRequestResync` → emits `SendUniverseSnapshot` (with pending mutations for the client's assigned segments), transitions to `AwaitingResync`.
-- Liveness timeout → emits `DisconnectClient` when `current - acked_tick > LIVENESS_TIMEOUT_TICKS` regardless of `sync_state`. Snapshot delivery resets `acked_tick = current` so an `AwaitingResync` client gets a fresh window to apply the snapshot and ack; there is no separate `RESYNC_TIMEOUT`.
+- Liveness timeout → emits `DisconnectClient` when `current - acked_tick > LIVENESS_TIMEOUT_TICKS` regardless of `sync_state`. Snapshot delivery resets `acked_tick = current` so an `AwaitingResync` client gets a fresh window to apply the snapshot and ack.
 
 ### Mutation Flow
 
@@ -162,7 +162,7 @@ Client                    Server                          All Clients
 
 **Projected state validation**: Server clones the segment, replays all pending mutations for that segment in order, then applies the new mutation. Prevents accepting mutations that would fail at apply time.
 
-### Cancel and server-origin scheduling (Phase 8)
+### Cancel and server-origin scheduling
 
 Two additional flows extend the basic mutation pipeline:
 
@@ -204,7 +204,7 @@ The state enum has exactly two variants:
 | `Healthy` | No resync in flight | Normal operation. Disconnect if `current - acked_tick > LIVENESS_TIMEOUT_TICKS`. |
 | `AwaitingResync` | Server shipped a snapshot in response to `ClientRequestResync` | Wait for any ack → `Healthy`. Disconnect under the same `LIVENESS_TIMEOUT_TICKS` drift formula — snapshot send reset `acked_tick = current`, so the grace window restarts at snapshot time. |
 
-Drift-based intermediate states (`Drifting`, `NeedsResync`) from the pre-Refactor-A server-initiated model are gone. The server no longer speculates about when a client needs resync — the client knows better, because only the client has the actual local state to hash.
+The server does not speculate about when a client needs resync. The client knows better — only the client has the actual local state to hash — and signals via `ClientRequestResync`.
 
 ### Desync detection via `world_checksums`
 
@@ -215,7 +215,7 @@ On every `CHECKSUM_INTERVAL_TICKS`-th tick (currently `32`, defined in `factory_
 
 Client-side rate-limit: after emitting a `RequestResync`, the client sets an internal `awaiting_resync` flag and suppresses further resync outputs until the snapshot arrives. This prevents a persistent desync from spamming the server every cadence tick. The fallback if the snapshot never arrives is the unified `LIVENESS_TIMEOUT_TICKS` drift timeout — snapshot send resets `acked_tick = current`, so a client that never acks after that will disconnect on the same drift formula as any silent client.
 
-**Faster drift detection via id_mappings cross-check**: each `AppliedMutation` carries its `handle`, and the client compares the authoritative `id_mappings` against the entry it locally populated in `handle_mappings` at apply time. A mismatch is a certain Path A lockstep divergence and triggers `RequestResync` immediately, without waiting for the next `CHECKSUM_INTERVAL_TICKS` cadence. Catches drift ≤1 tick after the offending batch applies instead of ≤32.
+**Faster drift detection via id_mappings cross-check**: each `AppliedMutation` carries its `handle`, and the client compares the authoritative `id_mappings` against the entry it locally populated in `handle_mappings` at apply time. A mismatch is a certain lockstep divergence and triggers `RequestResync` immediately, without waiting for the next `CHECKSUM_INTERVAL_TICKS` cadence. Catches drift ≤1 tick after the offending batch applies instead of ≤32.
 
 Today the single default World lets the server compute `Universe::state_hash()` once and emit a single-entry vec. When multi-World support lands, checksums become per-World hashes computed from each `World`'s segments + power state. Drone state is Universe-level and excluded from per-World checksums (server broadcasts drone arrivals explicitly via `incoming_drone_flights`).
 
@@ -224,7 +224,7 @@ Today the single default World lets the server compute `Universe::state_hash()` 
 ```
 ServerInput                             ServerOutput
 ├── ClientTickAck { client, tick }       ├── SendTick { client, tick, flights, mutations_applied, ..., world_checksums }
-├── ClientDisconnected { client }        ├── SendWelcome { client, segments, initial_tick, handle_prefix }
+├── ClientDisconnected { client }        ├── SendWelcome { client, segments, initial_tick }
 ├── AssignClient { client, worlds }      ├── BroadcastMutationScheduled(MutationScheduled)
 ├── ClientMutation { client, req }       ├── BroadcastMutationCancelled(MutationCancelled)
 ├── ClientPowerTopology { client, req }  ├── SendUniverseSnapshot { client, snapshot, pending_mutations,
@@ -306,11 +306,11 @@ The `pending_index` is the 0-based index within the operations list for `Add*` o
 
 `IdMappings` is built by `factory_protocol::mutation::build_id_mappings(&CommitResult)` — a pure function shared by the server's broadcast path and the client's local-apply mirror. The per-kind Vecs are sorted by `pending_index` on output so the structure is byte-identical across participants (the underlying `CommitResult.*_id_map` HashMaps use `RandomState` with process-local seeds, so raw iteration order is nondeterministic).
 
-## Cross-batch refs (Phase 9b)
+## Cross-batch refs
 
 A submission can reference entities allocated by an earlier still-pending batch. Any `*IdRef` enum (`FactoryIdRef`, `BeltIdRef`, etc.) supports a `PendingInScheduled { handle, op_index }` variant; `BufferedNodeRef` carries parallel `ScheduledFactory` / `ScheduledStorage` / `ScheduledStationSlot` variants.
 
-At apply time every participant (server + every networked client) runs `factory_protocol::resolver::resolve_cross_batch_refs` against its own handle-mappings mirror before forwarding ops to the builder. The resolver rewrites `PendingInScheduled` refs to `Existing { id, generation }` in place; unresolvable refs surface as per-op `MutationErrorKind::UnresolvedHandle` failures and the containing op is filtered from the effective batch. Each participant then runs `collect_wire_validation_failures` to filter stale-generation refs — this pass is identical on server and client to preserve Path A lockstep under slot-reuse races.
+At apply time every participant (server + every networked client) runs `factory_protocol::resolver::resolve_cross_batch_refs` against its own handle-mappings mirror before forwarding ops to the builder. The resolver rewrites `PendingInScheduled` refs to `Existing { id, generation }` in place; unresolvable refs surface as per-op `MutationErrorKind::UnresolvedHandle` failures and the containing op is filtered from the effective batch. Each participant then runs `collect_wire_validation_failures` to filter stale-generation refs — this pass is identical on server and client to preserve lockstep under slot-reuse races.
 
 Handle-mapping retention is tick-based with a shared `LIVENESS_TIMEOUT_TICKS` window: entries older than that are unreachable (the originator, if any, would already be past the liveness timeout). The server's `gc_handle_index` and the client's `gc_handle_mappings` both call `factory_protocol::handle_retention_cutoff(current_tick)` so the windows match exactly.
 
@@ -318,7 +318,7 @@ Late-join / resync clients receive `SendUniverseSnapshot.handle_id_mappings: Vec
 
 ## Listen-host deployment (`factory-host`)
 
-`ListenHost` is a single-process deployment that hosts both the authoritative server and an in-process local client against one shared `Universe`. It replaces the old `ClientSubsystem::new_offline()` shortcut, which bypassed the server code path and silently diverged from networked play.
+`ListenHost` is a single-process deployment that hosts both the authoritative server and an in-process local client against one shared `Universe`. Single-player and multiplayer flow through the same server pipeline — there is no offline fast path that bypasses the authoritative tick.
 
 ### Loopback API
 
@@ -327,6 +327,7 @@ Late-join / resync clients receive `SendUniverseSnapshot.handle_id_mappings: Vec
 ```rust
 pub enum LocalClientRequest {
     Mutation(MutationRequest),
+    PowerTopology(PowerTopologyRequest),
     RequestResync { at_tick: Ticks, local_checksum: u64 },
 }
 
@@ -335,12 +336,16 @@ pub enum LocalClientEvent {
     MutationAccepted { request_id: u64, apply_at_tick: Ticks },
     MutationRejected { request_id: u64, error: MutationErrorKind },
     MutationApplied(Box<AppliedMutation>),
+    PowerTopologyAccepted { request_id: u64, apply_at_tick: Ticks },
+    PowerTopologyRejected { request_id: u64, error: PowerTopologyErrorKind },
+    PowerTopologyApplied(Box<AppliedPowerTopology>),
+    MutationCancelled { handle: ScheduledMutationHandle, reason: CancellationReason },
 }
 ```
 
-Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle. This is how listen-host exercises the same pipeline a networked client would — there is no "offline fast path" that bypasses the server. The returned events are the translation of server outputs addressed to the local client.
+Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle. The returned events are the translation of server outputs addressed to the local client.
 
-`ClientInput` is **deliberately NOT reused** at the listen-host boundary. `ReceiveTick`, `ReceiveWelcome`, `ReceiveMutationScheduled`, `ReceiveUniverseSnapshot`, `LoadSegment`, `Disconnected` — all of these are "the server sent me something", which is meaningless in a single-process loopback where the server's output feeds directly back in. Routing `ClientInput::ReceiveTick` through listen-host would double-tick the universe; that was the key Phase 4 review finding that motivated the Phase 5 reshape.
+`ClientInput` is **deliberately NOT reused** at the listen-host boundary. Its variants (`ReceiveTick`, `ReceiveWelcome`, `ReceiveMutationScheduled`, `ReceiveUniverseSnapshot`, `LoadSegment`, `Disconnected`) all model "the server sent me something" — meaningless in a single-process loopback where the server's output feeds directly back in. Routing `ClientInput::ReceiveTick` through listen-host would double-tick the universe.
 
 ### `ListenHost::tick` sequence
 

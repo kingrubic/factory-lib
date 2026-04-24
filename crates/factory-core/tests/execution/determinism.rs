@@ -427,8 +427,9 @@ fn run_state_hash_determinism(thread_count: usize) {
     }
 }
 
-/// Phase 1 of gh #67: two `Universe`s constructed identically and ticked in
-/// lockstep must produce the same `state_hash()` every tick.
+/// State-hash determinism (gh #67): two `Universe`s constructed
+/// identically and ticked in lockstep must produce the same
+/// `state_hash()` every tick.
 #[test]
 fn world_state_hash_determinism_sequential() {
     run_state_hash_determinism(1);

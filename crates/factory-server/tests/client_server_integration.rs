@@ -391,7 +391,7 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 }
 
 // =============================================================================
-// Phase 6: Universe Snapshot Initial Sync Tests
+// Universe Snapshot Initial Sync Tests
 // =============================================================================
 
 /// Helper to create a server with a production chain that produces items.
@@ -427,7 +427,7 @@ fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) 
     (server, segment_id, cfg)
 }
 
-/// Helper to join a client via universe snapshot (the Phase 6 flow).
+/// Helper to join a client via universe snapshot.
 fn join_client_via_snapshot(
     server: &mut DedicatedServer,
     client_handle: ClientHandle,
@@ -1127,7 +1127,7 @@ fn dispatch_to_client(
 }
 
 // =============================================================================
-// Phase 7: Drift Detection & Resync Tests
+// Drift Detection & Resync Tests
 // =============================================================================
 
 #[test]
@@ -1152,11 +1152,11 @@ fn healthy_client_stays_healthy() {
 // -----------------------------------------------------------------------------
 // Resync + liveness tests
 //
-// Resync is client-initiated as of Refactor A Phase 2+4: the server never
-// sends a snapshot speculatively based on drift. Liveness is enforced as a
-// hard timeout (`LIVENESS_TIMEOUT_TICKS`) independent of resync state; a
-// separate `RESYNC_TIMEOUT` governs how long the server waits for the ack
-// after shipping a resync snapshot.
+// Resync is client-initiated: the server never sends a snapshot
+// speculatively based on drift. Liveness is enforced as a single hard
+// timeout (`LIVENESS_TIMEOUT_TICKS`) on the last observed ack; snapshot
+// delivery resets `acked_tick` so the client gets a fresh window to
+// process the snapshot before the same drift check fires.
 // -----------------------------------------------------------------------------
 
 /// Submitting a `ClientRequestResync` triggers a `SendUniverseSnapshot` for that
@@ -1278,8 +1278,10 @@ fn resync_recovers_client_to_healthy() {
     );
 }
 
-/// If a client requests resync but then never acks, the server disconnects
-/// it after `RESYNC_TIMEOUT` ticks.
+/// If a client requests resync but then never acks, the server
+/// disconnects it once the snapshot's `LIVENESS_TIMEOUT_TICKS` window
+/// elapses (snapshot delivery resets `acked_tick` to give a fresh
+/// window).
 #[test]
 fn resync_timeout_disconnects_client() {
     let (mut server, segment_id, _cfg) = setup_production_server();
@@ -1299,7 +1301,7 @@ fn resync_timeout_disconnects_client() {
         Some(ClientSyncState::AwaitingResync)
     );
 
-    // Advance well past RESYNC_TIMEOUT (= 600).
+    // Advance well past LIVENESS_TIMEOUT_TICKS (= 480).
     let mut saw_disconnect = false;
     for _ in 0..601 {
         let outputs = server.force_tick();
@@ -1426,13 +1428,13 @@ fn liveness_timeout_disconnects_silent_client_without_affecting_others() {
 }
 
 // =============================================================================
-// Wire-ingress generation validation (Phase 3)
+// Wire-ingress generation validation
 // =============================================================================
 
 /// Apply-time: a mid-batch stale ref surfaces as a per-op
-/// `operation_failures` entry while the other ops still apply. Prior to
-/// Phase 3 follow-up, a single stale ref aborted the whole batch — this
-/// test locks in the new per-op contract.
+/// `operation_failures` entry while the other ops still apply. Locks
+/// in the per-op best-effort contract — a single stale ref must not
+/// abort the whole batch.
 #[test]
 fn wire_validation_best_effort_reports_per_op_stale_ref() {
     use factory_core::world::FactoryIdRef;
@@ -1533,12 +1535,10 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
     );
 }
 
-/// `AddEdge` with a stale router generation in an endpoint must be
-/// rejected at wire ingress — before Phase 3 follow-up, `validate_wire_ops`
-/// silently skipped `AddEdge` so generation claims on its endpoints were
-/// dropped.
-/// `AddEdge` with a stale router generation in an endpoint surfaces as
-/// a per-op `operation_failures` entry at apply time.
+/// `AddEdge` with a stale router generation in an endpoint surfaces
+/// as a per-op `operation_failures` entry at apply time. Generation
+/// claims on `AddEdge` endpoints must reach the validator (a regression
+/// would silently drop them and apply against a reused slot).
 #[test]
 fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() {
     use factory_core::logistics::RouterPortSlot;
@@ -1623,14 +1623,14 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
 }
 
 // =============================================================================
-// Path A determinism regression (pre-refactor safety net)
+// Lockstep determinism regression
 // =============================================================================
 
-/// Path A premise test: server + two networked clients applying the same
-/// mutation stream produce byte-identical `Universe::state_hash` after
-/// every tick. Exercises per-kind allocation (storage, factory, router)
-/// and slot reuse (remove-then-add) so free-list LIFO determinism is
-/// stressed across participants.
+/// Lockstep premise test: server + two networked clients applying the
+/// same mutation stream produce byte-identical `Universe::state_hash`
+/// after every tick. Exercises per-kind allocation (storage, factory,
+/// router) and slot reuse (remove-then-add) so free-list LIFO
+/// determinism is stressed across participants.
 ///
 /// Cross-batch refs (`PendingInScheduled`) are intentionally *not* used
 /// here — pre-refactor, the client-side apply path panics on them in
@@ -2221,7 +2221,7 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
 /// a pre-snapshot handle via `PendingInScheduled`. Without the new
 /// `handle_id_mappings` field on the snapshot wire, that client would
 /// drop the referencing op (local `UnresolvedHandle`) while the server
-/// successfully applies it — Path A divergence. With the field, the
+/// successfully applies it — a lockstep divergence. With the field, the
 /// snapshot ships the reachable mappings and the late-join client
 /// resolves identically.
 #[test]

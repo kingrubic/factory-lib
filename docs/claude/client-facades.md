@@ -61,8 +61,8 @@ NetworkedClient::
 ```
 
 `ClientWorldMut::mutations()` returns the `WorldMutationClient<'_>`
-wire-submission sub-view (see below) — the Phase 7 unified entry point
-for both segment and power-topology wire families, scoped to the
+wire-submission sub-view (see below) — the unified entry point for
+both segment and power-topology wire families, scoped to the
 enclosing world.
 
 ## Core tier vs client tier

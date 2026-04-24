@@ -54,7 +54,7 @@ pub(crate) struct ClientRequestBookkeeping {
     /// [`factory_protocol::resolver`] pre-pass that runs before every
     /// wire-batch apply, letting a networked client resolve
     /// `PendingInScheduled` refs without the server broadcasting
-    /// already-resolved ops. The `Path A` lockstep contract: each
+    /// already-resolved ops. The lockstep contract: each
     /// participant applies the same ops in the same order from the same
     /// state, so each participant's mirror converges by construction.
     pub handle_mappings: HashMap<ScheduledMutationHandle, IdMappings>,
@@ -86,8 +86,8 @@ pub struct SubmissionAck {
 /// Errors produced by [`WorldMutationClient::cancel`] when the local
 /// state already says the cancel can't succeed. Network-level
 /// "you don't own this handle" rejections are silently dropped server-
-/// side per Phase 9a's policy; this enum only models conditions the
-/// client can detect locally.
+/// side; this enum only models conditions the client can detect
+/// locally.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CancelError {

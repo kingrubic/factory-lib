@@ -42,12 +42,12 @@ The "constructing" animation is the player-visible artifact of the latency windo
 
 ### Where does `apply_at_tick` get computed?
 
-**Decided (Phase 8).** The server owns `apply_at_tick` computation and no longer accepts per-mutation closures from the game layer. Two surfaces:
+The server owns `apply_at_tick` computation. Two surfaces:
 
 - **Client-origin mutations** (player submits `MutationRequest` / `PowerTopologyRequest`): server schedules at `current_tick + effective_floor()`. The floor is a single tick value configured via `ServerSubsystem::set_min_apply_latency(Option<Ticks>)` — `None` = auto (today: 1 tick; future: RTT-observed once that machinery lands), `Some(n)` = test/tuning override. The floor applies uniformly to both wire families.
 - **Server-origin mutations** (upper-layer game rules inject via `ServerSubsystem::schedule_server_mutation` / `schedule_server_power_topology`): caller passes a relative `delay: Ticks`; server schedules at `current_tick + max(delay, effective_floor())`. Below-floor delays are silently clamped up (network-propagation invariant applies even to server-origin, since `MutationScheduled` still broadcasts to all clients).
 
-Game-specific delay logic — construction-drone travel time, build progress, timed reservations — lives in the upper layer. The upper layer owns the state it needs (drone positions, player inventory, recipe state), computes the target tick, and invokes `schedule_server_mutation` with the resulting delay. Factory-lib never inspects mutation content to decide scheduling; this is the sharper scope boundary Phase 8 enforced by deleting the content-aware `apply_delay_fn` callback.
+Game-specific delay logic — construction-drone travel time, build progress, timed reservations — lives in the upper layer. The upper layer owns the state it needs (drone positions, player inventory, recipe state), computes the target tick, and invokes `schedule_server_mutation` with the resulting delay. Factory-lib never inspects mutation content to decide scheduling.
 
 RTT-observed floor computation is deferred — greenfield work with no existing signal in the client tick-ack path. When it lands it will derive from `max_rtt_in_ticks` across healthy clients and replace the static default; the `set_min_apply_latency` API stays compatible (override still wins).
 
@@ -124,16 +124,16 @@ The single shared `Universe` is the entire architectural payoff of the listen-ho
 
 ## Determinism prerequisites
 
-Desync detection lives in `Universe::state_hash()` (see [`crates/factory-core/src/world/orchestrator.rs:2733`](../../crates/factory-core/src/world/orchestrator.rs#L2733)) — Phase 1 of [#67](https://github.com/richkcho/factory-lib/issues/67), the rkyv-then-xxhash MVP. It produces a 64-bit checksum of full universe state; clients and server compare per `CHECKSUM_INTERVAL_TICKS` and `RequestResync` on mismatch.
+Desync detection lives in `Universe::state_hash()` (see [`crates/factory-core/src/world/orchestrator.rs:2733`](../../crates/factory-core/src/world/orchestrator.rs#L2733)) — the rkyv-then-xxhash MVP from [#67](https://github.com/richkcho/factory-lib/issues/67). It produces a 64-bit checksum of full universe state; clients and server compare per `CHECKSUM_INTERVAL_TICKS` and `RequestResync` on mismatch.
 
-Tests in [`crates/factory-core/tests/execution/determinism.rs`](../../crates/factory-core/tests/execution/determinism.rs) cover sequential and parallel-thread-pool variants. **Outstanding**: a drone-subsystem World-level determinism test ([#68](https://github.com/richkcho/factory-lib/issues/68)) — the orchestrator's cross-segment merge phases (drone collection, supplier cache lookups, multi-network coordination) need their own end-to-end determinism coverage. Open issue.
+Tests in [`crates/factory-core/tests/execution/determinism.rs`](../../crates/factory-core/tests/execution/determinism.rs) cover sequential and parallel-thread-pool variants. **Outstanding**: a drone-subsystem World-level determinism test ([#68](https://github.com/richkcho/factory-lib/issues/68)) — the orchestrator's cross-segment merge phases (drone collection, supplier cache lookups, multi-network coordination) need their own end-to-end determinism coverage.
 
-Phase 2 of #67 (incremental cached hash with per-subsystem dirty tracking) is filed as a follow-up; not needed until the rkyv-then-xxhash MVP becomes a profiled bottleneck under multiplayer load.
+An incremental cached hash with per-subsystem dirty tracking (the follow-up tracked under [#67](https://github.com/richkcho/factory-lib/issues/67)) is not needed until the rkyv-then-xxhash MVP becomes a profiled bottleneck under multiplayer load.
 
 ## Open questions
 
 1. **Factory tickrate**: 16 TPS or 8 TPS? Pick before first multiplayer playtest.
-2. **RTT-observed floor** (folds into the Phase 8 `min_apply_latency` knob): land when a consumer needs it. Today `set_min_apply_latency(None)` means a 1-tick default; auto-derivation from `max_rtt_in_ticks` across healthy clients is deferred greenfield work. Not blocking initial multiplayer.
+2. **RTT-observed floor** (folds into the existing `min_apply_latency` knob): land when a consumer needs it. Today `set_min_apply_latency(None)` means a 1-tick default; auto-derivation from `max_rtt_in_ticks` across healthy clients is deferred greenfield work. Not blocking initial multiplayer.
 3. **Liveness timeout tuning**: current `LIVENESS_TIMEOUT_TICKS = 480` (15s @ 32 TPS) is a placeholder. Calibrate against measured residential RTT distributions before first playtest. Single timeout covers both Healthy and AwaitingResync drift (snapshot delivery resets `acked_tick` so the resync grace window flows through the same check).
 4. **Spectator demotion as a softer fallback before disconnect**: nice-to-have hardening pass.
 5. **Combat subsystem architecture**: not yet designed. Probably a sibling crate (`factory-combat`?) that owns its own state, ticks at 64 Hz, and uses the same `MutationRequest` channel to deliver settlement events into the factory `World`.

@@ -1,4 +1,4 @@
-//! Phase 4 verification tests for the per-world facade on `NetworkedClient`.
+//! Verification tests for the per-world facade on `NetworkedClient`.
 //!
 //! Three concerns are exercised here:
 //!
@@ -18,16 +18,14 @@
 //!    observation surface. The runtime canary below proves the four methods
 //!    are reachable through `ObservationMut`; the architectural negative
 //!    ("not on `ClientWorldMut`") is documented in
-//!    `crates/factory-client/src/world.rs` and in this design's §A.2.
+//!    `crates/factory-client/src/world.rs`.
 //!
 //! 3. **Standalone offline-path roundtrip** — `NetworkedClient::new_standalone()`
 //!    + `world_mut(sole).add_segment(seg)` + `world_mut(sole).mutate_segment(...)`
 //!    + `tick()` + `world(sole).factory_status(f)` succeeds end-to-end through
-//!      the new facade with no flat-method fallback.
+//!      the facade with no flat-method fallback.
 //!
-//! See `.tmp/api-design-refactor.md` (the living design doc) for the
-//! observation-decoupling rationale and the Phase 4 status row for the
-//! multi-session implementation trail.
+//! See `docs/claude/client-facades.md` for the facade hierarchy.
 
 use factory_client::factory_core::power::PowerNodeError;
 use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -200,12 +198,12 @@ fn mutate_segment_cross_world_returns_none() {
 
 #[test]
 fn observation_methods_live_only_on_observation_mut() {
-    // Phase 4 design lock (see crates/factory-client/src/world.rs and
-    // .tmp/api-design-original.md §A.2): observation lives ONLY on
-    // ObservationRef/Mut, never on ClientWorldRef/Mut. The renderer-side
-    // observation signal and the game-state mutation signal must not share a
-    // facade — fusing them confuses the API shape and lets observation
-    // accidentally leak through mutation flows.
+    // Design lock (see crates/factory-client/src/world.rs and
+    // docs/claude/client-facades.md): observation lives ONLY on
+    // ObservationRef/Mut, never on ClientWorldRef/Mut. The renderer-
+    // side observation signal and the game-state mutation signal must
+    // not share a facade — fusing them confuses the API shape and lets
+    // observation accidentally leak through mutation flows.
     //
     // This test is a positive runtime canary: it proves
     //   `client.observation_mut(world).set_observed_factories(...)` etc.
@@ -279,9 +277,9 @@ fn standalone_world_facade_roundtrip() {
 }
 
 // =============================================================================
-// 3d. Phase 4 review follow-ups (commit 1).
+// 3d. Cross-world validation regression tests.
 //
-// These cover the validation gaps surfaced by the post-Phase-4 review:
+// Cover the validation gaps for cross-world handle leaks:
 //   - C1: WorldMut::attach_to_power_node entity-side cross-world rejection.
 //   - D1: ClientWorldRef::{factory,belt,fluid_buffer}_cache cross-world.
 //   - D2: ClientWorldRef::factory_buffer_port_count fast-path cross-world.
@@ -330,8 +328,8 @@ fn two_world_client_with_factory_in_a() -> (
 fn attach_to_power_node_cross_world_entity_returns_err() {
     // C1: a FactoryRef from world A passed to attach_to_power_node on
     // world B must be rejected before the underlying power graph is
-    // corrupted. The check lives on the core `WorldMut` facade now that
-    // Phase 7 moved power mutations off `ClientWorldMut`.
+    // corrupted. The check lives on the core `WorldMut` facade — power
+    // mutations no longer hang off `ClientWorldMut`.
     let (mut client, _world_a, world_b, _seg_a, _seg_b, factory_a) =
         two_world_client_with_factory_in_a();
 
@@ -445,9 +443,10 @@ fn factory_buffer_port_count_rejects_cross_world() {
 
 #[test]
 fn observation_facade_rejects_cross_world_segment() {
-    // D3: ObservationRef/ObservationMut hold a world_id but pre-fix did not
-    // use it. Cross-world segments must read as None and must no-op on the
-    // mutators (matching the pre-Phase-4 "unknown segment" semantics).
+    // D3: ObservationRef/ObservationMut hold a world_id and use it to
+    // gate every segment-keyed accessor. Cross-world segments must
+    // read as None and must no-op on the mutators (matching the
+    // "unknown segment" semantics).
     let (mut client, world_a, world_b, seg_a, _seg_b, factory_a) =
         two_world_client_with_factory_in_a();
 
@@ -514,7 +513,7 @@ fn observation_facade_rejects_cross_world_segment() {
 }
 
 // =============================================================================
-// 3e. Phase 4 review follow-up (commit 2): D4 -- APB detach cache resync.
+// 3e. APB detach cache resync regression.
 //
 // `ClientWorldMut::detach_active_power_buffer` previously skipped the cache
 // resync that `drain_active_power_buffer` and `remove_active_power_buffer`
@@ -570,8 +569,9 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
     );
 
     // Detach -- this is the operation under test. Bypasses the client
-    // facade (Phase 7 moved direct power ops off `ClientWorldMut`); the
-    // explicit APB cache resync mirrors what the old facade did.
+    // facade (direct power ops live on the core `WorldMut`, not on
+    // `ClientWorldMut`); the explicit APB cache resync mirrors what
+    // the client-side detach helper does.
     client
         .host_mut()
         .universe_mut()
@@ -601,12 +601,12 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
 }
 
 // =============================================================================
-// 4. Phase 5 — declarative ObservationSet + APB-per-world.
+// 4. Declarative ObservationSet + APB-per-world.
 //
-// Phase 5 layers `ObservationSet` + `set_observation` / `extend_observation` /
-// `clear_observation` on `ObservationMut`, reshapes the APB cache to
-// `HashMap<WorldId, EntityCache<...>>`, and folds APB observation onto
-// `ObservationMut` (deleting the flat `NetworkedClient` APB methods).
+// `ObservationSet` + `set_observation` / `extend_observation` /
+// `clear_observation` live on `ObservationMut`; the APB cache is keyed
+// `HashMap<WorldId, EntityCache<...>>`, and APB observation lives on
+// `ObservationMut` (no flat `NetworkedClient` APB methods).
 // =============================================================================
 
 /// Builds a single-world client with two segments, each containing two
@@ -846,7 +846,7 @@ fn set_observation_empty_is_clear() {
 }
 
 // -----------------------------------------------------------------------------
-// APB observation — Phase 5 per-world cache reshape + fold onto ObservationMut.
+// APB observation — per-world cache + ObservationMut surface.
 // -----------------------------------------------------------------------------
 
 /// Builds a two-world client. World A gets TWO APBs (capacities 10_000 and
@@ -1035,7 +1035,7 @@ fn observed_active_power_buffers_lists_current_set() {
 }
 
 // =============================================================================
-// Phase 5.5 — belt observation.
+// Belt observation.
 // =============================================================================
 
 /// Builds a client with one world containing one segment with a source
@@ -1264,7 +1264,7 @@ fn clear_observation_drops_belts() {
 }
 
 // =============================================================================
-// Phase 5.5 — fluid tank observation.
+// Fluid tank observation.
 // =============================================================================
 
 /// Helper: build a standalone client with one segment containing one fluid
@@ -1502,7 +1502,7 @@ fn clear_observation_drops_fluid_tanks() {
 }
 
 // =============================================================================
-// Phase 5.5 — adversarial-review regression tests.
+// Adversarial-review regression tests.
 // =============================================================================
 
 /// Regression: removing an observed belt must drop it from belt_observations

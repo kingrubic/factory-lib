@@ -44,7 +44,7 @@ pub use factory_core::world::{
 /// server's post-apply broadcast path and the client's local
 /// [`crate::resolver::HandleMappingLookup`] mirror call this. The
 /// returned per-kind `Vec`s are sorted by `pending_index` so the
-/// structure is byte-identical across participants under the Path A
+/// structure is byte-identical across participants under the
 /// lockstep contract — the underlying `{kind}_id_map` HashMaps use
 /// `RandomState` with process-local seeds, so raw iteration order is
 /// nondeterministic and would diverge the serialized form even when
@@ -166,8 +166,8 @@ pub struct MutationScheduled {
     pub request_id: u64,
     /// Unique identifier for this scheduled entry. Used by
     /// [`crate::CancelScheduledMutation`] to name the entry for cancel
-    /// and — in Phase 9 — by future `FactoryIdRef::PendingInScheduled`
-    /// refs for cross-batch entity resolution.
+    /// and by `FactoryIdRef::PendingInScheduled` (and siblings) for
+    /// cross-batch entity resolution.
     pub handle: ScheduledMutationHandle,
     /// Origin of this scheduled mutation. `Client(ClientId)` for player-
     /// initiated submissions; `Server` for upper-layer-game-rules /
@@ -201,8 +201,8 @@ pub struct AppliedMutation {
     /// the same value that was broadcast via
     /// [`MutationScheduled::handle`]. Lets non-originating clients
     /// correlate the authoritative `id_mappings` against the entry
-    /// they locally populated in `handle_mappings`, so a Path A
-    /// lockstep divergence surfaces immediately at apply time (instead
+    /// they locally populated in `handle_mappings`, so a lockstep
+    /// divergence surfaces immediately at apply time (instead
     /// of waiting for the next checksum cadence or a later
     /// cross-batch-ref resolution failure).
     pub handle: ScheduledMutationHandle,
@@ -756,10 +756,10 @@ mod tests {
 
     /// Constructs `Vec<MutationOp>` with a downstream op that references an
     /// entity via `Pending(...)`, runs it through `apply_ops_to_mutation`,
-    /// commits, and verifies the pending ref resolved correctly. This
-    /// exercises the Phase 2 central claim (wire ops can reference entities
-    /// added earlier in the same batch) end-to-end through the shared
-    /// executor — not just the builder path.
+    /// commits, and verifies the pending ref resolved correctly.
+    /// Exercises the in-batch pending-ref contract (wire ops can
+    /// reference entities added earlier in the same batch) end-to-end
+    /// through the shared executor — not just the builder path.
     #[test]
     fn apply_ops_to_mutation_resolves_pending_factory_ref() {
         use factory_core::production::Recipe;

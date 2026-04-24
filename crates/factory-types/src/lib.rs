@@ -1440,21 +1440,24 @@ pub enum TransportMode {
 // Scheduled-mutation handle (shared across wire + core + server crates)
 // =============================================================================
 
-/// Names a scheduled-but-not-yet-applied mutation. Originally defined in
-/// `factory-protocol`, relocated here so `factory-core` can reference the
-/// type from `FactoryIdRef::PendingInScheduled { handle, op_index }` and
-/// the siblings.
+/// Names a scheduled-but-not-yet-applied mutation. Lives in
+/// `factory-types` so `factory-core` can reference the type from
+/// `FactoryIdRef::PendingInScheduled { handle, op_index }` and the
+/// siblings.
+///
+/// # Allocation
+///
+/// The server is the sole allocator. Every handle is composed as
+/// `(SERVER_ORIGIN_PREFIX, monotonic_u32_seq)` via
+/// `factory_server::ServerSubsystem::allocate_handle`. Client-allocated
+/// handles do not exist on the wire — clients learn the handle from
+/// the server's `MutationScheduled` broadcast.
 ///
 /// # Layout
 ///
 /// The u64 is split into a 32-bit `prefix` (top bits) and 32-bit `seq`
-/// (bottom bits). The prefix identifies the allocator:
-/// - `prefix == SERVER_ORIGIN_PREFIX (0)` — server-allocated (server-
-///   origin entries *and* the `MutationRequest.handle = None` fallback
-///   for clients that haven't received their welcome-time prefix yet).
-/// - `prefix > 0` — one-per-client, assigned at client registration and
-///   reflected back to the client so it can compose handles for
-///   submit-time pre-assignment. Never reused within a server session.
+/// (bottom bits). The prefix/seq split is preserved for wire-format
+/// stability; today every valid handle has `prefix == 0`.
 #[derive(
     Archive,
     RkyvDeserialize,
@@ -1472,9 +1475,11 @@ pub enum TransportMode {
 )]
 pub struct ScheduledMutationHandle(pub u64);
 
-/// Handle prefix reserved for server-allocated handles. Clients are
-/// never assigned this prefix; requests that supply a handle with
-/// `prefix == SERVER_ORIGIN_PREFIX` are rejected as unauthorized.
+/// Handle prefix the server uses when allocating
+/// [`ScheduledMutationHandle`]s. Reserved for forward compatibility
+/// with a future allocator namespace; today every handle uses this
+/// prefix because the server is the sole allocator (clients learn
+/// handles from `MutationScheduled` broadcasts, not by composing them).
 pub const SERVER_ORIGIN_PREFIX: u32 = 0;
 
 impl ScheduledMutationHandle {
@@ -1493,9 +1498,11 @@ impl ScheduledMutationHandle {
         self.0 as u32
     }
 
-    /// True if this handle was allocated by the server (either via
-    /// `schedule_server_mutation` or as a `MutationRequest.handle = None`
-    /// fallback).
+    /// True iff this handle's `prefix` equals [`SERVER_ORIGIN_PREFIX`].
+    /// With the server as the sole allocator this is true for every
+    /// handle the server emits; the predicate is preserved for wire-
+    /// format compatibility with hypothetical future per-client
+    /// allocators.
     pub const fn is_server_allocated(self) -> bool {
         self.prefix() == SERVER_ORIGIN_PREFIX
     }

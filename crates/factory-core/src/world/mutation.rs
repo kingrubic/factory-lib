@@ -187,8 +187,8 @@ macro_rules! id_ref {
                 generation: u16,
             },
             Pending($pending),
-            /// References an entity created by an earlier scheduled batch
-            /// (Phase 9b cross-batch refs). Resolved at the server's
+            /// References an entity created by an earlier scheduled
+            /// batch (cross-batch ref). Resolved at the server's
             /// apply-time pre-pass by projecting the referenced handle's
             /// `IdMappings` at `op_index` of this entity kind; the pre-pass
             /// rewrites the ref into `Existing { id, generation }` before
@@ -464,9 +464,9 @@ pub enum BufferedNodeRef {
     PendingStorage(PendingStorageId),
     /// A station slot on a station that will be created by this mutation.
     PendingStationSlot(PendingStationId, StationSlotId),
-    /// A factory created by an earlier scheduled batch (Phase 9b cross-
-    /// batch ref). Apply-time resolver rewrites this into
-    /// `ExistingFactory { id, generation }`.
+    /// A factory created by an earlier scheduled batch (cross-batch
+    /// ref). Apply-time resolver rewrites this into `ExistingFactory
+    /// { id, generation }`.
     ScheduledFactory {
         handle: ScheduledMutationHandle,
         op_index: u16,

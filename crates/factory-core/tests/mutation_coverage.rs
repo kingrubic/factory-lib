@@ -2876,7 +2876,7 @@ mod best_effort {
 }
 
 // =============================================================================
-// Intra-batch pending refs — Phase 2 capability
+// Intra-batch pending refs
 // =============================================================================
 
 /// In one batch: add a factory, then set its recipe by pending ref, then
@@ -2959,7 +2959,7 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
 }
 
 // =============================================================================
-// Fluid-node wire path (Phase 3 fluid migration PoC)
+// Fluid-node wire path
 // =============================================================================
 
 /// Sanity: `SegmentMutation::add_fluid_node` + `remove_fluid_node` committed

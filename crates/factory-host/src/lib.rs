@@ -1,9 +1,10 @@
 //! Listen-host deployment for factory-lib.
 //!
 //! A [`ListenHost`] is a single process that runs both the authoritative
-//! server tick path and a local rendering client against one shared `Universe`.
-//! This replaces the old `ClientSubsystem::new_offline()` shortcut, which
-//! bypassed the server code path and so silently diverged from networked play.
+//! server tick path and a local rendering client against one shared
+//! `Universe`. Single-player and multiplayer flow through the same
+//! server pipeline — there is no offline fast path that bypasses the
+//! authoritative tick.
 //!
 //! Architecture:
 //!
@@ -215,11 +216,11 @@ impl ListenHost {
     /// The server schedules mutations at `current + effective_floor()` and
     /// applies them inside `execute_tick` when the queue key equals
     /// `current + 1`. A floor of 1 therefore causes a mutation submitted at
-    /// tick N to take effect during the very next `tick()` call — the
-    /// synchronous-feel the old `ClientSubsystem::new_offline` path
-    /// provided. A floor of 0 would schedule at apply_at_tick N, which
+    /// tick N to take effect during the very next `tick()` call —
+    /// preserves the synchronous-mutation feel single-player code
+    /// expects. A floor of 0 would schedule at apply_at_tick N, which
     /// `execute_tick` skips (it only drains N+1), so the mutation would
-    /// never apply — so the effective floor clamps at 1. Use
+    /// never apply — the effective floor clamps at 1. Use
     /// [`with_min_apply_latency`](Self::with_min_apply_latency) for tests
     /// that want larger delays or queued-mutation behavior.
     pub fn new() -> Self {

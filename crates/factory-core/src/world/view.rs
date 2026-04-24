@@ -37,19 +37,11 @@
 //!
 //! `attach_to_power_node` / `detach_from_power` follow the same split via
 //! `PowerNodeError::EntityCrossWorld` for the entity-side; the node-side
-//! still uses `PowerNodeError::CrossWorldConnection` (which existed
-//! pre-Phase-4).
+//! uses `PowerNodeError::CrossWorldConnection`.
 //!
 //! Per-world slot-index IDs (`EnergyBufferId`, `PassiveConsumerId`,
 //! `ActivePowerBufferId`, `PassiveGeneratorId`) route directly through the
 //! per-world arrays and cannot cross-pollinate.
-//!
-//! # History
-//!
-//! Phase 4 Session 1 added the struct definitions, segment + power methods,
-//! and every handle-taking read method. Session 2 added the remaining
-//! fluid/storage/factory-buffer/station mutations and deleted the
-//! `power_forwarding` flat-shim layer this facade replaced.
 
 use std::sync::{Arc, Mutex};
 
@@ -585,8 +577,8 @@ impl<'a> WorldMut<'a> {
     /// [`std::convert::AsRef`] trait — `WorldMut` is not an `AsRef` impl, and
     /// the inherent name would silently win out over a future trait impl.
     pub fn view(&self) -> WorldRef<'_> {
-        // Safe: world liveness was established at construction; Universe is
-        // not removable and world removal is not supported in Phase 4.
+        // Safe: world liveness was established at construction; Universe
+        // is not removable and worlds cannot be removed today.
         WorldRef::new(self.universe, self.world_id).expect("world missing under &mut WorldMut")
     }
 
@@ -1432,10 +1424,9 @@ impl<'a> WorldMut<'a> {
 }
 
 // =============================================================================
-// Universe accessors. The pre-Phase-4 `Universe::world` / `world_mut`
-// returning `Option<&World>` / `Option<&mut World>` were renamed to
-// `world_data` / `world_data_mut` (now `pub(crate)`) so these names belong to
-// the facade.
+// Universe accessors. `Universe::world` / `world_mut` return the world-
+// scoped `WorldRef` / `WorldMut` facades; raw `Option<&World>` access
+// is `pub(crate)` only via `world_data` / `world_data_mut`.
 // =============================================================================
 
 impl Universe {

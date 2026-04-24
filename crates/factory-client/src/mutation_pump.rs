@@ -234,7 +234,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
         // server filters would reach the client's builder, whose
         // `From<FooIdRef> for BuilderFooRef` drops the generation claim
         // — applying to a reused slot and silently diverging state
-        // from the server. Load-bearing for Path A lockstep.
+        // from the server. Load-bearing for lockstep.
         let wire_failures = factory_protocol::mutation::collect_wire_validation_failures(
             universe,
             segment_id,

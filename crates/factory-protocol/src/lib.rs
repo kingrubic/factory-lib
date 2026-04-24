@@ -503,7 +503,7 @@ pub struct WireDroneNetworkRef {
 pub const PROTOCOL_VERSION: u32 = 1;
 
 // =============================================================================
-// Scheduled-mutation identity + origin (Phase 8)
+// Scheduled-mutation identity + origin
 // =============================================================================
 
 /// Wire-format client identifier. Carried on
@@ -516,9 +516,9 @@ pub const PROTOCOL_VERSION: u32 = 1;
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ClientId(pub u64);
 
-// `ScheduledMutationHandle` + `SERVER_ORIGIN_PREFIX` moved to
-// `factory-types` in Phase 9b B3 so `factory-core` can name the type
-// from `FactoryIdRef::PendingInScheduled { handle, op_index }` and the
+// `ScheduledMutationHandle` + `SERVER_ORIGIN_PREFIX` live in
+// `factory-types` so `factory-core` can name the type from
+// `FactoryIdRef::PendingInScheduled { handle, op_index }` and the
 // siblings. Re-exported here so existing `factory_protocol::{…}` import
 // paths keep working.
 pub use factory_types::{SERVER_ORIGIN_PREFIX, ScheduledMutationHandle};
@@ -568,9 +568,10 @@ pub enum CancellationReason {
 /// Client → server wire message requesting cancellation of a scheduled
 /// mutation the client previously submitted.
 ///
-/// Server validates the handle (must identify a scheduled entry, and —
-/// per-client scoping lands in Phase 9 — must belong to the submitting
-/// client). On success the server removes the entry and broadcasts
+/// Server validates the handle (must identify a scheduled entry that
+/// belongs to the submitting client; non-originator and server-origin
+/// cancels are silently dropped). On success the server removes the
+/// entry and broadcasts
 /// [`MutationCancelled`] to all clients; on failure the server drops the
 /// message (no ack — cancel is best-effort).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]

@@ -1502,7 +1502,7 @@ fn mutation_scheduled_does_not_match_pending_from_other_client_when_id_set() {
     // with `request_id = 0` + `origin: Client(other)` is broadcast, my
     // `handle_mutation_scheduled` would false-positive the pending
     // lookup and emit a spurious `MutationAccepted` for someone else's
-    // mutation. Phase 8 fix 2d: set my own `ClientId` and require
+    // mutation. The fix: set my own `ClientId` and require
     // `origin == Client(my_id)` before consuming the pending entry.
     let (mut client, segment_id) = setup_networked_client();
     client.set_client_id(factory_protocol::ClientId(42));

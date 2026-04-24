@@ -238,7 +238,7 @@ pub enum ClientInput {
         /// resolve those refs at apply time. Without this, a resync /
         /// late-join client would drop those ops (`UnresolvedHandle`)
         /// while the server's resolver still succeeds — producing
-        /// Path A lockstep divergence for the first batch after
+        /// lockstep divergence for the first batch after
         /// rehydration.
         handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>,
     },
@@ -274,8 +274,9 @@ pub enum ClientOutput {
     /// Withdraw a previously-scheduled mutation (segment or
     /// power-topology family — the handle distinguishes). Emitted by
     /// [`crate::WorldMutationClient::cancel`]. Server gates the wire
-    /// cancel on originator ownership (see Phase 9a) and broadcasts
-    /// `MutationCancelled` on success.
+    /// cancel on originator ownership (non-originator and server-origin
+    /// cancels are silently dropped) and broadcasts `MutationCancelled`
+    /// on success.
     SendCancelScheduledMutation(CancelScheduledMutation),
     /// A power-topology request we submitted was accepted and scheduled.
     PowerTopologyAccepted {
@@ -740,6 +741,16 @@ impl NetworkedClient {
                 // client doesn't stay stuck in "awaiting resync" from a
                 // previous session.
                 self.client.awaiting_resync = false;
+                // Drop every per-session bookkeeping map: handles, ids,
+                // and mappings allocated under the previous session are
+                // not valid against whatever new session reconnects.
+                // Leaving them populated would let `cancel(request_id)`
+                // emit a wire envelope for a handle the server no
+                // longer recognises.
+                self.client.requests.pending.clear();
+                self.client.requests.request_to_handle.clear();
+                self.client.requests.handle_mappings.clear();
+                self.client.requests.handle_mapping_apply_ticks.clear();
                 vec![]
             }
         }
@@ -886,10 +897,9 @@ impl NetworkedClient {
                 .insert(request_id, handle);
         }
 
-        // Deduplicate by handle (unique across both families and origins,
-        // replacing the pre-Phase-8 request_id-based dedup which would
-        // collide across multiple server-origin entries that share
-        // request_id=0).
+        // Deduplicate by handle. Handles are unique across both
+        // families and origins; request_id alone would collide across
+        // multiple server-origin entries that all carry request_id=0.
         let already_queued = self
             .client
             .requests
@@ -919,14 +929,29 @@ impl NetworkedClient {
     fn handle_mutation_rejected(&mut self, rejected: MutationRejected) -> Vec<ClientOutput> {
         let request_id = rejected.request_id;
 
-        // Remove from pending if it was ours
-        if self.client.requests.pending.remove(&request_id).is_some() {
+        // Two arrival shapes both surface as `MutationRejected`:
+        //   - Schedule-time reject (segment-not-assigned, segment-missing,
+        //     etc.) — the entry is still in `pending` and was never moved
+        //     into `request_to_handle` (no broadcast yet).
+        //   - Apply-time reject — `MutationScheduled` already moved the
+        //     entry from `pending` into `request_to_handle`.
+        // Drop from both maps and surface the rejection if either had it.
+        // Bitwise-OR rather than `||` so neither side short-circuits:
+        // both removes must run unconditionally.
+        let was_ours = self.client.requests.pending.remove(&request_id).is_some()
+            | self
+                .client
+                .requests
+                .request_to_handle
+                .remove(&request_id)
+                .is_some();
+
+        if was_ours {
             vec![ClientOutput::MutationRejected {
                 request_id,
                 error: rejected.error,
             }]
         } else {
-            // Rejection for unknown request — ignore
             vec![]
         }
     }
@@ -1068,7 +1093,17 @@ impl NetworkedClient {
     ) -> Vec<ClientOutput> {
         let request_id = rejected.request_id;
 
-        if self.client.requests.pending.remove(&request_id).is_some() {
+        // See `handle_mutation_rejected` for the two arrival shapes and
+        // why both maps must be drained.
+        let was_ours = self.client.requests.pending.remove(&request_id).is_some()
+            | self
+                .client
+                .requests
+                .request_to_handle
+                .remove(&request_id)
+                .is_some();
+
+        if was_ours {
             vec![ClientOutput::PowerTopologyRejected {
                 request_id,
                 error: rejected.error,
@@ -1117,8 +1152,14 @@ impl NetworkedClient {
                 .push(req);
         }
 
-        // Clear in-flight requests (stale after snapshot).
+        // Clear in-flight requests (stale after snapshot). Both
+        // `pending` (pre-broadcast) and `request_to_handle`
+        // (post-broadcast) entries reference handles whose server-side
+        // state was rebuilt from scratch by the snapshot, so a later
+        // `cancel(request_id)` against a leftover entry would target a
+        // handle the snapshot intentionally discarded.
         self.client.requests.pending.clear();
+        self.client.requests.request_to_handle.clear();
         // Reset the cross-batch-ref mirror to exactly the handles the
         // server ships as reachable from `pending_mutations` —
         // anything else is pre-snapshot and unreachable. Use the
@@ -1229,7 +1270,7 @@ impl NetworkedClient {
         // Cross-check every authoritative `AppliedMutation.id_mappings`
         // against the entry the client locally built in
         // `handle_mappings` at apply time. Mismatch is an early
-        // desync signal — Path A lockstep guarantees identical
+        // desync signal — lockstep guarantees identical
         // mappings across participants, so any divergence means the
         // client's local apply differed from the server's. Trigger a
         // resync immediately instead of waiting for the next
@@ -1304,10 +1345,11 @@ impl NetworkedClient {
         // resync snapshot. If the client keeps acking while desynced, a
         // pre-snapshot ack can fool the server into transitioning back to
         // Healthy before the snapshot arrives (or even if it's lost in
-        // transit). Suppressing acks lets the server's RESYNC_TIMEOUT fire
-        // cleanly when the snapshot is lost, and the first post-snapshot
-        // ack (after handle_world_snapshot clears the flag) is the genuine
-        // signal that the client is back in sync.
+        // transit). Suppressing acks lets the server's
+        // `LIVENESS_TIMEOUT_TICKS` drift check fire cleanly when the
+        // snapshot is lost, and the first post-snapshot ack (after
+        // handle_world_snapshot clears the flag) is the genuine signal
+        // that the client is back in sync.
         if !self.client.awaiting_resync {
             outputs.push(ClientOutput::SendTickAck {
                 tick: self.current_tick(),
@@ -1382,7 +1424,7 @@ impl<'a> ClientView<'a> {
         // TODO(netcode): apply incoming drone flights to the local universe
         // before running the tick. Intentionally unused today — the
         // networked handle_tick path already carries these but the apply
-        // logic is not wired up yet. Not a Phase 2 regression.
+        // logic is not wired up yet.
         _incoming_flights: &[DroneFlightSchedule],
     ) -> Vec<ClientOutput> {
         mutation_pump::apply_scheduled_mutations_impl(
