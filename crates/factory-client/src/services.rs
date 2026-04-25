@@ -12,7 +12,8 @@ use std::collections::HashMap;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{
-    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, SegmentId, Ticks, WorldId,
+    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, SegmentId, StationId, Ticks,
+    WorldId,
 };
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
@@ -22,6 +23,7 @@ use crate::entity_cache::EntityCache;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
+use crate::station_cache::StationCacheEntry;
 
 /// Client-side rendering and observation services.
 ///
@@ -72,6 +74,13 @@ pub struct ClientServices {
     /// share one entry; unobserving one tank prunes the entry only if no
     /// other observed tank still resolves to it.
     fluid_network_pool_caches: HashMap<WorldId, FluidNetworkPoolCache>,
+    /// Per-segment station caches with observation tracking.
+    ///
+    /// Stations are segment-local; population is gated on observation. Synced
+    /// from authoritative state every tick during `sync_entities` (Phase 2),
+    /// since most station state (energy level, drone counts, slot counts) is
+    /// continuously sim-driven.
+    station_caches: HashMap<SegmentId, EntityCache<StationId, StationCacheEntry>>,
 }
 
 impl ClientServices {
@@ -660,6 +669,12 @@ impl ClientServices {
                 }
             }
         }
+
+        // Sync stations (only observed; stale ids pruned in-place).
+        // Stations don't have a "dirty" bitmap on Segment yet, so every observed
+        // station is re-synced every tick. The deferred dirty-bitmap optimization
+        // (see scoping doc) layers on top without changing this call shape.
+        self.sync_stations(segment, tick);
     }
 
     // === Single Factory Sync ===
@@ -822,6 +837,7 @@ impl ClientServices {
         self.belt_observations.remove(&segment_id);
         self.buffer_caches.remove(&segment_id);
         self.fluid_buffer_caches.remove(&segment_id);
+        self.station_caches.remove(&segment_id);
     }
 
     /// Returns the number of segments with factory caches.
@@ -840,6 +856,139 @@ impl ClientServices {
     /// Returns the number of segments with belt caches.
     pub fn belt_cache_count(&self) -> usize {
         self.belt_caches.len()
+    }
+
+    // === Station Cache Operations ===
+
+    /// Returns a reference to the station cache for a segment.
+    pub fn station_cache(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&EntityCache<StationId, StationCacheEntry>> {
+        self.station_caches.get(&segment_id)
+    }
+
+    /// Returns a mutable reference to the station cache for a segment.
+    pub fn station_cache_mut(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Option<&mut EntityCache<StationId, StationCacheEntry>> {
+        self.station_caches.get_mut(&segment_id)
+    }
+
+    /// Returns a mutable reference to the station cache for a segment, creating
+    /// an empty one if it doesn't exist. Used by mutators that need to populate
+    /// an empty cache before observing entities.
+    pub fn ensure_station_cache(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> &mut EntityCache<StationId, StationCacheEntry> {
+        self.station_caches.entry(segment_id).or_default()
+    }
+
+    /// Returns the segment ids that have an existing station cache.
+    ///
+    /// Used by [`crate::ObservationMut::set_observation`] to find segments
+    /// whose current observation set needs to be cleared or replaced.
+    pub fn station_cache_segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
+        self.station_caches.keys().copied()
+    }
+
+    /// Sets the observed station ids for a segment (replaces current set).
+    pub fn set_observed_stations(&mut self, segment_id: SegmentId, ids: &[StationId]) {
+        let cache = self.station_caches.entry(segment_id).or_default();
+        cache.set_observed(ids);
+        cache.cleanup_stale();
+    }
+
+    /// Adds a station to the observation set for a segment.
+    pub fn observe_station(&mut self, segment_id: SegmentId, id: StationId) {
+        let cache = self.station_caches.entry(segment_id).or_default();
+        cache.observe(id);
+    }
+
+    /// Removes a station from the observation set for a segment.
+    pub fn unobserve_station(&mut self, segment_id: SegmentId, id: StationId) {
+        if let Some(cache) = self.station_caches.get_mut(&segment_id) {
+            cache.unobserve(id);
+            cache.remove(id);
+        }
+    }
+
+    /// Returns the observed station ids for a segment, or `None` if the
+    /// segment has no station cache.
+    pub fn observed_stations(&self, segment_id: SegmentId) -> Option<&[StationId]> {
+        self.station_caches.get(&segment_id).map(|c| c.observed())
+    }
+
+    /// Cleans up stale entries from a segment's station cache.
+    pub fn cleanup_station_cache(&mut self, segment_id: SegmentId) {
+        if let Some(cache) = self.station_caches.get_mut(&segment_id) {
+            cache.cleanup_stale();
+        }
+    }
+
+    /// Syncs all observed stations in a segment from the authoritative state.
+    /// No-op for segments with no station cache or no observed stations.
+    /// Stale ids (stations that no longer exist in the segment) are pruned
+    /// from both the cache and the observation set.
+    pub fn sync_stations(&mut self, segment: &Segment, tick: Ticks) {
+        let segment_id = segment.id();
+        let Some(cache) = self.station_caches.get_mut(&segment_id) else {
+            return;
+        };
+        if cache.observed().is_empty() {
+            return;
+        }
+        let observed: Vec<StationId> = cache.observed().to_vec();
+        for id in observed {
+            if segment.station_info(id).is_some() {
+                let entry = cache.get_or_create(id);
+                entry.sync(id, segment, tick);
+            } else {
+                // Station no longer exists (removed via mutation); prune.
+                cache.remove(id);
+                cache.unobserve(id);
+            }
+        }
+    }
+
+    /// Returns the number of segments with station caches.
+    pub fn station_cache_count(&self) -> usize {
+        self.station_caches.len()
+    }
+
+    /// Syncs a single observed station's cache entry from the authoritative
+    /// segment state. Used after `observe_station` so newly-observed stations
+    /// get populated entries before the next tick.
+    pub fn sync_single_station(
+        &mut self,
+        universe: &Universe,
+        segment_id: SegmentId,
+        station_id: StationId,
+    ) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let tick = segment.current_tick();
+        if let Some(cache) = self.station_cache_mut(segment_id)
+            && cache.is_observed(station_id)
+        {
+            let entry = cache.get_or_create(station_id);
+            entry.sync(station_id, &segment, tick);
+        }
+    }
+
+    /// Syncs every observed station in `segment_id` from segment state.
+    /// Used after `set_observed_stations` so the new set is immediately
+    /// rendered without waiting for the next tick.
+    pub fn sync_observed_stations(&mut self, universe: &Universe, segment_id: SegmentId) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        self.sync_stations(&segment, segment.current_tick());
     }
 }
 

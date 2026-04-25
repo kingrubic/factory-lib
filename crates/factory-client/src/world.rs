@@ -30,8 +30,8 @@ use factory_core::world::{AddSegmentError, SegmentEntityError, Universe, WorldMu
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
-    PassiveFluidSourceId, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
-    TransportMode, WorldId,
+    PassiveFluidSourceId, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
+    StorageRef, TransportMode, WorldId,
 };
 
 use std::collections::HashMap;
@@ -1034,6 +1034,57 @@ impl<'a> ObservationMut<'a> {
             return None;
         }
         self.services.fluid_buffer_cache_mut(segment)
+    }
+
+    // -------------------------------------------------------------------------
+    // Station observation (per-segment).
+    //
+    // Stations are segment-local. The per-tick sync (`sync_entities`) re-reads
+    // every observed station's authoritative state — energy level, drone
+    // counts, and slot states are continuously sim-driven — so observation
+    // bounds the per-tick scan cost.
+    // -------------------------------------------------------------------------
+
+    /// Replaces the observed-station set for `segment` and immediately syncs
+    /// cache entries for the new set. Silently no-ops if the segment doesn't
+    /// belong to this world.
+    pub fn set_observed_stations(&mut self, segment: SegmentId, ids: &[StationId]) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.set_observed_stations(segment, ids);
+        self.services.sync_observed_stations(self.universe, segment);
+    }
+
+    /// Adds a single station to the observation set and immediately syncs its
+    /// cache entry from segment state. Silently no-ops if the segment doesn't
+    /// belong to this world.
+    pub fn observe_station(&mut self, segment: SegmentId, id: StationId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.observe_station(segment, id);
+        self.services
+            .sync_single_station(self.universe, segment, id);
+    }
+
+    /// Removes a station from the observation set and drops its cache entry.
+    /// Silently no-ops if the segment doesn't belong to this world.
+    pub fn unobserve_station(&mut self, segment: SegmentId, id: StationId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.unobserve_station(segment, id);
+    }
+
+    /// Cleans up stale station cache entries for `segment`. Call periodically,
+    /// not every frame. Silently no-ops if the segment doesn't belong to this
+    /// world.
+    pub fn cleanup_station_cache(&mut self, segment: SegmentId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.cleanup_station_cache(segment);
     }
 
     // -------------------------------------------------------------------------

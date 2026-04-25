@@ -10,7 +10,7 @@
 //! scoping doc's Step 6 cache widening).
 
 use factory_core::world::Universe;
-use factory_types::{ActivePowerBufferId, FactoryId, FluidTankRef, SegmentId, WorldId};
+use factory_types::{ActivePowerBufferId, FactoryId, FluidTankRef, SegmentId, StationId, WorldId};
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
@@ -19,6 +19,7 @@ use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::services::ClientServices;
+use crate::station_cache::StationCacheEntry;
 
 /// Read-only render-side view of the client caches plus the underlying
 /// universe (the latter is a stopgap until storage / station / router
@@ -67,9 +68,22 @@ impl<'a> RenderView<'a> {
         self.services.fluid_network_pool_cache(world)
     }
 
+    /// Per-segment station cache.
+    pub fn station_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<StationId, StationCacheEntry>> {
+        self.services.station_cache(segment)
+    }
+
     /// Observed factories for `segment`.
     pub fn observed_factories(&self, segment: SegmentId) -> Option<&[FactoryId]> {
         self.services.observed_factories(segment)
+    }
+
+    /// Observed stations for `segment`.
+    pub fn observed_stations(&self, segment: SegmentId) -> Option<&[StationId]> {
+        self.services.observed_stations(segment)
     }
 
     /// Observed fluid tanks for `world`.

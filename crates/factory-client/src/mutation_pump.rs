@@ -80,6 +80,12 @@ fn prune_commit_caches(
             _ => {}
         }
     }
+    // Stations: same slot-reuse concern as belts/tanks. `StationId` is a
+    // tombstoned narrow index; route through `unobserve_station` so a reused
+    // slot's new station can't be silently observed.
+    for &station_id in &commit.removed_stations {
+        services.unobserve_station(segment_id, station_id);
+    }
 }
 
 /// Apply cache-effect consequences of a `CommitResult`. Exposed

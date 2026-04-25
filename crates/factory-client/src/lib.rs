@@ -102,6 +102,7 @@ mod mutation_pump;
 mod render_tick;
 mod render_view;
 mod services;
+mod station_cache;
 pub mod world;
 mod world_mutations;
 
@@ -115,6 +116,7 @@ pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry}
 pub use render_tick::RenderTick;
 pub use render_view::RenderView;
 pub use services::ClientServices;
+pub use station_cache::StationCacheEntry;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
 use world_mutations::ClientRequestBookkeeping;
 pub use world_mutations::{CancelError, SubmissionAck, WorldMutationClient, WorldMutationError};

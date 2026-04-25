@@ -3590,3 +3590,219 @@ fn manual_phases_match_convenience_tick() {
         "factory cache populations must match"
     );
 }
+
+// =========================================================================
+// Step 6 cache widening — Station observation cache
+// =========================================================================
+
+/// Round-trip: create a segment with a station, observe it, run a tick,
+/// verify cache reflects the post-tick state.
+#[test]
+fn station_cache_round_trip_populates_after_observe_and_tick() {
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::mutation::StationSpec;
+    use factory_types::{GlobalPosition, StationId};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    let drone_net = host.client_mut().add_drone_network();
+
+    // Add a station via segment mutation (auto-commits).
+    let result = host.client_view().mutate_segment(segment_id, |m| {
+        m.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
+                .with_drones(2)
+                .with_energy_buffer_capacity(1000),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            power_network_id: None,
+        });
+    });
+    assert!(
+        result.is_some(),
+        "mutate_segment must find the segment and run"
+    );
+    assert!(
+        result.unwrap().is_ok(),
+        "AddStation mutation must commit successfully"
+    );
+
+    let station_id = StationId::new(0);
+    let world = host.sole_world().unwrap();
+
+    // Pre-observe: no cache entry.
+    assert!(
+        host.render_view()
+            .station_cache(segment_id)
+            .and_then(|c| c.get(station_id))
+            .is_none(),
+        "no entry before observation"
+    );
+
+    // Observe → eager sync via sync_single_station.
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_station(segment_id, station_id);
+
+    {
+        let view = host.render_view();
+        let cache = view
+            .station_cache(segment_id)
+            .expect("station cache exists after observe");
+        let entry = cache.get(station_id).expect("entry populated by observe");
+        assert_eq!(entry.station_id(), station_id);
+        assert_eq!(entry.config().slots.len(), 1, "single slot configured");
+        assert_eq!(entry.energy_capacity(), 1000);
+    }
+
+    // Run a tick. sync_entities must re-sync the observed station.
+    let pre_tick_sync = host
+        .render_view()
+        .station_cache(segment_id)
+        .unwrap()
+        .get(station_id)
+        .unwrap()
+        .sync_tick();
+    host.tick(vec![]);
+    let post_tick_sync = host
+        .render_view()
+        .station_cache(segment_id)
+        .unwrap()
+        .get(station_id)
+        .unwrap()
+        .sync_tick();
+    assert!(
+        post_tick_sync >= pre_tick_sync,
+        "sync_tick must not regress across tick(): before={pre_tick_sync}, after={post_tick_sync}"
+    );
+}
+
+/// Unobserving a station drops its cache entry.
+#[test]
+fn station_cache_unobserve_drops_entry() {
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::mutation::StationSpec;
+    use factory_types::{GlobalPosition, StationId};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+    let drone_net = host.client_mut().add_drone_network();
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: None,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_id = StationId::new(0);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_station(segment_id, station_id);
+    assert!(
+        host.render_view()
+            .station_cache(segment_id)
+            .and_then(|c| c.get(station_id))
+            .is_some(),
+        "entry exists after observe"
+    );
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .unobserve_station(segment_id, station_id);
+    assert!(
+        host.render_view()
+            .station_cache(segment_id)
+            .and_then(|c| c.get(station_id))
+            .is_none(),
+        "entry dropped after unobserve"
+    );
+}
+
+/// Removing a station via mutation prunes the cache entry through
+/// `prune_commit_caches`.
+#[test]
+fn station_cache_pruned_on_removal_commit() {
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::mutation::StationSpec;
+    use factory_types::{GlobalPosition, StationId};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+    let drone_net = host.client_mut().add_drone_network();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: None,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_id = StationId::new(0);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_station(segment_id, station_id);
+    assert!(
+        host.render_view()
+            .station_cache(segment_id)
+            .and_then(|c| c.get(station_id))
+            .is_some()
+    );
+
+    // Remove via mutation. The commit's `removed_stations` flows through
+    // prune_commit_caches → unobserve_station, dropping the entry.
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.remove_station_only(station_id);
+        })
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        host.render_view()
+            .station_cache(segment_id)
+            .and_then(|c| c.get(station_id))
+            .is_none(),
+        "removed station's cache entry must be pruned by prune_commit_caches"
+    );
+    assert!(
+        host.render_view()
+            .observed_stations(segment_id)
+            .map(|o| o.is_empty())
+            .unwrap_or(true),
+        "observation set must drop the removed id"
+    );
+}
