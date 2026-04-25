@@ -33,19 +33,21 @@ Both modes are compositions of three pieces from three crates, with `factory-cor
 ```
 factory-core:    Universe  ─  SimHost          (single owner of Universe, hands out &mut via views)
 
-factory-client:  ClientSubsystem               (bare: caches, request bookkeeping, state machine)
-                 ClientView<'a> { &mut Universe, &mut ClientSubsystem }
+factory-client:  SimState                       (sim-only state; no render caches)
+                 ClientServices                 (render caches: factory/belt/buffer/fluid/APB)
+                 RenderView<'a>  { &Universe, &ClientServices }    (Phase 3 read facade)
+                 ClientView<'a>  { &mut Universe, &mut ClientServices } (single-segment sync paths)
 
 factory-server:  ServerSubsystem               (bare: client registry, pending mutations, handle index)
                  ServerView<'a>  { &mut Universe, &mut ServerSubsystem }
 
 Deployments:
-  NetworkedClient = SimHost + ClientSubsystem                  (remote-client)
-  DedicatedServer = SimHost + ServerSubsystem                  (headless server)
-  ListenHost      = NetworkedClient + ServerSubsystem (bare)   (single-process, shared SimHost)
+  NetworkedClient = SimHost + SimState + ClientServices       (remote-client; three disjoint top-level fields)
+  DedicatedServer = SimHost + ServerSubsystem                 (headless server)
+  ListenHost      = NetworkedClient + ServerSubsystem (bare)  (single-process, shared SimHost)
 ```
 
-Only one subsystem holds `&mut Universe` at any instant; the view types enforce this at compile time (no locks). `ListenHost::tick` alternates ownership — forward requests through a `ServerView`, run the authoritative tick, then drain buffered commits into a `ClientView` to sync caches. No tick logic is duplicated; listen-host is pure composition.
+Only one subsystem holds `&mut Universe` at any instant; the view types enforce this at compile time (no locks). `ListenHost::tick` alternates ownership — forward requests through a `ServerView`, run the authoritative tick, then drain the resulting `CommitBatch` through `apply_commits` to sync caches. No tick logic is duplicated; listen-host is pure composition.
 
 ## Mental model: sim ticks and render frames are independent
 
@@ -118,14 +120,16 @@ NetworkedClient (or ListenHost wrapping one)
 │   └── .mutations()          → WorldMutationClient   (wire submission: request_segment / request_power_topology / cancel)
 ├── .observation(WorldId)     → ObservationRef        (read observation state)
 ├── .observation_mut(WorldId) → ObservationMut        (set observed factories / belts / APBs / fluid tanks)
-├── .services() / .services_mut() → ClientServices    (per-segment render caches: belts, factories, fluid buffers)
+├── .render_view()            → RenderView            (Phase 3 read-only render-cache facade — &self)
+├── .services() / .services_mut() → ClientServices    (sync-path access to caches; renderers should prefer render_view())
 └── .universe()               → &Universe             (read-only escape hatch for queries without a facade method yet)
 ```
 
-`client_facades.md` has the full borrow table. Two rules that keep the borrow checker happy in frame code:
+`client_facades.md` has the full borrow table. Three rules that keep the borrow checker happy in frame code:
 
 - `observation_mut(w)` and `world_mut(w)` are disjoint borrows of different substructures — you can acquire one, drop it, then acquire the other.
-- `services_mut()` can overlap with a dropped `world_mut(w)` — acquire it after your mutation submissions for the frame are done.
+- `render_view()` is `&self`-clean; you can hold it for rendering without releasing other immutable borrows of the client.
+- `services_mut()` is needed only for sync-path code (e.g. inside `apply_commits`); renderer code should use `render_view()` instead.
 
 Single-world setups (the common case) use `client.sole_world().unwrap()` instead of threading a `WorldId` through every call. It returns `Err` on zero or multi-world universes.
 
@@ -232,10 +236,13 @@ fn render_frame(client: &mut NetworkedClient, frame_fraction: f32) {
         .set_observed_factories(camera_segment, &visible_factories);
 
     let rt = RenderTick::new(client.current_tick(), frame_fraction.clamp(0.0, 1.0));
-    let services = client.services_mut();
-    if let Some(cache) = services.belt_cache_mut(camera_segment) {
-        for (distance, item_type) in cache.get_mut(belt_id).distances(rt) {
-            draw_item(distance, item_type);
+    let mut scratch: Vec<u32> = Vec::new();
+    let view = client.render_view();
+    if let Some(entry) = view.belt_cache(camera_segment).and_then(|c| c.get(belt_id)) {
+        let distances = entry.distances_into(rt, &mut scratch);
+        let item_types = entry.item_types();
+        for (i, &distance) in distances.iter().enumerate() {
+            draw_item(distance, item_types[i]);
         }
     }
 }
@@ -363,9 +370,13 @@ fn render_frame(host: &mut ListenHost, frame_fraction: f32) {
         .set_observed_factories(segment_id, &visible_factory_ids);
 
     let rt = RenderTick::new(host.current_tick(), frame_fraction.clamp(0.0, 1.0));
-    if let Some(cache) = host.services_mut().belt_cache_mut(segment_id) {
-        for (distance, item_type) in cache.get_mut(belt_id).distances(rt) {
-            draw_item(distance, item_type);
+    let mut scratch: Vec<u32> = Vec::new();
+    let view = host.render_view();
+    if let Some(entry) = view.belt_cache(segment_id).and_then(|c| c.get(belt_id)) {
+        let distances = entry.distances_into(rt, &mut scratch);
+        let item_types = entry.item_types();
+        for (i, &distance) in distances.iter().enumerate() {
+            draw_item(distance, item_types[i]);
         }
     }
 }
@@ -383,10 +394,10 @@ Render cache synchronisation is gated on **observation**. Unobserved entities do
 
 | Cache | Populated when… | Read via |
 |---|---|---|
-| Belt cache | `observation_mut(w).observe_belt(seg, id)` or `.observe_segment_belts(seg)` | `services_mut().belt_cache_mut(seg)?.get_mut(belt_id).distances(rt)` |
-| Factory cache | `observation_mut(w).set_observed_factories(seg, &ids)` | `services().factory_cache(seg)?.get(id).progress(rt)` / `.power_satisfaction()` / `.status()` |
-| Fluid buffer cache | Same observation set as factories | `services().fluid_buffer_cache(seg)?.get(id).consumer_fill_ratio(port, rt)` |
-| Active power buffer cache | `observation_mut(w).set_observed_active_power_buffers(&[id])` (world-scoped) | `observation(w).active_power_buffer_cache()?.get(id).fill_ratio(rt)` |
+| Belt cache | `observation_mut(w).observe_belt(seg, id)` or `.observe_segment_belts(seg)` | `render_view().belt_cache(seg)?.get(belt_id).distances_into(rt, &mut scratch)` |
+| Factory cache | `observation_mut(w).set_observed_factories(seg, &ids)` | `render_view().factory_cache(seg)?.get(id).progress(rt)` / `.power_satisfaction()` / `.status()` |
+| Fluid buffer cache | Same observation set as factories | `render_view().fluid_buffer_cache(seg)?.get(id).consumer_fill_ratio(port, rt)` |
+| Active power buffer cache | `observation_mut(w).set_observed_active_power_buffers(&[id])` (world-scoped) | `render_view().active_power_buffer_cache(w)?.get(id).fill_ratio(rt)` |
 | Fluid network pool cache | `observation_mut(w).set_observed_fluid_tanks(&[tank_ref])` (world-scoped; cache keyed by network) | `observation(w).fluid_network_pool_cache()?.get(network).tank_fill(rt, capacity)` |
 
 For declarative per-frame observation, build an `ObservationSet` and call `set_observation(&set)` — see [`api-guide.md` § Rendering Caches](api-guide.md#rendering-caches) for the worked pattern.

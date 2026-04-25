@@ -1,0 +1,93 @@
+//! Phase 3 (render reads) facade — exposes [`ClientServices`] cache reads
+//! through a `&self`-flavoured wrapper so renderers do not need `&mut`
+//! access to the host.
+//!
+//! Constructed by [`crate::NetworkedClient::render_view`] and
+//! `factory_host::ListenHost::render_view`. Borrows `&ClientServices` plus a
+//! transitional `&Universe` (used only for entity reads — storages, station
+//! drone counts, router topology — that don't yet have observation caches;
+//! follow-up work removes the `&Universe` field once those land per the
+//! scoping doc's Step 6 cache widening).
+
+use factory_core::world::Universe;
+use factory_types::{ActivePowerBufferId, FactoryId, FluidTankRef, SegmentId, WorldId};
+
+use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
+use crate::belt_cache::LocalBeltCache;
+use crate::entity_cache::EntityCache;
+use crate::factory_cache::FactoryCacheEntry;
+use crate::fluid_buffer_cache::FluidBufferCacheEntry;
+use crate::fluid_network_cache::FluidNetworkPoolCache;
+use crate::services::ClientServices;
+
+/// Read-only render-side view of the client caches plus the underlying
+/// universe (the latter is a stopgap until storage / station / router
+/// observation caches land).
+pub struct RenderView<'a> {
+    services: &'a ClientServices,
+    universe: &'a Universe,
+}
+
+impl<'a> RenderView<'a> {
+    pub(crate) fn new(services: &'a ClientServices, universe: &'a Universe) -> Self {
+        Self { services, universe }
+    }
+
+    /// Per-segment factory cache.
+    pub fn factory_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FactoryCacheEntry>> {
+        self.services.factory_cache(segment)
+    }
+
+    /// Per-segment belt cache.
+    pub fn belt_cache(&self, segment: SegmentId) -> Option<&LocalBeltCache> {
+        self.services.belt_cache(segment)
+    }
+
+    /// Per-segment fluid-buffer cache.
+    pub fn fluid_buffer_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FluidBufferCacheEntry>> {
+        self.services.fluid_buffer_cache(segment)
+    }
+
+    /// Per-world active-power-buffer cache.
+    pub fn active_power_buffer_cache(
+        &self,
+        world: WorldId,
+    ) -> Option<&EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>> {
+        self.services.active_power_buffer_cache(world)
+    }
+
+    /// Per-world fluid-network-pool cache.
+    pub fn fluid_network_pool_cache(&self, world: WorldId) -> Option<&FluidNetworkPoolCache> {
+        self.services.fluid_network_pool_cache(world)
+    }
+
+    /// Observed factories for `segment`.
+    pub fn observed_factories(&self, segment: SegmentId) -> Option<&[FactoryId]> {
+        self.services.observed_factories(segment)
+    }
+
+    /// Observed fluid tanks for `world`.
+    pub fn observed_fluid_tanks(&self, world: WorldId) -> Option<&[FluidTankRef]> {
+        self.services.observed_fluid_tanks(world)
+    }
+
+    /// Underlying universe — stopgap used for storage / station / router
+    /// reads until those gain observation caches. Renderer callers should
+    /// migrate off this as soon as the relevant cache lands.
+    pub fn universe(&self) -> &Universe {
+        self.universe
+    }
+
+    /// Underlying [`ClientServices`] — escape hatch for callers that need
+    /// access not yet exposed on `RenderView`. Prefer the typed accessors
+    /// above where possible.
+    pub fn services(&self) -> &ClientServices {
+        self.services
+    }
+}

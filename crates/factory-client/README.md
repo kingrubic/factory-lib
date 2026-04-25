@@ -60,9 +60,13 @@ fn render_frame(client: &mut NetworkedClient, frame_fraction: f32) {
           .set_observed_factories(segment_id, &visible_factory_ids);
 
     let rt = RenderTick::new(client.current_tick(), frame_fraction.clamp(0.0, 1.0));
-    if let Some(cache) = client.services_mut().belt_cache_mut(segment_id) {
-        for (distance, item_type) in cache.get_mut(belt_id).distances(rt) {
-            draw_item(distance, item_type);
+    let mut scratch: Vec<u32> = Vec::new();
+    let view = client.render_view();
+    if let Some(entry) = view.belt_cache(segment_id).and_then(|c| c.get(belt_id)) {
+        let distances = entry.distances_into(rt, &mut scratch);
+        let item_types = entry.item_types();
+        for (i, &distance) in distances.iter().enumerate() {
+            draw_item(distance, item_types[i]);
         }
     }
 }
@@ -74,13 +78,15 @@ See [`docs/claude/client-integration.md`](../../docs/claude/client-integration.m
 
 | Type | Purpose |
 |---|---|
-| [`NetworkedClient`](src/lib.rs) | Top-level container: owns a `SimHost` plus a `ClientSubsystem`. Drive via `process(ClientInput)` → `Vec<ClientOutput>`. |
-| `ClientSubsystem` | Bare client-side state (no `Universe`): render caches, observation, request bookkeeping, state machine. |
-| `ClientView<'a>` | Transient `{ &mut Universe, &mut ClientSubsystem }` bundle used by internal tick routing. |
+| [`NetworkedClient`](src/lib.rs) | Top-level container: owns `SimHost` + `SimState` + `ClientServices` as three disjoint top-level fields. Drive via `process(ClientInput)` → `Vec<ClientOutput>`, or split-phase via `tick_sim()` + `apply_commits()` + `render_view()`. |
+| `SimState` | Sim-only state (request bookkeeping, scheduled mutations, state machine). Owned by `NetworkedClient`. Disjoint from `ClientServices` so Phase 1 (sim advance) doesn't touch render caches. |
+| `ClientServices` | Per-segment / per-world render caches. Mutated only in Phase 2 (`apply_commits`) and Phase 3 read via `render_view()`. |
+| `RenderView<'a>` | `&self`-flavoured Phase 3 facade returned by `client.render_view()` — disjoint from sim advance / cache sync. |
+| `CommitBatch` / `SimTickResult` | Phase 1 output: per-segment / per-world commits a renderer needs to learn about, plus per-tick `ClientOutput` events. |
+| `ClientView<'a>` | Transient `{ &mut Universe, &mut ClientServices }` bundle used by single-segment cache-sync paths (e.g. `mutate_segment`). The full three-phase tick path bypasses this. |
 | `ClientWorldRef` / `ClientWorldMut` | Per-world facades reached from `client.world(w)` / `client.world_mut(w)`. Deref to core `WorldRef` / `WorldMut` for session-scope queries. |
 | `ObservationRef` / `ObservationMut` | Per-world observation facades reached from `client.observation(w)` / `client.observation_mut(w)`. Deliberately decoupled from mutation. |
 | `WorldMutationClient` | Wire submission facade reached from `client.world_mut(w)?.mutations()`. Handles both `request_segment` and `request_power_topology` wire families plus `cancel`. |
-| `ClientServices` | Per-segment render cache holder reached from `client.services()` / `client.services_mut()`. |
 | `RenderTick` | `(tick: Ticks, fraction: f32)` — passed to every interpolation query. |
 
 ## Rendering Caches
@@ -89,11 +95,11 @@ Caches sync automatically on every tick, gated on observation. Unobserved entiti
 
 | Cache | Populate | Read |
 |---|---|---|
-| Belt | `observation_mut(w).observe_segment_belts(seg)` (all) or `.observe_belt(seg, id)` (per-belt) | `services_mut().belt_cache_mut(seg)?.get_mut(id).distances(rt)` |
-| Factory | `observation_mut(w).set_observed_factories(seg, &ids)` | `services().factory_cache(seg)?.get(id).progress(rt)` / `.power_satisfaction()` / `.status()` |
-| Fluid buffer | Same observation set as factories | `services().fluid_buffer_cache(seg)?.get(id).consumer_fill_ratio(port, rt)` |
-| Active power buffer | `observation_mut(w).set_observed_active_power_buffers(&[id])` (world-scoped) | `observation(w).active_power_buffer_cache()?.get(id).fill_ratio(rt)` |
-| Fluid network pool | `observation_mut(w).set_observed_fluid_tanks(&[tank_ref])` (world-scoped, cache keyed by network) | `observation(w).fluid_network_pool_cache()?.get(network).tank_fill(rt, capacity)` |
+| Belt | `observation_mut(w).observe_segment_belts(seg)` (all) or `.observe_belt(seg, id)` (per-belt) | `render_view().belt_cache(seg)?.get(id).distances_into(rt, &mut scratch)` |
+| Factory | `observation_mut(w).set_observed_factories(seg, &ids)` | `render_view().factory_cache(seg)?.get(id).progress(rt)` / `.power_satisfaction()` / `.status()` |
+| Fluid buffer | Same observation set as factories | `render_view().fluid_buffer_cache(seg)?.get(id).consumer_fill_ratio(port, rt)` |
+| Active power buffer | `observation_mut(w).set_observed_active_power_buffers(&[id])` (world-scoped) | `render_view().active_power_buffer_cache(w)?.get(id).fill_ratio(rt)` |
+| Fluid network pool | `observation_mut(w).set_observed_fluid_tanks(&[tank_ref])` (world-scoped, cache keyed by network) | `render_view().fluid_network_pool_cache(w)?.get(network).tank_fill(rt, capacity)` |
 
 Declarative form: build an `ObservationSet` and call `set_observation(&set)` — the library diffs against the current state. See [`docs/claude/api-guide.md`](../../docs/claude/api-guide.md) § Rendering Caches for the worked pattern and the "per-kind observation" design decisions.
 
@@ -136,7 +142,7 @@ fn simulation_tick(mut sim: ResMut<Sim>, transport: ResMut<Transport>) {
 
 fn render_belts(sim: Res<Sim>, time: Res<Time>, /* ... */) {
     let rt = RenderTick::new(sim.client.current_tick(), frame_fraction(&time));
-    // read sim.client.services().belt_cache(seg)?.get(belt_id).distances(rt)
+    // read sim.client.render_view().belt_cache(seg)?.get(belt_id).distances_into(rt, &mut scratch)
 }
 ```
 
@@ -157,10 +163,12 @@ impl FactoryWorld {
         let rt = RenderTick::new(self.client.current_tick(), self.frame_fraction);
         let seg_id = SegmentId::from_raw(seg as u32);
         let belt_id = BeltId::new(belt as u16);
-        let Some(cache) = self.client.services_mut().belt_cache_mut(seg_id) else {
+        let view = self.client.render_view();
+        let Some(entry) = view.belt_cache(seg_id).and_then(|c| c.get(belt_id)) else {
             return PackedFloat32Array::new();
         };
-        cache.get_mut(belt_id).distances(rt).into_iter().map(|(d, _)| d as f32).collect()
+        let mut scratch: Vec<u32> = Vec::new();
+        entry.distances_into(rt, &mut scratch).iter().map(|&d| d as f32).collect()
     }
 }
 ```

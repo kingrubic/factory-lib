@@ -118,12 +118,12 @@ fn main() {
         let _render_tick = RenderTick::new(tick_count, fraction);
 
         // In a real game engine, you would query belt/factory caches here:
-        // if let Some(cache) = client.services_mut().belt_cache_mut(segment_id) {
-        //     for belt_id in belt_ids {
-        //         if let Some(entry) = cache.get_mut(belt_id) {
-        //             let distances = entry.distances(render_tick);
-        //             // Render items at interpolated positions...
-        //         }
+        // let mut scratch: Vec<u32> = Vec::new();
+        // let view = client.render_view();
+        // for belt_id in belt_ids {
+        //     if let Some(entry) = view.belt_cache(segment_id).and_then(|c| c.get(belt_id)) {
+        //         let distances = entry.distances_into(render_tick, &mut scratch);
+        //         // Render items at interpolated positions...
         //     }
         // }
 

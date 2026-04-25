@@ -1,13 +1,11 @@
-//! Tick-pump free functions operating on disjoint `&mut Universe` and
-//! `&mut ClientServices` borrows.
+//! Tick-pump free functions operating on disjoint borrows.
 //!
-//! These live outside `ClientView` because they need simultaneous `&mut`
-//! access to `Universe`, `ClientServices`, and (for the scheduled-mutation
-//! drain) `&mut BTreeMap<Ticks, Vec<MutationScheduled>>`. A method on
-//! `ClientView` that took all three through a single `&mut self` reborrow
-//! would force one coarse borrow instead of three disjoint ones, so the
-//! logic is exposed here as free functions that callers invoke with
-//! already-split borrows.
+//! [`apply_scheduled_mutations_impl`] and [`apply_scheduled_power_topology_impl`]
+//! are Phase-1 pumps: they advance `&mut Universe` and push the resulting
+//! commits into a [`CommitBatch`] without touching [`ClientServices`] — the
+//! render caches stay readable during sim advance. Phase-2 application of
+//! those commits runs via [`apply_commit_batch`] (or `apply_commit_cache_effects_impl`
+//! for single-mutation flows), which borrows `&Universe + &mut ClientServices`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -22,6 +20,7 @@ use factory_protocol::power_topology::PowerTopologyScheduled;
 use factory_protocol::resolver::resolve_cross_batch_refs;
 use factory_types::{FactoryId, FluidTankRef, SegmentId, Ticks};
 
+use crate::commit_batch::CommitBatch;
 use crate::services::ClientServices;
 
 /// Prune render caches in response to a `CommitResult`: removes cache entries
@@ -84,10 +83,21 @@ fn prune_commit_caches(
 }
 
 /// Apply cache-effect consequences of a `CommitResult`. Exposed
-/// `pub(crate)` so the listen-host path can route server-originated
-/// commits back into the client cache without duplicating the logic here.
+/// `pub(crate)` for:
+/// - [`apply_commit_batch`] (Phase 2 batch application of Phase 1 commits),
+/// - `ClientView::mutate_segment` (one-shot segment mutations that apply
+///   caches inline), and
+/// - the world-facade direct `mutate_segment` path.
+///
+/// Reads `segment.current_tick()` for fluid-buffer-resize sync stamps.
+/// Callers are responsible for the timing: pre-`Universe::run` callers
+/// stamp at the segment's last execution tick, post-run callers stamp at
+/// the segment's most recent run tick. The post-tick `sync_entities`
+/// re-stamps any segment in `executed_bitmap` / `satisfaction_changed_bitmap`,
+/// so the difference is observable only for segments mutated this tick that
+/// don't appear in either bitmap.
 pub(crate) fn apply_commit_cache_effects_impl(
-    universe: &mut Universe,
+    universe: &Universe,
     services: &mut ClientServices,
     segment_id: SegmentId,
     commit: &CommitResult,
@@ -115,6 +125,22 @@ pub(crate) fn apply_commit_cache_effects_impl(
                 }
             }
         }
+    }
+}
+
+/// Phase 2: apply a [`CommitBatch`] to the render caches. Borrows
+/// `&Universe + &mut ClientServices` — disjoint from the Phase 1 sim-advance
+/// borrow shape (`&mut Universe + &mut SimState`).
+pub(crate) fn apply_commit_batch(
+    universe: &Universe,
+    services: &mut ClientServices,
+    batch: &CommitBatch,
+) {
+    for (segment_id, commit) in &batch.segment_commits {
+        apply_commit_cache_effects_impl(universe, services, *segment_id, commit);
+    }
+    for (world_id, factories) in &batch.power_topology_commits {
+        services.sync_factory_caches_batch(universe, *world_id, factories);
     }
 }
 
@@ -174,8 +200,9 @@ fn drain_due_scheduled<T>(
 
 /// Drain any mutations scheduled to apply at the next tick boundary.
 ///
-/// Called from `ClientView::tick_local` before the local universe runs so
-/// the mutations are applied at their scheduled tick.
+/// Phase 1: advances `&mut Universe`, collects per-segment [`CommitResult`]s
+/// into `batch.segment_commits`. Does NOT touch [`ClientServices`] — cache
+/// effects are applied in Phase 2 via [`apply_commit_batch`].
 ///
 /// Runs the `factory-protocol` cross-batch resolver against the client's
 /// own `handle_mappings` mirror before forwarding each op to the builder
@@ -185,11 +212,11 @@ fn drain_due_scheduled<T>(
 /// session that cites that handle via `PendingInScheduled` can resolve.
 pub(crate) fn apply_scheduled_mutations_impl(
     universe: &mut Universe,
-    services: &mut ClientServices,
     scheduled: &mut BTreeMap<Ticks, Vec<MutationScheduled>>,
     handle_mappings: &mut HashMap<ScheduledMutationHandle, IdMappings>,
     apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
+    batch: &mut CommitBatch,
 ) {
     let apply_tick = universe.current_tick() + 1;
 
@@ -290,7 +317,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
                 let id_mappings = factory_protocol::mutation::build_id_mappings(&commit);
                 handle_mappings.insert(handle, id_mappings);
                 apply_ticks.insert(handle, apply_tick);
-                apply_commit_cache_effects_impl(universe, services, segment_id, &commit);
+                batch.segment_commits.push((segment_id, commit));
             }
             Some(Err(cf)) => {
                 // Partial commit: some ops committed, others failed.
@@ -305,7 +332,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
                 let id_mappings = factory_protocol::mutation::build_id_mappings(&cf.partial_result);
                 handle_mappings.insert(handle, id_mappings);
                 apply_ticks.insert(handle, apply_tick);
-                apply_commit_cache_effects_impl(universe, services, segment_id, &cf.partial_result);
+                batch.segment_commits.push((segment_id, cf.partial_result));
             }
             None => {
                 tracing::warn!(
@@ -320,14 +347,14 @@ pub(crate) fn apply_scheduled_mutations_impl(
 /// boundary. Sibling to [`apply_scheduled_mutations_impl`] for the
 /// power-topology wire family.
 ///
-/// Applies ops in order via [`apply_power_topology_ops`] and runs
-/// `sync_factory_caches_batch` on the affected factories so client-side
-/// render caches observe the post-apply power state.
+/// Phase 1: advances `&mut Universe`, pushes per-world `(world_id,
+/// affected_factories)` entries into `batch.power_topology_commits`. Cache
+/// sync runs in Phase 2 via [`apply_commit_batch`].
 pub(crate) fn apply_scheduled_power_topology_impl(
     universe: &mut Universe,
-    services: &mut ClientServices,
     scheduled: &mut BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
+    batch: &mut CommitBatch,
 ) {
     let apply_tick = universe.current_tick() + 1;
     let requests = drain_due_scheduled(scheduled, apply_tick, "power-topology requests");
@@ -354,11 +381,10 @@ pub(crate) fn apply_scheduled_power_topology_impl(
             apply_tick,
             result.op_failures.len(),
         );
-        // Resync factory caches for any factory whose power state may
-        // have changed. The sync is a no-op for factories that aren't
-        // currently observed.
         if !result.affected_factories.is_empty() {
-            services.sync_factory_caches_batch(universe, req.world_id, &result.affected_factories);
+            batch
+                .power_topology_commits
+                .push((req.world_id, result.affected_factories));
         }
     }
 }

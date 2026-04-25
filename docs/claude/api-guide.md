@@ -3,7 +3,7 @@
 **Prefer high-level APIs over direct internal access.** The library has a four-layer hierarchy:
 
 ```
-ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
+SimState (factory-client)  ← Game engine integration, rendering caches
        │
        ▼
     Universe (factory-core)       ← Global state: research, registries, drone networks,
@@ -23,7 +23,7 @@ ClientSubsystem (factory-client)  ← Game engine integration, rendering caches
 
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
-| Single-process / game engine integration | `factory-host` | `ListenHost::new()`, `tick(inputs)`, `services_mut().belt_cache_mut(seg)` |
+| Single-process / game engine integration | `factory-host` | `ListenHost::new()`, `tick(inputs)`, `render_view().belt_cache(seg)` |
 | All mutations (game client) | `NetworkedClient` | `client.world_mut(w)?.mutate_segment(...)`, `client.world_mut(w)?.mutations().request_power_topology(ops)`, `client.world_mut(w)?.add_segment(seg)` |
 | Add/remove segments | `NetworkedClient` | `client.world_mut(w)?.add_segment(seg)`, `client.world_mut(w)?.insert_segment(id, seg)`, `client.world_mut(w)?.remove_segment(id)` |
 | Power infrastructure (wire) | `NetworkedClient` | `client.world_mut(w)?.mutations().request_power_topology(vec![PowerTopologyOp::AddPowerNode, PowerTopologyOp::AddPassiveGenerator { .. }, PowerTopologyOp::AttachPassiveGenerator { .. }])` |
@@ -118,11 +118,15 @@ loop {
         }
     }
 
-    // Render with interpolation
-    let render_tick = RenderTick::new(client.current_tick(), frame_fraction);
-    if let Some(cache) = client.services_mut().belt_cache_mut(segment_id) {
-        let distances = cache.get_mut(belt_id).distances(render_tick);
-        // Use distances for smooth item animation
+    // Render with interpolation. `render_view()` is `&self`-clean —
+    // disjoint from `tick_sim`/`apply_commits`, so the borrow checker
+    // statically prevents rendering from racing with sim advance.
+    let render = RenderTick::new(client.current_tick(), frame_fraction);
+    let mut scratch: Vec<u32> = Vec::new();
+    let view = client.render_view();
+    if let Some(entry) = view.belt_cache(segment_id).and_then(|c| c.get(belt_id)) {
+        let distances = entry.distances_into(render, &mut scratch);
+        // Use `distances` for smooth item animation.
     }
 }
 ```
@@ -147,14 +151,17 @@ The client provides caches for smooth rendering with sub-tick interpolation:
 // Segment::alive_belts() so tombstoned slots are skipped correctly.
 client.observation_mut(world).unwrap().observe_segment_belts(segment_id);
 
-let render_tick = RenderTick::new(client.current_tick(), frame_fraction);
-let services = client.services_mut();
+let render = RenderTick::new(client.current_tick(), frame_fraction);
+let mut scratch: Vec<u32> = Vec::new();
+let view = client.render_view();
 
-if let Some(cache) = services.belt_cache_mut(segment_id) {
-    // Get interpolated item distances along belt
-    let distances = cache.get_mut(belt_id).distances(render_tick);
-    for (distance, item_type) in distances {
-        // Render item at `distance` along belt path
+if let Some(entry) = view.belt_cache(segment_id).and_then(|c| c.get(belt_id)) {
+    // Get interpolated item distances along belt; renderer owns the scratch buffer.
+    let distances = entry.distances_into(render, &mut scratch);
+    let item_types = entry.item_types();
+    for (i, &distance) in distances.iter().enumerate() {
+        let item_type = item_types[i];
+        // Render item at `distance` along belt path.
     }
 }
 ```
@@ -633,8 +640,8 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Query buffer info | factory-client | `client.world(world).unwrap().energy_buffer_info(id)` |
 | Query buffer charge | factory-client | `client.world(world).unwrap().energy_buffer_charge(id)` |
 | **Rendering** | | |
-| Render belt items | factory-client | `client.services_mut().belt_cache_mut(seg)` |
-| Render factories | factory-client | `client.services_mut().factory_cache_mut(seg)` |
+| Render belt items | factory-client | `client.render_view().belt_cache(seg)` |
+| Render factories | factory-client | `client.render_view().factory_cache(seg)` |
 | Render fluid buffers | factory-client | `client.services().fluid_buffer_cache(seg)` |
 | Observe factories (per world) | factory-client | `client.observation_mut(world).unwrap().set_observed_factories(seg, &ids)` |
 | Observe belts (per segment) | factory-client | `client.observation_mut(world).unwrap().observe_segment_belts(seg)` (all) or `.observe_belt(seg, id)` |

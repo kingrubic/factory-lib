@@ -21,7 +21,7 @@ use crate::ClientOutput;
 
 /// Per-subsystem request tracking shared by every wire family.
 ///
-/// Owned by [`crate::ClientSubsystem`] and reborrowed through
+/// Owned by [`crate::SimState`] and reborrowed through
 /// [`crate::ClientWorldMut`] / [`WorldMutationClient`] so adding a new wire
 /// family (e.g. fluid-topology, drone-topology) grows this struct and its
 /// accessors instead of widening every downstream facade's lifetime-bound
@@ -59,11 +59,11 @@ pub(crate) struct ClientRequestBookkeeping {
     /// state, so each participant's mirror converges by construction.
     pub handle_mappings: HashMap<ScheduledMutationHandle, IdMappings>,
     /// Apply tick per entry in [`handle_mappings`], used by the GC
-    /// sweep in `tick_local` to drop stale entries once `current_tick`
-    /// moves past the liveness window (see
-    /// [`factory_protocol::LIVENESS_TIMEOUT_TICKS`]). Stored alongside
-    /// rather than on `IdMappings` so the wire-format type stays
-    /// untouched.
+    /// sweep in [`crate::mutation_pump::apply_scheduled_mutations_impl`]
+    /// to drop stale entries once `current_tick` moves past the liveness
+    /// window (see [`factory_protocol::LIVENESS_TIMEOUT_TICKS`]). Stored
+    /// alongside rather than on `IdMappings` so the wire-format type
+    /// stays untouched.
     pub handle_mapping_apply_ticks: HashMap<ScheduledMutationHandle, Ticks>,
 }
 

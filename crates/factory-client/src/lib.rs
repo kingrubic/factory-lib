@@ -1,8 +1,15 @@
 //! Synchronous state machine for factory client simulation.
 //!
-//! This crate provides `ClientSubsystem`, a pure synchronous API for running
-//! factory client simulation. It is transport-agnostic - networking is handled
-//! by the embedding application.
+//! This crate provides [`NetworkedClient`], a pure synchronous container for
+//! running factory client simulation. It is transport-agnostic - networking
+//! is handled by the embedding application. The container owns three disjoint
+//! top-level fields: a [`SimHost`](factory_core::SimHost) (the `Universe`),
+//! a [`SimState`] (sim-only state), and a [`ClientServices`] (render caches).
+//!
+//! The tick path is split into three phases with disjoint borrow shapes:
+//! - [`NetworkedClient::tick_sim`] — Phase 1, advances `&mut Universe + &mut SimState`.
+//! - [`NetworkedClient::apply_commits`] — Phase 2, syncs `&Universe + &mut SimState + &mut ClientServices`.
+//! - [`NetworkedClient::render_view`] — Phase 3, returns a `&self` view.
 //!
 //! # Two Modes of Operation
 //!
@@ -11,7 +18,7 @@
 //! For multiplayer games connected to a server:
 //!
 //! ```ignore
-//! let mut client = ClientSubsystem::new();
+//! let mut client = NetworkedClient::new();
 //!
 //! // Network layer provides welcome message
 //! let outputs = client.process(ClientInput::ReceiveWelcome {
@@ -62,9 +69,12 @@
 //!         }
 //!     }
 //!
-//!     // Render with interpolation
+//!     // Render with interpolation — render_view() is `&self`-clean.
 //!     let render = RenderTick::new(client.current_tick(), frame_fraction);
-//!     if let Some(cache) = client.belt_cache_mut(segment_id) {
+//!     let mut scratch: Vec<u32> = Vec::new();
+//!     let view = client.render_view();
+//!     if let Some(entry) = view.belt_cache(segment_id).and_then(|c| c.get(belt_id)) {
+//!         let _distances = entry.distances_into(render, &mut scratch);
 //!         // ... render belts
 //!     }
 //! }
@@ -74,32 +84,36 @@
 //!
 //! For rendering, use the cache-based observation APIs with sub-tick interpolation:
 //!
-//! - **Factories**: `set_observed_factories()` + sync-on-execute + `factory_cache().get(id).progress(render)`
-//! - **Belts**: `belt_cache_mut().get_mut(belt_id).distances(render)`
+//! - **Factories**: `set_observed_factories()` + sync-on-execute + `render_view().factory_cache(seg)?.get(id).progress(render)`
+//! - **Belts**: `render_view().belt_cache(seg)?.get(belt_id).distances_into(render, &mut scratch)`
 //!
 //! Use [`RenderTick`] for sub-tick interpolation (combines integer tick + fractional component).
-//! Caches use lazy computation - values are synced on wake events and interpolated on query.
+//! Caches sync on wake events; reads interpolate on query without mutating the cache.
 
 mod active_power_buffer_cache;
 mod belt_cache;
 mod buffer_cache;
+mod commit_batch;
 mod entity_cache;
 mod factory_cache;
 mod fluid_buffer_cache;
 mod fluid_network_cache;
 mod mutation_pump;
 mod render_tick;
+mod render_view;
 mod services;
 pub mod world;
 mod world_mutations;
 
 pub use active_power_buffer_cache::ActivePowerBufferCacheEntry;
-pub use belt_cache::{BeltCacheEntry, LocalBeltCache};
+pub use belt_cache::{BeltCacheEntry, DisplayAt, LocalBeltCache};
+pub use commit_batch::{CommitBatch, SimTickResult};
 pub use entity_cache::EntityCache;
 pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
 pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry};
 pub use render_tick::RenderTick;
+pub use render_view::RenderView;
 pub use services::ClientServices;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
 use world_mutations::ClientRequestBookkeeping;
@@ -310,29 +324,28 @@ pub enum ClientOutput {
     RequestResync { at_tick: Ticks, local_checksum: u64 },
 }
 
-/// Synchronous client simulation state machine.
-///
-/// This runs local simulation of assigned segments and syncs with the server
-/// using lockstep tick synchronization. It is transport-agnostic.
-pub struct ClientSubsystem {
-    /// Rendering and observation services.
-    services: ClientServices,
+/// Sim-only state carried alongside the `Universe` inside
+/// [`NetworkedClient`]. Does **not** own the render caches — those live on
+/// [`ClientServices`] as a sibling field so Phase 1 (sim advance) can mutate
+/// `SimState` + `Universe` without touching the render caches that Phase 2
+/// (apply commits) and Phase 3 (render reads) need.
+pub struct SimState {
     /// Current state.
-    state: ClientState,
+    pub(crate) state: ClientState,
     /// Segments pending load (networked mode only).
-    pending_segments: Vec<SegmentId>,
-    /// Per-client-subsystem request tracking (pending table, id counter,
+    pub(crate) pending_segments: Vec<SegmentId>,
+    /// Per-sim-state request tracking (pending table, id counter,
     /// scheduled mutations, scheduled power-topology requests) shared by
     /// every wire family. Grouped so downstream facades
     /// ([`ClientWorldMut`], [`crate::WorldMutationClient`]) carry one
     /// lifetime-bound borrow instead of one per field.
-    requests: ClientRequestBookkeeping,
+    pub(crate) requests: ClientRequestBookkeeping,
     /// Set when `handle_tick` detected a checksum mismatch and emitted a
     /// `RequestResync` output. Suppresses further resync requests until a
     /// `UniverseSnapshot` arrives (which clears the flag in
     /// `handle_world_snapshot`). Rate-limit fallback so a persistent
     /// desync can't spam the server.
-    awaiting_resync: bool,
+    pub(crate) awaiting_resync: bool,
     /// The server-assigned identity of this client, if known.
     ///
     /// Networked consumers call [`NetworkedClient::set_client_id`] after
@@ -342,36 +355,34 @@ pub struct ClientSubsystem {
     /// is correct for listen-host (single-client sessions) but risks
     /// cross-client `request_id` false-positives under networked
     /// multi-player — the transport layer SHOULD set it at welcome-time.
-    my_client_id: Option<factory_protocol::ClientId>,
-    /// Scratch buffer reused by [`ClientView::post_tick_sync_impl`] to
-    /// iterate worlds for APB sync without allocating a fresh `Vec` each
-    /// tick. Lives here (not on `ClientView`) because `ClientView` is a
-    /// per-call transient bundle.
-    world_sync_scratch: Vec<WorldId>,
+    pub(crate) my_client_id: Option<factory_protocol::ClientId>,
+    /// Scratch buffer reused by `post_tick_sync` to iterate worlds for APB
+    /// sync without allocating a fresh `Vec` each tick.
+    pub(crate) world_sync_scratch: Vec<WorldId>,
 }
 
-/// Owns a `SimHost` plus a `ClientSubsystem` sidecar. Top-level container
-/// for networked and offline client deployments; sole owner of `Universe` on
-/// the client side.
+/// Owns a [`SimHost`](factory_core::SimHost) + [`SimState`] + [`ClientServices`]
+/// as three disjoint top-level fields. This shape lets [`Self::tick_sim`] (sim
+/// advance) and [`Self::apply_commits`] (cache sync) hold disjoint `&mut`
+/// borrows, and lets render code hold `&ClientServices` via [`Self::render_view`].
 pub struct NetworkedClient {
     host: factory_core::SimHost,
-    client: ClientSubsystem,
+    sim_state: SimState,
+    services: ClientServices,
 }
 
-/// Transient bundle of disjoint `&mut` borrows into a `ClientSubsystem` plus a
-/// `Universe` borrowed from an external `SimHost`. Methods that need to mutate
-/// `Universe` and `ClientSubsystem` fields (caches, scheduled mutations, etc.) at
-/// the same time live here instead of on `ClientSubsystem`, so the borrow
-/// checker can see the two borrows as disjoint fields of the view.
+/// Transient bundle of `&mut Universe + &mut ClientServices` for the few
+/// remaining single-segment cache-sync paths (e.g.
+/// [`ClientView::mutate_segment`] and
+/// [`ClientView::apply_commit_cache_effects`]).
 ///
-/// Constructed by `NetworkedClient::view_mut` (and in the future by
-/// `ListenHost`), which owns the `SimHost` and hands out the `&mut Universe`.
-/// Internal helpers called from multiple `ClientView` methods take disjoint
-/// field parameters directly (`&mut Universe`, `&mut ClientServices`, …) as
-/// free functions to avoid coarse `&mut self` reborrows.
+/// The full three-phase tick path lives on [`NetworkedClient::tick_sim`] /
+/// [`NetworkedClient::apply_commits`] and bypasses `ClientView` entirely.
+/// Constructed by [`NetworkedClient::view_mut`] and by
+/// `factory-host::ListenHost::client_view`.
 pub struct ClientView<'a> {
     universe: &'a mut Universe,
-    client: &'a mut ClientSubsystem,
+    services: &'a mut ClientServices,
 }
 
 impl NetworkedClient {
@@ -379,8 +390,7 @@ impl NetworkedClient {
     pub fn new() -> Self {
         Self {
             host: factory_core::SimHost::new(Universe::new()),
-            client: ClientSubsystem {
-                services: ClientServices::new(),
+            sim_state: SimState {
                 state: ClientState::AwaitingWelcome,
                 pending_segments: Vec::new(),
                 requests: ClientRequestBookkeeping::default(),
@@ -388,6 +398,7 @@ impl NetworkedClient {
                 my_client_id: None,
                 world_sync_scratch: Vec::new(),
             },
+            services: ClientServices::new(),
         }
     }
 
@@ -403,8 +414,7 @@ impl NetworkedClient {
     pub fn new_standalone() -> Self {
         Self {
             host: factory_core::SimHost::new(Universe::new()),
-            client: ClientSubsystem {
-                services: ClientServices::new(),
+            sim_state: SimState {
                 state: ClientState::Running,
                 pending_segments: Vec::new(),
                 requests: ClientRequestBookkeeping::default(),
@@ -412,6 +422,7 @@ impl NetworkedClient {
                 my_client_id: None,
                 world_sync_scratch: Vec::new(),
             },
+            services: ClientServices::new(),
         }
     }
 
@@ -427,28 +438,111 @@ impl NetworkedClient {
     /// standalone/offline tests can leave it unset (single-client
     /// sessions have no cross-client collisions to worry about).
     pub fn set_client_id(&mut self, id: factory_protocol::ClientId) {
-        self.client.my_client_id = Some(id);
+        self.sim_state.my_client_id = Some(id);
     }
 
     /// Returns the server-assigned identity of this client, if set via
     /// [`Self::set_client_id`].
     pub fn client_id(&self) -> Option<factory_protocol::ClientId> {
-        self.client.my_client_id
+        self.sim_state.my_client_id
     }
 
-    /// Returns a transient `ClientView` bundling `&mut Universe` with the sidecar.
+    /// Returns a transient [`ClientView`] for single-segment cache-sync paths.
     pub fn view_mut(&mut self) -> ClientView<'_> {
         ClientView {
             universe: self.host.universe_mut(),
-            client: &mut self.client,
+            services: &mut self.services,
         }
+    }
+
+    /// Phase 3 (render reads): returns a `&self`-flavoured view over the
+    /// render caches for the rendering layer. Disjoint from
+    /// [`Self::tick_sim`] / [`Self::apply_commits`] (both `&mut self`),
+    /// so the borrow checker statically prevents rendering from racing
+    /// with sim advance or cache sync.
+    pub fn render_view(&self) -> RenderView<'_> {
+        RenderView::new(&self.services, self.host.universe())
+    }
+
+    /// Returns disjoint `&mut` borrows of the three top-level fields. Used
+    /// internally and by `factory-host::ListenHost` to thread into Phase 2
+    /// helpers that take the three borrows as separate parameters.
+    pub fn split_mut(
+        &mut self,
+    ) -> (
+        &mut factory_core::SimHost,
+        &mut SimState,
+        &mut ClientServices,
+    ) {
+        (&mut self.host, &mut self.sim_state, &mut self.services)
+    }
+
+    /// Phase 1 (sim advance): drain mutations scheduled at the next tick
+    /// boundary, run `Universe::run`, and collect everything the render
+    /// caches need to learn about into a [`CommitBatch`]. Does **not** touch
+    /// [`ClientServices`] — apply the returned batch via
+    /// [`Self::apply_commits`] to sync caches.
+    pub fn tick_sim(&mut self) -> SimTickResult<ClientOutput> {
+        if !matches!(self.sim_state.state, ClientState::Running) {
+            return SimTickResult {
+                commits: CommitBatch::default(),
+                outputs: vec![],
+            };
+        }
+
+        let mut batch = CommitBatch::default();
+        mutation_pump::apply_scheduled_mutations_impl(
+            self.host.universe_mut(),
+            &mut self.sim_state.requests.scheduled_mutations,
+            &mut self.sim_state.requests.handle_mappings,
+            &mut self.sim_state.requests.handle_mapping_apply_ticks,
+            &mut self.sim_state.requests.request_to_handle,
+            &mut batch,
+        );
+        // Power-topology ops apply in the same pre-tick slot as segment
+        // mutations. Segment mutations first so connect/disconnect ops
+        // can see factories that a segment mutation just added (the
+        // reverse order produces stale-ref warnings).
+        mutation_pump::apply_scheduled_power_topology_impl(
+            self.host.universe_mut(),
+            &mut self.sim_state.requests.scheduled_power_topology,
+            &mut self.sim_state.requests.request_to_handle,
+            &mut batch,
+        );
+
+        let world_run_span =
+            tracing::info_span!("world_run", tick = self.host.universe().current_tick()).entered();
+        self.host.universe_mut().run();
+        world_run_span.exit();
+
+        let tick = self.host.universe().current_tick();
+        SimTickResult {
+            commits: batch,
+            outputs: vec![ClientOutput::TickCompleted { tick }],
+        }
+    }
+
+    /// Phase 2 (apply commits): walk the [`CommitBatch`] produced by
+    /// [`Self::tick_sim`] and sync the render caches. Borrows
+    /// `&Universe + &mut SimState + &mut ClientServices` — disjoint from the
+    /// Phase-1 `&mut Universe + &mut SimState` shape.
+    ///
+    /// Phase 2 holds `&Universe` at the borrow level, but each per-segment
+    /// sync briefly acquires the segment's `Arc<Mutex<Segment>>` via
+    /// interior mutability (factory / fluid-buffer cache resync, post-tick
+    /// `sync_entities`). Future MT designs must serialize Phase 2 against
+    /// any other path that holds the same segment lock.
+    pub fn apply_commits(&mut self, batch: CommitBatch) {
+        let universe = self.host.universe();
+        mutation_pump::apply_commit_batch(universe, &mut self.services, &batch);
+        post_tick_sync(universe, &mut self.sim_state, &mut self.services);
     }
 
     /// Returns a world-scoped read facade (core reads + cache reads). Returns
     /// `None` if `id` is unknown.
     pub fn world(&self, id: WorldId) -> Option<ClientWorldRef<'_>> {
         let core = self.host.universe().world(id)?;
-        Some(ClientWorldRef::new(core, &self.client.services))
+        Some(ClientWorldRef::new(core, &self.services))
     }
 
     /// Returns a world-scoped mutation facade. Returns `None` if `id` is
@@ -462,8 +556,8 @@ impl NetworkedClient {
         let core = self.host.universe_mut().world_mut(id)?;
         Some(ClientWorldMut::new(
             core,
-            &mut self.client.services,
-            &mut self.client.requests,
+            &mut self.services,
+            &mut self.sim_state.requests,
         ))
     }
 
@@ -472,7 +566,7 @@ impl NetworkedClient {
     pub fn observation(&self, id: WorldId) -> Option<ObservationRef<'_>> {
         let universe = self.host.universe();
         universe.world(id)?;
-        Some(ObservationRef::new(&self.client.services, universe, id))
+        Some(ObservationRef::new(&self.services, universe, id))
     }
 
     /// Returns a world-scoped observation mutation facade. Returns `None` if
@@ -480,7 +574,7 @@ impl NetworkedClient {
     pub fn observation_mut(&mut self, id: WorldId) -> Option<ObservationMut<'_>> {
         self.host.universe().world(id)?;
         Some(ObservationMut::new(
-            &mut self.client.services,
+            &mut self.services,
             self.host.universe_mut(),
             id,
         ))
@@ -499,19 +593,19 @@ impl NetworkedClient {
         &mut self.host
     }
 
-    /// Returns a reference to the underlying `ClientSubsystem` sidecar.
-    pub fn sidecar(&self) -> &ClientSubsystem {
-        &self.client
+    /// Returns a reference to the underlying `SimState` sidecar.
+    pub fn sidecar(&self) -> &SimState {
+        &self.sim_state
     }
 
-    /// Returns a mutable reference to the underlying `ClientSubsystem` sidecar.
-    pub fn sidecar_mut(&mut self) -> &mut ClientSubsystem {
-        &mut self.client
+    /// Returns a mutable reference to the underlying `SimState` sidecar.
+    pub fn sidecar_mut(&mut self) -> &mut SimState {
+        &mut self.sim_state
     }
 
     /// Returns the current state.
     pub fn state(&self) -> ClientState {
-        self.client.state.clone()
+        self.sim_state.state.clone()
     }
 
     /// Returns the current simulation tick.
@@ -594,7 +688,7 @@ impl NetworkedClient {
     /// Replaces the stack size configuration.
     ///
     /// Avoids handing out `&mut StackSizeConfig` which would hold a
-    /// `&mut ClientSubsystem` borrow and block `tick()` for the reference's
+    /// `&mut SimState` borrow and block `tick()` for the reference's
     /// lifetime.
     pub fn set_stack_size_config(&mut self, config: StackSizeConfig) {
         self.host.universe_mut().set_stack_size_config(config);
@@ -621,12 +715,12 @@ impl NetworkedClient {
 
     /// Returns a reference to the client services.
     pub fn services(&self) -> &ClientServices {
-        &self.client.services
+        &self.services
     }
 
     /// Returns a mutable reference to the client services.
     pub fn services_mut(&mut self) -> &mut ClientServices {
-        &mut self.client.services
+        &mut self.services
     }
 
     /// Re-syncs render caches for a batch of factories in one world after a
@@ -648,7 +742,7 @@ impl NetworkedClient {
         world: WorldId,
         affected_factories: &[FactoryRef],
     ) {
-        self.client.services.sync_factory_caches_batch(
+        self.services.sync_factory_caches_batch(
             self.host.universe_mut(),
             world,
             affected_factories,
@@ -662,12 +756,8 @@ impl NetworkedClient {
     #[doc(hidden)]
     pub fn sync_apb_cache_after_mutation(&mut self, world: WorldId, id: ActivePowerBufferId) {
         let tick = self.host.universe().current_tick();
-        self.client.services.sync_single_active_power_buffer(
-            world,
-            id,
-            self.host.universe_mut(),
-            tick,
-        );
+        self.services
+            .sync_single_active_power_buffer(world, id, self.host.universe_mut(), tick);
     }
 
     /// Drops the active-power-buffer cache entry for `id` after a core
@@ -675,14 +765,8 @@ impl NetworkedClient {
     /// See [`Self::sync_factory_caches_after_mutation`] for the rationale.
     #[doc(hidden)]
     pub fn drop_apb_cache_after_removal(&mut self, world: WorldId, id: ActivePowerBufferId) {
-        self.client
-            .services
-            .unobserve_active_power_buffer(world, id);
-        if let Some(cache) = self
-            .client
-            .services
-            .active_power_buffer_cache_opt_mut(world)
-        {
+        self.services.unobserve_active_power_buffer(world, id);
+        if let Some(cache) = self.services.active_power_buffer_cache_opt_mut(world) {
             cache.remove(id);
         }
     }
@@ -736,21 +820,21 @@ impl NetworkedClient {
                 handle_id_mappings,
             ),
             ClientInput::Disconnected => {
-                self.client.state = ClientState::Disconnected;
+                self.sim_state.state = ClientState::Disconnected;
                 // Clear the in-flight resync flag so that a reconnected
                 // client doesn't stay stuck in "awaiting resync" from a
                 // previous session.
-                self.client.awaiting_resync = false;
+                self.sim_state.awaiting_resync = false;
                 // Drop every per-session bookkeeping map: handles, ids,
                 // and mappings allocated under the previous session are
                 // not valid against whatever new session reconnects.
                 // Leaving them populated would let `cancel(request_id)`
                 // emit a wire envelope for a handle the server no
                 // longer recognises.
-                self.client.requests.pending.clear();
-                self.client.requests.request_to_handle.clear();
-                self.client.requests.handle_mappings.clear();
-                self.client.requests.handle_mapping_apply_ticks.clear();
+                self.sim_state.requests.pending.clear();
+                self.sim_state.requests.request_to_handle.clear();
+                self.sim_state.requests.handle_mappings.clear();
+                self.sim_state.requests.handle_mapping_apply_ticks.clear();
                 vec![]
             }
         }
@@ -761,11 +845,9 @@ impl NetworkedClient {
     /// Only works when state is `Running`. Returns `TickCompleted` output.
     /// Does not produce `SendTickAck` since there is no server.
     pub fn tick(&mut self) -> Vec<ClientOutput> {
-        if !matches!(self.client.state, ClientState::Running) {
-            return vec![];
-        }
-
-        self.view_mut().tick_local(&[])
+        let result = self.tick_sim();
+        self.apply_commits(result.commits);
+        result.outputs
     }
 
     // === Direct Segment/Network Management (Offline Mode) ===
@@ -878,20 +960,25 @@ impl NetworkedClient {
         // would false-positive against the other's pending map. If
         // `my_client_id` is unset (listen-host / offline), fall back to
         // "any `Client(_)` origin" — correct for single-client sessions.
-        let is_ours = match (scheduled.origin, self.client.my_client_id) {
+        let is_ours = match (scheduled.origin, self.sim_state.my_client_id) {
             (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
                 sender == my_id
             }
             (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
             (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
-        } && self.client.requests.pending.remove(&request_id).is_some();
+        } && self
+            .sim_state
+            .requests
+            .pending
+            .remove(&request_id)
+            .is_some();
 
         // Record the server-allocated handle under our local request_id
         // so `WorldMutationClient::cancel(request_id)` can resolve it.
         // Entries are cleaned up in the apply / rejected / cancelled
         // paths below.
         if is_ours {
-            self.client
+            self.sim_state
                 .requests
                 .request_to_handle
                 .insert(request_id, handle);
@@ -901,14 +988,14 @@ impl NetworkedClient {
         // families and origins; request_id alone would collide across
         // multiple server-origin entries that all carry request_id=0.
         let already_queued = self
-            .client
+            .sim_state
             .requests
             .scheduled_mutations
             .values()
             .any(|v| v.iter().any(|m| m.handle == handle));
         if !already_queued {
             // Queue for application at the scheduled tick
-            self.client
+            self.sim_state
                 .requests
                 .scheduled_mutations
                 .entry(apply_at_tick)
@@ -938,9 +1025,14 @@ impl NetworkedClient {
         // Drop from both maps and surface the rejection if either had it.
         // Bitwise-OR rather than `||` so neither side short-circuits:
         // both removes must run unconditionally.
-        let was_ours = self.client.requests.pending.remove(&request_id).is_some()
+        let was_ours = self
+            .sim_state
+            .requests
+            .pending
+            .remove(&request_id)
+            .is_some()
             | self
-                .client
+                .sim_state
                 .requests
                 .request_to_handle
                 .remove(&request_id)
@@ -966,29 +1058,34 @@ impl NetworkedClient {
 
         // Strict origin match — see sibling `handle_mutation_scheduled`
         // for rationale.
-        let is_ours = match (scheduled.origin, self.client.my_client_id) {
+        let is_ours = match (scheduled.origin, self.sim_state.my_client_id) {
             (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
                 sender == my_id
             }
             (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
             (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
-        } && self.client.requests.pending.remove(&request_id).is_some();
+        } && self
+            .sim_state
+            .requests
+            .pending
+            .remove(&request_id)
+            .is_some();
 
         if is_ours {
-            self.client
+            self.sim_state
                 .requests
                 .request_to_handle
                 .insert(request_id, handle);
         }
 
         let already_queued = self
-            .client
+            .sim_state
             .requests
             .scheduled_power_topology
             .values()
             .any(|v| v.iter().any(|m| m.handle == handle));
         if !already_queued {
-            self.client
+            self.sim_state
                 .requests
                 .scheduled_power_topology
                 .entry(apply_at_tick)
@@ -1013,14 +1110,14 @@ impl NetworkedClient {
         // Drop the request_id → handle mapping so `cancel(request_id)`
         // reports `UnknownRequestId` for an entry that's terminally
         // cancelled.
-        self.client
+        self.sim_state
             .requests
             .request_to_handle
             .retain(|_, h| *h != handle);
 
         // Find the handle in the segment-scheduled queue and remove it.
         let mutation_tick =
-            self.client
+            self.sim_state
                 .requests
                 .scheduled_mutations
                 .iter()
@@ -1029,21 +1126,21 @@ impl NetworkedClient {
                 });
         if let Some(tick) = mutation_tick {
             let entries = self
-                .client
+                .sim_state
                 .requests
                 .scheduled_mutations
                 .get_mut(&tick)
                 .unwrap();
             entries.retain(|m| m.handle != handle);
             if entries.is_empty() {
-                self.client.requests.scheduled_mutations.remove(&tick);
+                self.sim_state.requests.scheduled_mutations.remove(&tick);
             }
             return vec![ClientOutput::MutationCancelled { handle, reason }];
         }
 
         // Not in segment queue — scan power-topology queue.
         let power_tick = self
-            .client
+            .sim_state
             .requests
             .scheduled_power_topology
             .iter()
@@ -1052,14 +1149,17 @@ impl NetworkedClient {
             });
         if let Some(tick) = power_tick {
             let entries = self
-                .client
+                .sim_state
                 .requests
                 .scheduled_power_topology
                 .get_mut(&tick)
                 .unwrap();
             entries.retain(|r| r.handle != handle);
             if entries.is_empty() {
-                self.client.requests.scheduled_power_topology.remove(&tick);
+                self.sim_state
+                    .requests
+                    .scheduled_power_topology
+                    .remove(&tick);
             }
             return vec![ClientOutput::MutationCancelled { handle, reason }];
         }
@@ -1095,9 +1195,14 @@ impl NetworkedClient {
 
         // See `handle_mutation_rejected` for the two arrival shapes and
         // why both maps must be drained.
-        let was_ours = self.client.requests.pending.remove(&request_id).is_some()
+        let was_ours = self
+            .sim_state
+            .requests
+            .pending
+            .remove(&request_id)
+            .is_some()
             | self
-                .client
+                .sim_state
                 .requests
                 .request_to_handle
                 .remove(&request_id)
@@ -1130,9 +1235,9 @@ impl NetworkedClient {
         *self.host.universe_mut() = Universe::from_snapshot(snapshot);
 
         // Queue pending mutations for future application
-        self.client.requests.scheduled_mutations.clear();
+        self.sim_state.requests.scheduled_mutations.clear();
         for mutation in pending_mutations {
-            self.client
+            self.sim_state
                 .requests
                 .scheduled_mutations
                 .entry(mutation.apply_at_tick)
@@ -1142,9 +1247,9 @@ impl NetworkedClient {
         // Queue pending power-topology requests for future application,
         // keyed by the server's `apply_at_tick` so client + server apply
         // the same op batch at the same tick after resync.
-        self.client.requests.scheduled_power_topology.clear();
+        self.sim_state.requests.scheduled_power_topology.clear();
         for req in pending_power_topology {
-            self.client
+            self.sim_state
                 .requests
                 .scheduled_power_topology
                 .entry(req.apply_at_tick)
@@ -1158,8 +1263,8 @@ impl NetworkedClient {
         // state was rebuilt from scratch by the snapshot, so a later
         // `cancel(request_id)` against a leftover entry would target a
         // handle the snapshot intentionally discarded.
-        self.client.requests.pending.clear();
-        self.client.requests.request_to_handle.clear();
+        self.sim_state.requests.pending.clear();
+        self.sim_state.requests.request_to_handle.clear();
         // Reset the cross-batch-ref mirror to exactly the handles the
         // server ships as reachable from `pending_mutations` —
         // anything else is pre-snapshot and unreachable. Use the
@@ -1167,15 +1272,15 @@ impl NetworkedClient {
         // entry sits at the freshest edge of the liveness-timeout
         // retention window (they get GC'd the same way post-apply
         // entries do, no special-casing needed).
-        self.client.requests.handle_mappings.clear();
-        self.client.requests.handle_mapping_apply_ticks.clear();
+        self.sim_state.requests.handle_mappings.clear();
+        self.sim_state.requests.handle_mapping_apply_ticks.clear();
         let snapshot_tick = self.host.universe().current_tick();
         for (handle, mappings) in handle_id_mappings {
-            self.client
+            self.sim_state
                 .requests
                 .handle_mappings
                 .insert(handle, mappings);
-            self.client
+            self.sim_state
                 .requests
                 .handle_mapping_apply_ticks
                 .insert(handle, snapshot_tick);
@@ -1184,35 +1289,35 @@ impl NetworkedClient {
         // Snapshot delivery clears any in-flight resync request: the local
         // universe is now authoritative and the next checksum comparison
         // starts from a clean slate.
-        self.client.awaiting_resync = false;
+        self.sim_state.awaiting_resync = false;
 
         // Clear and rebuild render caches for the new universe state
-        self.client.services = ClientServices::new();
+        self.services = ClientServices::new();
 
         // Clear pending segment loads (snapshot replaces the LoadSegment flow)
-        self.client.pending_segments.clear();
+        self.sim_state.pending_segments.clear();
 
-        self.client.state = ClientState::Running;
+        self.sim_state.state = ClientState::Running;
         vec![ClientOutput::Ready]
     }
 
     fn handle_welcome(&mut self, assigned_segments: Vec<SegmentId>) -> Vec<ClientOutput> {
-        self.client.pending_segments = assigned_segments;
-        self.client.state = ClientState::LoadingSegments {
+        self.sim_state.pending_segments = assigned_segments;
+        self.sim_state.state = ClientState::LoadingSegments {
             loaded: 0,
-            total: self.client.pending_segments.len(),
+            total: self.sim_state.pending_segments.len(),
         };
 
         info!(
             "Received welcome with {} segments",
-            self.client.pending_segments.len()
+            self.sim_state.pending_segments.len()
         );
 
         // Request first segment (or go directly to Ready if none)
-        if let Some(&segment_id) = self.client.pending_segments.first() {
+        if let Some(&segment_id) = self.sim_state.pending_segments.first() {
             vec![ClientOutput::NeedSegment { segment_id }]
         } else {
-            self.client.state = ClientState::Running;
+            self.sim_state.state = ClientState::Running;
             vec![ClientOutput::Ready]
         }
     }
@@ -1234,21 +1339,23 @@ impl NetworkedClient {
         }
 
         // Remove from pending
-        self.client.pending_segments.retain(|&id| id != segment_id);
+        self.sim_state
+            .pending_segments
+            .retain(|&id| id != segment_id);
 
         // Update state
-        if let ClientState::LoadingSegments { loaded, total } = &mut self.client.state {
+        if let ClientState::LoadingSegments { loaded, total } = &mut self.sim_state.state {
             *loaded += 1;
             info!("Loaded segment {:?} ({}/{})", segment_id, *loaded, *total);
         }
 
         // Request next or transition to Running
-        if let Some(&next_segment) = self.client.pending_segments.first() {
+        if let Some(&next_segment) = self.sim_state.pending_segments.first() {
             vec![ClientOutput::NeedSegment {
                 segment_id: next_segment,
             }]
         } else {
-            self.client.state = ClientState::Running;
+            self.sim_state.state = ClientState::Running;
             vec![ClientOutput::Ready]
         }
     }
@@ -1261,11 +1368,21 @@ impl NetworkedClient {
         power_topology_applied: Vec<AppliedPowerTopology>,
         world_checksums: Arc<[(WorldId, u64)]>,
     ) -> Vec<ClientOutput> {
-        if !matches!(self.client.state, ClientState::Running) {
+        if !matches!(self.sim_state.state, ClientState::Running) {
             return vec![];
         }
 
-        let mut outputs = self.view_mut().tick_local(&incoming_flights);
+        // TODO(netcode): apply incoming_flights to the local universe
+        // before running the tick. Carried through today but not wired.
+        let _ = incoming_flights;
+
+        let SimTickResult {
+            commits,
+            outputs: mut tick_outputs,
+        } = self.tick_sim();
+        self.apply_commits(commits);
+        let mut outputs: Vec<ClientOutput> = Vec::new();
+        outputs.append(&mut tick_outputs);
 
         // Cross-check every authoritative `AppliedMutation.id_mappings`
         // against the entry the client locally built in
@@ -1279,7 +1396,7 @@ impl NetworkedClient {
         // bad state time to propagate via cross-batch refs).
         let mut id_mapping_drift = false;
         for applied in &mutations_applied {
-            let Some(local) = self.client.requests.handle_mappings.get(&applied.handle) else {
+            let Some(local) = self.sim_state.requests.handle_mappings.get(&applied.handle) else {
                 // Client skipped inserting (apply failure locally) —
                 // that's surfaced via the shared cross-batch resolver
                 // on later batches as `UnresolvedHandle`. No extra
@@ -1294,10 +1411,10 @@ impl NetworkedClient {
                 id_mapping_drift = true;
             }
         }
-        if id_mapping_drift && !self.client.awaiting_resync {
+        if id_mapping_drift && !self.sim_state.awaiting_resync {
             let at_tick = self.host.universe().current_tick();
             let local_checksum = self.host.universe().state_hash();
-            self.client.awaiting_resync = true;
+            self.sim_state.awaiting_resync = true;
             outputs.push(ClientOutput::RequestResync {
                 at_tick,
                 local_checksum,
@@ -1320,7 +1437,7 @@ impl NetworkedClient {
         // resync requests (via `awaiting_resync`) until a `UniverseSnapshot`
         // arrives and clears the flag, so a persistent mismatch can't spam
         // the server.
-        if !world_checksums.is_empty() && !self.client.awaiting_resync {
+        if !world_checksums.is_empty() && !self.sim_state.awaiting_resync {
             // For now, single default world — compare the first checksum
             let local_hash = self.host.universe().state_hash();
             for &(world_id, server_hash) in world_checksums.iter() {
@@ -1331,7 +1448,7 @@ impl NetworkedClient {
                          local={:016x}, server={:016x}; requesting resync",
                         at_tick, world_id, local_hash, server_hash
                     );
-                    self.client.awaiting_resync = true;
+                    self.sim_state.awaiting_resync = true;
                     outputs.push(ClientOutput::RequestResync {
                         at_tick,
                         local_checksum: local_hash,
@@ -1350,7 +1467,7 @@ impl NetworkedClient {
         // snapshot is lost, and the first post-snapshot ack (after
         // handle_world_snapshot clears the flag) is the genuine signal
         // that the client is back in sync.
-        if !self.client.awaiting_resync {
+        if !self.sim_state.awaiting_resync {
             outputs.push(ClientOutput::SendTickAck {
                 tick: self.current_tick(),
             });
@@ -1367,12 +1484,10 @@ impl Default for NetworkedClient {
 }
 
 impl<'a> ClientView<'a> {
-    /// Constructs a `ClientView` from disjoint borrows. Used by
-    /// `NetworkedClient::view_mut` and by `factory-host::ListenHost` to run
-    /// client-side cache sync against a universe borrowed from an external
-    /// `SimHost`.
-    pub fn new(universe: &'a mut Universe, client: &'a mut ClientSubsystem) -> Self {
-        Self { universe, client }
+    /// Constructs a `ClientView` from disjoint `&mut Universe` and
+    /// `&mut ClientServices` borrows.
+    pub fn new(universe: &'a mut Universe, services: &'a mut ClientServices) -> Self {
+        Self { universe, services }
     }
 
     /// Mutates a segment and synchronizes render caches in a single step.
@@ -1394,7 +1509,7 @@ impl<'a> ClientView<'a> {
             };
             mutation_pump::apply_commit_cache_effects_impl(
                 self.universe,
-                &mut self.client.services,
+                self.services,
                 segment_id,
                 commit,
             );
@@ -1409,88 +1524,43 @@ impl<'a> ClientView<'a> {
     pub fn apply_commit_cache_effects(&mut self, segment_id: SegmentId, commit: &CommitResult) {
         mutation_pump::apply_commit_cache_effects_impl(
             self.universe,
-            &mut self.client.services,
+            self.services,
             segment_id,
             commit,
         );
     }
+}
 
-    /// Runs one local simulation tick and syncs render caches.
-    ///
-    /// Used by `NetworkedClient::tick` / `process(ReceiveTick)`. Listen-host
-    /// mode uses `post_tick_sync` instead (no local universe run).
-    pub fn tick_local(
-        &mut self,
-        // TODO(netcode): apply incoming drone flights to the local universe
-        // before running the tick. Intentionally unused today — the
-        // networked handle_tick path already carries these but the apply
-        // logic is not wired up yet.
-        _incoming_flights: &[DroneFlightSchedule],
-    ) -> Vec<ClientOutput> {
-        mutation_pump::apply_scheduled_mutations_impl(
-            self.universe,
-            &mut self.client.services,
-            &mut self.client.requests.scheduled_mutations,
-            &mut self.client.requests.handle_mappings,
-            &mut self.client.requests.handle_mapping_apply_ticks,
-            &mut self.client.requests.request_to_handle,
-        );
-        // Power-topology ops apply in the same pre-tick slot as segment
-        // mutations. Segment mutations first so connect/disconnect ops
-        // can see factories that a segment mutation just added (the
-        // reverse order produces stale-ref warnings).
-        mutation_pump::apply_scheduled_power_topology_impl(
-            self.universe,
-            &mut self.client.services,
-            &mut self.client.requests.scheduled_power_topology,
-            &mut self.client.requests.request_to_handle,
-        );
-
-        let world_run_span =
-            tracing::info_span!("world_run", tick = self.universe.current_tick()).entered();
-        self.universe.run();
-        world_run_span.exit();
-
-        self.post_tick_sync_impl();
-
-        let tick = self.universe.current_tick();
-        vec![ClientOutput::TickCompleted { tick }]
-    }
-
-    /// Sync render caches against current universe state without advancing the
-    /// universe. For listen-host mode where the server already ticked the universe.
-    pub fn post_tick_sync(&mut self) -> Vec<ClientOutput> {
-        self.post_tick_sync_impl();
-        let tick = self.universe.current_tick();
-        vec![ClientOutput::TickCompleted { tick }]
-    }
-
-    fn post_tick_sync_impl(&mut self) {
-        let sync_span = tracing::info_span!("sync_entities").entered();
-        for segment_id in self.universe.segment_ids() {
-            if let Some(segment_arc) = self.universe.segment(segment_id) {
-                let segment = segment_arc.lock().expect("segment lock poisoned");
-                self.client
-                    .services
-                    .sync_entities(&segment, segment.current_tick());
-            }
+/// Phase 2 post-apply sync: refresh caches whose state is not driven by
+/// individual [`CommitResult`]s but by whole-universe end-of-tick state
+/// (per-segment entity sync + per-world APB / fluid-network-pool sync).
+/// Called from [`NetworkedClient::apply_commits`] and
+/// `factory_host::ListenHost::apply_commits` after the per-commit cache
+/// effects have been applied.
+///
+/// Borrows `&Universe + &mut SimState + &mut ClientServices`. `&mut SimState`
+/// is only needed for `world_sync_scratch` buffer reuse; `&Universe` suffices
+/// for every read.
+pub(crate) fn post_tick_sync(
+    universe: &Universe,
+    sim_state: &mut SimState,
+    services: &mut ClientServices,
+) {
+    let sync_span = tracing::info_span!("sync_entities").entered();
+    for segment_id in universe.segment_ids() {
+        if let Some(segment_arc) = universe.segment(segment_id) {
+            let segment = segment_arc.lock().expect("segment lock poisoned");
+            services.sync_entities(&segment, segment.current_tick());
         }
-        let tick = self.universe.current_tick();
-        // Reuse the scratch buffer so this hot path allocates zero per tick.
-        // `world_sync_scratch` is a disjoint field from `services`; the
-        // borrow checker sees them as independent mut borrows.
-        self.client.world_sync_scratch.clear();
-        self.client
-            .world_sync_scratch
-            .extend(self.universe.worlds_iter().map(|(id, _)| id));
-        for &world_id in &self.client.world_sync_scratch {
-            self.client
-                .services
-                .sync_active_power_buffers(self.universe, world_id, tick);
-            self.client
-                .services
-                .sync_fluid_network_pools(self.universe, world_id, tick);
-        }
-        sync_span.exit();
     }
+    let tick = universe.current_tick();
+    sim_state.world_sync_scratch.clear();
+    sim_state
+        .world_sync_scratch
+        .extend(universe.worlds_iter().map(|(id, _)| id));
+    for &world_id in &sim_state.world_sync_scratch {
+        services.sync_active_power_buffers(universe, world_id, tick);
+        services.sync_fluid_network_pools(universe, world_id, tick);
+    }
+    sync_span.exit();
 }

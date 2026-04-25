@@ -765,7 +765,7 @@ impl ClientServices {
     /// `factories` is empty.
     pub fn sync_factory_caches_batch(
         &mut self,
-        universe: &mut Universe,
+        universe: &Universe,
         world_id: WorldId,
         factories: &[FactoryRef],
     ) {

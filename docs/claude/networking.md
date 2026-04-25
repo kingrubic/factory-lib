@@ -19,7 +19,7 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 |-------|------|
 | **factory-protocol** | Wire format: message types with rkyv serialization |
 | **factory-server** | `ServerSubsystem` / `DedicatedServer` — authoritative simulation, mutation validation, liveness enforcement, client-initiated resync handling |
-| **factory-client** | `ClientSubsystem` / `NetworkedClient` — local simulation, mutation request flow, render caches, checksum-driven desync detection |
+| **factory-client** | `SimState` / `NetworkedClient` — local simulation, mutation request flow, render caches, checksum-driven desync detection |
 | **factory-host** | `ListenHost` — single-process listen-host deployment hosting an in-process local client via a loopback |
 
 ## Design Principles
@@ -209,7 +209,7 @@ The server does not speculate about when a client needs resync. The client knows
 
 ### Desync detection via `world_checksums`
 
-On every `CHECKSUM_INTERVAL_TICKS`-th tick (currently `32`, defined in `factory_core::CHECKSUM_INTERVAL_TICKS`), the server computes a per-World checksum for each assigned world and embeds the `Vec<(WorldId, u64)>` in every outgoing `ServerTick.world_checksums`. Clients hash their local world(s) after `tick_local` and compare against the broadcast:
+On every `CHECKSUM_INTERVAL_TICKS`-th tick (currently `32`, defined in `factory_core::CHECKSUM_INTERVAL_TICKS`), the server computes a per-World checksum for each assigned world and embeds the `Vec<(WorldId, u64)>` in every outgoing `ServerTick.world_checksums`. Clients hash their local world(s) after `tick_sim` and compare against the broadcast:
 
 - Match → nothing happens; the client is deterministically in sync.
 - Mismatch on any World → the client emits `ClientOutput::RequestResync { at_tick, local_checksum }`. The game layer forwards it to the server as `ClientRequestResync { world, at_tick, local_checksum }`. The server ships a fresh `UniverseSnapshot` + the pending-mutation subset for the client's assigned segments, and marks the client `AwaitingResync`. The next ack after the client applies the snapshot transitions it back to `Healthy`.
@@ -238,9 +238,13 @@ ServerInput                             ServerOutput
 
 ## Client (`factory-client`)
 
-### `ClientSubsystem` + `NetworkedClient`
+### `SimState` + `NetworkedClient`
 
-`NetworkedClient { host: SimHost, client: ClientSubsystem }` owns the client-side `SimHost`. `ClientSubsystem` is the sidecar; `ClientView<'a>` is the transient wrapper bundling `&mut Universe` with the sidecar for methods that need both.
+`NetworkedClient { host: SimHost, sim_state: SimState, services: ClientServices }` owns the client-side `SimHost` and exposes the three top-level fields as disjoint `&mut` borrows via `split_mut`. The tick path is split across three phases:
+
+- `tick_sim()` — Phase 1, advances `&mut Universe + &mut SimState`, returns a `CommitBatch`.
+- `apply_commits(batch)` — Phase 2, syncs `&Universe + &mut SimState + &mut ClientServices` with the batch.
+- `render_view()` — Phase 3, returns a `&self` view over the caches plus the universe.
 
 **Constructors:**
 - `NetworkedClient::new()` → starts in `AwaitingWelcome`, processes `ClientInput` events. The standard networked-mode constructor.
@@ -354,10 +358,9 @@ Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved
 
 1. **Stamp liveness** for the in-process local client at `universe.current_tick()`. The loopback never forgets to ack its own client.
 2. **Forward requests** as `ServerInput` events through `server_view().process(...)`, collecting their outputs.
-3. **Run the authoritative tick** via `ServerView::force_tick` with a capturing `cache_sink` that buffers owned `CommitResult` clones.
-4. **Drain commits** into `ClientView::apply_commit_cache_effects` so the client's render caches reflect the server-side mutations.
-5. **Refresh render caches** via `ClientView::post_tick_sync`. No local `Universe::run` — the server already ran it in step 3.
-6. **Translate server outputs** into `LocalClientEvent`s via an exhaustive match on `ServerOutput`. Adding a new `ServerOutput` variant upstream forces a compile-time decision about whether it's observable at the local-client boundary.
+3. **Run the authoritative tick** via `ServerView::force_tick` with capturing `cache_sink` / `power_sink` closures that push directly into a `CommitBatch` (`tick_sim`).
+4. **Apply commits** to the render caches via `NetworkedClient::apply_commits(batch)` — this also runs the post-tick sync (APBs, fluid pools). No local `Universe::run` — the server already ran it in step 3.
+5. **Translate server outputs** into `LocalClientEvent`s via an exhaustive match on `ServerOutput`. Adding a new `ServerOutput` variant upstream forces a compile-time decision about whether it's observable at the local-client boundary.
 
 The in-process local client is registered under `factory_server::LISTEN_HOST_LOCAL_CLIENT = ClientHandle(u64::MAX)` — a reserved constant far from sequential test handles. `ListenHost::add_segment` / `insert_segment` mirror new segments onto the local client's assigned-segment list so gameplay `MutationRequest`s pass the server's ownership check without any explicit `AssignClient` plumbing.
 

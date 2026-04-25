@@ -72,7 +72,7 @@ See [docs/claude/client-integration.md](docs/claude/client-integration.md) for t
 ## Layer Hierarchy
 
 ```
-ClientSubsystem / ListenHost  ← Game engine integration, rendering caches
+SimState / ListenHost  ← Game engine integration, rendering caches
          │
          ▼
      Universe                 ← Session-level: research, drone networks, registries, current_tick
@@ -94,7 +94,7 @@ Game clients interact through `factory-client` (remote) or `factory-host` (liste
 | [factory-core](crates/factory-core/) | Deterministic simulation: `Universe`, `World`, `Segment`; factories, belts, routers, power, fluid, drones. Owns `SimHost`. |
 | [factory-protocol](crates/factory-protocol/) | Wire messages (rkyv): `MutationRequest`, `ServerTick`, `UniverseSnapshot`, `ScheduledMutationHandle`, … |
 | [factory-server](crates/factory-server/) | `ServerSubsystem` (bare) + `DedicatedServer` (`SimHost` + `ServerSubsystem`) — authoritative simulation, mutation scheduling, liveness, resync. |
-| [factory-client](crates/factory-client/) | `NetworkedClient` (`SimHost` + `ClientSubsystem`) — transport-agnostic client: state machine, render caches, per-world facades. |
+| [factory-client](crates/factory-client/) | `NetworkedClient` (`SimHost` + `SimState`) — transport-agnostic client: state machine, render caches, per-world facades. |
 | [factory-host](crates/factory-host/) | `ListenHost` — single-process deployment composing `NetworkedClient` + bare `ServerSubsystem` against one shared `SimHost`. |
 
 Every deployment (`DedicatedServer`, `NetworkedClient`, `ListenHost`) holds exactly one `SimHost`. Only one subsystem borrows `&mut Universe` at a time, enforced at compile time via `ClientView` / `ServerView` transient bundles — no locks.

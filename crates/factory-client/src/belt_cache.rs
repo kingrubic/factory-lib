@@ -14,8 +14,9 @@
 //! ```
 //!
 //! This module caches base positions on wake events in Structure-of-Arrays (SoA) layout
-//! for SIMD-friendly batch subtraction. Computed distances are cached and only
-//! recomputed when the render tick changes.
+//! for SIMD-friendly batch subtraction. Per-frame interpolated distances are computed
+//! into a caller-provided scratch buffer via [`BeltCacheEntry::distances_into`] — keeping
+//! reads `&self`-clean so the render path does not need `&mut` on the whole cache tree.
 //!
 //! Items with multiplicity > 1 are expanded into individual entries at adjacent positions,
 //! spaced by `ITEM_SIZE`. This simplifies rendering code by eliminating multiplicity handling.
@@ -31,10 +32,11 @@
 //! // Sync executed belts to cache
 //! belt_cache.sync_executed(&entities.belts, &segment.belts, segment.current_tick());
 //!
-//! // Per-frame: get mutable state and query distances with fractional tick
+//! // Per-frame: reuse a scratch Vec across belts; `distances_into` takes `&self`
 //! let render = RenderTick::new(current_tick, frame_fraction);
-//! if let Some(entry) = belt_cache.get_mut(belt_id) {
-//!     let distances = entry.distances(render);
+//! let mut scratch = Vec::new();
+//! if let Some(entry) = belt_cache.get(belt_id) {
+//!     let distances = entry.distances_into(render, &mut scratch);
 //!     let item_types = entry.item_types();
 //!
 //!     for i in 0..entry.num_stacks() {
@@ -55,7 +57,9 @@ use crate::RenderTick;
 /// Per-belt cache of item positions for efficient rendering.
 ///
 /// Uses Structure-of-Arrays (SoA) layout for SIMD-friendly distance computation.
-/// Distances are cached and only recomputed when the render tick changes.
+/// Interpolated distances are computed on demand into a caller-provided scratch
+/// buffer via [`Self::distances_into`] — the entry itself holds only the base
+/// (post-sync) state, keeping all readers `&self`-flavoured.
 ///
 /// Items with multiplicity > 1 from the source `Belt` are expanded into separate
 /// entries at adjacent positions (spaced by `ITEM_SIZE`), simplifying rendering code.
@@ -95,10 +99,6 @@ pub struct BeltCacheEntry {
     last_synced_run_gen: u64,
     /// Last synced `direct_access_gen` from Belt. Mismatch forces full rescan.
     last_synced_direct_access_gen: u64,
-
-    // Cached computed distances (populated lazily)
-    cached_render: RenderTick,
-    cached_distances: Vec<u32>,
 }
 
 impl BeltCacheEntry {
@@ -116,8 +116,6 @@ impl BeltCacheEntry {
             start_idx: 0,
             last_synced_run_gen: u64::MAX,
             last_synced_direct_access_gen: u64::MAX,
-            cached_render: RenderTick::default(),
-            cached_distances: Vec::new(),
         }
     }
 
@@ -193,9 +191,6 @@ impl BeltCacheEntry {
                 self.item_counts.push(pos.item_count);
             }
         }
-
-        // Invalidate cached distances
-        self.cached_render = RenderTick::new(tick.wrapping_sub(1), 0.5);
     }
 
     /// Incremental O(k) sync: advance start_idx for front removals, append adjusted
@@ -248,9 +243,6 @@ impl BeltCacheEntry {
                 item_counts[write_idx] = item_count;
             });
         }
-
-        // Invalidate cached distances
-        self.cached_render = RenderTick::new(tick.wrapping_sub(1), 0.5);
 
         // Compact when dead prefix exceeds half the total array length.
         if self.start_idx > self.base_distances.len() / 2 {
@@ -306,16 +298,32 @@ impl BeltCacheEntry {
         self.base_distances.len() - self.start_idx
     }
 
-    /// Returns computed distances at the given render tick.
+    /// Computes interpolated distances at `render` into the caller-provided `scratch`
+    /// buffer and returns a slice borrow over the written region.
     ///
-    /// Lazily recomputes if the render tick has changed since the last call.
+    /// Takes `&self` — the renderer owns the scratch buffer (reuse across belts is
+    /// encouraged). `scratch` is cleared and repopulated on each call.
     /// The returned slice is contiguous for SIMD-friendly processing.
     /// Supports fractional ticks for smooth sub-tick interpolation.
-    pub fn distances(&mut self, render: RenderTick) -> &[u32] {
-        if render != self.cached_render {
-            self.recompute_distances(render);
+    pub fn distances_into<'a>(&self, render: RenderTick, scratch: &'a mut Vec<u32>) -> &'a [u32] {
+        let active = &self.base_distances[self.start_idx..];
+        scratch.clear();
+        scratch.reserve(active.len());
+
+        let elapsed = render.elapsed_from(self.sync_tick);
+        let offset = (elapsed * self.speed as f32) as u32;
+
+        for (i, &base) in active.iter().enumerate() {
+            let moved = base.saturating_sub(offset);
+            let clamped = if i == 0 {
+                moved
+            } else {
+                moved.max(scratch[i - 1] + ITEM_SIZE as u32)
+            };
+            scratch.push(clamped);
         }
-        &self.cached_distances
+
+        scratch.as_slice()
     }
 
     /// Returns the item types slice (offset by start_idx).
@@ -332,79 +340,84 @@ impl BeltCacheEntry {
     pub fn base_distances(&self) -> &[u32] {
         &self.base_distances[self.start_idx..]
     }
-
-    /// Recomputes cached distances for the given render tick.
-    ///
-    /// Each item moves forward by `elapsed * speed`, but is clamped so it cannot
-    /// overlap the item in front of it (minimum spacing = `ITEM_SIZE`). This
-    /// produces smooth compression of trailing items toward the front group on
-    /// stalled belts, while behaving identically to simple subtraction on
-    /// freely-flowing belts where the constraints are non-binding.
-    fn recompute_distances(&mut self, render: RenderTick) {
-        let active = &self.base_distances[self.start_idx..];
-        self.cached_distances.clear();
-        self.cached_distances.reserve(active.len());
-
-        let elapsed = render.elapsed_from(self.sync_tick);
-        let offset = (elapsed * self.speed as f32) as u32;
-
-        for (i, &base) in active.iter().enumerate() {
-            let moved = base.saturating_sub(offset);
-            let clamped = if i == 0 {
-                moved
-            } else {
-                moved.max(self.cached_distances[i - 1] + ITEM_SIZE as u32)
-            };
-            self.cached_distances.push(clamped);
-        }
-
-        self.cached_render = render;
-    }
 }
 
-/// Displays the belt's cached state as ASCII art.
+/// Displays the belt's state at its sync tick as ASCII art.
 ///
 /// The format is: `F<[ _ _ _ _ _ _ _ _ ]` where:
 /// - `F<` indicates the front (output) direction
 /// - `_` represents an empty slot
 /// - Item types are shown using characters from [`Belt::item_type_char`]
 ///
-/// Shows the state at the last cached tick. Call `distances(render)` first
-/// if you need to display a specific tick.
+/// Shows positions at [`BeltCacheEntry::sync_tick`] (no interpolation). For
+/// interpolation at a specific render tick, use [`BeltCacheEntry::display_at`].
 ///
 /// # Examples
 ///
 /// ```ignore
 /// let mut entry = BeltCacheEntry::new(belt_id);
 /// entry.sync(&belt, 100);
-/// // Compute distances at tick 105
-/// entry.distances(RenderTick::at_tick(105));
-/// // Display the cached state
 /// println!("{}", entry);
 /// // Output: "F<[ * _ + _ _ _ _ _ ]"
 /// ```
 impl fmt::Display for BeltCacheEntry {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let num_slots = (self.length as u32 / ITEM_SIZE as u32) as usize;
-        let mut slots: Vec<char> = vec!['_'; num_slots];
-
-        // Fill in items at their cached positions (use offset-aware accessor)
-        let types = self.item_types();
-        for (i, &distance) in self.cached_distances.iter().enumerate() {
-            let slot_idx = (distance / ITEM_SIZE as u32) as usize;
-            if slot_idx < num_slots {
-                let char_for_item = Belt::item_type_char(types[i]);
-                slots[slot_idx] = char_for_item;
-            }
-        }
-
-        // Build the ASCII art string
-        write!(f, "F<[")?;
-        for c in &slots {
-            write!(f, " {}", c)?;
-        }
-        write!(f, " ]")
+        fmt_belt_ascii(f, self, self.base_distances())
     }
+}
+
+/// Wrapper returned by [`BeltCacheEntry::display_at`] that renders the belt's
+/// ASCII art at a specific [`RenderTick`] (with interpolation).
+///
+/// **Debug / test convenience.** The `Display` impl allocates a fresh `Vec`
+/// per format call; production rendering should use
+/// [`BeltCacheEntry::distances_into`] with a reusable scratch buffer.
+pub struct DisplayAt<'a> {
+    entry: &'a BeltCacheEntry,
+    render: RenderTick,
+}
+
+impl fmt::Display for DisplayAt<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut scratch = Vec::new();
+        let distances = self.entry.distances_into(self.render, &mut scratch);
+        fmt_belt_ascii(f, self.entry, distances)
+    }
+}
+
+impl BeltCacheEntry {
+    /// Returns a value whose [`Display`](fmt::Display) impl renders the belt
+    /// ASCII at the given render tick (with interpolation).
+    pub fn display_at(&self, render: RenderTick) -> DisplayAt<'_> {
+        DisplayAt {
+            entry: self,
+            render,
+        }
+    }
+}
+
+fn fmt_belt_ascii(
+    f: &mut fmt::Formatter<'_>,
+    entry: &BeltCacheEntry,
+    distances: &[u32],
+) -> fmt::Result {
+    let num_slots = (entry.length as u32 / ITEM_SIZE as u32) as usize;
+    let mut slots: Vec<char> = vec!['_'; num_slots];
+
+    let types = entry.item_types();
+    for (i, &distance) in distances.iter().enumerate() {
+        let slot_idx = (distance / ITEM_SIZE as u32) as usize;
+        if slot_idx < num_slots {
+            let char_for_item = Belt::item_type_char(types[i]);
+            slots[slot_idx] = char_for_item;
+        }
+    }
+
+    write!(f, "F<[")?;
+    for c in &slots {
+        write!(f, " {}", c)?;
+    }
+    write!(f, " ]")
 }
 
 impl Default for BeltCacheEntry {
@@ -421,8 +434,6 @@ impl Default for BeltCacheEntry {
             start_idx: 0,
             last_synced_run_gen: u64::MAX,
             last_synced_direct_access_gen: u64::MAX,
-            cached_render: RenderTick::default(),
-            cached_distances: Vec::new(),
         }
     }
 }
@@ -531,9 +542,8 @@ impl LocalBeltCache {
         self.belts.get(&belt_id)
     }
 
-    /// Get cached entry for a belt (mutable).
-    ///
-    /// Use this to call `distances(render)` which may recompute cached values.
+    /// Get cached entry for a belt (mutable). Prefer [`Self::get`] for read-only
+    /// access — [`BeltCacheEntry::distances_into`] is `&self`-clean.
     pub fn get_mut(&mut self, belt_id: BeltId) -> Option<&mut BeltCacheEntry> {
         self.belts.get_mut(&belt_id)
     }
@@ -557,6 +567,13 @@ mod tests {
     use factory_core::logistics::SlotLimitConfig;
     use factory_core::logistics::buffer::BufferFilter;
     use factory_types::{ITEM_SIZE, SlotLimitConfigId};
+
+    /// Test helper: owned `Vec` wrapper around the scratch-taking `distances_into`.
+    fn distances(entry: &BeltCacheEntry, render: RenderTick) -> Vec<u32> {
+        let mut scratch = Vec::new();
+        entry.distances_into(render, &mut scratch);
+        scratch
+    }
 
     fn make_test_belt() -> Belt {
         let mut belt = Belt::new(ITEM_SIZE as BeltDistance * 10, ITEM_SIZE as BeltSpeed); // length=1280, speed=128
@@ -593,11 +610,11 @@ mod tests {
         let base_distance = entry.base_distances()[0];
 
         // At sync tick, distances should match base
-        let distances_at_sync = entry.distances(RenderTick::at_tick(100));
+        let distances_at_sync = distances(entry, RenderTick::at_tick(100));
         assert_eq!(distances_at_sync[0], base_distance);
 
         // After 5 ticks, items should have moved by 5 * speed
-        let distances_at_105 = entry.distances(RenderTick::at_tick(105));
+        let distances_at_105 = distances(entry, RenderTick::at_tick(105));
         let expected_offset = 5 * ITEM_SIZE as u32;
         assert_eq!(
             distances_at_105[0],
@@ -617,7 +634,7 @@ mod tests {
         let base_distance = entry.base_distances()[0];
 
         // At tick 105.5, items should have moved by 5.5 * speed
-        let distances = entry.distances(RenderTick::new(105, 0.5));
+        let distances = distances(entry, RenderTick::new(105, 0.5));
         let expected_offset = (5.5 * ITEM_SIZE as f32) as u32;
         assert_eq!(distances[0], base_distance.saturating_sub(expected_offset));
     }
@@ -659,30 +676,27 @@ mod tests {
     }
 
     #[test]
-    fn distances_caches_computation() {
+    fn distances_deterministic_and_tick_sensitive() {
         let belt = make_test_belt();
         let belt_id = BeltId::new(0);
 
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let entry = cache.get_mut(belt_id).expect("belt should be cached");
+        let entry = cache.get(belt_id).expect("belt should be cached");
 
-        // First call computes
+        // Same tick → identical result.
         let render = RenderTick::at_tick(101);
-        let _ = entry.distances(render);
-
-        // Second call with same tick should return cached result
-        let distances1 = entry.distances(render).to_vec();
-        let distances2 = entry.distances(render).to_vec();
+        let distances1 = distances(entry, render);
+        let distances2 = distances(entry, render);
         assert_eq!(distances1, distances2);
 
-        // Different tick should recompute (use tick 102, item still has space to move)
-        let distances3 = entry.distances(RenderTick::at_tick(102)).to_vec();
+        // Different tick → different positions (item still has space to move).
+        let distances3 = distances(entry, RenderTick::at_tick(102));
         assert_ne!(distances1, distances3);
 
-        // Different fraction should also recompute (use tick 102.5)
-        let distances4 = entry.distances(RenderTick::new(102, 0.5)).to_vec();
+        // Different sub-tick fraction → different positions.
+        let distances4 = distances(entry, RenderTick::new(102, 0.5));
         assert_ne!(distances3, distances4);
     }
 
@@ -726,10 +740,8 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let entry = cache.get_mut(belt_id).expect("belt should be cached");
+        let entry = cache.get(belt_id).expect("belt should be cached");
 
-        // Compute distances at sync tick, then display should match the belt's display
-        entry.distances(RenderTick::at_tick(100));
         let local_display = entry.to_string();
         let belt_display = belt.to_string();
         assert_eq!(local_display, belt_display);
@@ -752,11 +764,9 @@ mod tests {
         let mut cache = LocalBeltCache::new();
         cache.sync(belt_id, &belt, 100);
 
-        let entry = cache.get_mut(belt_id).expect("belt should be cached");
+        let entry = cache.get(belt_id).expect("belt should be cached");
 
-        // Compute distances at sync tick
-        entry.distances(RenderTick::at_tick(100));
-        // Should display same as belt (first 3 slots filled with '*', last 2 empty)
+        // Display reflects base positions at sync tick.
         assert_eq!(entry.to_string(), "F<[ * * * _ _ ]");
         assert_eq!(entry.to_string(), belt.to_string());
     }
@@ -794,14 +804,14 @@ mod tests {
         assert_eq!(base, vec![0, ITEM_SIZE as u32]);
 
         // Query at future tick - distances should NOT change (stalled)
-        let future_distances = entry.distances(RenderTick::at_tick(200)).to_vec();
+        let future_distances = distances(entry, RenderTick::at_tick(200)).to_vec();
         assert_eq!(
             future_distances, base,
             "stalled belt should maintain positions"
         );
 
         // Query at fractional tick - still stable
-        let frac_distances = entry.distances(RenderTick::new(150, 0.5)).to_vec();
+        let frac_distances = distances(entry, RenderTick::new(150, 0.5)).to_vec();
         assert_eq!(
             frac_distances, base,
             "stalled belt should maintain positions at fractional ticks"
@@ -832,7 +842,7 @@ mod tests {
         let base = entry.base_distances()[0];
 
         // Query at future tick - distance should decrease (normal interpolation)
-        let future_distances = entry.distances(RenderTick::at_tick(105));
+        let future_distances = distances(entry, RenderTick::at_tick(105));
         let expected = base.saturating_sub(5 * ITEM_SIZE as u32);
         assert_eq!(
             future_distances[0], expected,
@@ -883,11 +893,11 @@ mod tests {
         );
 
         // At a future tick, distances should NOT change (stalled)
-        let future = entry.distances(RenderTick::at_tick(200)).to_vec();
+        let future = distances(entry, RenderTick::at_tick(200)).to_vec();
         assert_eq!(future, base, "stalled belt should not interpolate");
 
         // At fractional tick, distances should still NOT change
-        let frac = entry.distances(RenderTick::new(150, 0.75)).to_vec();
+        let frac = distances(entry, RenderTick::new(150, 0.75)).to_vec();
         assert_eq!(
             frac, base,
             "stalled belt should not interpolate at fractional ticks"
@@ -929,11 +939,11 @@ mod tests {
         assert_eq!(base, vec![ITEM_SIZE as u32 * 6, ITEM_SIZE as u32 * 7]);
 
         // After 3 ticks at speed=ITEM_SIZE, items should have moved 3 slots closer
-        let after_3 = entry.distances(RenderTick::at_tick(103)).to_vec();
+        let after_3 = distances(entry, RenderTick::at_tick(103)).to_vec();
         assert_eq!(after_3, vec![ITEM_SIZE as u32 * 3, ITEM_SIZE as u32 * 4]);
 
         // At tick 100.5 (fractional), items should be at 5.5 slots from front
-        let frac = entry.distances(RenderTick::new(100, 0.5)).to_vec();
+        let frac = distances(entry, RenderTick::new(100, 0.5)).to_vec();
         let expected_offset = (0.5 * ITEM_SIZE as f32) as u32;
         assert_eq!(
             frac,
@@ -992,7 +1002,7 @@ mod tests {
         //   Item 1: max(sat_sub(128, 256)=0, 0+128) = 128
         //   Item 2: max(sat_sub(640, 256)=384, 128+128=256) = 384
         //   Item 3: max(sat_sub(768, 256)=512, 384+128=512) = 512
-        let d = entry.distances(RenderTick::at_tick(102)).to_vec();
+        let d = distances(entry, RenderTick::at_tick(102)).to_vec();
         assert_eq!(
             d,
             vec![
@@ -1037,7 +1047,7 @@ mod tests {
         //   Item 0: sat_sub(0, 640) = 0
         //   Item 1: max(sat_sub(384, 640)=0, 0+128) = 128
         //   Item 2: max(sat_sub(896, 640)=256, 128+128=256) = 256
-        let d = entry.distances(RenderTick::at_tick(105)).to_vec();
+        let d = distances(entry, RenderTick::at_tick(105)).to_vec();
         assert_eq!(d, vec![0, ITEM_SIZE as u32, ITEM_SIZE as u32 * 2]);
     }
 
@@ -1068,7 +1078,7 @@ mod tests {
 
         // After 100 ticks (offset far exceeds all base distances):
         // All sat_sub to 0, then clamp to packed [0, IS, 2*IS, 3*IS]
-        let d = entry.distances(RenderTick::at_tick(200)).to_vec();
+        let d = distances(entry, RenderTick::at_tick(200)).to_vec();
         assert_eq!(
             d,
             vec![
@@ -1106,7 +1116,7 @@ mod tests {
         // At tick 101.5 (offset = 1.5 * 128 = 192):
         //   Item 0: sat_sub(0, 192) = 0
         //   Item 1: max(sat_sub(512, 192)=320, 0+128) = 320
-        let d = entry.distances(RenderTick::new(101, 0.5)).to_vec();
+        let d = distances(entry, RenderTick::new(101, 0.5)).to_vec();
         assert_eq!(d[0], 0);
         assert_eq!(d[1], ITEM_SIZE as u32 * 4 - 192); // 512 - 192 = 320
     }
@@ -1139,10 +1149,10 @@ mod tests {
             ITEM_SIZE as u32 * 4,
         ];
 
-        let d = entry.distances(RenderTick::at_tick(200)).to_vec();
+        let d = distances(entry, RenderTick::at_tick(200)).to_vec();
         assert_eq!(d, expected);
 
-        let d = entry.distances(RenderTick::new(150, 0.75)).to_vec();
+        let d = distances(entry, RenderTick::new(150, 0.75)).to_vec();
         assert_eq!(d, expected);
     }
 
@@ -1162,7 +1172,7 @@ mod tests {
         let base = entry.base_distances()[0];
 
         // After 3 ticks: simple subtraction, no clamping needed
-        let d = entry.distances(RenderTick::at_tick(103));
+        let d = distances(entry, RenderTick::at_tick(103));
         assert_eq!(d[0], base.saturating_sub(3 * ITEM_SIZE as u32));
     }
 
@@ -1423,10 +1433,8 @@ mod tests {
         // Get interpolated distances at the current tick
         // At the sync_tick, distances should match base_distances
         let base = entry.base_distances().to_vec();
-        let distances = entry
-            .distances(RenderTick::at_tick(entry.sync_tick()))
-            .to_vec();
-        assert_eq!(distances, base, "at sync tick, distances should match base");
+        let d = distances(&entry, RenderTick::at_tick(entry.sync_tick()));
+        assert_eq!(d, base, "at sync tick, distances should match base");
 
         // Verify positions are plausible: all within belt length, monotonically increasing
         for i in 1..n {
@@ -1565,9 +1573,7 @@ mod tests {
         );
         entry.sync(&belt, 101);
 
-        // Compute distances for display
-        entry.distances(RenderTick::at_tick(101));
-        // Display should not panic and should reflect remaining items
+        // Display should not panic and should reflect remaining items.
         let display = entry.to_string();
         assert!(
             display.starts_with("F<["),

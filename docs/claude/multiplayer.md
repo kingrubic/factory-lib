@@ -116,7 +116,7 @@ For combat (outside the factory `World`), prediction-and-rollback is the standar
 
 Three target deployment shapes, all built on the same `Universe` ownership model (`SimHost` owns `Universe`; `ServerSubsystem` is bare and borrows transiently via `ServerView`):
 
-1. **Local-only single-player client** — `NetworkedClient::new_standalone()`. Test-only shim that ticks `tick_local` directly without going through a server pipeline. Real single-player should use `ListenHost` so the same-process server pipeline is exercised.
+1. **Local-only single-player client** — `NetworkedClient::new_standalone()`. Test-only shim that drives the local sim through `tick_sim` + `apply_commits` directly without going through a server pipeline. Real single-player should use `ListenHost` so the same-process server pipeline is exercised.
 2. **Standalone dedicated server** — `DedicatedServer` in `factory-server`. Owns `SimHost`, accepts `ServerInput::ClientMutation` from remote clients, broadcasts `ServerTick`. No client layer.
 3. **Listen-server (single-process host + local client + remote-client connections)** — `ListenHost` in `factory-host`. Bundles `client: NetworkedClient` (which owns `SimHost`) + `server: ServerSubsystem` (bare). The server borrows `&mut Universe` from the client's host transiently via `ServerView`; the client's local in-process input is routed through `LocalClientRequest` under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, exercising the exact same server pipeline a remote client would.
 

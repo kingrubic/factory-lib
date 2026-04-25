@@ -27,20 +27,29 @@ wraps the core tier with automatic cache invalidation.
 
 ```
 NetworkedClient                    (top-level; the one type GDExtension binds)
-├── host: SimHost                  (sole owner of Universe — Option C, issue #69)
+├── host:      SimHost             (sole owner of Universe — Option C, issue #69)
 │   └── Universe                   (contains N worlds)
 │       └── World { segments, power, ... }   × N
-└── client: ClientSubsystem
-    ├── services: ClientServices   (render caches: factory/belt/buffer/fluid/APB)
-    ├── state:    ClientState
-    ├── pending_requests          ┐
-    ├── scheduled_mutations       ├─ back WorldMutationClient<'_>
-    ├── scheduled_power_topology  │  (reached via ClientWorldMut::mutations)
-    ├── next_request_id           ┘
-    ├── pending_segments
-    ├── awaiting_resync
-    └── world_sync_scratch
+├── sim_state: SimState            (sim-only state; no render caches)
+│   ├── state:    ClientState
+│   ├── pending_requests          ┐
+│   ├── scheduled_mutations       ├─ back WorldMutationClient<'_>
+│   ├── scheduled_power_topology  │  (reached via ClientWorldMut::mutations)
+│   ├── next_request_id           ┘
+│   ├── pending_segments
+│   ├── awaiting_resync
+│   └── world_sync_scratch        (Phase-2 reusable scratch)
+└── services:  ClientServices     (render caches: factory/belt/buffer/fluid/APB)
 ```
+
+The three top-level fields are deliberately disjoint so the three tick
+phases can hold the borrows they need without aliasing:
+
+| Phase                    | Borrows                                              |
+|--------------------------|------------------------------------------------------|
+| 1. `tick_sim`            | `&mut Universe + &mut SimState`                      |
+| 2. `apply_commits`       | `&Universe + &mut SimState + &mut ClientServices`    |
+| 3. `render_view` (read)  | `&Universe + &ClientServices`                        |
 
 ## Facades handed out by `NetworkedClient`
 
@@ -50,14 +59,19 @@ NetworkedClient::
   sole_world() -> Result<WorldId, WorldCountError>        ─ enumeration
   universe() -> &Universe                                 ─ escape hatch
   host() / host_mut()                                     ─ escape hatch
-  services() / services_mut() -> &[mut] ClientServices    ─ escape hatch
+  services() / services_mut() -> &[mut] ClientServices    ─ sync-path access; renderers should prefer render_view()
 
   world(id)           -> Option<ClientWorldRef<'_>>       ┐ per-world,
   world_mut(id)       -> Option<ClientWorldMut<'_>>       │ client tier
   observation(id)     -> Option<ObservationRef<'_>>       │
   observation_mut(id) -> Option<ObservationMut<'_>>       ┘
 
-  view_mut()          -> ClientView<'_>                   ─ pub(crate) internal
+  tick_sim()          -> SimTickResult<ClientOutput>      ─ Phase 1 (sim advance)
+  apply_commits(batch)                                    ─ Phase 2 (cache sync)
+  render_view()       -> RenderView<'_>                   ─ Phase 3 (read-only)
+  split_mut()         -> (&mut SimHost, &mut SimState, &mut ClientServices)
+
+  view_mut()          -> ClientView<'_>                   ─ single-segment cache-sync paths
 ```
 
 `ClientWorldMut::mutations()` returns the `WorldMutationClient<'_>`
@@ -105,7 +119,8 @@ WorldMut<'a> { &mut Universe, WorldId } ◀ composed by ─── ClientWorldMut
 | `ObservationRef`        | client | one world   | `&Universe` + `&ClientServices`                                                      |
 | `ObservationMut`        | client | one world   | `&mut Universe` + `&mut ClientServices`                                              |
 | `WorldMutationClient`   | client | one world   | `&Universe` + `&mut {pending, next_request_id}` + `&{scheduled_mutations, scheduled_power_topology}` |
-| `ClientView`            | client | universe    | `&mut Universe` + `&mut ClientSubsystem` (disjoint-borrow bundle)                    |
+| `RenderView<'a>`        | client | universe    | `&Universe` + `&ClientServices` (Phase 3 — pure `&self`)                             |
+| `ClientView`            | client | universe    | `&mut Universe` + `&mut ClientServices` (single-segment sync paths)                  |
 
 `WorldMutationClient` is reached via
 `ClientWorldMut::mutations()`. Both the segment-mutation and
@@ -114,9 +129,15 @@ power-topology wire families share a single process-global `u64`
 facade holds reborrows of those universe-wide fields while still scoping
 each submitted request to the enclosing world.
 
-`ClientView` is an internal `pub(crate)` disjoint-borrow bundle used by
-`NetworkedClient::process` and `factory-host::ListenHost` for the tick
-pump. Game clients never construct it.
+`RenderView` is the renderer-side facade — `&self` everywhere — produced
+by `client.render_view()` and `host.render_view()`. It is the entry point
+Phase 3 (render reads) uses; it is disjoint from the `&mut self` borrows
+held by `tick_sim` / `apply_commits`, so the borrow checker statically
+prevents rendering from racing with sim advance or cache sync.
+
+`ClientView` is now used only by single-segment cache-sync paths
+(`mutate_segment`, `apply_commit_cache_effects`). The full three-phase
+tick path bypasses it.
 
 ## When to use which
 
@@ -129,6 +150,7 @@ pump. Game clients never construct it.
 | Submit a segment mutation to the server                    | `client.world_mut(w)?.mutations().request_segment(...)` |
 | Submit a power-topology request to the server              | `client.world_mut(w)?.mutations().request_power_topology(...)` |
 | Track pending / scheduled wire requests                    | `client.world_mut(w)?.mutations().pending_count()` etc.  |
+| Render — read interpolated cache state                     | `client.render_view().*`              |
 | Configure universe-wide settings (stack size, slot limits) | `client` directly (flat methods)     |
 | Accumulate or cap research                                 | `client` directly (flat methods)     |
 | Manage drone networks / transport cost configs             | `client` directly (flat methods)     |

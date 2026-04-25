@@ -1,17 +1,24 @@
 //! Integration tests for listen-host (formerly "offline") mode.
 
-use factory_client::{RenderTick, SlotLimitConfig};
+use factory_client::{BeltCacheEntry, RenderTick, SlotLimitConfig};
 use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
+use factory_core::production::FactoryArrays;
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::segment::Segment;
 use factory_host::{ListenHost, LocalClientEvent};
+use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, SegmentId, SlotLimitConfigId};
 
 fn slot_cfg(client: &mut ListenHost, limit: u16) -> SlotLimitConfigId {
     client.add_slot_limit_config(SlotLimitConfig::new(limit))
 }
-use factory_core::production::FactoryArrays;
-use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::segment::Segment;
-use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, SegmentId, SlotLimitConfigId};
+
+/// Test helper: owned `Vec` wrapper around the scratch-taking [`BeltCacheEntry::distances_into`].
+fn compute_distances(entry: &BeltCacheEntry, render: RenderTick) -> Vec<u32> {
+    let mut scratch = Vec::new();
+    entry.distances_into(render, &mut scratch);
+    scratch
+}
 
 /// Assert that a `TickCompleted` event is present in the loopback output.
 fn assert_tick_completed(events: &[LocalClientEvent]) {
@@ -217,12 +224,11 @@ fn belt_observation_sees_items_moving() {
 
     let belt_id = BeltId::new(0);
 
-    // Helper to get current belt display (interpolated cache state)
+    // Helper to get current belt display (interpolated at the given render tick).
     let get_display = |client: &mut ListenHost, tick: u32| -> String {
         let belt_cache = client.services_mut().belt_cache_mut(segment_id).unwrap();
-        let state = belt_cache.get_mut(belt_id).unwrap();
-        state.distances(RenderTick::at_tick(tick));
-        state.to_string()
+        let state = belt_cache.get(belt_id).unwrap();
+        state.display_at(RenderTick::at_tick(tick)).to_string()
     };
 
     // Tick 1-4: Factory is producing, belt is empty
@@ -413,7 +419,7 @@ fn belt_observation_shows_backup_when_full() {
         .belt_cache_mut(segment_id)
         .expect("belt cache exists");
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
-    let distances = state.distances(RenderTick::at_tick(ticks_to_run)).to_vec();
+    let distances = compute_distances(state, RenderTick::at_tick(ticks_to_run)).to_vec();
     let item_types = state.item_types().to_vec();
 
     // Should have at least one position entry
@@ -552,7 +558,7 @@ fn factory_stalls_when_belt_backed_up() {
         .belt_cache_mut(segment_id)
         .expect("cache exists");
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
-    let distances = state.distances(RenderTick::at_tick(ticks_to_run)).to_vec();
+    let distances = compute_distances(state, RenderTick::at_tick(ticks_to_run)).to_vec();
 
     // === CRITICAL: Verify backup starts at the FRONT ===
 
@@ -615,9 +621,8 @@ fn factory_stalls_when_belt_backed_up() {
         .expect("cache exists");
     let state = belt_cache.get_mut(belt_id).expect("belt cached");
     // Each entry is now one item (multiplicity expanded)
-    let final_belt_items = state
-        .distances(RenderTick::at_tick(ticks_to_run + 10))
-        .len() as u32;
+    let final_belt_items =
+        compute_distances(state, RenderTick::at_tick(ticks_to_run + 10)).len() as u32;
     let final_total = final_storage_count + final_belt_items;
 
     // Total should not have increased much (at most 1 from output buffer draining)
@@ -675,7 +680,7 @@ fn stalled_belt_interpolation_no_jitter() {
     );
 
     // Verify initial state at sync_tick
-    let initial_distances = entry.distances(RenderTick::at_tick(sync_tick)).to_vec();
+    let initial_distances = compute_distances(entry, RenderTick::at_tick(sync_tick)).to_vec();
     assert_eq!(initial_distances.len(), 2, "should have 2 items");
     assert_eq!(initial_distances[0], 0, "first item at front (distance 0)");
     assert_eq!(
@@ -691,7 +696,7 @@ fn stalled_belt_interpolation_no_jitter() {
 
     // Query at 10 ticks later (belt hasn't actually moved because it's stalled)
     let future_tick = sync_tick + 10;
-    let future_distances = entry.distances(RenderTick::at_tick(future_tick)).to_vec();
+    let future_distances = compute_distances(entry, RenderTick::at_tick(future_tick)).to_vec();
 
     // CRITICAL: Item count must not change during interpolation
     assert_eq!(
@@ -715,7 +720,7 @@ fn stalled_belt_interpolation_no_jitter() {
 
     // Query at sub-tick (fractional) - should also stay stable
     let fractional_tick = RenderTick::new(sync_tick + 5, 0.5);
-    let fractional_distances = entry.distances(fractional_tick).to_vec();
+    let fractional_distances = compute_distances(entry, fractional_tick);
     assert_eq!(
         fractional_distances, initial_distances,
         "Stalled belt fractional positions should stay stable"
@@ -724,9 +729,9 @@ fn stalled_belt_interpolation_no_jitter() {
     // === Verify no inter-frame jitter ===
     // Stalled belts should have identical positions across all frames
 
-    let frame_0 = entry.distances(RenderTick::new(sync_tick, 0.0)).to_vec();
-    let frame_1 = entry.distances(RenderTick::new(sync_tick, 0.1)).to_vec();
-    let frame_2 = entry.distances(RenderTick::new(sync_tick, 0.2)).to_vec();
+    let frame_0 = compute_distances(entry, RenderTick::new(sync_tick, 0.0)).to_vec();
+    let frame_1 = compute_distances(entry, RenderTick::new(sync_tick, 0.1)).to_vec();
+    let frame_2 = compute_distances(entry, RenderTick::new(sync_tick, 0.2)).to_vec();
 
     assert_eq!(
         frame_0, frame_1,
@@ -740,9 +745,7 @@ fn stalled_belt_interpolation_no_jitter() {
     // Verify positions are stable across many frames
     for f in 0..=10 {
         let fraction = f as f32 * 0.1;
-        let current = entry
-            .distances(RenderTick::new(sync_tick, fraction))
-            .to_vec();
+        let current = compute_distances(entry, RenderTick::new(sync_tick, fraction));
         assert_eq!(
             current, initial_distances,
             "stalled belt positions should be stable at fraction {}",
@@ -823,7 +826,7 @@ fn belt_with_source_no_sink_fills_and_stalls() {
         "full belt with items at front should be stalled"
     );
 
-    let initial_distances = entry.distances(RenderTick::at_tick(sync_tick)).to_vec();
+    let initial_distances = compute_distances(entry, RenderTick::at_tick(sync_tick)).to_vec();
 
     println!("Stalled belt positions at sync: {:?}", initial_distances);
     println!("Number of entries: {}", initial_distances.len());
@@ -847,7 +850,7 @@ fn belt_with_source_no_sink_fills_and_stalls() {
 
     // === CRITICAL: Verify no extra items spawn at future ticks ===
     let future_tick = sync_tick + 100;
-    let future_distances = entry.distances(RenderTick::at_tick(future_tick)).to_vec();
+    let future_distances = compute_distances(entry, RenderTick::at_tick(future_tick)).to_vec();
 
     assert_eq!(
         future_distances.len(),
@@ -2050,7 +2053,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     );
 
     // Distances should all be within belt length and ordered front-to-back.
-    let distances = entry.distances(RenderTick::at_tick(tick)).to_vec();
+    let distances = compute_distances(entry, RenderTick::at_tick(tick)).to_vec();
     for w in distances.windows(2) {
         assert!(w[0] <= w[1], "distances should be ordered, got {:?}", w);
     }
@@ -2101,7 +2104,7 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     let tick = client.current_tick();
     let cache = client.belt_cache_mut(segment_id).expect("cache exists");
     let entry = cache.get_mut(belt_id).expect("belt cached");
-    let final_distances = entry.distances(RenderTick::at_tick(tick));
+    let final_distances = compute_distances(entry, RenderTick::at_tick(tick));
     assert!(
         !final_distances.is_empty(),
         "belt cache should still have items (source keeps filling)"
@@ -2173,9 +2176,9 @@ fn belt_cache_reflects_drain_rate_full_speed() {
         stacks >= 1,
         "belt cache should have items after priming, got {stacks}"
     );
-    let distances = entry.distances(RenderTick::at_tick(tick));
+    let initial_distances = compute_distances(entry, RenderTick::at_tick(tick));
     assert!(
-        !distances.is_empty(),
+        !initial_distances.is_empty(),
         "distances should be populated after priming"
     );
 
@@ -2202,7 +2205,7 @@ fn belt_cache_reflects_drain_rate_full_speed() {
         "belt cache should still show items in steady state, got {final_stacks}"
     );
     // Distances should still be valid and ordered.
-    let final_distances = entry.distances(RenderTick::at_tick(tick)).to_vec();
+    let final_distances = compute_distances(entry, RenderTick::at_tick(tick)).to_vec();
     for w in final_distances.windows(2) {
         assert!(w[0] <= w[1], "distances should remain ordered: {:?}", w);
     }
@@ -2690,10 +2693,10 @@ fn belt_cache_after_reconnect_edge() {
     let tick = client.current_tick();
     let cache = client.belt_cache_mut(segment_id).expect("cache exists");
     let entry = cache.get_mut(belt_id).expect("belt entry exists");
-    let distances = entry.distances(RenderTick::at_tick(tick));
+    let ds = compute_distances(entry, RenderTick::at_tick(tick));
     // Distances should be within belt length
     let belt_length = ITEM_SIZE as u32 * 4;
-    for &d in distances {
+    for d in ds {
         assert!(
             d < belt_length,
             "distance {d} exceeds belt length {belt_length} after reconnection"
@@ -2945,8 +2948,8 @@ fn belt_cache_after_shrink_belt() {
     let tick = client.current_tick();
     let cache = client.belt_cache_mut(segment_id).expect("cache exists");
     if let Some(entry) = cache.get_mut(belt_id) {
-        let distances = entry.distances(RenderTick::at_tick(tick));
-        for &d in distances {
+        let ds = compute_distances(entry, RenderTick::at_tick(tick));
+        for d in ds {
             assert!(
                 d < new_length,
                 "distance {d} exceeds new belt length {new_length} after shrink"
