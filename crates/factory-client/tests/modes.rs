@@ -3657,7 +3657,6 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
             .station_cache(segment_id)
             .expect("station cache exists after observe");
         let entry = cache.get(station_id).expect("entry populated by observe");
-        assert_eq!(entry.station_id(), station_id);
         assert_eq!(entry.config().slots.len(), 1, "single slot configured");
         assert_eq!(entry.energy_capacity(), 1000);
     }

@@ -11,9 +11,11 @@
 //! - **Lazy interpolation**: Charge levels computed on query using [`RenderTick`]
 //! - **Satisfaction-scaled charge rate**: `fill_rate = capacity * satisfaction / 10240`
 
-use factory_types::{CompactEnergy, CompactPower, Ticks};
+use factory_core::world::WorldRef;
+use factory_types::{ActivePowerBufferId, CompactEnergy, CompactPower, Ticks};
 
 use crate::RenderTick;
+use crate::entity_cache::SyncFromWorldRef;
 
 /// Cached active power buffer state for sub-tick interpolation.
 ///
@@ -99,6 +101,29 @@ impl ActivePowerBufferCacheEntry {
     pub fn charge(&self, render: RenderTick) -> f32 {
         let elapsed = render.elapsed_from(self.sync_tick);
         (self.charge + elapsed * self.fill_rate).clamp(0.0, self.capacity)
+    }
+}
+
+impl SyncFromWorldRef for ActivePowerBufferCacheEntry {
+    type Id = ActivePowerBufferId;
+
+    fn sync_from_world_ref(
+        &mut self,
+        id: ActivePowerBufferId,
+        world: &WorldRef<'_>,
+        tick: Ticks,
+    ) -> bool {
+        let Some(info) = world.active_power_buffer_info(id) else {
+            return false;
+        };
+        self.sync(
+            info.capacity,
+            info.charge,
+            info.charge_rate,
+            info.satisfaction,
+            tick,
+        );
+        true
     }
 }
 

@@ -109,7 +109,7 @@ mod world_mutations;
 pub use active_power_buffer_cache::ActivePowerBufferCacheEntry;
 pub use belt_cache::{BeltCacheEntry, DisplayAt, LocalBeltCache};
 pub use commit_batch::{CommitBatch, SimTickResult};
-pub use entity_cache::EntityCache;
+pub use entity_cache::{EntityCache, SyncFromSegment, SyncFromWorldRef};
 pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
 pub use fluid_network_cache::{FluidNetworkPoolCache, FluidNetworkPoolCacheEntry};

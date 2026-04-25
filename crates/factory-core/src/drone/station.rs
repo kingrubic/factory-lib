@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 // =============================================================================
 
 /// Observed state of a station for query APIs.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StationInfo {
     /// Station configuration.
     pub config: StationConfig,

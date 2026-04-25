@@ -13,9 +13,22 @@
 //! to sync from its authoritative source. The [`EntityCache`] provides the common
 //! infrastructure for tracking which entities are observed and managing their
 //! cached entries.
+//!
+//! Per-entry sync glue is dispatched via the [`SyncFromSegment`] /
+//! [`SyncFromWorldRef`] traits — each entry type implements one (or both),
+//! and [`EntityCache::sync_from_segment`] / [`EntityCache::sync_from_world_ref`]
+//! iterate the observed set calling the trait method for each id, pruning
+//! ones that signal `false`. The trait signature is forward-compatible with
+//! dirty tracking: when a `dirty` sidecar is added later, parallel
+//! `sync_dirty_from_*` methods will iterate the dirty set instead of the
+//! observed set without changing entry-side impls.
 
 use std::collections::HashMap;
 use std::hash::Hash;
+
+use factory_core::world::WorldRef;
+use factory_core::world::segment::Segment;
+use factory_types::Ticks;
 
 /// Trait for entity IDs used in observation caches.
 pub trait EntityId: Copy + Eq + Hash + Ord {
@@ -46,6 +59,24 @@ impl EntityId for factory_types::StationId {
     fn idx(&self) -> usize {
         (*self).idx()
     }
+}
+
+/// Per-entry sync glue for cache entries whose authoritative source is a
+/// [`Segment`]. Implemented by per-segment cache entries (e.g. station,
+/// router, storage). Return `false` to signal that `id` is gone from the
+/// segment — the cache will prune both the entry and the observation slot.
+pub trait SyncFromSegment {
+    type Id: EntityId;
+    fn sync_from_segment(&mut self, id: Self::Id, segment: &Segment, tick: Ticks) -> bool;
+}
+
+/// Per-entry sync glue for cache entries whose authoritative source is a
+/// world-scoped [`WorldRef`]. Implemented by per-world cache entries (e.g.
+/// active power buffer). Return `false` to signal that `id` is gone from the
+/// world — the cache will prune both the entry and the observation slot.
+pub trait SyncFromWorldRef {
+    type Id: EntityId;
+    fn sync_from_world_ref(&mut self, id: Self::Id, world: &WorldRef<'_>, tick: Ticks) -> bool;
 }
 
 /// Container for observed entities and their cached states.
@@ -195,6 +226,75 @@ impl<Id: EntityId, Entry: Default> EntityCache<Id, Entry> {
         self.observed.clear();
         self.entries.clear();
         self.needs_cleanup = false;
+    }
+}
+
+impl<Id, Entry> EntityCache<Id, Entry>
+where
+    Id: EntityId,
+    Entry: Default + SyncFromSegment<Id = Id>,
+{
+    /// Iterates every observed id and calls the entry's
+    /// [`SyncFromSegment::sync_from_segment`] impl, pruning ids whose impl
+    /// returns `false`. Allocation-free in the steady state (the prune
+    /// scratch `Vec` only allocates when something is pruned).
+    ///
+    /// Disjoint field destructure (`observed` / `entries` / `needs_cleanup`)
+    /// lets the loop hold `&Vec<Id>` while each iteration takes
+    /// `&mut Entry` from `entries` — no per-tick `cache.observed().to_vec()`
+    /// clone.
+    pub fn sync_from_segment(&mut self, segment: &Segment, tick: Ticks) {
+        let Self {
+            observed,
+            entries,
+            needs_cleanup,
+        } = self;
+        let mut prune: Vec<Id> = Vec::new();
+        for &id in observed.iter() {
+            let entry = entries.entry(id).or_default();
+            if !entry.sync_from_segment(id, segment, tick) {
+                prune.push(id);
+            }
+        }
+        if !prune.is_empty() {
+            for id in &prune {
+                entries.remove(id);
+            }
+            observed.retain(|id| !prune.contains(id));
+            *needs_cleanup = true;
+        }
+    }
+}
+
+impl<Id, Entry> EntityCache<Id, Entry>
+where
+    Id: EntityId,
+    Entry: Default + SyncFromWorldRef<Id = Id>,
+{
+    /// World-source sibling of [`EntityCache::sync_from_segment`]. Iterates
+    /// observed ids, dispatches to [`SyncFromWorldRef::sync_from_world_ref`],
+    /// prunes on `false`. Same disjoint-borrow shape; allocation-free in the
+    /// steady state.
+    pub fn sync_from_world_ref(&mut self, world: &WorldRef<'_>, tick: Ticks) {
+        let Self {
+            observed,
+            entries,
+            needs_cleanup,
+        } = self;
+        let mut prune: Vec<Id> = Vec::new();
+        for &id in observed.iter() {
+            let entry = entries.entry(id).or_default();
+            if !entry.sync_from_world_ref(id, world, tick) {
+                prune.push(id);
+            }
+        }
+        if !prune.is_empty() {
+            for id in &prune {
+                entries.remove(id);
+            }
+            observed.retain(|id| !prune.contains(id));
+            *needs_cleanup = true;
+        }
     }
 }
 

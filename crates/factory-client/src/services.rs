@@ -19,7 +19,7 @@ use factory_types::{
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::buffer_cache::SegmentBufferCache;
-use crate::entity_cache::EntityCache;
+use crate::entity_cache::{EntityCache, SyncFromSegment, SyncFromWorldRef};
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
@@ -433,22 +433,7 @@ impl ClientServices {
         let Some(world) = universe.world(world_id) else {
             return;
         };
-        let observed: Vec<ActivePowerBufferId> = cache.observed().to_vec();
-        for id in observed {
-            if let Some(info) = world.active_power_buffer_info(id) {
-                let entry = cache.get_or_create(id);
-                entry.sync(
-                    info.capacity,
-                    info.charge,
-                    info.charge_rate,
-                    info.satisfaction,
-                    tick,
-                );
-            } else {
-                cache.remove(id);
-                cache.unobserve(id);
-            }
-        }
+        cache.sync_from_world_ref(&world, tick);
     }
 
     /// Syncs a single active power buffer's cache entry for a world.
@@ -471,19 +456,15 @@ impl ClientServices {
         if !cache.is_observed(id) {
             return;
         }
-        if let Some(info) = universe
-            .world(world_id)
-            .and_then(|w| w.active_power_buffer_info(id))
-        {
-            let entry = cache.get_or_create(id);
-            entry.sync(
-                info.capacity,
-                info.charge,
-                info.charge_rate,
-                info.satisfaction,
-                tick,
-            );
-        } else {
+        let Some(world) = universe.world(world_id) else {
+            // World gone entirely — drop the cache entry to avoid a dangling
+            // observation on a non-existent world.
+            cache.remove(id);
+            cache.unobserve(id);
+            return;
+        };
+        let entry = cache.get_or_create(id);
+        if !entry.sync_from_world_ref(id, &world, tick) {
             cache.remove(id);
             cache.unobserve(id);
         }
@@ -962,7 +943,9 @@ impl ClientServices {
     /// from both the cache and the observation set.
     ///
     /// Each observed station incurs exactly one `Segment::station_info`
-    /// lookup per tick — fetched once, then either populated or pruned.
+    /// lookup per tick — fetched and either populated or pruned via the
+    /// [`crate::SyncFromSegment`] trait dispatch on
+    /// [`EntityCache::sync_from_segment`].
     pub fn sync_stations(&mut self, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
         let Some(cache) = self.station_caches.get_mut(&segment_id) else {
@@ -971,17 +954,7 @@ impl ClientServices {
         if cache.observed().is_empty() {
             return;
         }
-        let observed: Vec<StationId> = cache.observed().to_vec();
-        for id in observed {
-            match segment.station_info(id) {
-                Some(info) => cache.get_or_create(id).populate(id, info, tick),
-                None => {
-                    // Station no longer exists (removed via mutation); prune.
-                    cache.remove(id);
-                    cache.unobserve(id);
-                }
-            }
-        }
+        cache.sync_from_segment(segment, tick);
     }
 
     /// Returns the number of segments with station caches.
@@ -1007,7 +980,7 @@ impl ClientServices {
             && cache.is_observed(station_id)
         {
             let entry = cache.get_or_create(station_id);
-            entry.sync(station_id, &segment, tick);
+            entry.sync_from_segment(station_id, &segment, tick);
         }
     }
 
