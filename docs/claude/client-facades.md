@@ -49,7 +49,7 @@ phases can hold the borrows they need without aliasing:
 |--------------------------|------------------------------------------------------|
 | 1. `tick_sim`            | `&mut Universe + &mut SimState`                      |
 | 2. `apply_commits`       | `&Universe + &mut SimState + &mut ClientServices`    |
-| 3. `render_view` (read)  | `&Universe + &ClientServices`                        |
+| 3. `render_view` (read)  | `&ClientServices`                                    |
 
 ## Facades handed out by `NetworkedClient`
 
@@ -119,7 +119,7 @@ WorldMut<'a> { &mut Universe, WorldId } ◀ composed by ─── ClientWorldMut
 | `ObservationRef`        | client | one world   | `&Universe` + `&ClientServices`                                                      |
 | `ObservationMut`        | client | one world   | `&mut Universe` + `&mut ClientServices`                                              |
 | `WorldMutationClient`   | client | one world   | `&Universe` + `&mut {pending, next_request_id}` + `&{scheduled_mutations, scheduled_power_topology}` |
-| `RenderView<'a>`        | client | universe    | `&Universe` + `&ClientServices` (Phase 3 — pure `&self`)                             |
+| `RenderView<'a>`        | client | universe    | `&ClientServices` (Phase 3 — pure `&self`)                                           |
 | `ClientView`            | client | universe    | `&mut Universe` + `&mut ClientServices` (single-segment sync paths)                  |
 
 `WorldMutationClient` is reached via

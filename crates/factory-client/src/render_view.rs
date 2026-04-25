@@ -3,13 +3,11 @@
 //! access to the host.
 //!
 //! Constructed by [`crate::NetworkedClient::render_view`] and
-//! `factory_host::ListenHost::render_view`. Borrows `&ClientServices` plus a
-//! transitional `&Universe` (used only for entity reads — storages and
-//! router topology — that don't yet have observation caches; follow-up work
-//! removes the `&Universe` field once those land per the scoping doc's
-//! Step 6 cache widening).
+//! `factory_host::ListenHost::render_view`. Borrows `&ClientServices` only —
+//! every entity kind the renderer reads (factories, belts, fluid buffers,
+//! active power buffers, fluid network pools, stations, routers, storages)
+//! has a typed cache accessor below.
 
-use factory_core::world::Universe;
 use factory_types::{
     ActivePowerBufferId, FactoryId, FluidTankRef, RouterId, SegmentId, StationId, StorageId,
     WorldId,
@@ -26,17 +24,14 @@ use crate::services::ClientServices;
 use crate::station_cache::StationCacheEntry;
 use crate::storage_cache::StorageCacheEntry;
 
-/// Read-only render-side view of the client caches plus the underlying
-/// universe (the latter is a stopgap until storage and router observation
-/// caches land).
+/// Read-only render-side view of the client caches.
 pub struct RenderView<'a> {
     services: &'a ClientServices,
-    universe: &'a Universe,
 }
 
 impl<'a> RenderView<'a> {
-    pub(crate) fn new(services: &'a ClientServices, universe: &'a Universe) -> Self {
-        Self { services, universe }
+    pub(crate) fn new(services: &'a ClientServices) -> Self {
+        Self { services }
     }
 
     /// Per-segment factory cache.
@@ -120,13 +115,6 @@ impl<'a> RenderView<'a> {
     /// Observed fluid tanks for `world`.
     pub fn observed_fluid_tanks(&self, world: WorldId) -> Option<&[FluidTankRef]> {
         self.services.observed_fluid_tanks(world)
-    }
-
-    /// Underlying universe — stopgap used for storage and router reads
-    /// until those gain observation caches. Renderer callers should
-    /// migrate off this as soon as the relevant cache lands.
-    pub fn universe(&self) -> &Universe {
-        self.universe
     }
 
     /// Underlying [`ClientServices`] — escape hatch for callers that need

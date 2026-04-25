@@ -481,7 +481,7 @@ impl NetworkedClient {
     /// drop(view);
     /// ```
     pub fn render_view(&self) -> RenderView<'_> {
-        RenderView::new(&self.services, self.host.universe())
+        RenderView::new(&self.services)
     }
 
     /// Returns disjoint `&mut` borrows of the three top-level fields. Used

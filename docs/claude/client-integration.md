@@ -35,7 +35,7 @@ factory-core:    Universe  ─  SimHost          (single owner of Universe, hand
 
 factory-client:  SimState                       (sim-only state; no render caches)
                  ClientServices                 (render caches: factory/belt/buffer/fluid/APB)
-                 RenderView<'a>  { &Universe, &ClientServices }    (Phase 3 read facade)
+                 RenderView<'a>  { &ClientServices }                (Phase 3 read facade)
                  ClientView<'a>  { &mut Universe, &mut ClientServices } (single-segment sync paths)
 
 factory-server:  ServerSubsystem               (bare: client registry, pending mutations, handle index)
@@ -399,6 +399,9 @@ Render cache synchronisation is gated on **observation**. Unobserved entities do
 | Fluid buffer cache | Same observation set as factories | `render_view().fluid_buffer_cache(seg)?.get(id).consumer_fill_ratio(port, rt)` |
 | Active power buffer cache | `observation_mut(w).set_observed_active_power_buffers(&[id])` (world-scoped) | `render_view().active_power_buffer_cache(w)?.get(id).fill_ratio(rt)` |
 | Fluid network pool cache | `observation_mut(w).set_observed_fluid_tanks(&[tank_ref])` (world-scoped; cache keyed by network) | `observation(w).fluid_network_pool_cache()?.get(network).tank_fill(rt, capacity)` |
+| Station cache | `observation_mut(w).observe_station(seg, id)` or `set_observed_stations(seg, &ids)` | `render_view().station_cache(seg)?.get(id).config()` / `.energy_capacity()` / `.slots()` |
+| Router cache | `observation_mut(w).observe_router(seg, id)` or `set_observed_routers(seg, &ids)` | `render_view().router_cache(seg)?.get(id).num_priority_inputs()` / `.num_rr_outputs()` etc. |
+| Storage cache | `observation_mut(w).observe_storage(seg, id)` or `set_observed_storages(seg, &ids)` | `render_view().storage_cache(seg)?.get(id).slots()` / `.capacity()` / `.occupied_count()` |
 
 For declarative per-frame observation, build an `ObservationSet` and call `set_observation(&set)` — see [`api-guide.md` § Rendering Caches](api-guide.md#rendering-caches) for the worked pattern.
 
