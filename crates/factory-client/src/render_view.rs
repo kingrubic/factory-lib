@@ -10,7 +10,9 @@
 //! Step 6 cache widening).
 
 use factory_core::world::Universe;
-use factory_types::{ActivePowerBufferId, FactoryId, FluidTankRef, SegmentId, StationId, WorldId};
+use factory_types::{
+    ActivePowerBufferId, FactoryId, FluidTankRef, RouterId, SegmentId, StationId, WorldId,
+};
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
@@ -18,6 +20,7 @@ use crate::entity_cache::EntityCache;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
+use crate::router_cache::RouterCacheEntry;
 use crate::services::ClientServices;
 use crate::station_cache::StationCacheEntry;
 
@@ -76,6 +79,14 @@ impl<'a> RenderView<'a> {
         self.services.station_cache(segment)
     }
 
+    /// Per-segment router cache.
+    pub fn router_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<RouterId, RouterCacheEntry>> {
+        self.services.router_cache(segment)
+    }
+
     /// Observed factories for `segment`.
     pub fn observed_factories(&self, segment: SegmentId) -> Option<&[FactoryId]> {
         self.services.observed_factories(segment)
@@ -84,6 +95,11 @@ impl<'a> RenderView<'a> {
     /// Observed stations for `segment`.
     pub fn observed_stations(&self, segment: SegmentId) -> Option<&[StationId]> {
         self.services.observed_stations(segment)
+    }
+
+    /// Observed routers for `segment`.
+    pub fn observed_routers(&self, segment: SegmentId) -> Option<&[RouterId]> {
+        self.services.observed_routers(segment)
     }
 
     /// Observed fluid tanks for `world`.

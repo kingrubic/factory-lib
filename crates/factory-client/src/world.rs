@@ -30,8 +30,8 @@ use factory_core::world::{AddSegmentError, SegmentEntityError, Universe, WorldMu
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
-    PassiveFluidSourceId, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
-    StorageRef, TransportMode, WorldId,
+    PassiveFluidSourceId, RouterId, RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef,
+    StationSlotId, StorageRef, TransportMode, WorldId,
 };
 
 use std::collections::HashMap;
@@ -658,11 +658,12 @@ impl<'a> ClientWorldMut<'a> {
 /// Kind coverage today: **factories** (per-segment observation caches),
 /// **belts** (per-segment observed list gates sync + bounds cache growth),
 /// **active power buffers** (per-world caches), **fluid tanks** (per-world
-/// caches keyed by tank-resolved network), and **stations** (per-segment
-/// observation caches). Storages, routers, and fluid nodes have no
-/// observation caches yet. The struct is `#[non_exhaustive]` so adding new
-/// kinds is backwards compatible — construct via `new()` / `with_factories()`
-/// / `with_belts()` / `with_stations()` / field updates on a mutable
+/// caches keyed by tank-resolved network), **stations** (per-segment
+/// observation caches), and **routers** (per-segment observation caches).
+/// Storages and fluid nodes have no observation caches yet. The struct is
+/// `#[non_exhaustive]` so adding new kinds is backwards compatible —
+/// construct via `new()` / `with_factories()` / `with_belts()` /
+/// `with_stations()` / `with_routers()` / field updates on a mutable
 /// `ObservationSet`.
 ///
 /// Cross-world refs (factory refs whose segment belongs to a different world)
@@ -696,6 +697,11 @@ pub struct ObservationSet {
     /// observation — segments with an empty observed list are not cached
     /// at all.
     pub stations: Vec<StationRef>,
+    /// Routers to observe this frame. Refs whose segments belong to a
+    /// different world are skipped silently. Router sync is gated on
+    /// observation — segments with an empty observed list are not cached
+    /// at all.
+    pub routers: Vec<RouterRef>,
 }
 
 impl ObservationSet {
@@ -744,6 +750,14 @@ impl ObservationSet {
         }
     }
 
+    /// Creates a set containing only the given routers.
+    pub fn with_routers(routers: Vec<RouterRef>) -> Self {
+        Self {
+            routers,
+            ..Self::default()
+        }
+    }
+
     /// Clears all entries.
     pub fn clear(&mut self) {
         self.factories.clear();
@@ -751,6 +765,7 @@ impl ObservationSet {
         self.active_power_buffers.clear();
         self.fluid_tanks.clear();
         self.stations.clear();
+        self.routers.clear();
     }
 
     /// Returns `true` if every kind in the set is empty.
@@ -760,6 +775,7 @@ impl ObservationSet {
             && self.active_power_buffers.is_empty()
             && self.fluid_tanks.is_empty()
             && self.stations.is_empty()
+            && self.routers.is_empty()
     }
 }
 
@@ -1105,6 +1121,56 @@ impl<'a> ObservationMut<'a> {
     }
 
     // -------------------------------------------------------------------------
+    // Router observation (per-segment).
+    //
+    // Routers are segment-local. Topology counts (priority/RR input/output
+    // counts) are discrete — currently re-synced every tick during
+    // `sync_entities`, gated on observation. Forward-compatible with planned
+    // dirty tracking that would skip routers untouched since last sync.
+    // -------------------------------------------------------------------------
+
+    /// Replaces the observed-router set for `segment` and immediately syncs
+    /// cache entries for the new set. Silently no-ops if the segment doesn't
+    /// belong to this world.
+    pub fn set_observed_routers(&mut self, segment: SegmentId, ids: &[RouterId]) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.set_observed_routers(segment, ids);
+        self.services.sync_observed_routers(self.universe, segment);
+    }
+
+    /// Adds a single router to the observation set and immediately syncs its
+    /// cache entry from segment state. Silently no-ops if the segment doesn't
+    /// belong to this world.
+    pub fn observe_router(&mut self, segment: SegmentId, id: RouterId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.observe_router(segment, id);
+        self.services.sync_single_router(self.universe, segment, id);
+    }
+
+    /// Removes a router from the observation set and drops its cache entry.
+    /// Silently no-ops if the segment doesn't belong to this world.
+    pub fn unobserve_router(&mut self, segment: SegmentId, id: RouterId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.unobserve_router(segment, id);
+    }
+
+    /// Cleans up stale router cache entries for `segment`. Call periodically,
+    /// not every frame. Silently no-ops if the segment doesn't belong to this
+    /// world.
+    pub fn cleanup_router_cache(&mut self, segment: SegmentId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.cleanup_router_cache(segment);
+    }
+
+    // -------------------------------------------------------------------------
     // Active power buffer observation (world-scoped).
     //
     // APB ids are globally unique (`u32`) but the underlying cache partitions
@@ -1309,6 +1375,31 @@ impl<'a> ObservationMut<'a> {
             self.services.sync_observed_stations(self.universe, seg);
         }
 
+        // Routers — same per-segment diff pattern as stations with eager sync.
+        let mut routers_by_segment: HashMap<SegmentId, Vec<RouterId>> = HashMap::new();
+        for &rref in &set.routers {
+            if self.contains_segment(rref.segment) {
+                routers_by_segment
+                    .entry(rref.segment)
+                    .or_default()
+                    .push(rref.local);
+            }
+        }
+        let existing_routers: Vec<SegmentId> = self
+            .services
+            .router_cache_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in existing_routers {
+            let new_ids = routers_by_segment.remove(&seg).unwrap_or_default();
+            self.services.set_observed_routers(seg, &new_ids);
+            self.services.sync_observed_routers(self.universe, seg);
+        }
+        for (seg, ids) in routers_by_segment {
+            self.services.set_observed_routers(seg, &ids);
+            self.services.sync_observed_routers(self.universe, seg);
+        }
+
         // APBs. Skip when the set is empty and no cache exists yet, so a
         // factories-only renderer doesn't materialize an empty APB partition.
         if !set.active_power_buffers.is_empty() || self.has_apb_cache() {
@@ -1336,6 +1427,9 @@ impl<'a> ObservationMut<'a> {
         }
         for &sref in &set.stations {
             self.observe_station(sref.segment, sref.local);
+        }
+        for &rref in &set.routers {
+            self.observe_router(rref.segment, rref.local);
         }
         for &apb_id in &set.active_power_buffers {
             self.observe_active_power_buffer(apb_id);
@@ -1384,6 +1478,14 @@ impl<'a> ObservationMut<'a> {
             .collect();
         for seg in station_segments {
             self.services.set_observed_stations(seg, &[]);
+        }
+        let router_segments: Vec<SegmentId> = self
+            .services
+            .router_cache_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in router_segments {
+            self.services.set_observed_routers(seg, &[]);
         }
         // Only touch the APB cache if one exists — don't materialize an
         // empty partition for worlds that never observed APBs.

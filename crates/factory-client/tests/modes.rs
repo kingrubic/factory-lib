@@ -4038,3 +4038,200 @@ fn station_cache_clear_observation_drops_stations() {
         "eager cleanup_stale must drop cached entries for unobserved stations"
     );
 }
+
+// =========================================================================
+// Step 6 cache widening — Router observation cache
+// =========================================================================
+
+/// Round-trip: create a segment with a router, observe it, run a tick,
+/// verify cache reflects the post-tick state.
+#[test]
+fn router_cache_round_trip_populates_after_observe_and_tick() {
+    use factory_core::world::mutation::RouterSpec;
+    use factory_types::RouterId;
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_router(RouterSpec {
+                priority_input_count: 2,
+                rr_input_count: 1,
+                priority_output_count: 3,
+                rr_output_count: 0,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let router_id = RouterId::new(0);
+    let world = host.sole_world().unwrap();
+
+    // Pre-observe: no cache entry.
+    assert!(
+        host.render_view()
+            .router_cache(segment_id)
+            .and_then(|c| c.get(router_id))
+            .is_none(),
+        "no entry before observation"
+    );
+
+    // Observe → eager sync via sync_single_router.
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_router(segment_id, router_id);
+
+    {
+        let view = host.render_view();
+        let cache = view
+            .router_cache(segment_id)
+            .expect("router cache exists after observe");
+        let entry = cache.get(router_id).expect("entry populated by observe");
+        // RouterInfo reports *current* connection counts (from the per-port
+        // connection arrays), not the spec's configured port counts. With no
+        // belt edges connected yet, every count is zero — but the entry must
+        // still populate (cache hit + sync_tick stamped).
+        assert_eq!(entry.num_priority_inputs(), 0);
+        assert_eq!(entry.num_rr_inputs(), 0);
+        assert_eq!(entry.num_priority_outputs(), 0);
+        assert_eq!(entry.num_rr_outputs(), 0);
+    }
+
+    // Run a tick. sync_entities must re-sync the observed router.
+    let pre_tick_sync = host
+        .render_view()
+        .router_cache(segment_id)
+        .unwrap()
+        .get(router_id)
+        .unwrap()
+        .sync_tick();
+    host.tick(vec![]);
+    let post_tick_sync = host
+        .render_view()
+        .router_cache(segment_id)
+        .unwrap()
+        .get(router_id)
+        .unwrap()
+        .sync_tick();
+    assert!(
+        post_tick_sync > pre_tick_sync,
+        "sync_tick must advance after tick(): before={pre_tick_sync}, after={post_tick_sync}"
+    );
+}
+
+/// Removing a router via mutation prunes the cache entry through
+/// `prune_commit_caches`.
+#[test]
+fn router_cache_pruned_on_removal_commit() {
+    use factory_core::world::mutation::{BuilderRouterRef, RouterSpec};
+    use factory_types::RouterId;
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_router(RouterSpec {
+                priority_input_count: 1,
+                rr_input_count: 0,
+                priority_output_count: 1,
+                rr_output_count: 0,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let router_id = RouterId::new(0);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_router(segment_id, router_id);
+    assert!(
+        host.render_view()
+            .router_cache(segment_id)
+            .and_then(|c| c.get(router_id))
+            .is_some()
+    );
+
+    // Remove via mutation. The commit's `removed_routers` flows through
+    // prune_commit_caches → unobserve_router, dropping the entry.
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.remove_router_only(BuilderRouterRef::Existing(router_id));
+        })
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        host.render_view()
+            .router_cache(segment_id)
+            .and_then(|c| c.get(router_id))
+            .is_none(),
+        "removed router's cache entry must be pruned by prune_commit_caches"
+    );
+    assert_eq!(
+        host.render_view().observed_routers(segment_id),
+        Some(&[][..]),
+        "observation set must drop the removed id"
+    );
+}
+
+/// Declarative `ObservationSet::with_routers` round-trip: passing a set of
+/// `RouterRef`s to `set_observation` populates the per-segment router cache
+/// for each ref and immediately syncs entries from segment state.
+#[test]
+fn router_cache_set_observation_populates_via_declarative_api() {
+    use factory_client::ObservationSet;
+    use factory_core::world::mutation::RouterSpec;
+    use factory_types::{RouterId, RouterRef};
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_router(RouterSpec {
+                priority_input_count: 4,
+                rr_input_count: 0,
+                priority_output_count: 0,
+                rr_output_count: 2,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let router_id = RouterId::new(0);
+    let world = host.sole_world().unwrap();
+    let router_ref = RouterRef::new(segment_id, router_id);
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::with_routers(vec![router_ref]));
+
+    let view = host.render_view();
+    let cache = view
+        .router_cache(segment_id)
+        .expect("declarative set_observation must create the router cache");
+    // Entry must populate; counts are zero since no edges are connected yet
+    // (see round_trip test for the rationale).
+    cache
+        .get(router_id)
+        .expect("entry populated by declarative set_observation");
+}

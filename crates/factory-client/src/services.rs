@@ -12,8 +12,8 @@ use std::collections::HashMap;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{
-    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, SegmentId, StationId, Ticks,
-    WorldId,
+    ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, RouterId, SegmentId,
+    StationId, Ticks, WorldId,
 };
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
@@ -23,6 +23,7 @@ use crate::entity_cache::{EntityCache, SyncFromSegment, SyncFromWorldRef};
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
+use crate::router_cache::RouterCacheEntry;
 use crate::station_cache::StationCacheEntry;
 
 /// Client-side rendering and observation services.
@@ -81,6 +82,12 @@ pub struct ClientServices {
     /// since most station state (energy level, drone counts, slot counts) is
     /// continuously sim-driven.
     station_caches: HashMap<SegmentId, EntityCache<StationId, StationCacheEntry>>,
+    /// Per-segment router caches with observation tracking.
+    ///
+    /// Routers are segment-local; population is gated on observation. Topology
+    /// counts (priority/RR input/output counts) are discrete state with no
+    /// sub-tick interpolation — read directly from the entry's snapshot.
+    router_caches: HashMap<SegmentId, EntityCache<RouterId, RouterCacheEntry>>,
 }
 
 impl ClientServices {
@@ -661,6 +668,11 @@ impl ClientServices {
         if self.station_caches.contains_key(&segment_id) {
             self.sync_stations(segment, tick);
         }
+        // Sync routers (only observed; stale ids pruned in-place). Same shape
+        // as stations: discrete topology counts, refreshed every tick.
+        if self.router_caches.contains_key(&segment_id) {
+            self.sync_routers(segment, tick);
+        }
     }
 
     // === Single Factory Sync ===
@@ -824,6 +836,7 @@ impl ClientServices {
         self.buffer_caches.remove(&segment_id);
         self.fluid_buffer_caches.remove(&segment_id);
         self.station_caches.remove(&segment_id);
+        self.router_caches.remove(&segment_id);
     }
 
     /// Returns the number of segments with factory caches.
@@ -993,6 +1006,137 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         self.sync_stations(&segment, segment.current_tick());
+    }
+
+    // === Router Cache Operations ===
+
+    /// Returns a reference to the router cache for a segment.
+    pub fn router_cache(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&EntityCache<RouterId, RouterCacheEntry>> {
+        self.router_caches.get(&segment_id)
+    }
+
+    /// Returns a mutable reference to the router cache for a segment.
+    pub fn router_cache_mut(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Option<&mut EntityCache<RouterId, RouterCacheEntry>> {
+        self.router_caches.get_mut(&segment_id)
+    }
+
+    /// Returns a mutable reference to the router cache for a segment, creating
+    /// an empty one if it doesn't exist.
+    pub fn ensure_router_cache(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> &mut EntityCache<RouterId, RouterCacheEntry> {
+        self.router_caches.entry(segment_id).or_default()
+    }
+
+    /// Returns the segment ids that have an existing router cache.
+    pub fn router_cache_segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
+        self.router_caches.keys().copied()
+    }
+
+    /// Sets the observed router ids for a segment (replaces current set).
+    ///
+    /// Eagerly drops cache entries for routers no longer in the observed set
+    /// via `cleanup_stale()`. Same slot-reuse defense as `set_observed_stations`:
+    /// `RouterId` is a tombstoned narrow index, and a leftover entry could be
+    /// silently re-bound if the freed slot is reclaimed.
+    pub fn set_observed_routers(&mut self, segment_id: SegmentId, ids: &[RouterId]) {
+        if ids.is_empty() && !self.router_caches.contains_key(&segment_id) {
+            return;
+        }
+        let cache = self.router_caches.entry(segment_id).or_default();
+        cache.set_observed(ids);
+        cache.cleanup_stale();
+    }
+
+    /// Adds a router to the observation set for a segment.
+    pub fn observe_router(&mut self, segment_id: SegmentId, id: RouterId) {
+        let cache = self.router_caches.entry(segment_id).or_default();
+        cache.observe(id);
+    }
+
+    /// Removes a router from the observation set for a segment.
+    ///
+    /// Eagerly drops the cached entry to harden the slot-reuse defense — see
+    /// `unobserve_station` for the rationale (same narrow tombstoned index
+    /// shape).
+    pub fn unobserve_router(&mut self, segment_id: SegmentId, id: RouterId) {
+        if let Some(cache) = self.router_caches.get_mut(&segment_id) {
+            cache.unobserve(id);
+            cache.remove(id);
+        }
+    }
+
+    /// Returns the observed router ids for a segment, or `None` if the segment
+    /// has no router cache.
+    pub fn observed_routers(&self, segment_id: SegmentId) -> Option<&[RouterId]> {
+        self.router_caches.get(&segment_id).map(|c| c.observed())
+    }
+
+    /// Cleans up stale entries from a segment's router cache.
+    pub fn cleanup_router_cache(&mut self, segment_id: SegmentId) {
+        if let Some(cache) = self.router_caches.get_mut(&segment_id) {
+            cache.cleanup_stale();
+        }
+    }
+
+    /// Syncs all observed routers in a segment from the authoritative state.
+    /// No-op for segments with no router cache or no observed routers. Stale
+    /// ids are pruned via the [`crate::SyncFromSegment`] trait dispatch on
+    /// [`EntityCache::sync_from_segment`].
+    pub fn sync_routers(&mut self, segment: &Segment, tick: Ticks) {
+        let segment_id = segment.id();
+        let Some(cache) = self.router_caches.get_mut(&segment_id) else {
+            return;
+        };
+        if cache.observed().is_empty() {
+            return;
+        }
+        cache.sync_from_segment(segment, tick);
+    }
+
+    /// Returns the number of segments with router caches.
+    pub fn router_cache_count(&self) -> usize {
+        self.router_caches.len()
+    }
+
+    /// Syncs a single observed router's cache entry from the authoritative
+    /// segment state. Used after `observe_router` so newly-observed routers
+    /// get populated entries before the next tick.
+    pub fn sync_single_router(
+        &mut self,
+        universe: &Universe,
+        segment_id: SegmentId,
+        router_id: RouterId,
+    ) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let tick = segment.current_tick();
+        if let Some(cache) = self.router_cache_mut(segment_id)
+            && cache.is_observed(router_id)
+        {
+            let entry = cache.get_or_create(router_id);
+            entry.sync_from_segment(router_id, &segment, tick);
+        }
+    }
+
+    /// Syncs every observed router in `segment_id` from segment state.
+    /// Used after `set_observed_routers` so the new set is immediately
+    /// rendered without waiting for the next tick.
+    pub fn sync_observed_routers(&mut self, universe: &Universe, segment_id: SegmentId) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        self.sync_routers(&segment, segment.current_tick());
     }
 }
 

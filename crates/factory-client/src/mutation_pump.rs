@@ -86,6 +86,12 @@ fn prune_commit_caches(
     for &station_id in &commit.removed_stations {
         services.unobserve_station(segment_id, station_id);
     }
+    // Routers: same slot-reuse concern as stations. `RouterId` is a
+    // tombstoned narrow index; route through `unobserve_router` so a reused
+    // slot's new router can't be silently observed.
+    for &router_id in &commit.removed_routers {
+        services.unobserve_router(segment_id, router_id);
+    }
 }
 
 /// Apply cache-effect consequences of a `CommitResult`. Exposed
