@@ -24,7 +24,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 ///
 /// Contains the full slot array (including empty slots) and computed
 /// cursor positions for showing where items will enter and leave.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct ObservedStorageState {
     pub storage_id: StorageId,
     pub capacity: u32,

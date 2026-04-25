@@ -13,7 +13,7 @@ use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{
     ActivePowerBufferId, BeltId, FactoryId, FactoryRef, FluidTankRef, RouterId, SegmentId,
-    StationId, Ticks, WorldId,
+    StationId, StorageId, Ticks, WorldId,
 };
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
@@ -25,6 +25,7 @@ use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::router_cache::RouterCacheEntry;
 use crate::station_cache::StationCacheEntry;
+use crate::storage_cache::StorageCacheEntry;
 
 /// Client-side rendering and observation services.
 ///
@@ -88,6 +89,12 @@ pub struct ClientServices {
     /// counts (priority/RR input/output counts) are discrete state with no
     /// sub-tick interpolation — read directly from the entry's snapshot.
     router_caches: HashMap<SegmentId, EntityCache<RouterId, RouterCacheEntry>>,
+    /// Per-segment storage caches with observation tracking.
+    ///
+    /// Storages are segment-local; population is gated on observation. Slot
+    /// contents and cursor positions are discrete state with no sub-tick
+    /// interpolation — read directly from the entry's snapshot.
+    storage_caches: HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
 }
 
 impl ClientServices {
@@ -673,6 +680,12 @@ impl ClientServices {
         if self.router_caches.contains_key(&segment_id) {
             self.sync_routers(segment, tick);
         }
+        // Sync storages (only observed; stale ids pruned in-place). Same
+        // shape as stations / routers: slot contents are discrete, refreshed
+        // every tick.
+        if self.storage_caches.contains_key(&segment_id) {
+            self.sync_storages(segment, tick);
+        }
     }
 
     // === Single Factory Sync ===
@@ -837,6 +850,7 @@ impl ClientServices {
         self.fluid_buffer_caches.remove(&segment_id);
         self.station_caches.remove(&segment_id);
         self.router_caches.remove(&segment_id);
+        self.storage_caches.remove(&segment_id);
     }
 
     /// Returns the number of segments with factory caches.
@@ -1137,6 +1151,137 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         self.sync_routers(&segment, segment.current_tick());
+    }
+
+    // === Storage Cache Operations ===
+
+    /// Returns a reference to the storage cache for a segment.
+    pub fn storage_cache(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&EntityCache<StorageId, StorageCacheEntry>> {
+        self.storage_caches.get(&segment_id)
+    }
+
+    /// Returns a mutable reference to the storage cache for a segment.
+    pub fn storage_cache_mut(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Option<&mut EntityCache<StorageId, StorageCacheEntry>> {
+        self.storage_caches.get_mut(&segment_id)
+    }
+
+    /// Returns a mutable reference to the storage cache for a segment, creating
+    /// an empty one if it doesn't exist.
+    pub fn ensure_storage_cache(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> &mut EntityCache<StorageId, StorageCacheEntry> {
+        self.storage_caches.entry(segment_id).or_default()
+    }
+
+    /// Returns the segment ids that have an existing storage cache.
+    pub fn storage_cache_segments(&self) -> impl Iterator<Item = SegmentId> + '_ {
+        self.storage_caches.keys().copied()
+    }
+
+    /// Sets the observed storage ids for a segment (replaces current set).
+    ///
+    /// Eagerly drops cache entries for storages no longer in the observed set
+    /// via `cleanup_stale()`. Same slot-reuse defense as `set_observed_stations`:
+    /// `StorageId` is a tombstoned narrow index, and a leftover entry could be
+    /// silently re-bound if the freed slot is reclaimed.
+    pub fn set_observed_storages(&mut self, segment_id: SegmentId, ids: &[StorageId]) {
+        if ids.is_empty() && !self.storage_caches.contains_key(&segment_id) {
+            return;
+        }
+        let cache = self.storage_caches.entry(segment_id).or_default();
+        cache.set_observed(ids);
+        cache.cleanup_stale();
+    }
+
+    /// Adds a storage to the observation set for a segment.
+    pub fn observe_storage(&mut self, segment_id: SegmentId, id: StorageId) {
+        let cache = self.storage_caches.entry(segment_id).or_default();
+        cache.observe(id);
+    }
+
+    /// Removes a storage from the observation set for a segment.
+    ///
+    /// Eagerly drops the cached entry to harden the slot-reuse defense — see
+    /// `unobserve_station` for the rationale (same narrow tombstoned index
+    /// shape).
+    pub fn unobserve_storage(&mut self, segment_id: SegmentId, id: StorageId) {
+        if let Some(cache) = self.storage_caches.get_mut(&segment_id) {
+            cache.unobserve(id);
+            cache.remove(id);
+        }
+    }
+
+    /// Returns the observed storage ids for a segment, or `None` if the
+    /// segment has no storage cache.
+    pub fn observed_storages(&self, segment_id: SegmentId) -> Option<&[StorageId]> {
+        self.storage_caches.get(&segment_id).map(|c| c.observed())
+    }
+
+    /// Cleans up stale entries from a segment's storage cache.
+    pub fn cleanup_storage_cache(&mut self, segment_id: SegmentId) {
+        if let Some(cache) = self.storage_caches.get_mut(&segment_id) {
+            cache.cleanup_stale();
+        }
+    }
+
+    /// Syncs all observed storages in a segment from the authoritative state.
+    /// No-op for segments with no storage cache or no observed storages.
+    /// Stale ids are pruned via the [`crate::SyncFromSegment`] trait dispatch
+    /// on [`EntityCache::sync_from_segment`].
+    pub fn sync_storages(&mut self, segment: &Segment, tick: Ticks) {
+        let segment_id = segment.id();
+        let Some(cache) = self.storage_caches.get_mut(&segment_id) else {
+            return;
+        };
+        if cache.observed().is_empty() {
+            return;
+        }
+        cache.sync_from_segment(segment, tick);
+    }
+
+    /// Returns the number of segments with storage caches.
+    pub fn storage_cache_count(&self) -> usize {
+        self.storage_caches.len()
+    }
+
+    /// Syncs a single observed storage's cache entry from the authoritative
+    /// segment state. Used after `observe_storage` so newly-observed storages
+    /// get populated entries before the next tick.
+    pub fn sync_single_storage(
+        &mut self,
+        universe: &Universe,
+        segment_id: SegmentId,
+        storage_id: StorageId,
+    ) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let tick = segment.current_tick();
+        if let Some(cache) = self.storage_cache_mut(segment_id)
+            && cache.is_observed(storage_id)
+        {
+            let entry = cache.get_or_create(storage_id);
+            entry.sync_from_segment(storage_id, &segment, tick);
+        }
+    }
+
+    /// Syncs every observed storage in `segment_id` from segment state.
+    /// Used after `set_observed_storages` so the new set is immediately
+    /// rendered without waiting for the next tick.
+    pub fn sync_observed_storages(&mut self, universe: &Universe, segment_id: SegmentId) {
+        let Some(segment_arc) = universe.segment(segment_id) else {
+            return;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        self.sync_storages(&segment, segment.current_tick());
     }
 }
 

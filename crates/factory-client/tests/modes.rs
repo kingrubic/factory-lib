@@ -4235,3 +4235,182 @@ fn router_cache_set_observation_populates_via_declarative_api() {
         .get(router_id)
         .expect("entry populated by declarative set_observation");
 }
+
+// =========================================================================
+// Step 6 cache widening — Storage observation cache
+// =========================================================================
+
+/// Round-trip: create a segment with a storage, observe it, run a tick,
+/// verify cache reflects the post-tick state.
+#[test]
+fn storage_cache_round_trip_populates_after_observe_and_tick() {
+    use factory_core::world::mutation::StorageSpec;
+    use factory_types::StorageId;
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_storage(StorageSpec::new(16, cfg));
+        })
+        .unwrap()
+        .unwrap();
+
+    let storage_id = StorageId::new(0);
+    let world = host.sole_world().unwrap();
+
+    // Pre-observe: no cache entry.
+    assert!(
+        host.render_view()
+            .storage_cache(segment_id)
+            .and_then(|c| c.get(storage_id))
+            .is_none(),
+        "no entry before observation"
+    );
+
+    // Observe → eager sync via sync_single_storage.
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_storage(segment_id, storage_id);
+
+    {
+        let view = host.render_view();
+        let cache = view
+            .storage_cache(segment_id)
+            .expect("storage cache exists after observe");
+        let entry = cache.get(storage_id).expect("entry populated by observe");
+        assert_eq!(entry.capacity(), 16, "capacity reflects spec");
+        assert_eq!(entry.occupied_count(), 0, "no initial contents");
+        assert_eq!(entry.slots().len(), 16, "slots vec sized to capacity");
+    }
+
+    // Run a tick. sync_entities must re-sync the observed storage.
+    let pre_tick_sync = host
+        .render_view()
+        .storage_cache(segment_id)
+        .unwrap()
+        .get(storage_id)
+        .unwrap()
+        .sync_tick();
+    host.tick(vec![]);
+    let post_tick_sync = host
+        .render_view()
+        .storage_cache(segment_id)
+        .unwrap()
+        .get(storage_id)
+        .unwrap()
+        .sync_tick();
+    assert!(
+        post_tick_sync > pre_tick_sync,
+        "sync_tick must advance after tick(): before={pre_tick_sync}, after={post_tick_sync}"
+    );
+}
+
+/// Removing a storage via mutation prunes the cache entry through
+/// `prune_commit_caches`.
+#[test]
+fn storage_cache_pruned_on_removal_commit() {
+    use factory_core::world::mutation::{BuilderStorageRef, StorageSpec};
+    use factory_types::StorageId;
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_storage(StorageSpec::new(8, cfg));
+        })
+        .unwrap()
+        .unwrap();
+
+    let storage_id = StorageId::new(0);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_storage(segment_id, storage_id);
+    assert!(
+        host.render_view()
+            .storage_cache(segment_id)
+            .and_then(|c| c.get(storage_id))
+            .is_some()
+    );
+
+    // Remove via mutation. The commit's `removed_storages` flows through
+    // prune_commit_caches → unobserve_storage, dropping the entry.
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.remove_storage_only(BuilderStorageRef::Existing(storage_id));
+        })
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        host.render_view()
+            .storage_cache(segment_id)
+            .and_then(|c| c.get(storage_id))
+            .is_none(),
+        "removed storage's cache entry must be pruned by prune_commit_caches"
+    );
+    assert_eq!(
+        host.render_view().observed_storages(segment_id),
+        Some(&[][..]),
+        "observation set must drop the removed id"
+    );
+}
+
+/// Declarative `ObservationSet::with_storages` round-trip: passing a set of
+/// `StorageRef`s to `set_observation` populates the per-segment storage cache
+/// for each ref and immediately syncs entries from segment state.
+#[test]
+fn storage_cache_set_observation_populates_via_declarative_api() {
+    use factory_client::ObservationSet;
+    use factory_core::world::mutation::StorageSpec;
+    use factory_types::{StorageId, StorageRef};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_storage(StorageSpec::new(32, cfg));
+        })
+        .unwrap()
+        .unwrap();
+
+    let storage_id = StorageId::new(0);
+    let world = host.sole_world().unwrap();
+    let storage_ref = StorageRef::new(segment_id, storage_id);
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::with_storages(vec![storage_ref]));
+
+    let view = host.render_view();
+    let cache = view
+        .storage_cache(segment_id)
+        .expect("declarative set_observation must create the storage cache");
+    let entry = cache
+        .get(storage_id)
+        .expect("entry populated by declarative set_observation");
+    assert_eq!(entry.capacity(), 32);
+}

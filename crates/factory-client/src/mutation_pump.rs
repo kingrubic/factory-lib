@@ -92,6 +92,12 @@ fn prune_commit_caches(
     for &router_id in &commit.removed_routers {
         services.unobserve_router(segment_id, router_id);
     }
+    // Storages: same slot-reuse concern. `StorageId` is a tombstoned narrow
+    // index; route through `unobserve_storage` so a reused slot's new storage
+    // can't be silently observed.
+    for &storage_id in &commit.removed_storages {
+        services.unobserve_storage(segment_id, storage_id);
+    }
 }
 
 /// Apply cache-effect consequences of a `CommitResult`. Exposed

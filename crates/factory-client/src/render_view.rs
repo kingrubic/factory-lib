@@ -11,7 +11,8 @@
 
 use factory_core::world::Universe;
 use factory_types::{
-    ActivePowerBufferId, FactoryId, FluidTankRef, RouterId, SegmentId, StationId, WorldId,
+    ActivePowerBufferId, FactoryId, FluidTankRef, RouterId, SegmentId, StationId, StorageId,
+    WorldId,
 };
 
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
@@ -23,6 +24,7 @@ use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::router_cache::RouterCacheEntry;
 use crate::services::ClientServices;
 use crate::station_cache::StationCacheEntry;
+use crate::storage_cache::StorageCacheEntry;
 
 /// Read-only render-side view of the client caches plus the underlying
 /// universe (the latter is a stopgap until storage and router observation
@@ -87,6 +89,14 @@ impl<'a> RenderView<'a> {
         self.services.router_cache(segment)
     }
 
+    /// Per-segment storage cache.
+    pub fn storage_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<StorageId, StorageCacheEntry>> {
+        self.services.storage_cache(segment)
+    }
+
     /// Observed factories for `segment`.
     pub fn observed_factories(&self, segment: SegmentId) -> Option<&[FactoryId]> {
         self.services.observed_factories(segment)
@@ -100,6 +110,11 @@ impl<'a> RenderView<'a> {
     /// Observed routers for `segment`.
     pub fn observed_routers(&self, segment: SegmentId) -> Option<&[RouterId]> {
         self.services.observed_routers(segment)
+    }
+
+    /// Observed storages for `segment`.
+    pub fn observed_storages(&self, segment: SegmentId) -> Option<&[StorageId]> {
+        self.services.observed_storages(segment)
     }
 
     /// Observed fluid tanks for `world`.

@@ -31,7 +31,7 @@ use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
     PassiveFluidSourceId, RouterId, RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef,
-    StationSlotId, StorageRef, TransportMode, WorldId,
+    StationSlotId, StorageId, StorageRef, TransportMode, WorldId,
 };
 
 use std::collections::HashMap;
@@ -659,11 +659,12 @@ impl<'a> ClientWorldMut<'a> {
 /// **belts** (per-segment observed list gates sync + bounds cache growth),
 /// **active power buffers** (per-world caches), **fluid tanks** (per-world
 /// caches keyed by tank-resolved network), **stations** (per-segment
-/// observation caches), and **routers** (per-segment observation caches).
-/// Storages and fluid nodes have no observation caches yet. The struct is
-/// `#[non_exhaustive]` so adding new kinds is backwards compatible —
-/// construct via `new()` / `with_factories()` / `with_belts()` /
-/// `with_stations()` / `with_routers()` / field updates on a mutable
+/// observation caches), **routers** (per-segment observation caches), and
+/// **storages** (per-segment observation caches). Fluid nodes have no
+/// observation cache yet. The struct is `#[non_exhaustive]` so adding new
+/// kinds is backwards compatible — construct via `new()` /
+/// `with_factories()` / `with_belts()` / `with_stations()` /
+/// `with_routers()` / `with_storages()` / field updates on a mutable
 /// `ObservationSet`.
 ///
 /// Cross-world refs (factory refs whose segment belongs to a different world)
@@ -702,6 +703,11 @@ pub struct ObservationSet {
     /// observation — segments with an empty observed list are not cached
     /// at all.
     pub routers: Vec<RouterRef>,
+    /// Storages to observe this frame. Refs whose segments belong to a
+    /// different world are skipped silently. Storage sync is gated on
+    /// observation — segments with an empty observed list are not cached
+    /// at all.
+    pub storages: Vec<StorageRef>,
 }
 
 impl ObservationSet {
@@ -758,6 +764,14 @@ impl ObservationSet {
         }
     }
 
+    /// Creates a set containing only the given storages.
+    pub fn with_storages(storages: Vec<StorageRef>) -> Self {
+        Self {
+            storages,
+            ..Self::default()
+        }
+    }
+
     /// Clears all entries.
     pub fn clear(&mut self) {
         self.factories.clear();
@@ -766,6 +780,7 @@ impl ObservationSet {
         self.fluid_tanks.clear();
         self.stations.clear();
         self.routers.clear();
+        self.storages.clear();
     }
 
     /// Returns `true` if every kind in the set is empty.
@@ -776,6 +791,7 @@ impl ObservationSet {
             && self.fluid_tanks.is_empty()
             && self.stations.is_empty()
             && self.routers.is_empty()
+            && self.storages.is_empty()
     }
 }
 
@@ -1171,6 +1187,57 @@ impl<'a> ObservationMut<'a> {
     }
 
     // -------------------------------------------------------------------------
+    // Storage observation (per-segment).
+    //
+    // Storages are segment-local. Slot contents and cursor positions are
+    // discrete state — currently re-synced every tick during `sync_entities`,
+    // gated on observation. Forward-compatible with planned dirty tracking
+    // that would skip storages untouched since last sync.
+    // -------------------------------------------------------------------------
+
+    /// Replaces the observed-storage set for `segment` and immediately syncs
+    /// cache entries for the new set. Silently no-ops if the segment doesn't
+    /// belong to this world.
+    pub fn set_observed_storages(&mut self, segment: SegmentId, ids: &[StorageId]) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.set_observed_storages(segment, ids);
+        self.services.sync_observed_storages(self.universe, segment);
+    }
+
+    /// Adds a single storage to the observation set and immediately syncs its
+    /// cache entry from segment state. Silently no-ops if the segment doesn't
+    /// belong to this world.
+    pub fn observe_storage(&mut self, segment: SegmentId, id: StorageId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.observe_storage(segment, id);
+        self.services
+            .sync_single_storage(self.universe, segment, id);
+    }
+
+    /// Removes a storage from the observation set and drops its cache entry.
+    /// Silently no-ops if the segment doesn't belong to this world.
+    pub fn unobserve_storage(&mut self, segment: SegmentId, id: StorageId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.unobserve_storage(segment, id);
+    }
+
+    /// Cleans up stale storage cache entries for `segment`. Call periodically,
+    /// not every frame. Silently no-ops if the segment doesn't belong to this
+    /// world.
+    pub fn cleanup_storage_cache(&mut self, segment: SegmentId) {
+        if !self.contains_segment(segment) {
+            return;
+        }
+        self.services.cleanup_storage_cache(segment);
+    }
+
+    // -------------------------------------------------------------------------
     // Active power buffer observation (world-scoped).
     //
     // APB ids are globally unique (`u32`) but the underlying cache partitions
@@ -1400,6 +1467,31 @@ impl<'a> ObservationMut<'a> {
             self.services.sync_observed_routers(self.universe, seg);
         }
 
+        // Storages — same per-segment diff pattern as routers with eager sync.
+        let mut storages_by_segment: HashMap<SegmentId, Vec<StorageId>> = HashMap::new();
+        for &sref in &set.storages {
+            if self.contains_segment(sref.segment) {
+                storages_by_segment
+                    .entry(sref.segment)
+                    .or_default()
+                    .push(sref.local);
+            }
+        }
+        let existing_storages: Vec<SegmentId> = self
+            .services
+            .storage_cache_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in existing_storages {
+            let new_ids = storages_by_segment.remove(&seg).unwrap_or_default();
+            self.services.set_observed_storages(seg, &new_ids);
+            self.services.sync_observed_storages(self.universe, seg);
+        }
+        for (seg, ids) in storages_by_segment {
+            self.services.set_observed_storages(seg, &ids);
+            self.services.sync_observed_storages(self.universe, seg);
+        }
+
         // APBs. Skip when the set is empty and no cache exists yet, so a
         // factories-only renderer doesn't materialize an empty APB partition.
         if !set.active_power_buffers.is_empty() || self.has_apb_cache() {
@@ -1430,6 +1522,9 @@ impl<'a> ObservationMut<'a> {
         }
         for &rref in &set.routers {
             self.observe_router(rref.segment, rref.local);
+        }
+        for &sref in &set.storages {
+            self.observe_storage(sref.segment, sref.local);
         }
         for &apb_id in &set.active_power_buffers {
             self.observe_active_power_buffer(apb_id);
@@ -1486,6 +1581,14 @@ impl<'a> ObservationMut<'a> {
             .collect();
         for seg in router_segments {
             self.services.set_observed_routers(seg, &[]);
+        }
+        let storage_segments: Vec<SegmentId> = self
+            .services
+            .storage_cache_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in storage_segments {
+            self.services.set_observed_storages(seg, &[]);
         }
         // Only touch the APB cache if one exists — don't materialize an
         // empty partition for worlds that never observed APBs.

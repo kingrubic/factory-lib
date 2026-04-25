@@ -104,6 +104,7 @@ mod render_view;
 mod router_cache;
 mod services;
 mod station_cache;
+mod storage_cache;
 pub mod world;
 mod world_mutations;
 
@@ -119,6 +120,7 @@ pub use render_view::RenderView;
 pub use router_cache::RouterCacheEntry;
 pub use services::ClientServices;
 pub use station_cache::StationCacheEntry;
+pub use storage_cache::StorageCacheEntry;
 pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, ObservationSet};
 use world_mutations::ClientRequestBookkeeping;
 pub use world_mutations::{CancelError, SubmissionAck, WorldMutationClient, WorldMutationError};
