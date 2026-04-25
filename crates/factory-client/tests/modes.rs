@@ -3450,3 +3450,143 @@ fn factory_buffer_slot_info_returns_correct_port() {
             .is_none()
     );
 }
+
+// =========================================================================
+// Three-Phase Tick Split (Phase 1 / Phase 2 / Phase 3 disjoint borrows)
+// =========================================================================
+
+/// Phase 1 (`tick_sim`) advances `&mut Universe + &mut SimState` and must NOT
+/// touch `ClientServices`. A future MT model lets renderers hold `&ClientServices`
+/// concurrently with sim advance; any regression where `tick_sim` reaches into
+/// caches breaks that invariant. Asserted here against observable cache state.
+#[test]
+fn tick_sim_does_not_mutate_services_caches() {
+    use factory_core::utils::builders::EdgeSpec;
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(1, 1, 3))
+        .storage(100, cfg)
+        .edge(
+            EdgeSpec::factory_to_storage(0, 0)
+                .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
+        )
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+    host.observe_segment_belts(segment_id);
+
+    // Run a few ticks via the convenience wrapper to populate caches with
+    // non-trivial sync_tick values.
+    for _ in 0..5 {
+        host.tick(vec![]);
+    }
+
+    let belt_id = BeltId::new(0);
+    let factory_id = factory_types::FactoryId::new(0);
+    let belt_count_before = host.client().services().belt_cache_count();
+    let factory_count_before = host.client().services().factory_cache_count();
+    let belt_sync_before = host
+        .render_view()
+        .belt_cache(segment_id)
+        .and_then(|c| c.get(belt_id))
+        .map(|e| e.sync_tick());
+    let factory_sync_before = host
+        .render_view()
+        .factory_cache(segment_id)
+        .and_then(|c| c.get(factory_id))
+        .map(|e| e.sync_tick());
+
+    // Phase 1 only: must not mutate any cache state.
+    let result = host.tick_sim(vec![]);
+
+    let belt_count_after = host.client().services().belt_cache_count();
+    let factory_count_after = host.client().services().factory_cache_count();
+    let belt_sync_after = host
+        .render_view()
+        .belt_cache(segment_id)
+        .and_then(|c| c.get(belt_id))
+        .map(|e| e.sync_tick());
+    let factory_sync_after = host
+        .render_view()
+        .factory_cache(segment_id)
+        .and_then(|c| c.get(factory_id))
+        .map(|e| e.sync_tick());
+
+    assert_eq!(
+        belt_count_before, belt_count_after,
+        "tick_sim must not add or remove belt cache entries"
+    );
+    assert_eq!(
+        factory_count_before, factory_count_after,
+        "tick_sim must not add or remove factory cache entries"
+    );
+    assert_eq!(
+        belt_sync_before, belt_sync_after,
+        "tick_sim must not advance belt cache sync_tick"
+    );
+    assert_eq!(
+        factory_sync_before, factory_sync_after,
+        "tick_sim must not advance factory cache sync_tick"
+    );
+
+    // Drain the batch so the host doesn't end the test mid-phase.
+    host.apply_commits(result.commits);
+}
+
+/// The convenience `tick(...)` wrapper is implemented as `tick_sim` + `apply_commits`.
+/// If that ever drifts (e.g. an extra step gets snuck into `tick`), driving two
+/// identical hosts down the two paths must still produce bit-identical post-state.
+/// Catches accidental divergence between the convenience API and the explicit
+/// phase split.
+#[test]
+fn manual_phases_match_convenience_tick() {
+    use factory_core::utils::builders::EdgeSpec;
+
+    fn build_host() -> (ListenHost, SegmentId) {
+        let mut host = ListenHost::new();
+        let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let segment = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(1, 1, 3))
+            .storage(100, cfg)
+            .edge(
+                EdgeSpec::factory_to_storage(0, 0)
+                    .with_belt(ITEM_SIZE as BeltDistance * 5, ITEM_SIZE as BeltSpeed),
+            )
+            .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+        let segment_id = SegmentId::new(0, 0);
+        host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+            .unwrap();
+        host.observe_segment_belts(segment_id);
+        (host, segment_id)
+    }
+
+    let (mut host_a, _seg_a) = build_host();
+    let (mut host_b, _seg_b) = build_host();
+
+    for _ in 0..10 {
+        // Path A: convenience wrapper.
+        let _events_a = host_a.tick(vec![]);
+        // Path B: explicit phase split.
+        let result_b = host_b.tick_sim(vec![]);
+        host_b.apply_commits(result_b.commits);
+    }
+
+    assert_eq!(
+        host_a.universe().state_hash(),
+        host_b.universe().state_hash(),
+        "explicit tick_sim + apply_commits must produce identical universe state to tick()"
+    );
+    assert_eq!(
+        host_a.client().services().belt_cache_count(),
+        host_b.client().services().belt_cache_count(),
+        "belt cache populations must match"
+    );
+    assert_eq!(
+        host_a.client().services().factory_cache_count(),
+        host_b.client().services().factory_cache_count(),
+        "factory cache populations must match"
+    );
+}

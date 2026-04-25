@@ -460,6 +460,20 @@ impl NetworkedClient {
     /// [`Self::tick_sim`] / [`Self::apply_commits`] (both `&mut self`),
     /// so the borrow checker statically prevents rendering from racing
     /// with sim advance or cache sync.
+    ///
+    /// # Borrow shape
+    ///
+    /// Holding a [`RenderView`] borrows the client immutably; you cannot
+    /// call `tick_sim` (which takes `&mut self`) until the view is dropped.
+    /// This compile-fail doctest pins the invariant:
+    ///
+    /// ```compile_fail
+    /// use factory_client::NetworkedClient;
+    /// let mut client = NetworkedClient::new_standalone();
+    /// let view = client.render_view();
+    /// let _ = client.tick_sim(); // borrow-checker error: client borrowed immutably by `view`
+    /// drop(view);
+    /// ```
     pub fn render_view(&self) -> RenderView<'_> {
         RenderView::new(&self.services, self.host.universe())
     }
