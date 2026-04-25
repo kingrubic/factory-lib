@@ -674,7 +674,12 @@ impl ClientServices {
         // Stations don't have a "dirty" bitmap on Segment yet, so every observed
         // station is re-synced every tick. The deferred dirty-bitmap optimization
         // (see scoping doc) layers on top without changing this call shape.
-        self.sync_stations(segment, tick);
+        // Gate on partition existence so segments without observed stations
+        // skip the helper entirely (avoids one HashMap probe per segment per
+        // tick — matches the belt / factory paths above).
+        if self.station_caches.contains_key(&segment_id) {
+            self.sync_stations(segment, tick);
+        }
     }
 
     // === Single Factory Sync ===
@@ -895,7 +900,23 @@ impl ClientServices {
     }
 
     /// Sets the observed station ids for a segment (replaces current set).
+    ///
+    /// Eagerly drops cache entries for stations no longer in the observed
+    /// set via `cleanup_stale()`. This diverges from `set_observed_factories`
+    /// / `set_observed_active_power_buffers`, which defer cleanup to a
+    /// periodic sweep — but matches the slot-reuse defense documented on
+    /// `unobserve_station`: leftover entries for tombstoned `StationId`s
+    /// could be silently re-bound when a freed slot is reclaimed.
+    ///
+    /// When `ids` is empty and no partition exists yet, skip materialization
+    /// to avoid creating an empty `EntityCache` that nothing will ever read.
+    /// An existing drained partition is left in place (matches the factory /
+    /// APB pattern: `observed_*` returns `Some(&[])` after a drain) and is
+    /// reclaimed via `remove_segment` when the segment goes away.
     pub fn set_observed_stations(&mut self, segment_id: SegmentId, ids: &[StationId]) {
+        if ids.is_empty() && !self.station_caches.contains_key(&segment_id) {
+            return;
+        }
         let cache = self.station_caches.entry(segment_id).or_default();
         cache.set_observed(ids);
         cache.cleanup_stale();
@@ -908,6 +929,13 @@ impl ClientServices {
     }
 
     /// Removes a station from the observation set for a segment.
+    ///
+    /// Eagerly drops the cached entry to harden the slot-reuse defense in
+    /// `prune_commit_caches` — `StationId` is a tombstoned narrow index, and
+    /// a leftover entry could be silently re-bound to the next station that
+    /// reclaims the freed slot. Matches `unobserve_belt`'s eager-remove
+    /// pattern; diverges from `unobserve_factory` / `unobserve_active_power_buffer`,
+    /// which leave entries for the next `cleanup_*_cache` sweep.
     pub fn unobserve_station(&mut self, segment_id: SegmentId, id: StationId) {
         if let Some(cache) = self.station_caches.get_mut(&segment_id) {
             cache.unobserve(id);
@@ -932,6 +960,9 @@ impl ClientServices {
     /// No-op for segments with no station cache or no observed stations.
     /// Stale ids (stations that no longer exist in the segment) are pruned
     /// from both the cache and the observation set.
+    ///
+    /// Each observed station incurs exactly one `Segment::station_info`
+    /// lookup per tick — fetched once, then either populated or pruned.
     pub fn sync_stations(&mut self, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
         let Some(cache) = self.station_caches.get_mut(&segment_id) else {
@@ -942,13 +973,13 @@ impl ClientServices {
         }
         let observed: Vec<StationId> = cache.observed().to_vec();
         for id in observed {
-            if segment.station_info(id).is_some() {
-                let entry = cache.get_or_create(id);
-                entry.sync(id, segment, tick);
-            } else {
-                // Station no longer exists (removed via mutation); prune.
-                cache.remove(id);
-                cache.unobserve(id);
+            match segment.station_info(id) {
+                Some(info) => cache.get_or_create(id).populate(id, info, tick),
+                None => {
+                    // Station no longer exists (removed via mutation); prune.
+                    cache.remove(id);
+                    cache.unobserve(id);
+                }
             }
         }
     }

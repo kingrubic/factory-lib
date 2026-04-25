@@ -4,10 +4,10 @@
 //!
 //! Constructed by [`crate::NetworkedClient::render_view`] and
 //! `factory_host::ListenHost::render_view`. Borrows `&ClientServices` plus a
-//! transitional `&Universe` (used only for entity reads — storages, station
-//! drone counts, router topology — that don't yet have observation caches;
-//! follow-up work removes the `&Universe` field once those land per the
-//! scoping doc's Step 6 cache widening).
+//! transitional `&Universe` (used only for entity reads — storages and
+//! router topology — that don't yet have observation caches; follow-up work
+//! removes the `&Universe` field once those land per the scoping doc's
+//! Step 6 cache widening).
 
 use factory_core::world::Universe;
 use factory_types::{ActivePowerBufferId, FactoryId, FluidTankRef, SegmentId, StationId, WorldId};
@@ -22,8 +22,8 @@ use crate::services::ClientServices;
 use crate::station_cache::StationCacheEntry;
 
 /// Read-only render-side view of the client caches plus the underlying
-/// universe (the latter is a stopgap until storage / station / router
-/// observation caches land).
+/// universe (the latter is a stopgap until storage and router observation
+/// caches land).
 pub struct RenderView<'a> {
     services: &'a ClientServices,
     universe: &'a Universe,
@@ -91,8 +91,8 @@ impl<'a> RenderView<'a> {
         self.services.observed_fluid_tanks(world)
     }
 
-    /// Underlying universe — stopgap used for storage / station / router
-    /// reads until those gain observation caches. Renderer callers should
+    /// Underlying universe — stopgap used for storage and router reads
+    /// until those gain observation caches. Renderer callers should
     /// migrate off this as soon as the relevant cache lands.
     pub fn universe(&self) -> &Universe {
         self.universe

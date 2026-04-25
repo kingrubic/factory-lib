@@ -466,6 +466,49 @@ fn station_info_returns_none_for_invalid_station() {
     assert!(universe.station_info(station_ref).is_none());
 }
 
+/// `station_info` must return `None` for a tombstoned-but-in-bounds id.
+/// Without the `is_alive` guard, `arrays.config(id)` falls through to a
+/// `Vec::get` that returns `Some(&StationConfig::default())` for the
+/// tombstoned slot, producing a "ghost" `StationInfo` populated with
+/// default zeros. The render-cache prune path keys off `is_none()`, so a
+/// regression here silently re-syncs removed stations as default entries.
+#[test]
+fn station_info_returns_none_for_tombstoned_station() {
+    let (mut universe, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, power_node, cfg);
+    let segment_id = universe
+        .add_segment(universe.sole_world().unwrap(), segment)
+        .unwrap();
+
+    let commit = universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+    let station_local = *commit.station_id_map.values().next().unwrap();
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: station_local,
+    };
+    assert!(
+        universe.station_info(station_ref).is_some(),
+        "live station must report info"
+    );
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.remove_station_only(station_local);
+        })
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        universe.station_info(station_ref).is_none(),
+        "tombstoned station must not return ghost StationInfo"
+    );
+}
+
 #[test]
 fn station_slot_ops_return_none_for_invalid_slot() {
     let (mut universe, power_node, cfg) = setup_world();

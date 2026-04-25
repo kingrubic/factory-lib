@@ -656,12 +656,14 @@ impl<'a> ClientWorldMut<'a> {
 /// full observation state.
 ///
 /// Kind coverage today: **factories** (per-segment observation caches),
-/// **belts** (per-segment observed list gates sync + bounds cache growth), and
-/// **active power buffers** (per-world caches). Storages, stations, routers,
-/// and fluid nodes have no observation caches. The struct is
-/// `#[non_exhaustive]` so adding new kinds is backwards compatible —
-/// construct via `new()` / `with_factories()` / `with_belts()` / field updates
-/// on a mutable `ObservationSet`.
+/// **belts** (per-segment observed list gates sync + bounds cache growth),
+/// **active power buffers** (per-world caches), **fluid tanks** (per-world
+/// caches keyed by tank-resolved network), and **stations** (per-segment
+/// observation caches). Storages, routers, and fluid nodes have no
+/// observation caches yet. The struct is `#[non_exhaustive]` so adding new
+/// kinds is backwards compatible — construct via `new()` / `with_factories()`
+/// / `with_belts()` / `with_stations()` / field updates on a mutable
+/// `ObservationSet`.
 ///
 /// Cross-world refs (factory refs whose segment belongs to a different world)
 /// are silently skipped by the facade, matching the convention documented on
@@ -689,6 +691,11 @@ pub struct ObservationSet {
     /// keyed by network, so sibling tanks on the same network share one
     /// entry.
     pub fluid_tanks: Vec<FluidTankRef>,
+    /// Stations to observe this frame. Refs whose segments belong to a
+    /// different world are skipped silently. Station sync is gated on
+    /// observation — segments with an empty observed list are not cached
+    /// at all.
+    pub stations: Vec<StationRef>,
 }
 
 impl ObservationSet {
@@ -729,12 +736,21 @@ impl ObservationSet {
         }
     }
 
+    /// Creates a set containing only the given stations.
+    pub fn with_stations(stations: Vec<StationRef>) -> Self {
+        Self {
+            stations,
+            ..Self::default()
+        }
+    }
+
     /// Clears all entries.
     pub fn clear(&mut self) {
         self.factories.clear();
         self.belts.clear();
         self.active_power_buffers.clear();
         self.fluid_tanks.clear();
+        self.stations.clear();
     }
 
     /// Returns `true` if every kind in the set is empty.
@@ -743,6 +759,7 @@ impl ObservationSet {
             && self.belts.is_empty()
             && self.active_power_buffers.is_empty()
             && self.fluid_tanks.is_empty()
+            && self.stations.is_empty()
     }
 }
 
@@ -1265,6 +1282,33 @@ impl<'a> ObservationMut<'a> {
             self.services.set_observed_belts(seg, &ids);
         }
 
+        // Stations — same per-segment diff pattern as factories with eager
+        // sync of the new set so newly-observed stations have populated
+        // cache entries before the next tick.
+        let mut stations_by_segment: HashMap<SegmentId, Vec<StationId>> = HashMap::new();
+        for &sref in &set.stations {
+            if self.contains_segment(sref.segment) {
+                stations_by_segment
+                    .entry(sref.segment)
+                    .or_default()
+                    .push(sref.local);
+            }
+        }
+        let existing_stations: Vec<SegmentId> = self
+            .services
+            .station_cache_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in existing_stations {
+            let new_ids = stations_by_segment.remove(&seg).unwrap_or_default();
+            self.services.set_observed_stations(seg, &new_ids);
+            self.services.sync_observed_stations(self.universe, seg);
+        }
+        for (seg, ids) in stations_by_segment {
+            self.services.set_observed_stations(seg, &ids);
+            self.services.sync_observed_stations(self.universe, seg);
+        }
+
         // APBs. Skip when the set is empty and no cache exists yet, so a
         // factories-only renderer doesn't materialize an empty APB partition.
         if !set.active_power_buffers.is_empty() || self.has_apb_cache() {
@@ -1289,6 +1333,9 @@ impl<'a> ObservationMut<'a> {
         }
         for &bref in &set.belts {
             self.observe_belt(bref.segment, bref.local);
+        }
+        for &sref in &set.stations {
+            self.observe_station(sref.segment, sref.local);
         }
         for &apb_id in &set.active_power_buffers {
             self.observe_active_power_buffer(apb_id);
@@ -1329,6 +1376,14 @@ impl<'a> ObservationMut<'a> {
             .collect();
         for seg in belt_segments {
             self.services.set_observed_belts(seg, &[]);
+        }
+        let station_segments: Vec<SegmentId> = self
+            .services
+            .station_cache_segments()
+            .filter(|seg| self.universe.world_for_segment(*seg) == Some(self.world_id))
+            .collect();
+        for seg in station_segments {
+            self.services.set_observed_stations(seg, &[]);
         }
         // Only touch the APB cache if one exists — don't materialize an
         // empty partition for worlds that never observed APBs.

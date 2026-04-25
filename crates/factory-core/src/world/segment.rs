@@ -1617,9 +1617,19 @@ impl Segment {
         }
     }
 
-    /// Returns observed state of a station.
+    /// Returns observed state of a station, or `None` if the id is
+    /// out of range or refers to a tombstoned slot.
+    ///
+    /// Liveness is checked via the `is_alive` bitmap before any field
+    /// reads — `arrays.config(id)` is a plain `Vec::get` that would
+    /// otherwise return a default-initialized `StationConfig` for a
+    /// tombstoned-but-in-bounds slot, silently producing a "ghost"
+    /// `StationInfo`.
     pub fn station_info(&self, id: StationId) -> Option<StationInfo> {
         let arrays = self.drone_state.station_arrays();
+        if !arrays.is_valid(id) {
+            return None;
+        }
         let config = arrays.config(id)?.clone();
         let consumer_id = arrays.power_consumer_id(id);
 

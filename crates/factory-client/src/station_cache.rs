@@ -76,7 +76,7 @@ impl StationCacheEntry {
 
     /// Populates the entry from an already-fetched [`StationInfo`].
     /// Takes ownership of `info` to move the `slots` Vec without re-cloning.
-    fn populate(&mut self, station_id: StationId, info: StationInfo, tick: Ticks) {
+    pub(crate) fn populate(&mut self, station_id: StationId, info: StationInfo, tick: Ticks) {
         self.station_id = station_id;
         self.sync_tick = tick;
         self.coordinates = info.coordinates;

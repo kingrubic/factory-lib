@@ -3679,8 +3679,8 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
         .unwrap()
         .sync_tick();
     assert!(
-        post_tick_sync >= pre_tick_sync,
-        "sync_tick must not regress across tick(): before={pre_tick_sync}, after={post_tick_sync}"
+        post_tick_sync > pre_tick_sync,
+        "sync_tick must advance after tick(): before={pre_tick_sync}, after={post_tick_sync}"
     );
 }
 
@@ -3798,11 +3798,244 @@ fn station_cache_pruned_on_removal_commit() {
             .is_none(),
         "removed station's cache entry must be pruned by prune_commit_caches"
     );
+    assert_eq!(
+        host.render_view().observed_stations(segment_id),
+        Some(&[][..]),
+        "observation set must drop the removed id (partition stays as empty)"
+    );
+
+    // Slot-reuse phase: the prune_commit_caches comment explicitly defends
+    // against "a reused slot's new station can't be silently observed."
+    // Re-add a station; it will land in the freed slot 0 (free_list-driven
+    // reuse). Without the prune above, the leftover observation entry would
+    // still cite slot 0 and the cache would silently re-bind to the new
+    // station. After the prune, the new station must be visible only after
+    // an explicit `observe_station`.
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(2, 50, false)], cfg)
+                    .with_energy_buffer_capacity(777),
+                coordinates: GlobalPosition::at_origin(5, 0),
+                network_id: drone_net,
+                power_network_id: None,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let reused_id = StationId::new(0);
+    assert_eq!(
+        host.render_view().observed_stations(segment_id),
+        Some(&[][..]),
+        "reused slot must NOT be auto-observed by the leftover observation entry"
+    );
+    assert!(
+        host.render_view()
+            .station_cache(segment_id)
+            .and_then(|c| c.get(reused_id))
+            .is_none(),
+        "reused slot's new station must NOT silently inherit a cache entry"
+    );
+
+    // Explicit observation rebinds the cache to the new station.
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_station(segment_id, reused_id);
+    let view = host.render_view();
+    let entry = view
+        .station_cache(segment_id)
+        .and_then(|c| c.get(reused_id))
+        .expect("explicit observe rebinds cache to the new station");
+    assert_eq!(
+        entry.energy_capacity(),
+        777,
+        "cache must reflect the NEW station's config, not the removed one's defaults"
+    );
+}
+
+/// Declarative `ObservationSet::with_stations` round-trip: passing a set of
+/// `StationRef`s to `set_observation` populates the per-segment station cache
+/// for each ref and immediately syncs entries from segment state.
+#[test]
+fn station_cache_set_observation_populates_via_declarative_api() {
+    use factory_client::ObservationSet;
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::mutation::StationSpec;
+    use factory_types::{GlobalPosition, StationId, StationRef};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+    let drone_net = host.client_mut().add_drone_network();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
+                    .with_energy_buffer_capacity(500),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: None,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_id = StationId::new(0);
+    let world = host.sole_world().unwrap();
+    let station_ref = StationRef::new(segment_id, station_id);
+
+    // Declarative path: pass StationRef into ObservationSet::with_stations
+    // and apply via set_observation.
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::with_stations(vec![station_ref]));
+
+    let view = host.render_view();
+    let cache = view
+        .station_cache(segment_id)
+        .expect("declarative set_observation must create the station cache");
+    let entry = cache
+        .get(station_id)
+        .expect("entry populated by declarative set_observation");
+    assert_eq!(entry.energy_capacity(), 500);
+}
+
+/// `set_observation` is a full replace: stations not in the new set must be
+/// dropped from observation, even if they were previously observed.
+#[test]
+fn station_cache_set_observation_drops_unobserved_stations() {
+    use factory_client::ObservationSet;
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::mutation::StationSpec;
+    use factory_types::{GlobalPosition, StationId, StationRef};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+    let drone_net = host.client_mut().add_drone_network();
+
+    for _ in 0..2 {
+        host.client_view()
+            .mutate_segment(segment_id, |m| {
+                m.add_station(StationSpec {
+                    config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
+                    coordinates: GlobalPosition::at_origin(0, 0),
+                    network_id: drone_net,
+                    power_network_id: None,
+                });
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    let station_a = StationId::new(0);
+    let station_b = StationId::new(1);
+    let world = host.sole_world().unwrap();
+
+    // Observe both imperatively.
+    {
+        let mut obs = host.client_mut().observation_mut(world).unwrap();
+        obs.observe_station(segment_id, station_a);
+        obs.observe_station(segment_id, station_b);
+    }
+    assert_eq!(
+        host.render_view().observed_stations(segment_id).unwrap(),
+        &[station_a, station_b]
+    );
+
+    // Replace with set_observation containing only station_b.
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::with_stations(vec![StationRef::new(
+            segment_id, station_b,
+        )]));
+
+    assert_eq!(
+        host.render_view().observed_stations(segment_id).unwrap(),
+        &[station_b],
+        "set_observation must drop station_a from observation"
+    );
+    assert!(
+        host.render_view()
+            .station_cache(segment_id)
+            .and_then(|c| c.get(station_a))
+            .is_none(),
+        "cache entry for station_a must be dropped (eager-remove on unobserve)"
+    );
+}
+
+/// `clear_observation` drops station observations alongside factories / belts.
+#[test]
+fn station_cache_clear_observation_drops_stations() {
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::mutation::StationSpec;
+    use factory_types::{GlobalPosition, StationId};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+    let drone_net = host.client_mut().add_drone_network();
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: None,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_id = StationId::new(0);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_station(segment_id, station_id);
     assert!(
         host.render_view()
             .observed_stations(segment_id)
-            .map(|o| o.is_empty())
+            .map(|o| !o.is_empty())
+            .unwrap_or(false)
+    );
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .clear_observation();
+
+    // After clear_observation, the observation list is drained but the
+    // partition stays (matches the factory / APB pattern: observed_*
+    // returns Some(&[]) after a drain, reclaimed via remove_segment).
+    assert_eq!(
+        host.render_view().observed_stations(segment_id),
+        Some(&[][..]),
+        "clear_observation must drain the station observation list"
+    );
+    assert!(
+        host.render_view()
+            .station_cache(segment_id)
+            .map(|c| c.entry_count() == 0)
             .unwrap_or(true),
-        "observation set must drop the removed id"
+        "eager cleanup_stale must drop cached entries for unobserved stations"
     );
 }
