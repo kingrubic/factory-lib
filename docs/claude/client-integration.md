@@ -47,18 +47,65 @@ Deployments:
 
 Only one subsystem holds `&mut Universe` at any instant; the view types enforce this at compile time (no locks). `ListenHost::tick` alternates ownership — forward requests through a `ServerView`, run the authoritative tick, then drain buffered commits into a `ClientView` to sync caches. No tick logic is duplicated; listen-host is pure composition.
 
-## Mental model: four jobs per frame
+## Mental model: sim ticks and render frames are independent
 
-Regardless of mode, client code has exactly four jobs each frame:
+The simulation runs at a fixed cadence (32 TPS — see [`multiplayer.md`](multiplayer.md) for why). The renderer runs at whatever rate the display supports (60–144+ FPS). **They are not the same loop and they do not run in lockstep.** Between two sim ticks the renderer draws several frames, each interpolating the cached state forward by some fraction of a tick.
 
-1. **Collect requests** — translate the player's intents (build a factory, take from storage, etc.) into `MutationRequest` / `PowerTopologyRequest` values. Nothing applies yet.
-2. **Advance one tick** — hand the collected requests to `host.tick(requests)` (listen-host) or pump them through the transport and call `client.process(ReceiveTick)` (networked). **Inside one tick call the order is: schedule the new requests, drain & apply every mutation whose `apply_at_tick` matches, then run the simulation.** Mutations are applied *before* the sim runs, not after — so this tick's sim sees the new universe.
-3. **Handle events** — drain the events the tick produced (`MutationApplied`, `MutationRejected`, `MutationCancelled`, `TickCompleted`, `RequestResync`, …). They report what already happened in step 2.
-4. **Render** — update observation (frustum culling), then read the render caches with a `RenderTick` for sub-tick interpolation.
+Game engines already provide separate scheduling for these two cadences:
 
-The "apply at tick `N+1`" label you'll see on `MutationAccepted { apply_at_tick }` is just the tick number a mutation is attributed to so every client agrees; it does **not** mean "applies after tick `N+1`'s sim runs." Inside one `tick()` call there is no "submit, wait, then sim" — submit, apply, and sim all happen back-to-back.
+| Engine | Fixed-rate (call `tick`) | Per-frame (read caches + render) |
+|---|---|---|
+| Godot | `_physics_process(delta)` | `_process(delta)` |
+| Bevy | `FixedUpdate` schedule | `Update` schedule |
+| Unity | `FixedUpdate()` | `Update()` |
 
-Everything below is elaboration on those four jobs.
+You plug `host.tick(requests)` (or the equivalent on a `NetworkedClient`) into the fixed-rate callback and your render code into the per-frame callback. The engine decides when each runs — the fixed callback fires zero, one, or several times between renders depending on real-time elapsed; the renderer fires every frame.
+
+Inside one `tick()` call the order is **schedule new requests → drain & apply mutations whose `apply_at_tick` matches → run the simulation**, so this tick's sim sees the new universe. Mutations are applied *before* the sim runs, not after. The `apply_at_tick` label on `MutationAccepted` is the tick number a mutation is attributed to so every client agrees on it; it is not "applies after tick N+1's sim runs."
+
+Render frames consume a `RenderTick` that pairs the most recently applied sim tick with a fraction of a tick of "real time elapsed since that sim tick landed":
+
+- **Bevy:** read `Time<Fixed>::overstep_fraction()` directly.
+- **Godot:** track the wall-clock time of the most recent `_physics_process` call and divide elapsed-since-then by the configured tick duration.
+- **Custom main loop:** maintain the accumulator yourself (sketch below).
+
+Clamp the fraction to `[0, 1]`. A renderer that hasn't seen a tick in over a tick of real time should freeze rather than extrapolate into invented state.
+
+### Threading
+
+The public API is single-threaded today: a `&mut NetworkedClient` (or `&mut ListenHost`) is needed for both `tick(...)` and the cache-read path. In every default engine integration above, both the fixed-rate and per-frame callbacks run on the same thread (Godot's main thread, Bevy's main schedule, Unity's main thread), invoked sequentially by the engine — so the borrow checker is satisfied trivially.
+
+If a single tick is long enough to cause a frame drop, you have a stutter problem rather than a borrow problem; today's options are to make the tick faster, raise the tick budget, or wait for multi-threaded sim/render decoupling (see [Future Work](future-work.md)).
+
+### Custom main loops (no engine)
+
+If you're integrating with an engine, skip this. For tests, headless runners, or engine-less clients, the engine's accumulator is your responsibility. The standard "fix your timestep" loop:
+
+```rust
+const TICK_DURATION: Duration = Duration::from_secs(1) / 32;  // 32 TPS
+let mut accumulator = Duration::ZERO;
+let mut last = Instant::now();
+
+loop {
+    let now = Instant::now();
+    accumulator += now - last;
+    last = now;
+
+    let mut catch_up = 0;
+    while accumulator >= TICK_DURATION && catch_up < 5 {
+        for event in host.tick(drain_player_actions()) { handle_event(event); }
+        accumulator -= TICK_DURATION;
+        catch_up += 1;
+    }
+
+    let fraction = accumulator.as_secs_f32() / TICK_DURATION.as_secs_f32();
+    render(&host, RenderTick::new(host.current_tick(), fraction));
+}
+```
+
+The catch-up cap prevents a spiral-of-death after a long stall.
+
+Everything below is elaboration on the engine-integration shape.
 
 ## Facade hierarchy at a glance
 
@@ -143,38 +190,48 @@ for out in client.process(ClientInput::ReceiveWelcome {
 }
 client.set_client_id(ClientId(welcome.assigned_client_id));
 
-// --- Per-frame loop ---
-loop {
-    // Job 1: translate input into wire submissions.
+// --- Engine integration ---
+//
+// Networked clients do NOT pace their own ticks — the server does, and
+// each `ClientInput::ReceiveTick` the transport delivers advances the
+// local sim exactly once. So both engine callbacks (fixed-rate and
+// per-frame) just pump messages and read caches; neither calls `tick()`
+// on a local timer.
+
+// Fixed-rate or transport-poll callback — ideally run at least as often
+// as the server's tick rate so latency stays low.
+fn pump_transport(client: &mut NetworkedClient, transport: &mut Transport) {
     let w = client.sole_world().unwrap();
-    for intent in drain_player_intents_this_frame() {
+
+    // Outbound: translate player input into wire submissions.
+    for intent in drain_player_intents() {
         let ack = client
             .world_mut(w).unwrap()
             .mutations()
-            .request_segment(intent.segment_id, intent.ops)?;
-        for output in ack.outputs {
-            route_client_output(output, &mut transport);
-        }
+            .request_segment(intent.segment_id, intent.ops)
+            .expect("intent built against fresh state");
+        for output in ack.outputs { transport.send(output); }
     }
 
-    // Job 2: process whatever the transport delivered this frame
-    //        (tick broadcasts, scheduled/rejected/applied broadcasts, snapshots,
-    //        disconnect). Each call to process(...) yields a batch of outputs.
+    // Inbound: ReceiveTick / ReceiveMutation*/ ReceiveUniverseSnapshot land
+    // here. `process(...)` returns events the game layer routes back to
+    // the wire (SendTickAck, …) or surfaces (MutationApplied, …).
     for input in transport.drain_inbound() {
         for output in client.process(input) {
-            route_client_output(output, &mut transport);
+            route_client_output(output, transport);
         }
     }
+}
 
-    // Job 3 is interleaved — outputs from process(...) already surfaced via
-    // route_client_output. See "Handling events" below.
-
-    // Job 4: observe what the camera sees, then render with interpolation.
+// Per-frame callback — observe what the camera sees, then render with
+// a `RenderTick` whose fraction is "real time since last applied tick".
+fn render_frame(client: &mut NetworkedClient, frame_fraction: f32) {
+    let w = client.sole_world().unwrap();
     client
         .observation_mut(w).unwrap()
         .set_observed_factories(camera_segment, &visible_factories);
 
-    let rt = RenderTick::new(client.current_tick(), frame_fraction);
+    let rt = RenderTick::new(client.current_tick(), frame_fraction.clamp(0.0, 1.0));
     let services = client.services_mut();
     if let Some(cache) = services.belt_cache_mut(camera_segment) {
         for (distance, item_type) in cache.get_mut(belt_id).distances(rt) {
@@ -184,7 +241,7 @@ loop {
 }
 ```
 
-`route_client_output` is where job 3 happens; see [Handling events](#handling-events-both-modes) below.
+The engine wires these into its scheduler. `route_client_output` is where event handling happens; see [Handling events](#handling-events-both-modes) below.
 
 ### Submitting mutations
 
@@ -270,12 +327,12 @@ let node       = host.add_power_node(w);
 let gen        = host.add_passive_generator(w, 10_000);
 host.attach_passive_generator(gen, node)?;
 
-// --- Game loop ---
-loop {
-    // Job 1: collect this frame's requests. Empty vec is fine.
-    let requests: Vec<LocalClientRequest> = drain_player_actions();
+// --- Engine integration ---
 
-    // Jobs 2 + 3: advance one tick, drain events.
+// Fixed-rate callback — runs at sim cadence (32 TPS by default; set the
+// engine's fixed step accordingly). Listen-host paces its own ticks here.
+fn fixed_step(host: &mut ListenHost) {
+    let requests: Vec<LocalClientRequest> = drain_player_actions();
     for event in host.tick(requests) {
         match event {
             LocalClientEvent::MutationAccepted { request_id, apply_at_tick } => {
@@ -296,13 +353,16 @@ loop {
             LocalClientEvent::TickCompleted { tick } => { /* per-tick hook */ }
         }
     }
+}
 
-    // Job 4: observe + render.
+// Per-frame callback — observe + render.
+fn render_frame(host: &mut ListenHost, frame_fraction: f32) {
+    let w = host.sole_world().unwrap();
     host.client_mut()
         .observation_mut(w).unwrap()
         .set_observed_factories(segment_id, &visible_factory_ids);
 
-    let rt = RenderTick::new(host.current_tick(), frame_fraction);
+    let rt = RenderTick::new(host.current_tick(), frame_fraction.clamp(0.0, 1.0));
     if let Some(cache) = host.services_mut().belt_cache_mut(segment_id) {
         for (distance, item_type) in cache.get_mut(belt_id).distances(rt) {
             draw_item(distance, item_type);
@@ -311,7 +371,7 @@ loop {
 }
 ```
 
-The `LocalClientRequest` / `LocalClientEvent` boundary is the listen-host API surface. It deliberately omits transport-only variants (`ReceiveTick`, `SendTickAck`, `ReceiveWelcome`, …) that would double-tick the universe in a loopback.
+The engine wires `fixed_step` into its fixed-rate slot and `render_frame` into its per-frame slot; both run on the same thread sequentially. The `LocalClientRequest` / `LocalClientEvent` boundary is the listen-host API surface — it deliberately omits transport-only variants (`ReceiveTick`, `SendTickAck`, `ReceiveWelcome`, …) that would double-tick the universe in a loopback.
 
 ### Default apply latency
 

@@ -30,19 +30,26 @@ let segment = SegmentBuilder::new()
     .build_for_world(host.universe(), w);
 let segment_id = host.add_segment(w, segment)?;
 
-// Game loop: every player action is a gameplay mutation routed through the
-// authoritative server pipeline — identical to the networked path.
-loop {
+// Game integration: plug `host.tick(...)` into your engine's fixed-rate
+// callback (Godot `_physics_process`, Bevy `FixedUpdate`, Unity
+// `FixedUpdate`) and your render code into the per-frame callback
+// (Godot `_process`, Bevy `Update`, Unity `Update`). The engine schedules
+// each at its own rate; both callbacks run sequentially on the same
+// thread by default.
+
+fn fixed_step(host: &mut ListenHost) {
     let requests: Vec<LocalClientRequest> = drain_player_actions();
     for event in host.tick(requests) {
         match event {
             LocalClientEvent::MutationApplied(m) => { /* rebind pending IDs */ }
-            LocalClientEvent::TickCompleted { tick } => { /* render */ }
+            LocalClientEvent::TickCompleted { tick } => { /* per-tick hook */ }
             _ => {}
         }
     }
-    // Render with sub-tick interpolation
-    let rt = RenderTick::new(host.current_tick(), frame_fraction);
+}
+
+fn render_frame(host: &mut ListenHost, frame_fraction: f32) {
+    let rt = RenderTick::new(host.current_tick(), frame_fraction.clamp(0.0, 1.0));
     // ... observation + cache reads
 }
 ```

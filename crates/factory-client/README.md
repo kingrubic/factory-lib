@@ -29,29 +29,37 @@ for out in client.process(ClientInput::ReceiveWelcome {
 }
 client.set_client_id(ClientId(welcome.assigned_client_id));
 
-// --- Per-frame loop ---
-loop {
+// --- Engine integration ---
+//
+// Plug `pump_transport` into your engine's fixed-rate or transport-poll
+// callback (Godot `_physics_process`, Bevy `FixedUpdate`); plug
+// `render_frame` into the per-frame callback (Godot `_process`, Bevy
+// `Update`). The server paces the sim — `process(ReceiveTick)` is what
+// advances local state, not a wall-clock timer.
+
+fn pump_transport(client: &mut NetworkedClient, transport: &mut Transport) {
     let w = client.sole_world().unwrap();
 
-    // 1. Submit gameplay mutations.
     for intent in drain_player_intents() {
         let ack = client
             .world_mut(w).unwrap()
             .mutations()
-            .request_segment(intent.segment_id, intent.ops)?;
+            .request_segment(intent.segment_id, intent.ops)
+            .expect("intent built against fresh state");
         for output in ack.outputs { transport.send(output); }
     }
 
-    // 2. Process inbound from the transport. Outputs route back out.
     for input in transport.drain_inbound() {
         for output in client.process(input) { transport.send(output); }
     }
+}
 
-    // 3. Render with interpolation.
+fn render_frame(client: &mut NetworkedClient, frame_fraction: f32) {
+    let w = client.sole_world().unwrap();
     client.observation_mut(w).unwrap()
           .set_observed_factories(segment_id, &visible_factory_ids);
 
-    let rt = RenderTick::new(client.current_tick(), frame_fraction);
+    let rt = RenderTick::new(client.current_tick(), frame_fraction.clamp(0.0, 1.0));
     if let Some(cache) = client.services_mut().belt_cache_mut(segment_id) {
         for (distance, item_type) in cache.get_mut(belt_id).distances(rt) {
             draw_item(distance, item_type);
