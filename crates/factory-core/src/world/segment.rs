@@ -361,16 +361,20 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_dirty_factories: PackedBitmap,
     /// Routers whose state changed this tick — dirty signal for the client
-    /// router cache. Populated by mutations and execution; cleared at the
-    /// start of each `run()` along with the sibling executed bitmaps.
+    /// router cache. Populated by mutations and execution; resized (not
+    /// cleared) in `prepare_sync_bitmaps` so mutation-time bits set before
+    /// `run()` survive, and cleared in `clear_dirty_bitmaps` after
+    /// `sync_entities` consumes them. Same lifecycle as `sync_dirty_factories`.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_dirty_routers: PackedBitmap,
     /// Storages whose state changed this tick — dirty signal for the client
-    /// storage cache. Same lifecycle as `sync_dirty_routers`.
+    /// storage cache. Same lifecycle as `sync_dirty_routers` (resize-only in
+    /// `prepare_sync_bitmaps`, cleared in `clear_dirty_bitmaps`).
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_dirty_storages: PackedBitmap,
     /// Stations whose state changed this tick — dirty signal for the client
-    /// station cache. Same lifecycle as `sync_dirty_routers`.
+    /// station cache. Same lifecycle as `sync_dirty_routers` (resize-only in
+    /// `prepare_sync_bitmaps`, cleared in `clear_dirty_bitmaps`).
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_dirty_stations: PackedBitmap,
 
@@ -1261,8 +1265,11 @@ impl Segment {
     ///
     /// **Sync bitmaps are additive** — `run()` only sets bits on the
     /// `sync_executed_*` and `sync_satisfaction_changed` bitmaps.
-    /// Callers must call [`prepare_sync_bitmaps()`] before `run()` to clear
-    /// and resize all bitmaps. `Universe::run()` does this automatically.
+    /// Callers must call [`prepare_sync_bitmaps()`] before `run()`: it
+    /// clears-and-resizes the executed/satisfaction bitmaps and
+    /// resize-preserves the four `sync_dirty_*` bitmaps so mutation-time
+    /// bits set before `run()` survive into `sync_entities`.
+    /// `Universe::run()` does this automatically.
     ///
     /// After `run()` returns, per-tick sync bitmaps are available for consumers:
     /// - [`executed_factories_bitmap()`] — factories that ran this tick
@@ -1756,13 +1763,13 @@ impl Segment {
         self.sync_satisfaction_changed
             .clear_and_resize(self.factory_arrays.len());
         // Dirty bitmaps: resize WITHOUT clearing. Bits set by mutations
-        // between ticks (before run() starts, in `apply_pending_mutations`)
-        // must survive to be consumed by `sync_entities` AFTER run()
-        // completes. The client clears the bitmaps via
-        // `Segment::clear_dirty_bitmaps()` at the end of `sync_entities`.
-        // `sync_dirty_factories` is disjoint from `sync_executed_factories`
-        // (which is the execution dispatch table — it has its own
-        // clear-and-resize lifecycle above).
+        // between ticks (via `Universe::mutate_segment` /
+        // `SegmentMutation::commit`, before `run()` starts) must survive to
+        // be consumed by `sync_entities` AFTER `run()` completes. The client
+        // clears the bitmaps via `Segment::clear_dirty_bitmaps()` at the end
+        // of `sync_entities`. `sync_dirty_factories` is disjoint from
+        // `sync_executed_factories` (which is the execution dispatch table —
+        // it has its own clear-and-resize lifecycle above).
         self.sync_dirty_factories.resize(self.factory_arrays.len());
         self.sync_dirty_routers.resize(self.router_arrays.len());
         self.sync_dirty_storages.resize(self.storages.len());

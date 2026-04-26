@@ -1103,10 +1103,10 @@ impl<'a> ObservationMut<'a> {
     // -------------------------------------------------------------------------
     // Station observation (per-segment).
     //
-    // Stations are segment-local. The per-tick sync (`sync_entities`) re-reads
-    // every observed station's authoritative state — energy level, drone
-    // counts, and slot states are continuously sim-driven — so observation
-    // bounds the per-tick scan cost.
+    // Stations are segment-local. Synced via the `sync_dirty_stations` bitmap
+    // during `sync_entities` — `execute_station_slot` over-marks every
+    // visited station so an executing slot's energy/slot state stays fresh,
+    // while idle observed stations skip the resync.
     // -------------------------------------------------------------------------
 
     /// Replaces the observed-station set for `segment` and immediately syncs
@@ -1155,9 +1155,9 @@ impl<'a> ObservationMut<'a> {
     // Router observation (per-segment).
     //
     // Routers are segment-local. Topology counts (priority/RR input/output
-    // counts) are discrete — currently re-synced every tick during
-    // `sync_entities`, gated on observation. Forward-compatible with planned
-    // dirty tracking that would skip routers untouched since last sync.
+    // counts) are discrete and synced via the `sync_dirty_routers` bitmap
+    // during `sync_entities` — most ticks the dirty set is empty, making
+    // the per-tick cost O(dirty) rather than O(observed).
     // -------------------------------------------------------------------------
 
     /// Replaces the observed-router set for `segment` and immediately syncs
@@ -1205,9 +1205,9 @@ impl<'a> ObservationMut<'a> {
     // Storage observation (per-segment).
     //
     // Storages are segment-local. Slot contents and cursor positions are
-    // discrete state — currently re-synced every tick during `sync_entities`,
-    // gated on observation. Forward-compatible with planned dirty tracking
-    // that would skip storages untouched since last sync.
+    // discrete state synced via the `sync_dirty_storages` bitmap during
+    // `sync_entities` — most ticks the dirty set is empty, making the
+    // per-tick cost O(dirty) rather than O(observed).
     // -------------------------------------------------------------------------
 
     /// Replaces the observed-storage set for `segment` and immediately syncs

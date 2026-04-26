@@ -3688,6 +3688,10 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
     );
 }
 
+// =========================================================================
+// PR 5 — Station dirty integration
+// =========================================================================
+
 /// Dirty isolation: observe two stations, mutate ONE, verify only that
 /// station's `sync_tick` advanced after the next tick. Mirrors
 /// `router_cache_dirty_only_isolates_mutation_to_one_entry`.
@@ -4252,6 +4256,10 @@ fn router_cache_round_trip_populates_after_observe_and_tick() {
     );
 }
 
+// =========================================================================
+// PR 3 — Router dirty integration
+// =========================================================================
+
 /// Dirty isolation: observe two routers, mutate ONE, verify only that
 /// router's `sync_tick` advanced after the next tick. The other observed
 /// router stays clean (dirty path skips it).
@@ -4528,6 +4536,10 @@ fn storage_cache_round_trip_populates_after_observe_and_tick() {
         "sync_tick must advance after tick(): before={pre_tick_sync}, after={post_tick_sync}"
     );
 }
+
+// =========================================================================
+// PR 4 — Storage dirty integration
+// =========================================================================
 
 /// Dirty isolation: observe two storages, mutate ONE via `storage_set_slot`,
 /// verify only that storage's `sync_tick` advanced after the next tick.

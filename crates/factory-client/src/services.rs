@@ -691,33 +691,29 @@ impl ClientServices {
             }
         }
 
-        // Sync stations (only observed; stale ids pruned in-place).
-        // Stations don't have a "dirty" bitmap on Segment yet, so every observed
-        // station is re-synced every tick. The deferred dirty-bitmap optimization
-        // (see scoping doc) layers on top without changing this call shape.
-        // Gate on partition existence so segments without observed stations
-        // skip the helper entirely (avoids one HashMap probe per segment per
-        // tick — matches the belt / factory paths above).
+        // Sync stations (dirty-only via `sync_dirty_stations` bitmap; stale
+        // ids pruned in-place). Gate on partition existence so segments
+        // without observed stations skip the helper entirely (avoids one
+        // HashMap probe per segment per tick — matches the belt / factory
+        // paths above).
         if self.station_caches.contains_key(&segment_id) {
             self.sync_stations(segment, tick);
         }
-        // Sync routers (only observed; stale ids pruned in-place). Same shape
-        // as stations: discrete topology counts, refreshed every tick.
+        // Sync routers (dirty-only via `sync_dirty_routers` bitmap; stale
+        // ids pruned in-place).
         if self.router_caches.contains_key(&segment_id) {
             self.sync_routers(segment, tick);
         }
-        // Sync storages (only observed; stale ids pruned in-place). Same
-        // shape as stations / routers: slot contents are discrete, refreshed
-        // every tick.
+        // Sync storages (dirty-only via `sync_dirty_storages` bitmap; stale
+        // ids pruned in-place).
         if self.storage_caches.contains_key(&segment_id) {
             self.sync_storages(segment, tick);
         }
 
         // All dirty-bitmap consumers have run for this segment — clear the
-        // bitmaps so the next tick starts with a clean slate. (Iterate-all
-        // sync paths for stations/storages don't yet read the dirty bitmap,
-        // but PRs 4/5 will, and the lifecycle invariant should hold uniformly
-        // across all cache kinds.)
+        // bitmaps so the next tick starts with a clean slate. The four cache
+        // kinds (factories, routers, storages, stations) all consume the
+        // bitmap above, so the lifecycle invariant holds uniformly.
         segment.clear_dirty_bitmaps();
     }
 
