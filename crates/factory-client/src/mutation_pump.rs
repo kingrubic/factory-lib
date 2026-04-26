@@ -18,10 +18,9 @@ use factory_protocol::mutation::{
 };
 use factory_protocol::power_topology::PowerTopologyScheduled;
 use factory_protocol::resolver::resolve_cross_batch_refs;
-use factory_types::{FactoryId, FluidTankRef, SegmentId, Ticks};
+use factory_types::{FluidTankRef, SegmentId, Ticks};
 
 use crate::commit_batch::CommitBatch;
-use crate::entity_cache::SyncFromSegment;
 use crate::services::ClientServices;
 
 /// Prune render caches in response to a `CommitResult`: removes cache entries
@@ -122,24 +121,28 @@ pub(crate) fn apply_commit_cache_effects_impl(
     commit: &CommitResult,
 ) {
     prune_commit_caches(universe, services, segment_id, commit);
-    apply_dirty_factory_effects(universe, services, segment_id);
+    apply_dirty_segment_effects(universe, services, segment_id);
 }
 
-/// Same-frame coherency: walk the segment's `dirty_factories_bitmap` for any
-/// factory mutated this tick (buffer push/pull, recipe resize, etc.) and sync
-/// both the factory cache and its piggybacking fluid-buffer cache. Used
-/// internally by [`apply_commit_cache_effects_impl`] but ALSO callable
-/// directly from non-`mutate_segment` paths (e.g. `factory_buffer_push`,
-/// `factory_buffer_pull`) that bypass the commit pipeline. Replaces the
-/// bespoke `RecipeChangeInfo::FluidBufferResize` walk that lived here —
-/// `mark_factory_dirty` fires from every factory-state mutation site, so the
-/// bitmap is the unified signal.
+/// Same-frame coherency: lock `segment_id` and walk all four `sync_dirty_*`
+/// bitmaps, syncing the corresponding factory / fluid-buffer / router /
+/// storage / station cache entries. Used by:
+/// - [`apply_commit_cache_effects_impl`] (after every commit), and
+/// - direct-mutation paths in `world.rs` (`factory_buffer_push`,
+///   `storage_*`, `set_storage_*`, `set_station_*`, `station_slot_*`,
+///   `*_station_drones`, `set_station_coords`) that bypass the commit
+///   pipeline.
+///
+/// Replaces the bespoke `RecipeChangeInfo::FluidBufferResize` walk that
+/// used to live here — `mark_*_dirty` fires from every state-mutation
+/// site, so the four bitmaps are the unified signal.
 ///
 /// Bits are intentionally NOT cleared here. `sync_entities` (running later
-/// via `post_tick_sync`) reads the bitmap and clears it. The double-read is
-/// a bounded cost (O(dirty)) and keeps this hook simple — it doesn't need
-/// to know whether more bits will be added between now and `sync_entities`.
-pub(crate) fn apply_dirty_factory_effects(
+/// via `post_tick_sync`) reads the bitmaps and clears them via
+/// `Segment::clear_dirty_bitmaps`. The double-read is bounded (O(dirty))
+/// and keeps this hook simple — it doesn't need to know whether more bits
+/// will be added between now and `sync_entities`.
+pub(crate) fn apply_dirty_segment_effects(
     universe: &Universe,
     services: &mut ClientServices,
     segment_id: SegmentId,
@@ -148,40 +151,8 @@ pub(crate) fn apply_dirty_factory_effects(
         return;
     };
     let segment = segment_arc.lock().expect("segment lock poisoned");
-    let dirty = segment.dirty_factories_bitmap();
-    if !dirty.any() {
-        return;
-    }
     let tick = segment.current_tick();
-
-    // Factory cache.
-    if let Some(cache) = services.factory_cache_mut(segment_id) {
-        for idx in dirty.iter_set_bits() {
-            let id = FactoryId::new(idx as u16);
-            if cache.is_observed(id) {
-                let entry = cache.get_or_create(id);
-                if !entry.sync_from_segment(id, &segment, tick) {
-                    cache.remove(id);
-                    cache.unobserve(id);
-                }
-            }
-        }
-    }
-    // Fluid buffer cache (piggybacks on factory dirty signal — keyed by
-    // FactoryId, so any factory dirty for cache sync also implies its
-    // fluid buffers may have changed).
-    if let Some(cache) = services.fluid_buffer_cache_mut(segment_id) {
-        for idx in dirty.iter_set_bits() {
-            let id = FactoryId::new(idx as u16);
-            if cache.is_observed(id) {
-                let entry = cache.get_or_create(id);
-                if !entry.sync_from_segment(id, &segment, tick) {
-                    cache.remove(id);
-                    cache.unobserve(id);
-                }
-            }
-        }
-    }
+    services.apply_dirty_caches(&segment, tick);
 }
 
 /// Phase 2: apply a [`CommitBatch`] to the render caches. Borrows

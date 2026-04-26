@@ -594,6 +594,102 @@ impl ClientServices {
 
     // === Combined Sync ===
 
+    /// Same-frame coherency: walk all four dirty bitmaps on `segment` and
+    /// sync the corresponding cache entries. Bits are intentionally NOT
+    /// cleared here — `sync_entities` clears later via `clear_dirty_bitmaps`.
+    /// Called from direct-mutation paths in `world.rs` (which bypass the
+    /// commit pipeline) and from `apply_commit_cache_effects_impl` (after
+    /// every commit) so renderers see mutation-time state changes the same
+    /// frame instead of waiting for the next tick.
+    ///
+    /// The factory walk is fused with the fluid-buffer-cache walk (one pass
+    /// over `dirty_factories_bitmap` hits both caches per id) — fluid
+    /// buffers piggyback on the factory dirty signal because they're keyed
+    /// by `FactoryId`.
+    pub(crate) fn apply_dirty_caches(&mut self, segment: &Segment, tick: Ticks) {
+        let segment_id = segment.id();
+
+        // --- Factory + fluid-buffer (fused single pass) ---
+        let dirty_factories = segment.dirty_factories_bitmap();
+        if dirty_factories.any() {
+            let Self {
+                factory_caches,
+                fluid_buffer_caches,
+                ..
+            } = self;
+            let mut factory_cache = factory_caches.get_mut(&segment_id);
+            let mut fluid_cache = fluid_buffer_caches.get_mut(&segment_id);
+            if factory_cache.is_some() || fluid_cache.is_some() {
+                for idx in dirty_factories.iter_set_bits() {
+                    let id = FactoryId::new(idx as u16);
+                    if let Some(cache) = factory_cache.as_deref_mut()
+                        && cache.is_observed(id)
+                    {
+                        let entry = cache.get_or_create(id);
+                        if !entry.sync_from_segment(id, segment, tick) {
+                            cache.remove(id);
+                            cache.unobserve(id);
+                        }
+                    }
+                    if let Some(cache) = fluid_cache.as_deref_mut()
+                        && cache.is_observed(id)
+                    {
+                        let entry = cache.get_or_create(id);
+                        if !entry.sync_from_segment(id, segment, tick) {
+                            cache.remove(id);
+                            cache.unobserve(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- Routers ---
+        let dirty_routers = segment.dirty_routers_bitmap();
+        if dirty_routers.any()
+            && let Some(cache) = self.router_caches.get_mut(&segment_id)
+            && !cache.observed().is_empty()
+        {
+            for idx in dirty_routers.iter_set_bits() {
+                let id = RouterId::new(idx as u16);
+                if cache.is_observed(id) {
+                    cache.mark_dirty(id);
+                }
+            }
+            cache.sync_dirty_from_segment(segment, tick);
+        }
+
+        // --- Storages ---
+        let dirty_storages = segment.dirty_storages_bitmap();
+        if dirty_storages.any()
+            && let Some(cache) = self.storage_caches.get_mut(&segment_id)
+            && !cache.observed().is_empty()
+        {
+            for idx in dirty_storages.iter_set_bits() {
+                let id = StorageId::new(idx as u16);
+                if cache.is_observed(id) {
+                    cache.mark_dirty(id);
+                }
+            }
+            cache.sync_dirty_from_segment(segment, tick);
+        }
+
+        // --- Stations ---
+        let dirty_stations = segment.dirty_stations_bitmap();
+        if dirty_stations.any()
+            && let Some(cache) = self.station_caches.get_mut(&segment_id)
+            && !cache.observed().is_empty()
+        {
+            for idx in dirty_stations.iter_set_bits() {
+                let id = StationId::new(idx as u16);
+                if cache.is_observed(id) {
+                    cache.mark_dirty(id);
+                }
+            }
+            cache.sync_dirty_from_segment(segment, tick);
+        }
+    }
+
     /// Syncs all caches for entities that need updating after a tick runs.
     ///
     /// Syncs:

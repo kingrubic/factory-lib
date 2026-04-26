@@ -498,7 +498,9 @@ impl<'a> ClientWorldMut<'a> {
         index: usize,
         stack: Stack,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.core.storage_set_slot(storage, index, stack)
+        let result = self.core.storage_set_slot(storage, index, stack);
+        self.flush_dirty(storage.segment);
+        result
     }
 
     pub fn storage_take_slot(
@@ -506,7 +508,9 @@ impl<'a> ClientWorldMut<'a> {
         storage: StorageRef,
         index: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.core.storage_take_slot(storage, index)
+        let result = self.core.storage_take_slot(storage, index);
+        self.flush_dirty(storage.segment);
+        result
     }
 
     pub fn storage_move_stack(
@@ -515,7 +519,9 @@ impl<'a> ClientWorldMut<'a> {
         from: usize,
         to: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.core.storage_move_stack(storage, from, to)
+        let result = self.core.storage_move_stack(storage, from, to);
+        self.flush_dirty(storage.segment);
+        result
     }
 
     pub fn storage_split_stack(
@@ -525,7 +531,9 @@ impl<'a> ClientWorldMut<'a> {
         count: u16,
         to: usize,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.core.storage_split_stack(storage, from, count, to)
+        let result = self.core.storage_split_stack(storage, from, count, to);
+        self.flush_dirty(storage.segment);
+        result
     }
 
     pub fn storage_push_stacks(
@@ -533,7 +541,9 @@ impl<'a> ClientWorldMut<'a> {
         storage: StorageRef,
         stacks: &[Stack],
     ) -> Result<Vec<Stack>, SegmentEntityError> {
-        self.core.storage_push_stacks(storage, stacks)
+        let result = self.core.storage_push_stacks(storage, stacks);
+        self.flush_dirty(storage.segment);
+        result
     }
 
     pub fn storage_pull(
@@ -542,7 +552,9 @@ impl<'a> ClientWorldMut<'a> {
         max_stacks: u32,
         stack_size: u16,
     ) -> Result<Vec<MultiStack>, SegmentEntityError> {
-        self.core.storage_pull(storage, max_stacks, stack_size)
+        let result = self.core.storage_pull(storage, max_stacks, stack_size);
+        self.flush_dirty(storage.segment);
+        result
     }
 
     pub fn set_storage_mode(
@@ -550,7 +562,9 @@ impl<'a> ClientWorldMut<'a> {
         storage: StorageRef,
         mode: StorageMode,
     ) -> Result<(), SegmentEntityError> {
-        self.core.set_storage_mode(storage, mode)
+        let result = self.core.set_storage_mode(storage, mode);
+        self.flush_dirty(storage.segment);
+        result
     }
 
     pub fn set_storage_slot_limit_config_id(
@@ -558,8 +572,11 @@ impl<'a> ClientWorldMut<'a> {
         storage: StorageRef,
         config_id: SlotLimitConfigId,
     ) -> Result<(), SegmentEntityError> {
-        self.core
-            .set_storage_slot_limit_config_id(storage, config_id)
+        let result = self
+            .core
+            .set_storage_slot_limit_config_id(storage, config_id);
+        self.flush_dirty(storage.segment);
+        result
     }
 
     // -------------------------------------------------------------------------
@@ -573,14 +590,7 @@ impl<'a> ClientWorldMut<'a> {
         stack: Stack,
     ) -> Result<u16, SegmentEntityError> {
         let result = self.core.factory_buffer_push(factory, port, stack);
-        // Direct mutation path bypasses the commit pipeline — fire the
-        // dirty-bitmap-driven cache sync here so factory + fluid caches see
-        // the new buffer state same-frame.
-        crate::mutation_pump::apply_dirty_factory_effects(
-            self.core.universe_mut(),
-            self.services,
-            factory.segment,
-        );
+        self.flush_dirty(factory.segment);
         result
     }
 
@@ -591,11 +601,7 @@ impl<'a> ClientWorldMut<'a> {
         count: u16,
     ) -> Result<Option<Stack>, SegmentEntityError> {
         let result = self.core.factory_buffer_pull(factory, port, count);
-        crate::mutation_pump::apply_dirty_factory_effects(
-            self.core.universe_mut(),
-            self.services,
-            factory.segment,
-        );
+        self.flush_dirty(factory.segment);
         result
     }
 
@@ -605,6 +611,7 @@ impl<'a> ClientWorldMut<'a> {
 
     pub fn set_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
         self.core.set_station_coords(station, coords);
+        self.flush_dirty(station.segment);
     }
 
     pub fn set_station_drone_count(
@@ -613,7 +620,9 @@ impl<'a> ClientWorldMut<'a> {
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, DroneError> {
-        self.core.set_station_drone_count(station, mode, count)
+        let result = self.core.set_station_drone_count(station, mode, count);
+        self.flush_dirty(station.segment);
+        result
     }
 
     pub fn station_slot_add_items(
@@ -622,7 +631,9 @@ impl<'a> ClientWorldMut<'a> {
         slot: StationSlotId,
         quantity: u16,
     ) -> Option<u16> {
-        self.core.station_slot_add_items(station, slot, quantity)
+        let result = self.core.station_slot_add_items(station, slot, quantity);
+        self.flush_dirty(station.segment);
+        result
     }
 
     pub fn station_slot_remove_items(
@@ -631,7 +642,9 @@ impl<'a> ClientWorldMut<'a> {
         slot: StationSlotId,
         quantity: u16,
     ) -> Option<u16> {
-        self.core.station_slot_remove_items(station, slot, quantity)
+        let result = self.core.station_slot_remove_items(station, slot, quantity);
+        self.flush_dirty(station.segment);
+        result
     }
 
     pub fn add_station_drones(
@@ -640,7 +653,9 @@ impl<'a> ClientWorldMut<'a> {
         mode: TransportMode,
         count: u16,
     ) -> Option<u16> {
-        self.core.add_station_drones(station, mode, count)
+        let result = self.core.add_station_drones(station, mode, count);
+        self.flush_dirty(station.segment);
+        result
     }
 
     pub fn remove_station_drones(
@@ -649,7 +664,23 @@ impl<'a> ClientWorldMut<'a> {
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, DroneError> {
-        self.core.remove_station_drones(station, mode, count)
+        let result = self.core.remove_station_drones(station, mode, count);
+        self.flush_dirty(station.segment);
+        result
+    }
+
+    /// Flush sim-side dirty marks into render caches same-frame. Called by
+    /// every direct-mutation method that bypasses the commit pipeline
+    /// (`storage_*`, `set_storage_*`, `set_station_*`, `station_slot_*`,
+    /// `*_station_drones`, `set_station_coords`, `factory_buffer_*`) so a UI
+    /// reading the cache after the call sees the new state without waiting
+    /// for the next `tick()`.
+    fn flush_dirty(&mut self, segment: SegmentId) {
+        crate::mutation_pump::apply_dirty_segment_effects(
+            self.core.universe_mut(),
+            self.services,
+            segment,
+        );
     }
 }
 
