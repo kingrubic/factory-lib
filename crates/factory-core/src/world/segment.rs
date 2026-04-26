@@ -352,6 +352,19 @@ pub struct Segment {
     /// Set by the power phase before run(), cleared at the start of each run().
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_satisfaction_changed: PackedBitmap,
+    /// Routers whose state changed this tick — dirty signal for the client
+    /// router cache. Populated by mutations and execution; cleared at the
+    /// start of each `run()` along with the sibling executed bitmaps.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_dirty_routers: PackedBitmap,
+    /// Storages whose state changed this tick — dirty signal for the client
+    /// storage cache. Same lifecycle as `sync_dirty_routers`.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_dirty_storages: PackedBitmap,
+    /// Stations whose state changed this tick — dirty signal for the client
+    /// station cache. Same lifecycle as `sync_dirty_routers`.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_dirty_stations: PackedBitmap,
 
     // === Compiled Execution State ===
     /// State for compiled (mega-factory) execution mode.
@@ -498,6 +511,7 @@ impl Segment {
         for s in storages {
             storage_arrays.add(s);
         }
+        let storage_count = storage_arrays.len();
 
         let mut segment = Self {
             id: segment,
@@ -574,6 +588,11 @@ impl Segment {
             sync_executed_belts: PackedBitmap::new(belt_count),
             sync_executed_routers: PackedBitmap::new(router_count),
             sync_satisfaction_changed: PackedBitmap::new(factory_count),
+            sync_dirty_routers: PackedBitmap::new(router_count),
+            sync_dirty_storages: PackedBitmap::new(storage_count),
+            // Stations are added post-construction via mutations; bitmap
+            // grows in `prepare_sync_bitmaps()` to match the latest count.
+            sync_dirty_stations: PackedBitmap::new(0),
             // Compiled execution state (starts in interpreted mode)
             compiled_state: None,
         };
@@ -623,12 +642,17 @@ impl Segment {
         let belt_count = self.belts.len();
         let factory_count = self.factory_arrays.len();
         let router_count = self.router_arrays.len();
+        let storage_count = self.storages.len();
+        let station_count = self.drone_state.station_arrays().len();
 
         // Resize sync bitmaps to match entity counts
         self.sync_executed_factories = PackedBitmap::new(factory_count);
         self.sync_executed_belts = PackedBitmap::new(belt_count);
         self.sync_executed_routers = PackedBitmap::new(router_count);
         self.sync_satisfaction_changed = PackedBitmap::new(factory_count);
+        self.sync_dirty_routers = PackedBitmap::new(router_count);
+        self.sync_dirty_storages = PackedBitmap::new(storage_count);
+        self.sync_dirty_stations = PackedBitmap::new(station_count);
 
         // Mark topology as dirty so recompute_execution_order runs fully
         self.order_dirty = true;
@@ -1107,6 +1131,7 @@ impl Segment {
                 );
                 // Wake router for next tick
                 self.router_arrays.wake(rid, self.current_tick + 1);
+                self.mark_router_dirty(rid);
             }
         }
 
@@ -1350,16 +1375,25 @@ impl Segment {
                     for output in outputs {
                         // Deposit items directly to storage using push()
                         // push() returns overflow count (items that didn't fit)
-                        let storage = &mut self.storages.items_mut()[output.storage.idx()];
+                        let sid = output.storage;
+                        let storage = &mut self.storages.items_mut()[sid.idx()];
                         let config = slot_limit_registry.get(storage.slot_limit_config_id());
                         let overflow = storage.push(output.item_type, output.quantity, config);
                         if overflow > 0 {
                             // Storage is full - decompile to allow proper backpressure handling
                             return Err(super::compiled_state::DecompileReason::StorageOverflow {
                                 factory: fid,
-                                storage: output.storage,
+                                storage: sid,
                                 item_type: output.item_type,
                             });
+                        }
+                        // `storage` borrow ends here (last use above); mark
+                        // dirty for the cache. Direct field access (not the
+                        // `mark_storage_dirty` helper) avoids reborrowing
+                        // `&mut self`, which would conflict with the
+                        // `compiled` immutable borrow held by this loop.
+                        if sid.idx() < self.sync_dirty_storages.len() {
+                            self.sync_dirty_storages.set(sid.idx());
                         }
                     }
                 }
@@ -1473,6 +1507,10 @@ impl Segment {
     /// clears them, and wakes the appropriate neighboring belts for the next tick.
     /// Used by both batch and scalar execution paths.
     pub(super) fn wake_storage_neighbors(&mut self, storage_id: StorageId, current_tick: Ticks) {
+        // Storage was visited during execution — even if no transition fired,
+        // belt-driven slot mutations may have run. Mark dirty for the cache.
+        self.mark_storage_dirty(storage_id);
+
         let storage = &mut self.storages.items_mut()[storage_id.idx()];
         let wake_downstream = storage.became_non_empty();
         let wake_upstream = storage.became_non_full();
@@ -1515,6 +1553,8 @@ impl Segment {
         current_tick: Ticks,
     ) {
         self.batch_metrics.components_executed += 1;
+        // Slot drain/fill may move items; mark the station dirty for the cache.
+        self.mark_station_dirty(station_id);
 
         // Read config for this slot (capacity, item_type)
         let sl = slot_id.0 as usize;
@@ -1604,6 +1644,7 @@ impl Segment {
     /// Note: Station arrays still use the is_awake model (not yet migrated to wake_at_tick).
     pub fn wake_station(&mut self, station_id: StationId) {
         self.drone_state.station_arrays_mut().wake(station_id);
+        self.mark_station_dirty(station_id);
     }
 
     /// Gets the coordinates of a station in this segment.
@@ -1701,6 +1742,12 @@ impl Segment {
             .clear_and_resize(self.router_arrays.len());
         self.sync_satisfaction_changed
             .clear_and_resize(self.factory_arrays.len());
+        self.sync_dirty_routers
+            .clear_and_resize(self.router_arrays.len());
+        self.sync_dirty_storages
+            .clear_and_resize(self.storages.len());
+        self.sync_dirty_stations
+            .clear_and_resize(self.drone_state.station_arrays().len());
     }
 
     /// Process factory timed wakes into the sync bitmap.
@@ -1773,6 +1820,61 @@ impl Segment {
     /// before `run()`. May overlap with `executed_factories_bitmap()`.
     pub fn satisfaction_changed_bitmap(&self) -> &PackedBitmap {
         &self.sync_satisfaction_changed
+    }
+
+    /// Returns the bitmap of routers whose state changed this tick — dirty
+    /// signal for the client router cache. Populated by mutations and
+    /// execution; consumed by `factory-client` before the next tick clears it.
+    pub fn dirty_routers_bitmap(&self) -> &PackedBitmap {
+        &self.sync_dirty_routers
+    }
+
+    /// Returns the bitmap of storages whose state changed this tick — dirty
+    /// signal for the client storage cache.
+    pub fn dirty_storages_bitmap(&self) -> &PackedBitmap {
+        &self.sync_dirty_storages
+    }
+
+    /// Returns the bitmap of stations whose state changed this tick — dirty
+    /// signal for the client station cache.
+    pub fn dirty_stations_bitmap(&self) -> &PackedBitmap {
+        &self.sync_dirty_stations
+    }
+
+    // === Internal Dirty-Bitmap Mutators ===
+    //
+    // Centralised "what does dirty mean for entity X" helpers — every
+    // mutation/execution code path that changes router / storage / station
+    // state calls one of these instead of poking the bitmap directly.
+    // Out-of-range ids are silently ignored (keeps callers branch-free) so
+    // the bitmap auto-resizes via `prepare_sync_bitmaps()` next tick.
+
+    /// Marks a router dirty. No-op if `id` is past the bitmap's current
+    /// capacity — `prepare_sync_bitmaps()` will resize on the next tick.
+    #[inline]
+    pub(crate) fn mark_router_dirty(&mut self, id: RouterId) {
+        let idx = id.idx();
+        if idx < self.sync_dirty_routers.len() {
+            self.sync_dirty_routers.set(idx);
+        }
+    }
+
+    /// Marks a storage dirty.
+    #[inline]
+    pub(crate) fn mark_storage_dirty(&mut self, id: StorageId) {
+        let idx = id.idx();
+        if idx < self.sync_dirty_storages.len() {
+            self.sync_dirty_storages.set(idx);
+        }
+    }
+
+    /// Marks a station dirty.
+    #[inline]
+    pub(crate) fn mark_station_dirty(&mut self, id: StationId) {
+        let idx = id.idx();
+        if idx < self.sync_dirty_stations.len() {
+            self.sync_dirty_stations.set(idx);
+        }
     }
 
     /// Sets the current tick. Used for deserialization.

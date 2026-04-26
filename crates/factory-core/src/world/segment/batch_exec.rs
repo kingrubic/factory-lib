@@ -534,6 +534,19 @@ impl Segment {
                     }
                 }
 
+                // Mark storages-as-belt-endpoints dirty before borrowing
+                // `self.storages` for the endpoint resolve. The bitmap field
+                // is disjoint from `connection_buffers` / `storages`, so the
+                // borrow scope is sequential. Belt step may add/remove items
+                // here without crossing transition flags, so we cannot rely
+                // on `wake_storage_neighbors` to pick this up.
+                if let Some(crate::logistics::BufferRef::Storage(sid)) = from_buf {
+                    self.mark_storage_dirty(sid);
+                }
+                if let Some(crate::logistics::BufferRef::Storage(sid)) = to_buf {
+                    self.mark_storage_dirty(sid);
+                }
+
                 let endpoints = endpoints_for_buffer_refs(
                     from_buf,
                     to_buf,
@@ -1358,6 +1371,7 @@ impl Segment {
                 .execute_buffer_routing(rid, &mut self.connection_buffers);
 
             if routed {
+                self.mark_router_dirty(rid);
                 let rid_idx = rid.idx();
                 for &belt_id in self.router_to_downstream_belts.get(rid_idx) {
                     self.belt_sleep_arrays.wake(belt_id, next_tick);

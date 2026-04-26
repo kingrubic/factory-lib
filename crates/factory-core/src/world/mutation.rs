@@ -2611,6 +2611,7 @@ impl<'a> SegmentMutation<'a> {
         if was_full && !storage.is_full() {
             storage.set_became_non_full();
         }
+        self.segment.mark_storage_dirty(storage_id);
         Some(result)
     }
 
@@ -2628,6 +2629,7 @@ impl<'a> SegmentMutation<'a> {
         if was_full && !storage.is_full() {
             storage.set_became_non_full();
         }
+        self.segment.mark_storage_dirty(storage_id);
         Some(result)
     }
 
@@ -2635,6 +2637,7 @@ impl<'a> SegmentMutation<'a> {
     pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
         let storage = self.segment.storages.get_mut(storage_id)?;
         storage.set_mode(mode);
+        self.segment.mark_storage_dirty(storage_id);
         Some(())
     }
 
@@ -2646,6 +2649,7 @@ impl<'a> SegmentMutation<'a> {
     ) -> Option<()> {
         let storage = self.segment.storages.get_mut(storage_id)?;
         storage.set_slot_limit_config_id(config_id);
+        self.segment.mark_storage_dirty(storage_id);
         Some(())
     }
 
@@ -2666,6 +2670,7 @@ impl<'a> SegmentMutation<'a> {
         if was_full && !storage.is_full() {
             storage.set_became_non_full();
         }
+        self.segment.mark_storage_dirty(storage_id);
         Some(result)
     }
 
@@ -2680,7 +2685,9 @@ impl<'a> SegmentMutation<'a> {
     ) -> Option<Option<Stack>> {
         let storage = self.segment.storages.get_mut(storage_id)?;
         let config = registry.get(storage.slot_limit_config_id());
-        Some(storage.split_stack(from, count, to, config))
+        let result = storage.split_stack(from, count, to, config);
+        self.segment.mark_storage_dirty(storage_id);
+        Some(result)
     }
 
     /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
@@ -2697,6 +2704,7 @@ impl<'a> SegmentMutation<'a> {
         if was_empty && !storage.is_empty() {
             storage.set_became_non_empty();
         }
+        self.segment.mark_storage_dirty(storage_id);
         Some(result)
     }
 
@@ -2713,6 +2721,7 @@ impl<'a> SegmentMutation<'a> {
         if was_full && !storage.is_full() {
             storage.set_became_non_full();
         }
+        self.segment.mark_storage_dirty(storage_id);
         Some(result)
     }
 
@@ -2794,6 +2803,7 @@ impl<'a> SegmentMutation<'a> {
             .drone_state
             .station_arrays_mut()
             .set_coordinates(station_id, coords);
+        self.segment.mark_station_dirty(station_id);
     }
 
     /// Sets the total drone count for a station.
@@ -2805,10 +2815,15 @@ impl<'a> SegmentMutation<'a> {
         mode: TransportMode,
         count: u16,
     ) -> Result<u16, DroneError> {
-        self.segment
+        let result = self
+            .segment
             .drone_state
             .station_arrays_mut()
-            .set_drone_count(station_id, mode, count)
+            .set_drone_count(station_id, mode, count);
+        if result.is_ok() {
+            self.segment.mark_station_dirty(station_id);
+        }
+        result
     }
 
     /// Adds items to a station slot. Returns the new item count, or None if invalid.
@@ -2824,6 +2839,7 @@ impl<'a> SegmentMutation<'a> {
         let count_before = arrays.station_slots(id)?.item_count(sl)?;
         arrays.add_items(id, slot, quantity);
         arrays.wake(id);
+        self.segment.mark_station_dirty(id);
         Some(count_before + quantity)
     }
 
@@ -2841,6 +2857,7 @@ impl<'a> SegmentMutation<'a> {
         let removed = quantity.min(count);
         arrays.remove_items(id, slot, removed);
         arrays.wake(id);
+        self.segment.mark_station_dirty(id);
         Some(removed)
     }
 
@@ -2862,6 +2879,7 @@ impl<'a> SegmentMutation<'a> {
             .set_drone_count(id, mode, new_total)
             .expect("new_total >= in_flight is guaranteed when adding drones");
         arrays.wake(id);
+        self.segment.mark_station_dirty(id);
         Some(new_total)
     }
 
@@ -2886,6 +2904,7 @@ impl<'a> SegmentMutation<'a> {
         }
         let new_total = available + in_flight - count;
         arrays.set_drone_count(id, mode, new_total)?;
+        self.segment.mark_station_dirty(id);
         Ok(new_total)
     }
 
@@ -2929,6 +2948,7 @@ impl<'a> SegmentMutation<'a> {
     /// Wakes a router so it executes on the given tick.
     pub fn wake_router(&mut self, router_id: RouterId, tick: factory_types::Ticks) {
         self.segment.router_arrays.wake(router_id, tick);
+        self.segment.mark_router_dirty(router_id);
     }
 
     // =========================================================================
@@ -5389,6 +5409,7 @@ fn finalize_commit(
     let next_tick = segment.current_tick + 1;
     for router_id in routers_to_wake {
         segment.router_arrays.wake(*router_id, next_tick);
+        segment.mark_router_dirty(*router_id);
     }
     // Wake factories whose output buffers got new belt connections.
     // They may be sleeping (output-blocked) and need to re-evaluate.
