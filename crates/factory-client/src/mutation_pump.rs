@@ -1,141 +1,63 @@
 //! Tick-pump free functions operating on disjoint borrows.
 //!
 //! [`apply_scheduled_mutations_impl`] and [`apply_scheduled_power_topology_impl`]
-//! are Phase-1 pumps: they advance `&mut Universe` and discard the resulting
-//! `CommitResult` after extracting cross-batch id mappings — render-cache
-//! sync is bitmap-driven now (Phase 2 reads `segment.sync_dirty_*` and
-//! `sync_removed_*`). Single-mutation cache-sync flows still use
-//! [`apply_commit_cache_effects_impl`] for same-frame coherency outside the
-//! tick pipeline.
+//! are Phase-1 pumps: they advance `&mut Universe` and discard the
+//! resulting `CommitResult` after extracting cross-batch id mappings —
+//! render-cache sync is fully bitmap-driven (Phase 2 reads
+//! `segment.sync_dirty_*`, `sync_removed_*`, and
+//! `sync_buffer_ids_changed`). Single-mutation cache-sync flows go
+//! through [`apply_commit_cache_effects_impl`] for same-frame coherency
+//! outside the tick pipeline; that helper now ignores the
+//! `CommitResult` and routes through the same bitmap walk.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use factory_core::world::Universe;
 use factory_core::world::apply_power_topology_ops;
-use factory_core::world::mutation::{CommitResult, RecipeChangeInfo};
+use factory_core::world::mutation::CommitResult;
 use factory_protocol::ScheduledMutationHandle;
 use factory_protocol::mutation::{
     IdMappings, MutationOp, MutationScheduled, apply_ops_to_mutation,
 };
 use factory_protocol::power_topology::PowerTopologyScheduled;
 use factory_protocol::resolver::resolve_cross_batch_refs;
-use factory_types::{FluidTankRef, SegmentId, Ticks};
+use factory_types::{SegmentId, Ticks};
 
 use crate::services::ClientServices;
 
-/// Prune render caches in response to a `CommitResult`: removes cache entries
-/// for removed belts/factories/tanks and invalidates buffer caches for
-/// resized factories.
-fn prune_commit_caches(
-    universe: &Universe,
-    services: &mut ClientServices,
-    segment_id: SegmentId,
-    commit: &CommitResult,
-) {
-    // Belts: route through `unobserve_belt` so `belt_observations` is cleaned
-    // alongside `belt_caches`. `BeltId` slots are reused by tombstoned SoA
-    // arrays; if a removed belt's id stays in the observation set, a reused
-    // slot's new belt would be silently observed.
-    for &belt_id in &commit.removed_belts {
-        services.unobserve_belt(segment_id, belt_id);
-    }
-    if !commit.removed_factories.is_empty() {
-        if let Some(cache) = services.factory_cache_mut(segment_id) {
-            for &factory_id in &commit.removed_factories {
-                cache.unobserve(factory_id);
-            }
-            cache.cleanup_stale();
-        }
-        if let Some(cache) = services.fluid_buffer_cache_mut(segment_id) {
-            for &factory_id in &commit.removed_factories {
-                cache.unobserve(factory_id);
-            }
-            cache.cleanup_stale();
-        }
-    }
-    for &factory_id in &commit.removed_factories {
-        services.invalidate_factory_buffer_cache(segment_id, factory_id);
-    }
-    // Fluid tanks: same slot-reuse concern as belts. `FluidTankId` is a
-    // tombstoned narrow index; a stale `FluidTankRef` in the per-world
-    // observed-tanks Vec would silently observe the next tank allocated in
-    // the freed slot. Route through `unobserve_fluid_tank` for the tank's
-    // owning world.
-    if !commit.removed_tanks.is_empty()
-        && let Some(world_id) = universe.world_for_segment(segment_id)
-    {
-        for &(tank_id, _) in &commit.removed_tanks {
-            let tank_ref = FluidTankRef::new(segment_id, tank_id);
-            services.unobserve_fluid_tank(world_id, tank_ref);
-        }
-    }
-    for change in &commit.recipe_changes {
-        match change {
-            RecipeChangeInfo::BufferResize { factory, .. } => {
-                services.invalidate_factory_buffer_cache(segment_id, *factory);
-            }
-            RecipeChangeInfo::FluidBufferResize { factory, .. } => {
-                services.invalidate_factory_buffer_cache(segment_id, *factory);
-            }
-            _ => {}
-        }
-    }
-    // Stations: same slot-reuse concern as belts/tanks. `StationId` is a
-    // tombstoned narrow index; route through `unobserve_station` so a reused
-    // slot's new station can't be silently observed.
-    for &station_id in &commit.removed_stations {
-        services.unobserve_station(segment_id, station_id);
-    }
-    // Routers: same slot-reuse concern as stations. `RouterId` is a
-    // tombstoned narrow index; route through `unobserve_router` so a reused
-    // slot's new router can't be silently observed.
-    for &router_id in &commit.removed_routers {
-        services.unobserve_router(segment_id, router_id);
-    }
-    // Storages: same slot-reuse concern. `StorageId` is a tombstoned narrow
-    // index; route through `unobserve_storage` so a reused slot's new storage
-    // can't be silently observed.
-    for &storage_id in &commit.removed_storages {
-        services.unobserve_storage(segment_id, storage_id);
-    }
-}
-
-/// Apply cache-effect consequences of a `CommitResult`. Exposed
-/// `pub(crate)` for:
-/// - [`apply_commit_batch`] (Phase 2 batch application of Phase 1 commits),
-/// - `ClientView::mutate_segment` (one-shot segment mutations that apply
-///   caches inline), and
-/// - the world-facade direct `mutate_segment` path.
+/// Apply cache-effect consequences of a single-mutation commit.
 ///
-/// Reads `segment.current_tick()` for fluid-buffer-resize sync stamps.
-/// Callers are responsible for the timing: pre-`Universe::run` callers
-/// stamp at the segment's last execution tick, post-run callers stamp at
-/// the segment's most recent run tick. The post-tick `sync_entities`
-/// re-stamps any segment in `executed_bitmap` / `satisfaction_changed_bitmap`,
-/// so the difference is observable only for segments mutated this tick that
-/// don't appear in either bitmap.
+/// Pure same-frame coherency hook: locks the segment, walks the bitmap
+/// suite (`sync_dirty_*`, `sync_removed_*`, `sync_buffer_ids_changed`)
+/// populated by the mutation, and syncs the matching cache entries.
+/// Used by `ClientView::mutate_segment` and the world-facade direct
+/// `mutate_segment` path. The full tick path (`tick_sim` →
+/// `sync_render_caches`) doesn't use this — `post_tick_sync` walks the
+/// same bitmaps once per segment for every tick.
+///
+/// `_commit` is unused: every cache-relevant signal is now bitmap-driven
+/// (removals, dirty marks, buffer-ID changes). Kept in the signature so
+/// the public `ClientView::apply_commit_cache_effects` API stays
+/// backwards-compatible — callers who already have a `&CommitResult` in
+/// hand don't have to change their call sites.
 pub(crate) fn apply_commit_cache_effects_impl(
     universe: &Universe,
     services: &mut ClientServices,
     segment_id: SegmentId,
-    commit: &CommitResult,
+    _commit: &CommitResult,
 ) {
-    prune_commit_caches(universe, services, segment_id, commit);
     apply_dirty_segment_effects(universe, services, segment_id);
 }
 
-/// Same-frame coherency: lock `segment_id` and walk all four `sync_dirty_*`
-/// bitmaps, syncing the corresponding factory / fluid-buffer / router /
-/// storage / station cache entries. Used by:
+/// Same-frame coherency: lock `segment_id` and walk the segment's full
+/// bitmap suite, syncing the corresponding factory / fluid-buffer /
+/// router / storage / station / belt cache entries plus pruning any
+/// tombstoned observations. Used by:
 /// - [`apply_commit_cache_effects_impl`] (after every commit), and
 /// - direct-mutation paths in `world.rs` (`factory_buffer_push`,
 ///   `storage_*`, `set_storage_*`, `set_station_*`, `station_slot_*`,
 ///   `*_station_drones`, `set_station_coords`) that bypass the commit
 ///   pipeline.
-///
-/// Replaces the bespoke `RecipeChangeInfo::FluidBufferResize` walk that
-/// used to live here — `mark_*_dirty` fires from every state-mutation
-/// site, so the four bitmaps are the unified signal.
 ///
 /// Bits are intentionally NOT cleared here. `sync_entities` (running later
 /// via `post_tick_sync`) reads the bitmaps and clears them via
@@ -152,7 +74,8 @@ pub(crate) fn apply_dirty_segment_effects(
     };
     let segment = segment_arc.lock().expect("segment lock poisoned");
     let tick = segment.current_tick();
-    services.apply_dirty_caches(universe, &segment, tick);
+    let world_id = universe.world_for_segment(segment_id);
+    services.apply_dirty_caches(world_id, &segment, tick);
 }
 
 /// Drop entries from `handle_mappings` whose `apply_at_tick +

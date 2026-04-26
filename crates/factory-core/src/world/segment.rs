@@ -418,6 +418,19 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_removed_tanks: PackedBitmap,
 
+    /// Factories whose connection-buffer IDs changed this tick (recipe
+    /// resize is the only mutation that does this). Disjoint from
+    /// `sync_dirty_factories`: push/pull and recipe set/clear mark the
+    /// factory dirty without changing buffer IDs, so the client cache's
+    /// buffer-ID layer doesn't need to invalidate on those events.
+    /// Consumed by `factory-client::services::apply_dirty_caches` to call
+    /// `invalidate_factory_buffer_cache` only on actual resizes (was a
+    /// per-dirty-factory slice-compare prior to PR 2).
+    /// Same lifecycle as `sync_dirty_*` (resize-only in
+    /// `prepare_sync_bitmaps`, cleared in `clear_dirty_bitmaps`).
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_buffer_ids_changed: PackedBitmap,
+
     // === Compiled Execution State ===
     /// State for compiled (mega-factory) execution mode.
     /// When Some, segment is in compiled mode and skips intermediate factory execution.
@@ -656,6 +669,7 @@ impl Segment {
             // in `prepare_sync_bitmaps()` and via `mark_tank_removed`'s
             // defensive resize.
             sync_removed_tanks: PackedBitmap::new(0),
+            sync_buffer_ids_changed: PackedBitmap::new(factory_count),
             // Compiled execution state (starts in interpreted mode)
             compiled_state: None,
         };
@@ -1868,6 +1882,8 @@ impl Segment {
             .resize(self.drone_state.station_arrays().len());
         self.sync_removed_belts.resize(self.belt_sleep_arrays.len());
         self.sync_removed_tanks.resize(self.fluid_tanks.len());
+        self.sync_buffer_ids_changed
+            .resize(self.factory_arrays.len());
     }
 
     /// Clears the per-tick dirty bitmaps for routers / storages / stations.
@@ -1889,6 +1905,7 @@ impl Segment {
         self.sync_removed_stations.clear();
         self.sync_removed_belts.clear();
         self.sync_removed_tanks.clear();
+        self.sync_buffer_ids_changed.clear();
     }
 
     /// Process factory timed wakes into the sync bitmap.
@@ -2036,6 +2053,14 @@ impl Segment {
         &self.sync_removed_tanks
     }
 
+    /// Returns the bitmap of factories whose connection-buffer IDs changed
+    /// this tick (recipe resize). Consumed by `factory-client` to invalidate
+    /// the buffer-ID cache only on actual resizes — push/pull and recipe
+    /// set/clear leave buffer IDs intact and don't appear here.
+    pub fn buffer_ids_changed_bitmap(&self) -> &PackedBitmap {
+        &self.sync_buffer_ids_changed
+    }
+
     // === Internal Dirty-Bitmap Mutators ===
     //
     // Centralised "what does dirty mean for entity X" helpers — every
@@ -2118,6 +2143,17 @@ impl Segment {
     pub(crate) fn mark_belt_dirty(&mut self, id: BeltId) {
         self.sync_dirty_belts
             .set_with_grow(self.belt_sleep_arrays.len(), id.idx());
+    }
+
+    /// Marks a factory's connection-buffer IDs as changed this tick.
+    /// ONLY recipe resize (`apply_recipe_op`'s `Resize` / `ResizeFluid`)
+    /// alters input/output buffer IDs — push/pull and recipe set/clear
+    /// leave them intact. The client cache uses this dedicated signal to
+    /// skip the buffer-ID slice-compare on the hot push/pull dirty path.
+    #[inline]
+    pub(crate) fn mark_factory_buffer_ids_changed(&mut self, id: FactoryId) {
+        self.sync_buffer_ids_changed
+            .set_with_grow(self.factory_arrays.len(), id.idx());
     }
 
     // === Internal Removed-Bitmap Mutators ===

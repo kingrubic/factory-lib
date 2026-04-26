@@ -1557,10 +1557,14 @@ pub(crate) fn post_tick_sync(
         if let Some(segment_arc) = universe.segment(segment_id) {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             let tick = segment.current_tick();
+            // Look up the segment's world here so `apply_dirty_caches`
+            // doesn't need to probe `segment_to_world` per segment per tick
+            // for tank-cache pruning.
+            let world_id = universe.world_for_segment(segment_id);
             // Process bitmap-driven mutation-time deltas (dirty + removed)
             // first, then post-tick execution/satisfaction state. Both share
             // the same per-segment lock cycle.
-            services.apply_dirty_caches(universe, &segment, tick);
+            services.apply_dirty_caches(world_id, &segment, tick);
             services.sync_entities(&mut segment, tick);
         }
     }

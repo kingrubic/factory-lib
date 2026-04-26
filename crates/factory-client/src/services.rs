@@ -608,7 +608,7 @@ impl ClientServices {
     /// by `FactoryId`.
     pub(crate) fn apply_dirty_caches(
         &mut self,
-        universe: &Universe,
+        world_id: Option<WorldId>,
         segment: &Segment,
         tick: Ticks,
     ) {
@@ -671,11 +671,12 @@ impl ClientServices {
         }
         let removed_tanks = segment.removed_tanks_bitmap();
         if removed_tanks.any()
-            && let Some(world_id) = universe.world_for_segment(segment_id)
+            && let Some(world_id) = world_id
         {
             // Tanks live on segments but are observed per world
-            // (FluidNetworkPoolCache is keyed by WorldId). Look up the
-            // owning world once.
+            // (FluidNetworkPoolCache is keyed by WorldId). The caller
+            // supplies `world_id` so we don't probe `segment_to_world`
+            // per segment per tick on the post_tick_sync hot path.
             for idx in removed_tanks.iter_set_bits() {
                 let tank_ref = factory_types::FluidTankRef::new(
                     segment_id,
@@ -691,14 +692,11 @@ impl ClientServices {
             let Self {
                 factory_caches,
                 fluid_buffer_caches,
-                buffer_caches,
                 ..
             } = self;
             let mut factory_cache = factory_caches.get_mut(&segment_id);
             let mut fluid_cache = fluid_buffer_caches.get_mut(&segment_id);
-            let mut buffer_cache = buffer_caches.get_mut(&segment_id);
-            if factory_cache.is_some() || fluid_cache.is_some() || buffer_cache.is_some() {
-                let factory_arrays = segment.factory_arrays();
+            if factory_cache.is_some() || fluid_cache.is_some() {
                 for idx in dirty_factories.iter_set_bits() {
                     let id = FactoryId::new(idx as u16);
                     if let Some(cache) = factory_cache.as_deref_mut()
@@ -719,20 +717,22 @@ impl ClientServices {
                             cache.unobserve(id);
                         }
                     }
-                    // Invalidate the cached connection-buffer IDs only when
-                    // they actually differ from the segment's current IDs.
-                    // Recipe resize is the only mutation that changes buffer
-                    // IDs (push/pull leave them intact), so the comparison
-                    // is the cheap way to skip invalidation on the common
-                    // dirty causes (push/pull) while still catching resize.
-                    if let Some(cache) = buffer_cache.as_deref_mut()
-                        && let Some(cached) = cache.get(id)
-                        && (cached.inputs.as_slice() != factory_arrays.input_buffer_ids(id)
-                            || cached.outputs.as_slice() != factory_arrays.output_buffer_ids(id))
-                    {
-                        cache.invalidate(id);
-                    }
                 }
+            }
+        }
+
+        // --- Buffer-ID invalidation (recipe resize only) ---
+        // Disjoint from the dirty-factory walk above: recipe resize is the
+        // only mutation that changes input/output buffer IDs, so the
+        // segment exposes a dedicated bitmap (`sync_buffer_ids_changed`)
+        // populated only at resize sites in `apply_recipe_op`. Push/pull
+        // and recipe set/clear hit `dirty_factories` but NOT this bitmap,
+        // so the hot push/pull path skips the invalidation entirely.
+        let buffer_ids_changed = segment.buffer_ids_changed_bitmap();
+        if buffer_ids_changed.any() {
+            for idx in buffer_ids_changed.iter_set_bits() {
+                let id = FactoryId::new(idx as u16);
+                self.invalidate_factory_buffer_cache(segment_id, id);
             }
         }
 

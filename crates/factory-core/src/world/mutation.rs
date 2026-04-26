@@ -4494,6 +4494,11 @@ fn apply_recipe_op(
                 displaced_outputs: r.displaced_outputs,
             });
             segment.mark_factory_dirty(id);
+            // Buffer IDs only change on resize (not push/pull, set/clear).
+            // Drives the client cache's buffer-ID invalidation directly,
+            // letting `apply_dirty_caches` skip a per-dirty-factory
+            // slice-compare on the hot push/pull path.
+            segment.mark_factory_buffer_ids_changed(id);
         }
         RecipeOp::ResizeFluid(
             _,
@@ -4555,6 +4560,10 @@ fn apply_recipe_op(
             // RecipeChangeInfo::FluidBufferResize walk in
             // factory-client::mutation_pump::apply_commit_cache_effects_impl.
             segment.mark_factory_dirty(id);
+            // Fluid-buffer IDs change on resize — drives client buffer-ID
+            // invalidation through the same dedicated bitmap as item
+            // buffer resize.
+            segment.mark_factory_buffer_ids_changed(id);
         }
         RecipeOp::Set(_, recipe, ticks_per_cycle) => {
             // Skip factories that were removed in this same mutation batch
