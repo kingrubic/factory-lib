@@ -18,6 +18,7 @@ use factory_core::world::segment::Segment;
 use factory_types::{CompactFluidVolume, FactoryId, FluidNetworkId, FluidType, Ticks};
 
 use crate::RenderTick;
+use crate::entity_cache::SyncFromSegment;
 
 /// Cached consumer buffer slot for interpolation.
 #[derive(Debug, Clone)]
@@ -75,14 +76,18 @@ pub struct FluidBufferCacheEntry {
     producers: Vec<ProducerSlot>,
 }
 
-impl FluidBufferCacheEntry {
+impl SyncFromSegment for FluidBufferCacheEntry {
+    type Id = FactoryId;
+
     /// Syncs this entry from the authoritative segment state.
     ///
     /// Reads consumer/producer buffer levels, capacities, and network
-    /// satisfaction to pre-compute interpolation rates.
-    pub fn sync(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) {
+    /// satisfaction to pre-compute interpolation rates. Returns `false` if
+    /// `factory_id` is no longer valid in the segment so the owning
+    /// `EntityCache` can prune the entry.
+    fn sync_from_segment(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) -> bool {
         if !segment.factory_arrays().is_valid(factory_id) {
-            return;
+            return false;
         }
 
         self.sync_tick = tick;
@@ -165,8 +170,12 @@ impl FluidBufferCacheEntry {
                 network_id,
             });
         }
-    }
 
+        true
+    }
+}
+
+impl FluidBufferCacheEntry {
     /// Returns the sync tick (when this entry was last synced).
     pub fn sync_tick(&self) -> Ticks {
         self.sync_tick

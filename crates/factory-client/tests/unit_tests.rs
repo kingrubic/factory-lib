@@ -1938,3 +1938,21 @@ fn factory_cache_entry_sync_from_segment_returns_false_for_invalid_id() {
     assert_eq!(entry.power_satisfaction(), 0);
     assert_eq!(entry.sync_tick(), 0);
 }
+
+#[test]
+fn fluid_buffer_cache_entry_sync_from_segment_returns_false_for_invalid_id() {
+    use factory_client::{FluidBufferCacheEntry, SyncFromSegment};
+
+    let segment = empty_segment();
+    let mut entry = FluidBufferCacheEntry::default();
+    let stale_id = FactoryId::new(99);
+
+    assert!(
+        !entry.sync_from_segment(stale_id, &segment, 0),
+        "sync_from_segment must return false for ids absent from factory_arrays \
+         so EntityCache::sync_from_segment prunes them",
+    );
+    assert_eq!(entry.consumer_count(), 0);
+    assert_eq!(entry.producer_count(), 0);
+    assert_eq!(entry.sync_tick(), 0);
+}

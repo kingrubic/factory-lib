@@ -638,7 +638,7 @@ impl ClientServices {
                         && fc.is_observed(id)
                     {
                         let fluid_entry = fc.get_or_create(id);
-                        fluid_entry.sync(id, segment, tick);
+                        fluid_entry.sync_from_segment(id, segment, tick);
                     }
                 }
             }
@@ -659,7 +659,7 @@ impl ClientServices {
                         && fc.is_observed(id)
                     {
                         let fluid_entry = fc.get_or_create(id);
-                        fluid_entry.sync(id, segment, tick);
+                        fluid_entry.sync_from_segment(id, segment, tick);
                     }
                 }
             }
@@ -706,13 +706,19 @@ impl ClientServices {
             && factory_cache.is_observed(factory_id)
         {
             let entry = factory_cache.get_or_create(factory_id);
-            entry.sync_from_segment(factory_id, segment, tick);
+            if !entry.sync_from_segment(factory_id, segment, tick) {
+                factory_cache.remove(factory_id);
+                factory_cache.unobserve(factory_id);
+            }
         }
         if let Some(fluid_cache) = self.fluid_buffer_caches.get_mut(&segment_id)
             && fluid_cache.is_observed(factory_id)
         {
             let entry = fluid_cache.get_or_create(factory_id);
-            entry.sync(factory_id, segment, tick);
+            if !entry.sync_from_segment(factory_id, segment, tick) {
+                fluid_cache.remove(factory_id);
+                fluid_cache.unobserve(factory_id);
+            }
         }
     }
 
@@ -736,13 +742,19 @@ impl ClientServices {
 
         if let Some(cache) = self.factory_cache_mut(segment_id) {
             let entry = cache.get_or_create(factory_id);
-            entry.sync_from_segment(factory_id, &segment, tick);
+            if !entry.sync_from_segment(factory_id, &segment, tick) {
+                cache.remove(factory_id);
+                cache.unobserve(factory_id);
+            }
         }
         if let Some(cache) = self.fluid_buffer_cache_mut(segment_id)
             && cache.is_observed(factory_id)
         {
             let entry = cache.get_or_create(factory_id);
-            entry.sync(factory_id, &segment, tick);
+            if !entry.sync_from_segment(factory_id, &segment, tick) {
+                cache.remove(factory_id);
+                cache.unobserve(factory_id);
+            }
         }
 
         self.populate_buffer_cache(segment_id, factory_id, &segment);
@@ -783,13 +795,12 @@ impl ClientServices {
             .map(|c| c.observed())
             .unwrap_or(&[]);
 
+        // Drive the fluid cache through the trait helper too: tombstoned ids
+        // that the factory cache already pruned but that the fluid cache's
+        // observed set still tracks (until the next explicit unobserve)
+        // converge on the next pass instead of leaking phantom entries.
         if let Some(fluid_cache) = fluid_buffer_caches.get_mut(&segment_id) {
-            for &id in observed {
-                if fluid_cache.is_observed(id) {
-                    let entry = fluid_cache.get_or_create(id);
-                    entry.sync(id, &segment, tick);
-                }
-            }
+            fluid_cache.sync_from_segment(&segment, tick);
         }
 
         for &id in observed {

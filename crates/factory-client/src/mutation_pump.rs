@@ -21,6 +21,7 @@ use factory_protocol::resolver::resolve_cross_batch_refs;
 use factory_types::{FactoryId, FluidTankRef, SegmentId, Ticks};
 
 use crate::commit_batch::CommitBatch;
+use crate::entity_cache::SyncFromSegment;
 use crate::services::ClientServices;
 
 /// Prune render caches in response to a `CommitResult`: removes cache entries
@@ -139,7 +140,10 @@ pub(crate) fn apply_commit_cache_effects_impl(
             for &factory_id in &fluid_resized {
                 if cache.is_observed(factory_id) {
                     let entry = cache.get_or_create(factory_id);
-                    entry.sync(factory_id, &segment, tick);
+                    if !entry.sync_from_segment(factory_id, &segment, tick) {
+                        cache.remove(factory_id);
+                        cache.unobserve(factory_id);
+                    }
                 }
             }
         }

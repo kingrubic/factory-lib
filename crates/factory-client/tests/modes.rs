@@ -4617,3 +4617,82 @@ fn storage_cache_observe_stale_id_does_not_create_phantom() {
         "stale id must not remain in the observation set after sync_single_storage prune",
     );
 }
+
+/// `observe_factory` with a stale `FactoryId` must not leave a phantom default
+/// entry in the factory cache. Pre-fix, `sync_single_factory` ignored the
+/// `bool` return from `sync_from_segment` and the just-created `Default`
+/// `FactoryCacheEntry` stayed in the map masquerading as a real factory.
+#[test]
+fn factory_cache_observe_stale_id_does_not_create_phantom() {
+    use factory_types::FactoryId;
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    let stale_id = FactoryId::new(99);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_factory(segment_id, stale_id);
+
+    assert!(
+        host.render_view()
+            .factory_cache(segment_id)
+            .and_then(|c| c.get(stale_id))
+            .is_none(),
+        "stale factory id must not produce a phantom default cache entry",
+    );
+    assert_eq!(
+        host.render_view()
+            .observed_factories(segment_id)
+            .unwrap_or(&[]),
+        &[] as &[FactoryId],
+        "stale id must not remain in the observation set after sync_single_factory prune",
+    );
+}
+
+/// Fluid-buffer equivalent of `factory_cache_observe_stale_id_does_not_create_phantom`.
+/// `observe_factory` adds the id to both the factory and fluid-buffer
+/// observation sets; `sync_single_factory`'s prune-on-`false` shape must
+/// drop the stale id from both caches.
+#[test]
+fn fluid_buffer_cache_observe_stale_id_does_not_create_phantom() {
+    use factory_types::FactoryId;
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    let stale_id = FactoryId::new(99);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_factory(segment_id, stale_id);
+
+    assert!(
+        host.render_view()
+            .fluid_buffer_cache(segment_id)
+            .and_then(|c| c.get(stale_id))
+            .is_none(),
+        "stale factory id must not produce a phantom fluid-buffer cache entry",
+    );
+    assert_eq!(
+        host.render_view()
+            .fluid_buffer_cache(segment_id)
+            .map(|c| c.observed())
+            .unwrap_or(&[]),
+        &[] as &[FactoryId],
+        "stale id must not remain in the fluid-buffer observation set after sync_single_factory prune",
+    );
+}
