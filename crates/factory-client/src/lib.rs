@@ -1569,8 +1569,9 @@ pub(crate) fn post_tick_sync(
     let sync_span = tracing::info_span!("sync_entities").entered();
     for segment_id in universe.segment_ids() {
         if let Some(segment_arc) = universe.segment(segment_id) {
-            let segment = segment_arc.lock().expect("segment lock poisoned");
-            services.sync_entities(&segment, segment.current_tick());
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
+            let tick = segment.current_tick();
+            services.sync_entities(&mut segment, tick);
         }
     }
     let tick = universe.current_tick();

@@ -607,7 +607,15 @@ impl ClientServices {
     /// an O(1) bitmap bit-check instead of a HashSet lookup.
     ///
     /// Call this after `segment.run()` to update all caches in one call.
-    pub fn sync_entities(&mut self, segment: &Segment, tick: Ticks) {
+    ///
+    /// Takes `&mut Segment` so it can clear the per-tick dirty bitmaps
+    /// (`sync_dirty_routers / _storages / _stations`) once their bits have
+    /// been propagated into the per-cache `EntityCache::dirty` sets. The
+    /// dirty bitmaps' lifecycle differs from `executed_*` bitmaps: they
+    /// accumulate mutation-time bits set in `apply_pending_mutations` and
+    /// execution-time bits set during `run()`, so `prepare_sync_bitmaps`
+    /// only resizes them — clearing happens here, after consumption.
+    pub fn sync_entities(&mut self, segment: &mut Segment, tick: Ticks) {
         let segment_id = segment.id();
 
         // Sync belts from bitmap, gated on per-segment observation.
@@ -686,6 +694,13 @@ impl ClientServices {
         if self.storage_caches.contains_key(&segment_id) {
             self.sync_storages(segment, tick);
         }
+
+        // All dirty-bitmap consumers have run for this segment — clear the
+        // bitmaps so the next tick starts with a clean slate. (Iterate-all
+        // sync paths for stations/storages don't yet read the dirty bitmap,
+        // but PRs 4/5 will, and the lifecycle invariant should hold uniformly
+        // across all cache kinds.)
+        segment.clear_dirty_bitmaps();
     }
 
     // === Single Factory Sync ===
@@ -1135,10 +1150,15 @@ impl ClientServices {
         }
     }
 
-    /// Syncs all observed routers in a segment from the authoritative state.
-    /// No-op for segments with no router cache or no observed routers. Stale
-    /// ids are pruned via the [`crate::SyncFromSegment`] trait dispatch on
-    /// [`EntityCache::sync_from_segment`].
+    /// Syncs only routers whose state changed this tick (per the segment's
+    /// `dirty_routers_bitmap`). No-op for segments with no router cache or
+    /// no observed routers. Stale ids are pruned via the
+    /// [`crate::SyncFromSegment`] trait dispatch on
+    /// [`EntityCache::sync_dirty_from_segment`].
+    ///
+    /// Routers' observable state (port topology, RR indices) is mutation- and
+    /// execution-driven — most ticks the dirty set is empty, making this
+    /// O(dirty) rather than O(observed).
     pub fn sync_routers(&mut self, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
         let Some(cache) = self.router_caches.get_mut(&segment_id) else {
@@ -1147,7 +1167,14 @@ impl ClientServices {
         if cache.observed().is_empty() {
             return;
         }
-        cache.sync_from_segment(segment, tick);
+        let dirty_bitmap = segment.dirty_routers_bitmap();
+        for idx in dirty_bitmap.iter_set_bits() {
+            let id = factory_types::RouterId::new(idx as u16);
+            if cache.is_observed(id) {
+                cache.mark_dirty(id);
+            }
+        }
+        cache.sync_dirty_from_segment(segment, tick);
     }
 
     /// Returns the number of segments with router caches.
@@ -1188,12 +1215,23 @@ impl ClientServices {
     /// Syncs every observed router in `segment_id` from segment state.
     /// Used after `set_observed_routers` so the new set is immediately
     /// rendered without waiting for the next tick.
+    ///
+    /// Iterate-all (not dirty-only): newly-observed routers don't have
+    /// dirty bits set, so the dirty-only `sync_routers` path would skip
+    /// them. Eager population must touch every observed entry.
     pub fn sync_observed_routers(&mut self, universe: &Universe, segment_id: SegmentId) {
         let Some(segment_arc) = universe.segment(segment_id) else {
             return;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        self.sync_routers(&segment, segment.current_tick());
+        let tick = segment.current_tick();
+        let Some(cache) = self.router_caches.get_mut(&segment_id) else {
+            return;
+        };
+        if cache.observed().is_empty() {
+            return;
+        }
+        cache.sync_from_segment(&segment, tick);
     }
 
     // === Storage Cache Operations ===

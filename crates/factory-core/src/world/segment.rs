@@ -1742,12 +1742,28 @@ impl Segment {
             .clear_and_resize(self.router_arrays.len());
         self.sync_satisfaction_changed
             .clear_and_resize(self.factory_arrays.len());
-        self.sync_dirty_routers
-            .clear_and_resize(self.router_arrays.len());
-        self.sync_dirty_storages
-            .clear_and_resize(self.storages.len());
+        // Dirty bitmaps: resize WITHOUT clearing. Bits set by mutations
+        // between ticks (before run() starts, in `apply_pending_mutations`)
+        // must survive to be consumed by `sync_entities` AFTER run()
+        // completes. The client clears the bitmaps via
+        // `Segment::clear_dirty_bitmaps()` at the end of `sync_entities`.
+        self.sync_dirty_routers.resize(self.router_arrays.len());
+        self.sync_dirty_storages.resize(self.storages.len());
         self.sync_dirty_stations
-            .clear_and_resize(self.drone_state.station_arrays().len());
+            .resize(self.drone_state.station_arrays().len());
+    }
+
+    /// Clears the per-tick dirty bitmaps for routers / storages / stations.
+    ///
+    /// Called by `factory-client::ClientServices::sync_entities` after it
+    /// has read the bitmaps and propagated dirty marks into the per-cache
+    /// `EntityCache::dirty` sets. Distinct from `prepare_sync_bitmaps` (which
+    /// only resizes) so mutation-time dirty bits survive the run() lifecycle
+    /// — see lifecycle comment on `prepare_sync_bitmaps`.
+    pub fn clear_dirty_bitmaps(&mut self) {
+        self.sync_dirty_routers.clear();
+        self.sync_dirty_storages.clear();
+        self.sync_dirty_stations.clear();
     }
 
     /// Process factory timed wakes into the sync bitmap.
@@ -1846,13 +1862,22 @@ impl Segment {
     // Centralised "what does dirty mean for entity X" helpers — every
     // mutation/execution code path that changes router / storage / station
     // state calls one of these instead of poking the bitmap directly.
-    // Out-of-range ids are silently ignored (keeps callers branch-free) so
-    // the bitmap auto-resizes via `prepare_sync_bitmaps()` next tick.
+    //
+    // Each helper auto-resizes the bitmap to match the underlying SoA
+    // array's `len()` before setting the bit. This handles the case where
+    // an entity was added via mutation (extending the SoA array) but
+    // `prepare_sync_bitmaps()` hasn't yet run to resize the bitmap —
+    // without auto-resize, the dirty mark for the freshly-added entity
+    // would silently drop. Out-of-bounds ids past the SoA length are
+    // ignored (defensive — shouldn't happen if callers pass valid ids).
 
-    /// Marks a router dirty. No-op if `id` is past the bitmap's current
-    /// capacity — `prepare_sync_bitmaps()` will resize on the next tick.
+    /// Marks a router dirty.
     #[inline]
     pub(crate) fn mark_router_dirty(&mut self, id: RouterId) {
+        let needed_len = self.router_arrays.len();
+        if self.sync_dirty_routers.len() < needed_len {
+            self.sync_dirty_routers.resize(needed_len);
+        }
         let idx = id.idx();
         if idx < self.sync_dirty_routers.len() {
             self.sync_dirty_routers.set(idx);
@@ -1863,6 +1888,10 @@ impl Segment {
     #[inline]
     pub(crate) fn mark_storage_dirty(&mut self, id: StorageId) {
         let idx = id.idx();
+        let needed_len = self.storages.len();
+        if self.sync_dirty_storages.len() < needed_len {
+            self.sync_dirty_storages.resize(needed_len);
+        }
         if idx < self.sync_dirty_storages.len() {
             self.sync_dirty_storages.set(idx);
         }
@@ -1872,6 +1901,10 @@ impl Segment {
     #[inline]
     pub(crate) fn mark_station_dirty(&mut self, id: StationId) {
         let idx = id.idx();
+        let needed_len = self.drone_state.station_arrays().len();
+        if self.sync_dirty_stations.len() < needed_len {
+            self.sync_dirty_stations.resize(needed_len);
+        }
         if idx < self.sync_dirty_stations.len() {
             self.sync_dirty_stations.set(idx);
         }

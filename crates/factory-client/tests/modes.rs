@@ -4103,7 +4103,16 @@ fn router_cache_round_trip_populates_after_observe_and_tick() {
         assert_eq!(entry.num_rr_outputs(), 0);
     }
 
-    // Run a tick. sync_entities must re-sync the observed router.
+    // Run a "clearing tick" first. The initial `add_router` mutation
+    // pushes the new router onto `finalize_commit`'s `routers_to_wake`
+    // list, which fires `mark_router_dirty`. Without consuming that bit
+    // first, the no-op-tick assertion below would see sync_tick advance
+    // due to residual dirty.
+    host.tick(vec![]);
+
+    // Run a tick with no router mutation. Under dirty-only sync, the
+    // router's `sync_tick` must NOT advance — there's nothing to re-sync,
+    // and re-syncing a clean entry would defeat the dirty optimisation.
     let pre_tick_sync = host
         .render_view()
         .router_cache(segment_id)
@@ -4119,9 +4128,122 @@ fn router_cache_round_trip_populates_after_observe_and_tick() {
         .get(router_id)
         .unwrap()
         .sync_tick();
+    assert_eq!(
+        post_tick_sync, pre_tick_sync,
+        "sync_tick must NOT advance after a no-op tick (dirty-only sync skips clean entries): before={pre_tick_sync}, after={post_tick_sync}"
+    );
+
+    // Now mutate the router (wake it). The dirty bit gets set, so the next
+    // tick re-syncs and `sync_tick` advances.
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            // Wake at any future tick — the wake_at_tick value doesn't matter
+            // for dirty marking; mark_router_dirty fires on the wake_router
+            // call regardless.
+            m.wake_router(router_id, 1000);
+        })
+        .unwrap()
+        .unwrap();
+    host.tick(vec![]);
+    let after_mutation_sync = host
+        .render_view()
+        .router_cache(segment_id)
+        .unwrap()
+        .get(router_id)
+        .unwrap()
+        .sync_tick();
     assert!(
-        post_tick_sync > pre_tick_sync,
-        "sync_tick must advance after tick(): before={pre_tick_sync}, after={post_tick_sync}"
+        after_mutation_sync > post_tick_sync,
+        "sync_tick must advance after a router mutation triggers dirty: before={post_tick_sync}, after={after_mutation_sync}"
+    );
+}
+
+/// Dirty isolation: observe two routers, mutate ONE, verify only that
+/// router's `sync_tick` advanced after the next tick. The other observed
+/// router stays clean (dirty path skips it).
+#[test]
+fn router_cache_dirty_only_isolates_mutation_to_one_entry() {
+    use factory_core::world::mutation::RouterSpec;
+    use factory_types::{RouterId, Ticks};
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    // Two routers in the same segment.
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_router(RouterSpec {
+                priority_input_count: 2,
+                rr_input_count: 0,
+                priority_output_count: 1,
+                rr_output_count: 0,
+            });
+            m.add_router(RouterSpec {
+                priority_input_count: 1,
+                rr_input_count: 0,
+                priority_output_count: 2,
+                rr_output_count: 0,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let router_a = RouterId::new(0);
+    let router_b = RouterId::new(1);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_router(segment_id, router_a);
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_router(segment_id, router_b);
+
+    let snapshot = |host: &ListenHost| -> (Ticks, Ticks) {
+        let view = host.render_view();
+        let cache = view.router_cache(segment_id).unwrap();
+        (
+            cache.get(router_a).unwrap().sync_tick(),
+            cache.get(router_b).unwrap().sync_tick(),
+        )
+    };
+
+    // Run a "clearing tick" first. The initial `add_router` mutations push
+    // both new routers onto `finalize_commit`'s `routers_to_wake` list,
+    // which fires `mark_router_dirty` for both. This tick consumes those
+    // bits so the targeted mutation below tests dirty isolation in
+    // isolation.
+    host.tick(vec![]);
+
+    let (a0, b0) = snapshot(&host);
+    assert_eq!(
+        a0, b0,
+        "both eager-synced at the same tick after the clearing tick"
+    );
+
+    // Mutate router A only.
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.wake_router(router_a, 1000);
+        })
+        .unwrap()
+        .unwrap();
+    host.tick(vec![]);
+
+    let (a1, b1) = snapshot(&host);
+    assert!(
+        a1 > a0,
+        "router A's sync_tick must advance (mutated → dirty): before={a0}, after={a1}"
+    );
+    assert_eq!(
+        b1, b0,
+        "router B's sync_tick must NOT advance (not mutated → clean): before={b0}, after={b1}"
     );
 }
 
