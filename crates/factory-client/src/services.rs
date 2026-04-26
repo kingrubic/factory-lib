@@ -1312,10 +1312,16 @@ impl ClientServices {
         }
     }
 
-    /// Syncs all observed storages in a segment from the authoritative state.
-    /// No-op for segments with no storage cache or no observed storages.
-    /// Stale ids are pruned via the [`crate::SyncFromSegment`] trait dispatch
-    /// on [`EntityCache::sync_from_segment`].
+    /// Syncs only storages whose state changed this tick (per the segment's
+    /// `dirty_storages_bitmap`). No-op for segments with no storage cache or
+    /// no observed storages. Stale ids are pruned via the
+    /// [`crate::SyncFromSegment`] trait dispatch on
+    /// [`EntityCache::sync_dirty_from_segment`].
+    ///
+    /// Storage state changes are mutation- and execution-driven (slot
+    /// pushes/pops on belt arrival, mode changes via mutation). Most ticks
+    /// the dirty set is empty for any given observed storage, so this is
+    /// O(dirty) rather than O(observed).
     pub fn sync_storages(&mut self, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
         let Some(cache) = self.storage_caches.get_mut(&segment_id) else {
@@ -1324,7 +1330,14 @@ impl ClientServices {
         if cache.observed().is_empty() {
             return;
         }
-        cache.sync_from_segment(segment, tick);
+        let dirty_bitmap = segment.dirty_storages_bitmap();
+        for idx in dirty_bitmap.iter_set_bits() {
+            let id = factory_types::StorageId::new(idx as u16);
+            if cache.is_observed(id) {
+                cache.mark_dirty(id);
+            }
+        }
+        cache.sync_dirty_from_segment(segment, tick);
     }
 
     /// Returns the number of segments with storage caches.
@@ -1365,12 +1378,24 @@ impl ClientServices {
     /// Syncs every observed storage in `segment_id` from segment state.
     /// Used after `set_observed_storages` so the new set is immediately
     /// rendered without waiting for the next tick.
+    ///
+    /// Iterate-all (not dirty-only): newly-observed storages don't have
+    /// dirty bits set, so the dirty-only `sync_storages` path would skip
+    /// them. Eager population must touch every observed entry — same
+    /// rationale as `sync_observed_routers`.
     pub fn sync_observed_storages(&mut self, universe: &Universe, segment_id: SegmentId) {
         let Some(segment_arc) = universe.segment(segment_id) else {
             return;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        self.sync_storages(&segment, segment.current_tick());
+        let tick = segment.current_tick();
+        let Some(cache) = self.storage_caches.get_mut(&segment_id) else {
+            return;
+        };
+        if cache.observed().is_empty() {
+            return;
+        }
+        cache.sync_from_segment(&segment, tick);
     }
 }
 

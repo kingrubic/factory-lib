@@ -4435,6 +4435,80 @@ fn storage_cache_round_trip_populates_after_observe_and_tick() {
     );
 }
 
+/// Dirty isolation: observe two storages, mutate ONE via `storage_set_slot`,
+/// verify only that storage's `sync_tick` advanced after the next tick.
+/// Mirrors `router_cache_dirty_only_isolates_mutation_to_one_entry`.
+#[test]
+fn storage_cache_dirty_only_isolates_mutation_to_one_entry() {
+    use factory_core::world::mutation::StorageSpec;
+    use factory_types::{StorageId, Ticks};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_storage(StorageSpec::new(8, cfg));
+            m.add_storage(StorageSpec::new(8, cfg));
+        })
+        .unwrap()
+        .unwrap();
+
+    let storage_a = StorageId::new(0);
+    let storage_b = StorageId::new(1);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_storage(segment_id, storage_a);
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_storage(segment_id, storage_b);
+
+    let snapshot = |host: &ListenHost| -> (Ticks, Ticks) {
+        let view = host.render_view();
+        let cache = view.storage_cache(segment_id).unwrap();
+        (
+            cache.get(storage_a).unwrap().sync_tick(),
+            cache.get(storage_b).unwrap().sync_tick(),
+        )
+    };
+
+    // Run a couple of clearing ticks to drain residual dirty bits set by
+    // the initial `add_storage` commits / first-tick execution. After this
+    // both storages are in sync and clean.
+    host.tick(vec![]);
+    host.tick(vec![]);
+    let (a0, b0) = snapshot(&host);
+
+    // Mutate storage A only via a mode-change mutation (simplest signature
+    // — set_storage_mode also fires `mark_storage_dirty`).
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.set_storage_mode(storage_a, factory_core::logistics::StorageMode::Lifo);
+        })
+        .unwrap()
+        .unwrap();
+    host.tick(vec![]);
+
+    let (a1, b1) = snapshot(&host);
+    assert!(
+        a1 > a0,
+        "storage A's sync_tick must advance (mutated → dirty): before={a0}, after={a1}"
+    );
+    assert_eq!(
+        b1, b0,
+        "storage B's sync_tick must NOT advance (not mutated → clean): before={b0}, after={b1}"
+    );
+}
+
 /// Removing a storage via mutation prunes the cache entry through
 /// `prune_commit_caches`.
 #[test]

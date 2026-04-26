@@ -1507,10 +1507,6 @@ impl Segment {
     /// clears them, and wakes the appropriate neighboring belts for the next tick.
     /// Used by both batch and scalar execution paths.
     pub(super) fn wake_storage_neighbors(&mut self, storage_id: StorageId, current_tick: Ticks) {
-        // Storage was visited during execution — even if no transition fired,
-        // belt-driven slot mutations may have run. Mark dirty for the cache.
-        self.mark_storage_dirty(storage_id);
-
         let storage = &mut self.storages.items_mut()[storage_id.idx()];
         let wake_downstream = storage.became_non_empty();
         let wake_upstream = storage.became_non_full();
@@ -1519,6 +1515,13 @@ impl Segment {
         if !wake_downstream && !wake_upstream {
             return;
         }
+        // Transition fired → storage state changed in a way visible to
+        // neighbors. The mutation methods + belt-step path
+        // (batch_exec.rs:541) already cover non-transition slot changes; this
+        // mark catches transitions that could otherwise slip through (e.g. a
+        // mutation that crosses a transition without a belt step in the same
+        // tick — rare, but cheap to be defensive).
+        self.mark_storage_dirty(storage_id);
 
         let sid_idx = storage_id.idx();
         let next_tick = current_tick + 1;
