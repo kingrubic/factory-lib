@@ -142,6 +142,22 @@ impl Segment {
         Some(FactoryStatus::Ready)
     }
 
+    /// Returns the tick at which the factory's hot SoA fields
+    /// (`remaining_ticks_in_cycle`, etc.) were last updated by execution.
+    /// Lazy-eval invariant: the SoA value is the live value at
+    /// `last_computed_tick`, not at `current_tick`. Renderer caches use
+    /// this to fast-forward `remaining_ticks_in_cycle` from
+    /// `last_computed_tick` to the sync time, so a sleeping mid-cycle
+    /// factory mutated mid-tick (e.g. via `RecipeOp::ResizeFluid`)
+    /// doesn't get a stale `remaining_at_sync` written.
+    /// Returns `None` if the id is invalid.
+    pub fn factory_last_computed_tick(&self, factory_id: FactoryId) -> Option<Ticks> {
+        if !self.factory_arrays.is_valid(factory_id) {
+            return None;
+        }
+        Some(self.factory_arrays.last_computed_tick(factory_id))
+    }
+
     // =========================================================================
     // Factory Arrays Accessors
     // =========================================================================

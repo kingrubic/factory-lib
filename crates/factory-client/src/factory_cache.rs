@@ -144,13 +144,71 @@ impl SyncFromSegment for FactoryCacheEntry {
             return false;
         }
         self.sync_tick = tick;
-        self.remaining_at_sync = segment.factory_arrays().remaining_ticks_in_cycle(id);
         self.ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(id);
         self.status = segment.factory_status(id).unwrap_or(FactoryStatus::Ready);
         self.power_satisfaction = segment.factory_satisfaction(id);
         self.fluid_satisfaction = segment.factory_fluid_satisfaction(id);
+
+        // Fast-forward `remaining_at_sync` from `last_computed_tick` to
+        // `tick` for sleeping mid-cycle factories. The SoA's
+        // `remaining_ticks_in_cycle` is stale until the factory wakes and
+        // executes — it reflects the value at `last_computed_tick`, not at
+        // `tick`. Without fast-forward, a dirty-only sync (e.g. after
+        // `RecipeOp::ResizeFluid` or any mutation that marks dirty without
+        // waking) writes the stale value with a fresh `sync_tick`, causing
+        // `progress()` to jump backwards. For executed factories,
+        // `last_computed_tick == tick` and elapsed = 0, so this reduces to
+        // the literal SoA value (same as before).
+        let raw_remaining = segment.factory_arrays().remaining_ticks_in_cycle(id);
+        let last_computed = segment.factory_last_computed_tick(id).unwrap_or(tick);
+        self.remaining_at_sync = fast_forward_remaining(
+            raw_remaining,
+            last_computed,
+            tick,
+            self.status,
+            self.effective_satisfaction(),
+        );
         true
     }
+}
+
+impl FactoryCacheEntry {
+    /// Minimum of power and fluid satisfaction — the rate at which
+    /// `remaining_ticks_in_cycle` actually decreases per wall-clock tick.
+    /// Matches the satisfaction term in [`FactoryCacheEntry::progress`].
+    #[inline]
+    fn effective_satisfaction(&self) -> u64 {
+        self.power_satisfaction.min(self.fluid_satisfaction)
+    }
+}
+
+/// Computes the live `remaining_ticks_in_cycle` at `tick` from a stale
+/// SoA value at `last_computed_tick`. Only `InCycle` factories advance
+/// their remaining ticks while sleeping; other statuses (`Ready`,
+/// `WaitingForInputs`, `OutputsFull`, `NoPower`, `NoRecipe`) hold their
+/// SoA value verbatim. Saturating-subtracts so a degenerate
+/// `last_computed > tick` (shouldn't happen) doesn't wrap.
+fn fast_forward_remaining(
+    raw_remaining: u16,
+    last_computed: Ticks,
+    tick: Ticks,
+    status: FactoryStatus,
+    satisfaction: u64,
+) -> u16 {
+    if status != FactoryStatus::InCycle || raw_remaining == 0 {
+        return raw_remaining;
+    }
+    let elapsed = tick.saturating_sub(last_computed) as u64;
+    if elapsed == 0 {
+        return raw_remaining;
+    }
+    // `effective_elapsed = elapsed * satisfaction / 1024`, computed in u64
+    // to avoid f32 rounding bias on the sync path. Saturating-sub preserves
+    // the floor at 0 — matches `(remaining_at_sync - effective_elapsed).max(0.0)`
+    // in the f32 interpolation path.
+    let effective_elapsed = elapsed.saturating_mul(satisfaction) / 1024;
+    let live = (raw_remaining as u64).saturating_sub(effective_elapsed);
+    live as u16
 }
 
 #[cfg(test)]
@@ -379,6 +437,54 @@ mod tests {
         // At tick 164 with 50% fluid: elapsed=64, effective=64*0.5=32
         // remaining = 128 - 32 = 96, progress = 1 - 96/128 = 0.25
         assert!(approx_eq(entry.progress(RenderTick::at_tick(164)), 0.25));
+    }
+
+    #[test]
+    fn fast_forward_remaining_advances_in_cycle_factory() {
+        // Sleeping mid-cycle factory: SoA value was 100 at tick 100,
+        // current tick is 150, full satisfaction.
+        // Live remaining = 100 - (150-100)*1024/1024 = 50.
+        let live = fast_forward_remaining(100, 100, 150, FactoryStatus::InCycle, 1024);
+        assert_eq!(live, 50);
+    }
+
+    #[test]
+    fn fast_forward_remaining_scales_with_satisfaction() {
+        // 50% satisfaction → half the rate.
+        // Live remaining = 100 - (150-100)*512/1024 = 100 - 25 = 75.
+        let live = fast_forward_remaining(100, 100, 150, FactoryStatus::InCycle, 512);
+        assert_eq!(live, 75);
+    }
+
+    #[test]
+    fn fast_forward_remaining_no_op_when_just_executed() {
+        // last_computed == tick (factory just executed) → no fast-forward.
+        let live = fast_forward_remaining(50, 200, 200, FactoryStatus::InCycle, 1024);
+        assert_eq!(live, 50);
+    }
+
+    #[test]
+    fn fast_forward_remaining_skips_non_in_cycle() {
+        // Ready / WaitingForInputs / OutputsFull / NoPower / NoRecipe all
+        // hold their SoA value verbatim — they're not advancing through
+        // a cycle.
+        for status in [
+            FactoryStatus::Ready,
+            FactoryStatus::WaitingForInputs,
+            FactoryStatus::OutputsFull,
+            FactoryStatus::NoPower,
+            FactoryStatus::NoRecipe,
+        ] {
+            let live = fast_forward_remaining(50, 100, 200, status, 1024);
+            assert_eq!(live, 50, "status={status:?}");
+        }
+    }
+
+    #[test]
+    fn fast_forward_remaining_floors_at_zero() {
+        // Elapsed exceeds remaining → floor at 0.
+        let live = fast_forward_remaining(10, 100, 200, FactoryStatus::InCycle, 1024);
+        assert_eq!(live, 0);
     }
 
     #[test]

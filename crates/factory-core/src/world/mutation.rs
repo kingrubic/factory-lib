@@ -2721,7 +2721,10 @@ impl<'a> SegmentMutation<'a> {
         if was_full && !storage.is_full() {
             storage.set_became_non_full();
         }
-        self.segment.mark_storage_dirty(storage_id);
+        // No-op fast-path: storage was empty / nothing pulled.
+        if !result.is_empty() {
+            self.segment.mark_storage_dirty(storage_id);
+        }
         Some(result)
     }
 
@@ -2749,6 +2752,12 @@ impl<'a> SegmentMutation<'a> {
             ConnectionBuffer::OutputItem(b) => b.inc_item_count(stack.item_type, stack.item_count),
             ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
         };
+        // No-op fast-path: nothing was actually accepted (count was 0, or
+        // the filter rejected everything). Skip wake + dirty mark so the
+        // cache doesn't get a spurious resync on a state-preserving call.
+        if leftover == stack.item_count {
+            return Some(leftover);
+        }
         self.segment
             .factory_arrays
             .wake(factory_id, self.segment.current_tick + 1);
