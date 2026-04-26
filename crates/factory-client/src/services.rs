@@ -1006,15 +1006,18 @@ impl ClientServices {
         }
     }
 
-    /// Syncs all observed stations in a segment from the authoritative state.
-    /// No-op for segments with no station cache or no observed stations.
-    /// Stale ids (stations that no longer exist in the segment) are pruned
-    /// from both the cache and the observation set.
-    ///
-    /// Each observed station incurs exactly one `Segment::station_info`
-    /// lookup per tick — fetched and either populated or pruned via the
+    /// Syncs only stations whose state changed this tick (per the segment's
+    /// `dirty_stations_bitmap`). No-op for segments with no station cache
+    /// or no observed stations. Stale ids are pruned via the
     /// [`crate::SyncFromSegment`] trait dispatch on
-    /// [`EntityCache::sync_from_segment`].
+    /// [`EntityCache::sync_dirty_from_segment`].
+    ///
+    /// Station state changes are mutation- and execution-driven (slot
+    /// add/remove via mutation, slot drain/fill during `execute_station_slot`).
+    /// `execute_station_slot` marks every visited station dirty
+    /// unconditionally — slightly over-approximating, since it fires for
+    /// idle slots too, but tightening would require finer-grained hooks
+    /// inside `execute_station_slot`.
     pub fn sync_stations(&mut self, segment: &Segment, tick: Ticks) {
         let segment_id = segment.id();
         let Some(cache) = self.station_caches.get_mut(&segment_id) else {
@@ -1023,7 +1026,14 @@ impl ClientServices {
         if cache.observed().is_empty() {
             return;
         }
-        cache.sync_from_segment(segment, tick);
+        let dirty_bitmap = segment.dirty_stations_bitmap();
+        for idx in dirty_bitmap.iter_set_bits() {
+            let id = factory_types::StationId::new(idx as u16);
+            if cache.is_observed(id) {
+                cache.mark_dirty(id);
+            }
+        }
+        cache.sync_dirty_from_segment(segment, tick);
     }
 
     /// Returns the number of segments with station caches.
@@ -1064,12 +1074,24 @@ impl ClientServices {
     /// Syncs every observed station in `segment_id` from segment state.
     /// Used after `set_observed_stations` so the new set is immediately
     /// rendered without waiting for the next tick.
+    ///
+    /// Iterate-all (not dirty-only): newly-observed stations don't have
+    /// dirty bits set, so the dirty-only `sync_stations` path would skip
+    /// them. Same rationale as `sync_observed_routers` /
+    /// `sync_observed_storages`.
     pub fn sync_observed_stations(&mut self, universe: &Universe, segment_id: SegmentId) {
         let Some(segment_arc) = universe.segment(segment_id) else {
             return;
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        self.sync_stations(&segment, segment.current_tick());
+        let tick = segment.current_tick();
+        let Some(cache) = self.station_caches.get_mut(&segment_id) else {
+            return;
+        };
+        if cache.observed().is_empty() {
+            return;
+        }
+        cache.sync_from_segment(&segment, tick);
     }
 
     // === Router Cache Operations ===

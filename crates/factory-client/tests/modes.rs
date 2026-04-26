@@ -3661,7 +3661,12 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
         assert_eq!(entry.energy_capacity(), 1000);
     }
 
-    // Run a tick. sync_entities must re-sync the observed station.
+    // Mutate the station (wake it). Under dirty-only sync, sync_tick must
+    // advance only when state changed. The wake_station / station mutation
+    // path fires `mark_station_dirty`, so the next tick re-syncs.
+    host.client_view().mutate_segment(segment_id, |m| {
+        m.station_slot_add_items(station_id, factory_types::StationSlotId(0), 0);
+    });
     let pre_tick_sync = host
         .render_view()
         .station_cache(segment_id)
@@ -3679,7 +3684,96 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
         .sync_tick();
     assert!(
         post_tick_sync > pre_tick_sync,
-        "sync_tick must advance after tick(): before={pre_tick_sync}, after={post_tick_sync}"
+        "sync_tick must advance after tick() on a dirty station: before={pre_tick_sync}, after={post_tick_sync}"
+    );
+}
+
+/// Dirty isolation: observe two stations, mutate ONE, verify only that
+/// station's `sync_tick` advanced after the next tick. Mirrors
+/// `router_cache_dirty_only_isolates_mutation_to_one_entry`.
+#[test]
+fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::mutation::StationSpec;
+    use factory_types::{GlobalPosition, StationId, StationSlotId, Ticks};
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    let drone_net = host.client_mut().add_drone_network();
+
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
+                    .with_drones(2)
+                    .with_energy_buffer_capacity(1000),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: None,
+            });
+            m.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(2, 100, false)], cfg)
+                    .with_drones(2)
+                    .with_energy_buffer_capacity(1000),
+                coordinates: GlobalPosition::at_origin(10, 0),
+                network_id: drone_net,
+                power_network_id: None,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_a = StationId::new(0);
+    let station_b = StationId::new(1);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_station(segment_id, station_a);
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_station(segment_id, station_b);
+
+    let snapshot = |host: &ListenHost| -> (Ticks, Ticks) {
+        let view = host.render_view();
+        let cache = view.station_cache(segment_id).unwrap();
+        (
+            cache.get(station_a).unwrap().sync_tick(),
+            cache.get(station_b).unwrap().sync_tick(),
+        )
+    };
+
+    // Clearing ticks to drain residual dirty bits from `add_station` and
+    // execution-time marks on a freshly-added station.
+    host.tick(vec![]);
+    host.tick(vec![]);
+    let (a0, b0) = snapshot(&host);
+
+    // Mutate station A only.
+    host.client_view()
+        .mutate_segment(segment_id, |m| {
+            m.station_slot_add_items(station_a, StationSlotId(0), 0);
+        })
+        .unwrap()
+        .unwrap();
+    host.tick(vec![]);
+
+    let (a1, b1) = snapshot(&host);
+    assert!(
+        a1 > a0,
+        "station A's sync_tick must advance (mutated → dirty): before={a0}, after={a1}"
+    );
+    assert_eq!(
+        b1, b0,
+        "station B's sync_tick must NOT advance (not mutated → clean): before={b0}, after={b1}"
     );
 }
 
