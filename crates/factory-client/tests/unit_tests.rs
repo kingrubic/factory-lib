@@ -1918,3 +1918,23 @@ fn cancel_does_not_optimistically_clear_local_queue() {
         "cancel must not optimistically clear local queue"
     );
 }
+
+#[test]
+fn factory_cache_entry_sync_from_segment_returns_false_for_invalid_id() {
+    use factory_client::{FactoryCacheEntry, SyncFromSegment};
+
+    let segment = empty_segment();
+    let mut entry = FactoryCacheEntry::default();
+    let stale_id = FactoryId::new(99);
+
+    assert!(
+        !entry.sync_from_segment(stale_id, &segment, 0),
+        "sync_from_segment must return false for ids absent from factory_arrays \
+         so EntityCache::sync_from_segment prunes them",
+    );
+    // Default sentinel must survive a no-op sync — fluid_satisfaction
+    // stays at 1024 (the "no fluid inputs" default), satisfaction stays 0.
+    assert_eq!(entry.fluid_satisfaction(), 1024);
+    assert_eq!(entry.power_satisfaction(), 0);
+    assert_eq!(entry.sync_tick(), 0);
+}

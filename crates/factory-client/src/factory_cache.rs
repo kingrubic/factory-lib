@@ -16,6 +16,7 @@ use factory_core::world::segment::Segment;
 use factory_types::{FactoryId, Ticks};
 
 use crate::RenderTick;
+use crate::entity_cache::SyncFromSegment;
 
 /// Cached factory state for efficient rendering.
 ///
@@ -23,8 +24,6 @@ use crate::RenderTick;
 /// This enables smooth progress bar animation between simulation ticks.
 #[derive(Debug, Clone)]
 pub struct FactoryCacheEntry {
-    /// Factory ID for correlation.
-    factory_id: FactoryId,
     /// Tick when this entry was last synced.
     sync_tick: Ticks,
 
@@ -43,49 +42,6 @@ pub struct FactoryCacheEntry {
 }
 
 impl FactoryCacheEntry {
-    /// Creates a new cache entry for a factory.
-    pub fn new(factory_id: FactoryId) -> Self {
-        Self {
-            factory_id,
-            sync_tick: 0,
-            remaining_at_sync: 0,
-            ticks_per_cycle: 0,
-            status: FactoryStatus::Ready,
-            power_satisfaction: 0,
-            fluid_satisfaction: 1024, // No fluid inputs = fully satisfied
-        }
-    }
-
-    /// Syncs this entry from the authoritative segment state.
-    ///
-    /// Call this when the factory has executed to update cached values.
-    /// The `factory_id` parameter should match the ID this entry was created for.
-    pub fn sync(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) {
-        // Guard against invalid/stale factory IDs (e.g. from observation sets
-        // that outlive the factory). Without this, direct SoA indexing panics.
-        if !segment.factory_arrays().is_valid(factory_id) {
-            return;
-        }
-
-        // Update factory_id in case entry was created via Default
-        self.factory_id = factory_id;
-        self.sync_tick = tick;
-        self.remaining_at_sync = segment
-            .factory_arrays()
-            .remaining_ticks_in_cycle(factory_id);
-        self.ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(factory_id);
-
-        let status_from_segment = segment.factory_status(factory_id);
-        self.status = status_from_segment.unwrap_or(FactoryStatus::Ready);
-
-        // Use segment's authoritative power satisfaction logic.
-        // - Consumer factories: uses network satisfaction (0 if no network/generators)
-        // - Producer factories: always 100% (they produce power, don't consume it)
-        // - PowerRole::None: always 100% (no power requirements)
-        self.power_satisfaction = segment.factory_satisfaction(factory_id);
-        self.fluid_satisfaction = segment.factory_fluid_satisfaction(factory_id);
-    }
-
     /// Syncs only satisfaction values (power + fluid) without resetting interpolation state.
     ///
     /// Call this when satisfaction changes but the factory did NOT execute this tick.
@@ -100,11 +56,6 @@ impl FactoryCacheEntry {
         if let Some(status) = segment.factory_status(factory_id) {
             self.status = status;
         }
-    }
-
-    /// Returns the factory ID.
-    pub fn factory_id(&self) -> FactoryId {
-        self.factory_id
     }
 
     /// Returns the sync tick (when this entry was last synced).
@@ -175,7 +126,6 @@ impl FactoryCacheEntry {
 impl Default for FactoryCacheEntry {
     fn default() -> Self {
         Self {
-            factory_id: FactoryId::new(0),
             sync_tick: 0,
             remaining_at_sync: 0,
             ticks_per_cycle: 0,
@@ -186,25 +136,43 @@ impl Default for FactoryCacheEntry {
     }
 }
 
+impl SyncFromSegment for FactoryCacheEntry {
+    type Id = FactoryId;
+
+    fn sync_from_segment(&mut self, id: FactoryId, segment: &Segment, tick: Ticks) -> bool {
+        if !segment.factory_arrays().is_valid(id) {
+            return false;
+        }
+        self.sync_tick = tick;
+        self.remaining_at_sync = segment.factory_arrays().remaining_ticks_in_cycle(id);
+        self.ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(id);
+        self.status = segment.factory_status(id).unwrap_or(FactoryStatus::Ready);
+        self.power_satisfaction = segment.factory_satisfaction(id);
+        self.fluid_satisfaction = segment.factory_fluid_satisfaction(id);
+        true
+    }
+}
+
 #[cfg(test)]
+// Tests deliberately mutate entry fields after `Default::default()` to model
+// phase transitions (e.g. power changes mid-cycle re-sync). Struct-literal
+// init wouldn't capture that intent — keep field-reassign style.
+#[allow(clippy::field_reassign_with_default)]
 mod tests {
     use super::*;
 
-    fn make_factory_id(idx: u16) -> FactoryId {
-        FactoryId::new(idx)
-    }
-
     #[test]
-    fn new_entry_has_defaults() {
-        let entry = FactoryCacheEntry::new(make_factory_id(5));
-        assert_eq!(entry.factory_id().idx(), 5);
+    fn default_entry_has_defaults() {
+        let entry = FactoryCacheEntry::default();
         assert_eq!(entry.sync_tick(), 0);
         assert_eq!(entry.progress(RenderTick::at_tick(0)), 0.0);
+        // No fluid inputs sentinel — fully satisfied at construction.
+        assert_eq!(entry.fluid_satisfaction(), 1024);
     }
 
     #[test]
     fn progress_interpolates_correctly() {
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.sync_tick = 100;
         entry.remaining_at_sync = 10;
         entry.ticks_per_cycle = 20;
@@ -228,7 +196,7 @@ mod tests {
 
     #[test]
     fn progress_handles_zero_cycle() {
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.ticks_per_cycle = 0;
 
         assert_eq!(entry.progress(RenderTick::at_tick(100)), 0.0);
@@ -236,7 +204,7 @@ mod tests {
 
     #[test]
     fn remaining_ticks_interpolates() {
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.sync_tick = 100;
         entry.remaining_at_sync = 10;
         entry.power_satisfaction = 1024; // Full power
@@ -249,7 +217,7 @@ mod tests {
 
     #[test]
     fn progress_scales_with_partial_power() {
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.sync_tick = 100;
         entry.remaining_at_sync = 100;
         entry.ticks_per_cycle = 100;
@@ -278,7 +246,7 @@ mod tests {
 
     #[test]
     fn remaining_ticks_scales_with_partial_power() {
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.sync_tick = 100;
         entry.remaining_at_sync = 100;
         entry.power_satisfaction = 512; // 50% power
@@ -298,7 +266,7 @@ mod tests {
     #[test]
     fn full_power_progress_unchanged() {
         // Verify that full power (1024) behavior is unchanged
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.sync_tick = 100;
         entry.remaining_at_sync = 10;
         entry.ticks_per_cycle = 20;
@@ -320,7 +288,7 @@ mod tests {
     fn power_change_mid_cycle_resync() {
         // Simulate: factory starts at 50% power, then gets full power mid-cycle.
         // When power changes, the factory wakes and re-syncs with updated values.
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.ticks_per_cycle = 100;
 
         // Phase 1: Running at 50% power
@@ -354,7 +322,7 @@ mod tests {
     #[test]
     fn power_drops_mid_cycle_resync() {
         // Opposite scenario: full power drops to 50% mid-cycle
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.ticks_per_cycle = 100;
 
         // Phase 1: Running at 100% power
@@ -387,7 +355,7 @@ mod tests {
     fn satisfaction_only_sync_preserves_interpolation() {
         // Simulate a factory mid-cycle that gets a satisfaction-only sync.
         // The sync should update satisfaction but NOT reset interpolation state.
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.sync_tick = 100;
         entry.remaining_at_sync = 128;
         entry.ticks_per_cycle = 128;
@@ -418,7 +386,7 @@ mod tests {
         // Reproduces the oscillation bug: a full sync() on a sleeping factory
         // copies stale remaining_ticks_in_cycle with a fresh sync_tick, causing
         // progress to jump back to ~0%.
-        let mut entry = FactoryCacheEntry::new(make_factory_id(0));
+        let mut entry = FactoryCacheEntry::default();
         entry.ticks_per_cycle = 128;
         entry.power_satisfaction = 1024;
         entry.fluid_satisfaction = 1024;

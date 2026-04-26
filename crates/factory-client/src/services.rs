@@ -186,7 +186,7 @@ impl ClientServices {
             let id = FactoryId::new(idx as u16);
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
-                entry.sync(id, segment, tick);
+                entry.sync_from_segment(id, segment, tick);
             }
         }
     }
@@ -631,7 +631,7 @@ impl ClientServices {
                 let id = FactoryId::new(idx as u16);
                 if factory_cache.is_observed(id) {
                     let entry = factory_cache.get_or_create(id);
-                    entry.sync(id, segment, tick);
+                    entry.sync_from_segment(id, segment, tick);
 
                     // Also sync fluid buffer cache for this factory
                     if let Some(ref mut fc) = fluid_cache
@@ -706,7 +706,7 @@ impl ClientServices {
             && factory_cache.is_observed(factory_id)
         {
             let entry = factory_cache.get_or_create(factory_id);
-            entry.sync(factory_id, segment, tick);
+            entry.sync_from_segment(factory_id, segment, tick);
         }
         if let Some(fluid_cache) = self.fluid_buffer_caches.get_mut(&segment_id)
             && fluid_cache.is_observed(factory_id)
@@ -736,7 +736,7 @@ impl ClientServices {
 
         if let Some(cache) = self.factory_cache_mut(segment_id) {
             let entry = cache.get_or_create(factory_id);
-            entry.sync(factory_id, &segment, tick);
+            entry.sync_from_segment(factory_id, &segment, tick);
         }
         if let Some(cache) = self.fluid_buffer_cache_mut(segment_id)
             && cache.is_observed(factory_id)
@@ -759,28 +759,44 @@ impl ClientServices {
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
 
-        let observed: Vec<FactoryId> = self
-            .factory_cache(segment_id)
-            .map(|c| c.observed().to_vec())
-            .unwrap_or_default();
+        // Disjoint-field destructure: factory_caches / fluid_buffer_caches /
+        // buffer_caches are independent fields on `Self`, so each gets its
+        // own &mut without going through accessor methods that would borrow
+        // the whole `self`. Lets the loops below hold an &[FactoryId] view
+        // into factory_caches while mutating the other two — no per-call
+        // observed.to_vec() clone.
+        let Self {
+            factory_caches,
+            fluid_buffer_caches,
+            buffer_caches,
+            ..
+        } = self;
 
-        if let Some(cache) = self.factory_cache_mut(segment_id) {
-            for &id in &observed {
-                let entry = cache.get_or_create(id);
-                entry.sync(id, &segment, tick);
-            }
+        // Drive the factory cache through the trait helper so tombstoned
+        // ids get pruned from both `entries` and `observed` in one pass.
+        // The fluid + populate loops then read the post-prune observed set.
+        if let Some(cache) = factory_caches.get_mut(&segment_id) {
+            cache.sync_from_segment(&segment, tick);
         }
-        if let Some(cache) = self.fluid_buffer_cache_mut(segment_id) {
-            for &id in &observed {
-                if cache.is_observed(id) {
-                    let entry = cache.get_or_create(id);
+        let observed: &[FactoryId] = factory_caches
+            .get(&segment_id)
+            .map(|c| c.observed())
+            .unwrap_or(&[]);
+
+        if let Some(fluid_cache) = fluid_buffer_caches.get_mut(&segment_id) {
+            for &id in observed {
+                if fluid_cache.is_observed(id) {
+                    let entry = fluid_cache.get_or_create(id);
                     entry.sync(id, &segment, tick);
                 }
             }
         }
 
-        for &id in &observed {
-            self.populate_buffer_cache(segment_id, id, &segment);
+        for &id in observed {
+            buffer_caches
+                .entry(segment_id)
+                .or_default()
+                .populate(id, &segment);
         }
     }
 
