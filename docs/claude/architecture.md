@@ -47,6 +47,32 @@ Sleep conditions:
 - **Belts**: Sleep when empty with no input; sleep when items blocked at front with no output
 - **Routers**: Sleep when inputs empty or outputs full
 
+## Cache Sync (Sim ↔ Client Coupling)
+
+Render caches in `factory-client` use a **dirty-only sync** model: per tick, only entries whose underlying segment state actually changed are re-synced. The sim publishes per-tick dirty signals as `PackedBitmap` fields on `Segment`; the client consumes them in `ClientServices::sync_entities`.
+
+Two related families of bitmaps live on `Segment`:
+
+| Bitmap | Role | Lifecycle |
+|---|---|---|
+| `sync_executed_factories` / `_belts` / `_routers` | **Execution dispatch table.** Populated by `process_*_timed_wakes` (drained from `wake_at_tick`) and during run() when components actually fire. `batch_exec.rs` takes ownership as `due_*_set` to gate which entities run. Also serves as a cache-sync signal. | Cleared at the start of `Universe::run` via `prepare_sync_bitmaps`. |
+| `sync_satisfaction_changed` | Factories whose power/fluid satisfaction changed this tick. Drives the satisfaction-only fast path in factory cache sync. | Same lifecycle as `executed_*`. |
+| `sync_dirty_factories` / `_routers` / `_storages` / `_stations` | **Cache-sync only.** Disjoint from the execution dispatch tables — populated by mutation paths (e.g. `factory_buffer_push`, `set_storage_mode`, `wake_router`) and select execution-time hooks (e.g. `wake_storage_neighbors` on transitions). Setting these from mutation paths does NOT cause spurious execution. | Resized (not cleared) in `prepare_sync_bitmaps` so mutation-time bits set in `apply_pending_mutations` survive across `run()`; cleared explicitly in `Segment::clear_dirty_bitmaps` at the end of `sync_entities`. |
+
+**Why a separate dirty bitmap for factories?** `sync_executed_factories` is overloaded — it's both the execution due-set and a cache-sync signal. Routing mutation-time marks through it would cause factories to spuriously execute. The separate `sync_dirty_factories` carries pure cache-sync semantics; `sync_entities` reads `executed ∪ dirty_factories` as the full-sync set and `satisfaction_changed \ (executed ∪ dirty)` as the satisfaction-only fast path.
+
+**Two consumption points.** Mutation-time dirty signals must be visible to renderers in two flows:
+
+1. **Tick-aligned** — `sync_entities` runs once per segment after `Universe::run` returns. Reads all bitmaps, propagates marks into per-cache `EntityCache::dirty` sets, drains via `sync_dirty_from_segment`, then clears the bitmaps via `Segment::clear_dirty_bitmaps`. `sync_entities` takes `&mut Segment` (not `&Segment`) so it can clear.
+2. **Same-frame** — `apply_commit_cache_effects_impl` (after every commit) and the direct `factory_buffer_push` / `_pull` wrappers call `apply_dirty_factory_effects`, which walks `dirty_factories_bitmap` immediately and syncs factory + fluid-buffer caches. Bits are intentionally NOT cleared here — `sync_entities` clears later. This is the path that lets a player buffer push update the UI without waiting for the next tick.
+
+**Pattern for new dirty signals.** When adding a new cache kind that needs dirty tracking:
+- Add `sync_dirty_<kind>: PackedBitmap` field on `Segment`, marked `#[rkyv(with = rkyv::with::Skip)]`.
+- Resize (not clear) in `prepare_sync_bitmaps`; clear in `clear_dirty_bitmaps`.
+- Add `mark_<kind>_dirty(id)` helper with auto-resize (handles entities added between tick boundaries before the next `prepare_sync_bitmaps` runs).
+- Wire `mark_<kind>_dirty` at every state-mutation site for that entity kind.
+- Consume in `sync_entities` via `cache.mark_dirty(id)` + `cache.sync_dirty_from_segment(...)`.
+
 ## Power System
 
 - **Power networks** generate energy and distribute it to segments via satisfaction ratios.

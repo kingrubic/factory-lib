@@ -263,9 +263,31 @@ client.observation_mut(world).unwrap().clear_observation();
 ```
 `ObservationSet` is `#[non_exhaustive]`; construct via `new()` / `with_factories()` / `with_belts()` / `with_active_power_buffers()` / `with_fluid_tanks()` / field updates. Cross-world refs are silently skipped (matches the segment→world validation convention applied throughout the per-world facades).
 
-**Important:** Caches are synced automatically during `tick()`. Belt caches sync for the intersection of executed belts and observed belts (segments with no observed belts skip belt sync entirely); factory caches sync for executed factories and those with power/fluid satisfaction changes (observed only). Fluid buffer caches sync alongside factory caches for the same set of observed factories. Active power buffer caches and fluid network pool caches sync per world, for all observed entries every tick.
+**Important:** Caches are synced automatically during `tick()` via [dirty-driven sync](#cache-sync--dirty-tracking) — only entries that actually changed this tick are touched. Belt caches sync for the intersection of executed belts and observed belts; factory caches sync for executed/dirty factories and those with power/fluid satisfaction changes (observed only); fluid buffer caches piggyback on factory dirty marks. Router, storage, and station caches sync only for ids set in their respective `dirty_*_bitmap`. Active power buffer caches and fluid network pool caches stay on iterate-all (their state changes every tick).
 
-**Per-kind observation decisions**: factories, belts, active power buffers, and fluid tanks (via network) have per-entity observation caches. Routers, storages, and stations do not — they have no sub-tick animated state (router routing is atomic at tick boundary; storage slot counts and station drone counts are discrete integers). Add per-kind observation only when a concrete consumer needs it.
+**Per-kind observation cache table** — factories, belts, fluid tanks (via network), routers, storages, and stations all have per-entity observation caches. Active power buffers are world-scoped. Add per-kind observation only when a concrete consumer needs it; existing kinds are listed below.
+
+| Kind | Cache | Observation API | Sync model |
+|---|---|---|---|
+| Belt | `belt_cache` | `observe_belt`, `observe_segment_belts`, `set_observation` | dirty (executed bitmap × observed) |
+| Factory | `factory_cache` | `observe_factory`, `set_observed_factories`, `set_observation` | dirty (`executed ∪ dirty_factories`, satisfaction-only fast path) |
+| Fluid buffer | `fluid_buffer_cache` | (piggybacks on `observe_factory`) | dirty (factory dirty signal) |
+| Router | `router_cache` | `observe_router`, `set_observed_routers`, `set_observation` | dirty (`dirty_routers_bitmap`) |
+| Storage | `storage_cache` | `observe_storage`, `set_observed_storages`, `set_observation` | dirty (`dirty_storages_bitmap`) |
+| Station | `station_cache` | `observe_station`, `set_observed_stations`, `set_observation` | dirty (`dirty_stations_bitmap`) |
+| Active power buffer | `active_power_buffer_cache` | `set_observed_active_power_buffers` | iterate-all (always-dirty) |
+| Fluid network pool | `fluid_network_pool_cache` | `set_observed_fluid_tanks` | iterate-all (always-dirty) |
+
+### Cache sync + dirty tracking
+
+Render caches use **dirty-only sync**: per tick, only entries whose underlying segment state actually changed are re-synced. Two sync points fire:
+
+1. **Tick-aligned sync** in `sync_entities` (called once per segment per `tick()` after `Universe::run` returns): reads the segment's per-kind dirty bitmaps (`dirty_factories_bitmap`, `dirty_routers_bitmap`, `dirty_storages_bitmap`, `dirty_stations_bitmap`) plus the existing `executed_factories_bitmap` and `satisfaction_changed_bitmap`, propagates dirty marks into each `EntityCache::dirty` set, drains the set via `sync_dirty_from_segment`, then clears the segment-side bitmaps.
+2. **Same-frame sync** in `apply_commit_cache_effects_impl` (fires after every `mutate_segment` commit) and in the direct `factory_buffer_push` / `factory_buffer_pull` wrappers: walks the segment's `dirty_factories_bitmap` immediately so factory-state mutations (recipe changes, buffer pushes/pulls, player drag-and-drop) are visible to the renderer **without waiting for the next tick**.
+
+Mutation paths in `factory-core` call `Segment::mark_<kind>_dirty(id)` to set dirty bits. Sim execution sets them too where appropriate (e.g. `wake_storage_neighbors` marks dirty on transition; `execute_router_batch` marks dirty when routing actually moves items). The bitmaps survive `prepare_sync_bitmaps` (resize-not-clear) so mutation-time bits persist through `Universe::run` until consumed by `sync_entities`.
+
+**Why a separate `dirty_factories_bitmap` from `executed_factories_bitmap`?** The latter is the execution dispatch table — `batch_exec.rs` takes ownership of it as `due_factory_set` to gate which factories actually run. Setting it from mutation paths would spuriously trigger factory execution. The two bitmaps are read together by `sync_entities` (full sync = `executed ∪ dirty_factories`) but populated by disjoint code paths.
 
 ## Universe Usage (Direct Simulation)
 
