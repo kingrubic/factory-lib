@@ -1405,13 +1405,15 @@ impl Segment {
                             });
                         }
                         // `storage` borrow ends here (last use above); mark
-                        // dirty for the cache. Direct field access (not the
-                        // `mark_storage_dirty` helper) avoids reborrowing
-                        // `&mut self`, which would conflict with the
-                        // `compiled` immutable borrow held by this loop.
-                        if sid.idx() < self.sync_dirty_storages.len() {
-                            self.sync_dirty_storages.set(sid.idx());
-                        }
+                        // dirty for the cache. The disjoint helper takes
+                        // `&mut self.sync_dirty_storages` directly so the
+                        // `compiled` immutable borrow held by this loop
+                        // doesn't conflict with `&mut self`.
+                        Self::mark_storage_dirty_disjoint(
+                            &mut self.sync_dirty_storages,
+                            self.storages.len(),
+                            sid,
+                        );
                     }
                 }
 
@@ -1903,6 +1905,18 @@ impl Segment {
     // without auto-resize, the dirty mark for the freshly-added entity
     // would silently drop. Out-of-bounds ids past the SoA length are
     // ignored (defensive — shouldn't happen if callers pass valid ids).
+    //
+    // Adders (`add_factory_to_segment`, `add_storage_to_segment`,
+    // `add_station_to_segment`, `add_router_to_segment` in `mutation.rs`)
+    // intentionally do NOT call `mark_*_dirty` for the freshly-added
+    // entity. Initial cache population goes through the observation
+    // eager-sync path (`ObservationMut::observe_*` → `sync_single_*` /
+    // `sync_observed_*`, iterate-all), which reads every observed entity
+    // regardless of dirty state. A new entity that's never observed
+    // doesn't need a dirty bit; an entity that gets observed after add
+    // is populated by the eager-sync at observation time. This keeps the
+    // dirty bitmap "what changed since last sync" rather than "what was
+    // touched this tick", and avoids redundant marks on the add path.
 
     /// Marks a factory dirty for cache sync. Disjoint from waking the
     /// factory for execution (which goes through `factory_arrays.wake` to
@@ -1938,13 +1952,26 @@ impl Segment {
     /// Marks a storage dirty.
     #[inline]
     pub(crate) fn mark_storage_dirty(&mut self, id: StorageId) {
-        let idx = id.idx();
-        let needed_len = self.storages.len();
-        if self.sync_dirty_storages.len() < needed_len {
-            self.sync_dirty_storages.resize(needed_len);
+        Self::mark_storage_dirty_disjoint(&mut self.sync_dirty_storages, self.storages.len(), id);
+    }
+
+    /// Disjoint-borrow form of [`mark_storage_dirty`] for callers that hold
+    /// an immutable borrow into another `Segment` field (e.g. compiled-mode
+    /// execution holds `&compiled_state` across the loop body, blocking the
+    /// `&mut self` reborrow the helper would need). Performs the same
+    /// auto-resize + bounds check as the helper.
+    #[inline]
+    pub(super) fn mark_storage_dirty_disjoint(
+        sync_dirty_storages: &mut PackedBitmap,
+        storages_len: usize,
+        id: StorageId,
+    ) {
+        if sync_dirty_storages.len() < storages_len {
+            sync_dirty_storages.resize(storages_len);
         }
-        if idx < self.sync_dirty_storages.len() {
-            self.sync_dirty_storages.set(idx);
+        let idx = id.idx();
+        if idx < sync_dirty_storages.len() {
+            sync_dirty_storages.set(idx);
         }
     }
 
