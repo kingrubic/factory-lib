@@ -18,12 +18,12 @@
 //! [`SyncFromWorldRef`] traits — each entry type implements one (or both),
 //! and [`EntityCache::sync_from_segment`] / [`EntityCache::sync_from_world_ref`]
 //! iterate the observed set calling the trait method for each id, pruning
-//! ones that signal `false`. The trait signature is forward-compatible with
-//! dirty tracking: when a `dirty` sidecar is added later, parallel
-//! `sync_dirty_from_*` methods will iterate the dirty set instead of the
-//! observed set without changing entry-side impls.
+//! ones that signal `false`. Parallel [`EntityCache::sync_dirty_from_segment`]
+//! / [`EntityCache::sync_dirty_from_world_ref`] consume only the `dirty`
+//! sidecar — populated by [`EntityCache::mark_dirty`] from sim-side dirty
+//! signals — for caches whose entries are mostly idle between mutations.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 use factory_core::world::WorldRef;
@@ -109,6 +109,10 @@ pub struct EntityCache<Id, Entry> {
     entries: HashMap<Id, Entry>,
     /// Whether stale entries need cleanup.
     needs_cleanup: bool,
+    /// IDs whose entries need re-syncing on the next `sync_dirty_from_*` call.
+    /// Invariant: `dirty ⊆ observed` — `mark_dirty` is a no-op for unobserved
+    /// ids; `unobserve` and `cleanup_stale` drop stale dirty bits.
+    dirty: HashSet<Id>,
 }
 
 impl<Id: EntityId, Entry: Default> Default for EntityCache<Id, Entry> {
@@ -124,6 +128,7 @@ impl<Id: EntityId, Entry: Default> EntityCache<Id, Entry> {
             observed: Vec::new(),
             entries: HashMap::new(),
             needs_cleanup: false,
+            dirty: HashSet::new(),
         }
     }
 
@@ -163,12 +168,14 @@ impl<Id: EntityId, Entry: Default> EntityCache<Id, Entry> {
 
     /// Removes an entity from the observation set.
     ///
-    /// The cached entry is kept until cleanup to avoid HashMap churn.
+    /// The cached entry is kept until cleanup to avoid HashMap churn. The
+    /// dirty bit is dropped immediately to preserve `dirty ⊆ observed`.
     pub fn unobserve(&mut self, id: Id) {
         if let Ok(pos) = self.observed.binary_search(&id) {
             self.observed.remove(pos);
             self.needs_cleanup = true;
         }
+        self.dirty.remove(&id);
     }
 
     /// Returns whether an entity is being observed.
@@ -225,11 +232,18 @@ impl<Id: EntityId, Entry: Default> EntityCache<Id, Entry> {
     /// Removes stale entries from the cache.
     ///
     /// Call periodically (not every frame) to free memory from unobserved entities.
+    /// Also drops dirty bits for entries that were just removed — defensive,
+    /// since `unobserve` already clears dirty (`dirty ⊆ observed` invariant).
     pub fn cleanup_stale(&mut self) {
         if self.needs_cleanup {
             self.entries
                 .retain(|id, _| self.observed.binary_search(id).is_ok());
             self.needs_cleanup = false;
+            // Defensive: re-establish `dirty ⊆ entries` after the retain. The
+            // unobserve path already removes from dirty, but a direct
+            // `entries.remove`-then-no-op-on-observed scenario could leave a
+            // stale dirty bit otherwise.
+            self.dirty.retain(|id| self.entries.contains_key(id));
         }
     }
 
@@ -238,6 +252,68 @@ impl<Id: EntityId, Entry: Default> EntityCache<Id, Entry> {
         self.observed.clear();
         self.entries.clear();
         self.needs_cleanup = false;
+        self.dirty.clear();
+    }
+
+    // === Dirty Tracking ===
+
+    /// Marks `id` dirty so the next `sync_dirty_from_segment` /
+    /// `sync_dirty_from_world_ref` call re-syncs its entry. No-op if `id`
+    /// is not currently observed (preserves `dirty ⊆ observed`).
+    pub fn mark_dirty(&mut self, id: Id) {
+        if self.is_observed(id) {
+            self.dirty.insert(id);
+        }
+    }
+
+    /// Marks every observed id dirty. Useful for "always-dirty" caches that
+    /// re-sync every entry per tick (e.g. tick-driven energy/charge state).
+    /// O(n) in the observation set size — for small dirty sets prefer
+    /// per-call `mark_dirty`.
+    pub fn mark_all_dirty(&mut self) {
+        self.dirty.extend(self.observed.iter().copied());
+    }
+
+    /// Returns the number of dirty entries pending sync.
+    pub fn dirty_count(&self) -> usize {
+        self.dirty.len()
+    }
+
+    /// Drains the dirty set and applies a per-id sync closure, pruning ids
+    /// whose closure returns `false`. Shared body for the trait-dispatched
+    /// [`EntityCache::sync_dirty_from_segment`] and
+    /// [`EntityCache::sync_dirty_from_world_ref`] drivers — also the
+    /// surface unit tests exercise (production callers go through the
+    /// trait wrappers).
+    fn sync_dirty_with<F>(&mut self, mut sync_one: F)
+    where
+        F: FnMut(Id, &mut Entry) -> bool,
+    {
+        let Self {
+            observed,
+            entries,
+            dirty,
+            ..
+        } = self;
+        if dirty.is_empty() {
+            return;
+        }
+        let mut prune: Vec<Id> = Vec::new();
+        for id in dirty.drain() {
+            let entry = entries.entry(id).or_default();
+            if !sync_one(id, entry) {
+                prune.push(id);
+            }
+        }
+        if !prune.is_empty() {
+            for id in &prune {
+                entries.remove(id);
+            }
+            // `dirty.drain()` returns ids in unspecified order, so sort
+            // before binary_search-based retain.
+            prune.sort_unstable();
+            observed.retain(|id| prune.binary_search(id).is_err());
+        }
     }
 }
 
@@ -276,6 +352,18 @@ where
             observed.retain(|id| prune.binary_search(id).is_err());
         }
     }
+
+    /// Drains the dirty set and syncs only those entries from the segment.
+    /// Same prune-on-`false` contract as [`EntityCache::sync_from_segment`]:
+    /// an entry whose impl returns `false` is removed from both `entries`
+    /// and `observed`.
+    ///
+    /// `dirty` is cleared as a side effect — every dirty id is consumed
+    /// regardless of sync outcome. Callers re-mark dirty for the next tick
+    /// via [`EntityCache::mark_dirty`].
+    pub fn sync_dirty_from_segment(&mut self, segment: &Segment, tick: Ticks) {
+        self.sync_dirty_with(|id, entry| entry.sync_from_segment(id, segment, tick));
+    }
 }
 
 impl<Id, Entry> EntityCache<Id, Entry>
@@ -306,6 +394,13 @@ where
             // entries and observed in sync, no needs_cleanup change.
             observed.retain(|id| prune.binary_search(id).is_err());
         }
+    }
+
+    /// World-source sibling of [`EntityCache::sync_dirty_from_segment`].
+    /// Drains the dirty set and syncs only those entries; same
+    /// prune-on-`false` contract as the iterate-all driver.
+    pub fn sync_dirty_from_world_ref(&mut self, world: &WorldRef<'_>, tick: Ticks) {
+        self.sync_dirty_with(|id, entry| entry.sync_from_world_ref(id, world, tick));
     }
 }
 
@@ -427,5 +522,232 @@ mod tests {
 
         assert_eq!(cache.observed_count(), 0);
         assert_eq!(cache.entry_count(), 0);
+    }
+
+    // === Dirty tracking tests ===
+
+    #[test]
+    fn new_cache_has_empty_dirty_set() {
+        let cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        assert_eq!(cache.dirty_count(), 0);
+        assert!(cache.dirty.is_empty());
+    }
+
+    #[test]
+    fn mark_dirty_observed_id_inserts_into_dirty_set() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+        cache.observe(make_id(2));
+
+        cache.mark_dirty(make_id(1));
+
+        assert_eq!(cache.dirty_count(), 1);
+        assert!(cache.dirty.contains(&make_id(1)));
+        assert!(!cache.dirty.contains(&make_id(2)));
+    }
+
+    #[test]
+    fn mark_dirty_unobserved_id_is_noop() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+
+        // id 99 is not observed — must not be inserted.
+        cache.mark_dirty(make_id(99));
+
+        assert_eq!(cache.dirty_count(), 0);
+    }
+
+    #[test]
+    fn mark_dirty_idempotent() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+
+        cache.mark_dirty(make_id(1));
+        cache.mark_dirty(make_id(1));
+        cache.mark_dirty(make_id(1));
+
+        assert_eq!(cache.dirty_count(), 1);
+    }
+
+    #[test]
+    fn mark_all_dirty_inserts_every_observed_id() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+        cache.observe(make_id(2));
+        cache.observe(make_id(3));
+
+        cache.mark_all_dirty();
+
+        assert_eq!(cache.dirty_count(), 3);
+        assert!(cache.dirty.contains(&make_id(1)));
+        assert!(cache.dirty.contains(&make_id(2)));
+        assert!(cache.dirty.contains(&make_id(3)));
+    }
+
+    #[test]
+    fn unobserve_clears_dirty_bit() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+        cache.observe(make_id(2));
+        cache.mark_dirty(make_id(1));
+        cache.mark_dirty(make_id(2));
+
+        cache.unobserve(make_id(1));
+
+        assert_eq!(cache.dirty_count(), 1);
+        assert!(!cache.dirty.contains(&make_id(1)));
+        assert!(cache.dirty.contains(&make_id(2)));
+    }
+
+    #[test]
+    fn cleanup_stale_drops_dirty_for_stale_entries() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+        cache.observe(make_id(2));
+        cache.get_or_create(make_id(1));
+        cache.get_or_create(make_id(2));
+        cache.mark_dirty(make_id(1));
+        cache.mark_dirty(make_id(2));
+
+        // Manually break the `dirty ⊆ observed` invariant: simulate a path
+        // where the entry got dropped without going through unobserve. The
+        // cleanup_stale defensive retain must drop the orphan dirty bit.
+        cache.unobserve(make_id(1));
+        // unobserve already cleared dirty[1], but cleanup_stale should still
+        // hold the invariant after running.
+        cache.cleanup_stale();
+
+        assert_eq!(cache.dirty_count(), 1);
+        assert!(cache.dirty.contains(&make_id(2)));
+    }
+
+    #[test]
+    fn clear_drops_dirty() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+        cache.observe(make_id(2));
+        cache.mark_dirty(make_id(1));
+        cache.mark_dirty(make_id(2));
+
+        cache.clear();
+
+        assert_eq!(cache.dirty_count(), 0);
+    }
+
+    // sync_dirty_with tests — the production sync_dirty_from_segment /
+    // sync_dirty_from_world_ref both delegate to sync_dirty_with, so testing
+    // it directly covers their drain/prune semantics without needing a real
+    // Segment fixture. Integration tests in factory-client/tests/modes.rs
+    // cover the trait dispatch end-to-end (added in PRs 3+).
+
+    #[test]
+    fn sync_dirty_with_iterates_only_dirty_entries() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+        cache.observe(make_id(2));
+        cache.observe(make_id(3));
+        cache.mark_dirty(make_id(2));
+
+        let mut visited = Vec::new();
+        cache.sync_dirty_with(|id, entry| {
+            visited.push(id);
+            entry.value = id.idx() as i32;
+            true
+        });
+
+        assert_eq!(visited, vec![make_id(2)]);
+        assert!(cache.get(make_id(1)).is_none(), "clean entry untouched");
+        assert_eq!(cache.get(make_id(2)).unwrap().value, 2);
+        assert!(cache.get(make_id(3)).is_none(), "clean entry untouched");
+    }
+
+    #[test]
+    fn sync_dirty_with_clears_dirty_after_sync() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+        cache.observe(make_id(2));
+        cache.mark_dirty(make_id(1));
+        cache.mark_dirty(make_id(2));
+
+        cache.sync_dirty_with(|_, _| true);
+
+        assert_eq!(cache.dirty_count(), 0);
+    }
+
+    #[test]
+    fn sync_dirty_with_empty_dirty_set_is_noop() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+
+        let mut called = false;
+        cache.sync_dirty_with(|_, _| {
+            called = true;
+            true
+        });
+
+        assert!(!called, "closure must not run when dirty set is empty");
+        assert!(cache.is_observed(make_id(1)), "observation set unchanged");
+    }
+
+    #[test]
+    fn sync_dirty_with_prunes_on_false_and_unobserves() {
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        cache.observe(make_id(1));
+        cache.observe(make_id(2));
+        cache.observe(make_id(3));
+        cache.mark_dirty(make_id(1));
+        cache.mark_dirty(make_id(2));
+        cache.mark_dirty(make_id(3));
+
+        // Mid-id returns false → must be pruned from entries AND observed.
+        cache.sync_dirty_with(|id, entry| {
+            entry.value = id.idx() as i32;
+            id != make_id(2)
+        });
+
+        assert!(cache.get(make_id(1)).is_some());
+        assert!(
+            cache.get(make_id(2)).is_none(),
+            "false-return entry pruned from entries"
+        );
+        assert!(cache.get(make_id(3)).is_some());
+
+        assert!(cache.is_observed(make_id(1)));
+        assert!(
+            !cache.is_observed(make_id(2)),
+            "false-return entry pruned from observed"
+        );
+        assert!(cache.is_observed(make_id(3)));
+
+        assert_eq!(cache.dirty_count(), 0);
+    }
+
+    #[test]
+    fn sync_dirty_with_prune_handles_unsorted_drain_order() {
+        // HashSet::drain order is unspecified — verify the prune path
+        // sorts before binary-searching observed.retain. This tests the
+        // sort_unstable() call inside sync_dirty_with.
+        let mut cache: EntityCache<FactoryId, TestEntry> = EntityCache::new();
+        for i in 0..32 {
+            cache.observe(make_id(i));
+        }
+        cache.mark_all_dirty();
+
+        // Prune every other id, regardless of drain order.
+        cache.sync_dirty_with(|id, _| id.idx() % 2 == 0);
+
+        for i in 0..32 {
+            let observed = cache.is_observed(make_id(i));
+            let entry = cache.get(make_id(i)).is_some();
+            if i % 2 == 0 {
+                assert!(observed, "even id {i} retained");
+                // entries.entry().or_default() created the entry on dirty
+                // sync — kept because closure returned true.
+                assert!(entry, "even id {i} entry retained");
+            } else {
+                assert!(!observed, "odd id {i} pruned from observed");
+                assert!(!entry, "odd id {i} pruned from entries");
+            }
+        }
     }
 }
