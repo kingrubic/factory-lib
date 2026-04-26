@@ -19,9 +19,9 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, FluidTankId,
-    GlobalPosition, PowerNetworkId, ResearchTypeId, RouterId, SegmentId, StationId, StationRef,
-    StationSlotId, StorageId, Ticks, TransportCostConfigId, TransportMode,
+    BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, GlobalPosition,
+    PowerNetworkId, ResearchTypeId, RouterId, SegmentId, StationId, StationRef, StationSlotId,
+    StorageId, Ticks, TransportCostConfigId, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -1181,8 +1181,12 @@ impl Segment {
             self.factory_arrays
                 .set_remaining_ticks_in_cycle(fid, snapshot_remaining);
 
-            // Wake factory for next tick
-            self.factory_arrays.wake(fid, self.current_tick + 1);
+            // Wake factory for next tick. wake folds in the cache dirty mark.
+            self.factory_arrays.wake(
+                fid,
+                self.current_tick + 1,
+                Some(&mut self.sync_dirty_factories),
+            );
         }
 
         // Restore router state
@@ -1193,16 +1197,26 @@ impl Segment {
                     snapshot.input_rr_index,
                     snapshot.output_rr_index,
                 );
-                // Wake router for next tick
-                self.router_arrays.wake(rid, self.current_tick + 1);
-                self.mark_router_dirty(rid);
+                // Wake router for next tick. wake folds in the cache dirty mark.
+                self.router_arrays.wake(
+                    rid,
+                    self.current_tick + 1,
+                    Some(&mut self.sync_dirty_routers),
+                );
             }
         }
 
-        // Wake all belts for next tick
+        // Wake all belts for next tick. Disjoint borrows so wake folds in
+        // the cache dirty mark.
+        let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+        let sync_dirty_belts = &mut self.sync_dirty_belts;
+        let next_tick = self.current_tick + 1;
         for belt_idx in 0..self.belts.len() {
-            self.belt_sleep_arrays
-                .wake(BeltId::new(belt_idx as u16), self.current_tick + 1);
+            belt_sleep_arrays.wake(
+                BeltId::new(belt_idx as u16),
+                next_tick,
+                Some(sync_dirty_belts),
+            );
         }
 
         // Mark execution order as potentially dirty since we're resuming interpreted mode
@@ -1544,6 +1558,8 @@ impl Segment {
         Self::wake_graph_node_disjoint(
             &mut self.factory_arrays,
             &mut self.router_arrays,
+            &mut self.sync_dirty_factories,
+            &mut self.sync_dirty_routers,
             node,
             tick,
         );
@@ -1555,15 +1571,17 @@ impl Segment {
     pub(super) fn wake_graph_node_disjoint(
         factory_arrays: &mut FactoryArrays,
         router_arrays: &mut RouterArrays,
+        sync_dirty_factories: &mut PackedBitmap,
+        sync_dirty_routers: &mut PackedBitmap,
         node: GraphNode,
         tick: Ticks,
     ) {
         match node {
-            GraphNode::Factory(fid) => factory_arrays.wake(fid, tick),
+            GraphNode::Factory(fid) => factory_arrays.wake(fid, tick, Some(sync_dirty_factories)),
             GraphNode::Storage(_) => {
                 // Storages are passive - no wake state needed
             }
-            GraphNode::Router(rid) => router_arrays.wake(rid, tick),
+            GraphNode::Router(rid) => router_arrays.wake(rid, tick, Some(sync_dirty_routers)),
             GraphNode::StationSlot(_, _) => {
                 // Station slots wake is handled separately
             }
@@ -1595,6 +1613,9 @@ impl Segment {
         let sid_idx = storage_id.idx();
         let next_tick = current_tick + 1;
 
+        let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+        let sync_dirty_belts = &mut self.sync_dirty_belts;
+
         if wake_downstream {
             for &belt_id in self.storage_to_downstream_belts.get(sid_idx) {
                 // Skip waking full belts - they can't pull anything anyway
@@ -1603,14 +1624,14 @@ impl Segment {
                 {
                     continue;
                 }
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                 self.batch_metrics.belts_event_wakes += 1;
             }
         }
 
         if wake_upstream {
             for &belt_id in self.storage_to_upstream_belts.get(sid_idx) {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                 self.batch_metrics.belts_event_wakes += 1;
             }
         }
@@ -1688,23 +1709,30 @@ impl Segment {
         let next_tick = current_tick + 1;
 
         if wake_downstream && let Some(belts) = self.station_slot_output_belts.get(&key) {
+            let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+            let sync_dirty_belts = &mut self.sync_dirty_belts;
             for &belt_id in belts {
                 if let Some(belt) = self.belts.get(belt_id.idx())
                     && belt.is_full()
                 {
                     continue;
                 }
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                 self.batch_metrics.belts_event_wakes += 1;
             }
         }
         if wake_upstream {
-            // Space opened in a demand slot → wake the station for demand re-evaluation
-            self.drone_state.station_arrays_mut().wake(station_id);
+            // Space opened in a demand slot → wake the station for demand re-evaluation.
+            // wake folds in the cache dirty mark.
+            self.drone_state
+                .station_arrays_mut()
+                .wake(station_id, Some(&mut self.sync_dirty_stations));
 
             if let Some(belts) = self.station_slot_input_belts.get(&key) {
+                let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+                let sync_dirty_belts = &mut self.sync_dirty_belts;
                 for &belt_id in belts {
-                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                     self.batch_metrics.belts_event_wakes += 1;
                 }
             }
@@ -1714,9 +1742,11 @@ impl Segment {
     /// Wakes a station (marks as awake for current tick).
     ///
     /// Note: Station arrays still use the is_awake model (not yet migrated to wake_at_tick).
+    /// wake folds in the cache dirty mark.
     pub fn wake_station(&mut self, station_id: StationId) {
-        self.drone_state.station_arrays_mut().wake(station_id);
-        self.mark_station_dirty(station_id);
+        self.drone_state
+            .station_arrays_mut()
+            .wake(station_id, Some(&mut self.sync_dirty_stations));
     }
 
     /// Gets the coordinates of a station in this segment.
@@ -2040,66 +2070,43 @@ impl Segment {
     /// resize, recipe set/clear.
     #[inline]
     pub(crate) fn mark_factory_dirty(&mut self, id: FactoryId) {
-        let needed_len = self.factory_arrays.len();
-        if self.sync_dirty_factories.len() < needed_len {
-            self.sync_dirty_factories.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_dirty_factories.len() {
-            self.sync_dirty_factories.set(idx);
-        }
+        self.sync_dirty_factories
+            .set_with_grow(self.factory_arrays.len(), id.idx());
     }
 
     /// Marks a router dirty.
     #[inline]
     pub(crate) fn mark_router_dirty(&mut self, id: RouterId) {
-        let needed_len = self.router_arrays.len();
-        if self.sync_dirty_routers.len() < needed_len {
-            self.sync_dirty_routers.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_dirty_routers.len() {
-            self.sync_dirty_routers.set(idx);
-        }
+        self.sync_dirty_routers
+            .set_with_grow(self.router_arrays.len(), id.idx());
     }
 
     /// Marks a storage dirty.
     #[inline]
     pub(crate) fn mark_storage_dirty(&mut self, id: StorageId) {
-        Self::mark_storage_dirty_disjoint(&mut self.sync_dirty_storages, self.storages.len(), id);
+        self.sync_dirty_storages
+            .set_with_grow(self.storages.len(), id.idx());
     }
 
     /// Disjoint-borrow form of [`mark_storage_dirty`] for callers that hold
     /// an immutable borrow into another `Segment` field (e.g. compiled-mode
     /// execution holds `&compiled_state` across the loop body, blocking the
-    /// `&mut self` reborrow the helper would need). Performs the same
-    /// auto-resize + bounds check as the helper.
+    /// `&mut self` reborrow the helper would need). Thin wrapper around
+    /// [`PackedBitmap::set_with_grow`].
     #[inline]
     pub(super) fn mark_storage_dirty_disjoint(
         sync_dirty_storages: &mut PackedBitmap,
         storages_len: usize,
         id: StorageId,
     ) {
-        if sync_dirty_storages.len() < storages_len {
-            sync_dirty_storages.resize(storages_len);
-        }
-        let idx = id.idx();
-        if idx < sync_dirty_storages.len() {
-            sync_dirty_storages.set(idx);
-        }
+        sync_dirty_storages.set_with_grow(storages_len, id.idx());
     }
 
     /// Marks a station dirty.
     #[inline]
     pub(crate) fn mark_station_dirty(&mut self, id: StationId) {
-        let idx = id.idx();
-        let needed_len = self.drone_state.station_arrays().len();
-        if self.sync_dirty_stations.len() < needed_len {
-            self.sync_dirty_stations.resize(needed_len);
-        }
-        if idx < self.sync_dirty_stations.len() {
-            self.sync_dirty_stations.set(idx);
-        }
+        self.sync_dirty_stations
+            .set_with_grow(self.drone_state.station_arrays().len(), id.idx());
     }
 
     /// Marks a belt dirty for mutation-time cache sync. Disjoint from belt
@@ -2109,14 +2116,8 @@ impl Segment {
     /// endpoint disconnect).
     #[inline]
     pub(crate) fn mark_belt_dirty(&mut self, id: BeltId) {
-        let needed_len = self.belt_sleep_arrays.len();
-        if self.sync_dirty_belts.len() < needed_len {
-            self.sync_dirty_belts.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_dirty_belts.len() {
-            self.sync_dirty_belts.set(idx);
-        }
+        self.sync_dirty_belts
+            .set_with_grow(self.belt_sleep_arrays.len(), id.idx());
     }
 
     // === Internal Removed-Bitmap Mutators ===
@@ -2128,85 +2129,6 @@ impl Segment {
     // resize. Callers should invoke these immediately after the arena's
     // tombstone (`segment.<arena>.remove(id)`) so the bit reflects the
     // post-removal state.
-
-    /// Marks a factory as tombstoned this tick.
-    #[inline]
-    pub(crate) fn mark_factory_removed(&mut self, id: FactoryId) {
-        let needed_len = self.factory_arrays.len();
-        if self.sync_removed_factories.len() < needed_len {
-            self.sync_removed_factories.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_removed_factories.len() {
-            self.sync_removed_factories.set(idx);
-        }
-    }
-
-    /// Marks a router as tombstoned this tick.
-    #[inline]
-    pub(crate) fn mark_router_removed(&mut self, id: RouterId) {
-        let needed_len = self.router_arrays.len();
-        if self.sync_removed_routers.len() < needed_len {
-            self.sync_removed_routers.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_removed_routers.len() {
-            self.sync_removed_routers.set(idx);
-        }
-    }
-
-    /// Marks a storage as tombstoned this tick.
-    #[inline]
-    pub(crate) fn mark_storage_removed(&mut self, id: StorageId) {
-        let needed_len = self.storages.len();
-        if self.sync_removed_storages.len() < needed_len {
-            self.sync_removed_storages.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_removed_storages.len() {
-            self.sync_removed_storages.set(idx);
-        }
-    }
-
-    /// Marks a station as tombstoned this tick.
-    #[inline]
-    pub(crate) fn mark_station_removed(&mut self, id: StationId) {
-        let needed_len = self.drone_state.station_arrays().len();
-        if self.sync_removed_stations.len() < needed_len {
-            self.sync_removed_stations.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_removed_stations.len() {
-            self.sync_removed_stations.set(idx);
-        }
-    }
-
-    /// Marks a belt as tombstoned this tick. Used by both direct belt
-    /// removal and cascade removals from connected entities.
-    #[inline]
-    pub(crate) fn mark_belt_removed(&mut self, id: BeltId) {
-        let needed_len = self.belt_sleep_arrays.len();
-        if self.sync_removed_belts.len() < needed_len {
-            self.sync_removed_belts.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_removed_belts.len() {
-            self.sync_removed_belts.set(idx);
-        }
-    }
-
-    /// Marks a fluid tank as tombstoned this tick.
-    #[inline]
-    pub(crate) fn mark_tank_removed(&mut self, id: FluidTankId) {
-        let needed_len = self.fluid_tanks.len();
-        if self.sync_removed_tanks.len() < needed_len {
-            self.sync_removed_tanks.resize(needed_len);
-        }
-        let idx = id.idx();
-        if idx < self.sync_removed_tanks.len() {
-            self.sync_removed_tanks.set(idx);
-        }
-    }
 
     /// Sets the current tick. Used for deserialization.
     pub fn set_current_tick(&mut self, tick: Ticks) {

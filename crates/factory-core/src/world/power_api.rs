@@ -41,6 +41,7 @@ use std::sync::Mutex;
 
 use super::World;
 use super::orchestrator::InsertError;
+use super::segment::Segment;
 
 /// Sentinel: charge is pooled in the network (not locally owned).
 pub(crate) const CHARGE_POOLED: CompactEnergy = CompactEnergy::MAX;
@@ -1123,9 +1124,18 @@ impl World {
             if merged_has_power {
                 for factory_ref in &affected_factories {
                     if let Some(segment_arc) = self.segments.get(&factory_ref.segment) {
-                        let mut seg = segment_arc.lock().expect("segment lock poisoned");
-                        let next_tick = seg.current_tick() + 1;
-                        seg.factory_arrays.wake(factory_ref.local, next_tick);
+                        let mut seg_guard = segment_arc.lock().expect("segment lock poisoned");
+                        let next_tick = seg_guard.current_tick() + 1;
+                        // Explicit reborrow off the MutexGuard so the disjoint
+                        // field borrows below see a &mut Segment.
+                        let seg: &mut Segment = &mut seg_guard;
+                        let factory_arrays = &mut seg.factory_arrays;
+                        let sync_dirty_factories = &mut seg.sync_dirty_factories;
+                        factory_arrays.wake(
+                            factory_ref.local,
+                            next_tick,
+                            Some(sync_dirty_factories),
+                        );
                     }
                 }
             }

@@ -54,6 +54,21 @@ impl PackedBitmap {
         self.data[idx / 64] |= 1 << (idx % 64);
     }
 
+    /// Auto-resize then set a bit. Used by tracking bitmaps whose underlying
+    /// arena length can grow between `prepare_sync_bitmaps()` calls (e.g.
+    /// freshly-added entities tombstoned in the same batch). Out-of-bounds
+    /// indices past `arena_len` are silently ignored — defensive against
+    /// callers passing stale ids.
+    #[inline]
+    pub fn set_with_grow(&mut self, arena_len: usize, idx: usize) {
+        if self.len < arena_len {
+            self.resize(arena_len);
+        }
+        if idx < self.len {
+            self.set(idx);
+        }
+    }
+
     /// Clears a bit at the given index.
     #[inline]
     pub fn clear_bit(&mut self, idx: usize) {

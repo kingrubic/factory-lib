@@ -2758,10 +2758,14 @@ impl<'a> SegmentMutation<'a> {
         if leftover == stack.item_count {
             return Some(leftover);
         }
-        self.segment
-            .factory_arrays
-            .wake(factory_id, self.segment.current_tick + 1);
-        self.segment.mark_factory_dirty(factory_id);
+        // wake folds in the dirty mark — the buffer push changed observable
+        // state and the cache should resync.
+        let next_tick = self.segment.current_tick + 1;
+        self.segment.factory_arrays.wake(
+            factory_id,
+            next_tick,
+            Some(&mut self.segment.sync_dirty_factories),
+        );
         Some(leftover)
     }
 
@@ -2797,10 +2801,13 @@ impl<'a> SegmentMutation<'a> {
         if pulled == 0 {
             return Some(None);
         }
-        self.segment
-            .factory_arrays
-            .wake(factory_id, self.segment.current_tick + 1);
-        self.segment.mark_factory_dirty(factory_id);
+        // wake folds in the dirty mark.
+        let next_tick = self.segment.current_tick + 1;
+        self.segment.factory_arrays.wake(
+            factory_id,
+            next_tick,
+            Some(&mut self.segment.sync_dirty_factories),
+        );
         Some(Some(Stack::new(item_type, pulled)))
     }
 
@@ -2849,8 +2856,9 @@ impl<'a> SegmentMutation<'a> {
         let arrays = self.segment.drone_state.station_arrays_mut();
         let count_before = arrays.station_slots(id)?.item_count(sl)?;
         arrays.add_items(id, slot, quantity);
-        arrays.wake(id);
-        self.segment.mark_station_dirty(id);
+        // wake folds in the cache dirty mark; sync_dirty_stations is a
+        // disjoint field on Segment relative to drone_state.
+        arrays.wake(id, Some(&mut self.segment.sync_dirty_stations));
         Some(count_before + quantity)
     }
 
@@ -2867,8 +2875,7 @@ impl<'a> SegmentMutation<'a> {
         let count = arrays.station_slots(id)?.item_count(sl)?;
         let removed = quantity.min(count);
         arrays.remove_items(id, slot, removed);
-        arrays.wake(id);
-        self.segment.mark_station_dirty(id);
+        arrays.wake(id, Some(&mut self.segment.sync_dirty_stations));
         Some(removed)
     }
 
@@ -2889,8 +2896,7 @@ impl<'a> SegmentMutation<'a> {
         arrays
             .set_drone_count(id, mode, new_total)
             .expect("new_total >= in_flight is guaranteed when adding drones");
-        arrays.wake(id);
-        self.segment.mark_station_dirty(id);
+        arrays.wake(id, Some(&mut self.segment.sync_dirty_stations));
         Some(new_total)
     }
 
@@ -2951,15 +2957,24 @@ impl<'a> SegmentMutation<'a> {
             .stack_buffer_put(buffer_id, stack)
     }
 
-    /// Wakes a belt so it executes on the given tick.
+    /// Wakes a belt so it executes on the given tick. The arena `wake`
+    /// folds in the cache dirty mark, matching `wake_router`'s contract.
     pub fn wake_belt(&mut self, belt_id: BeltId, tick: factory_types::Ticks) {
-        self.segment.belt_sleep_arrays.wake(belt_id, tick);
+        self.segment.belt_sleep_arrays.wake(
+            belt_id,
+            tick,
+            Some(&mut self.segment.sync_dirty_belts),
+        );
     }
 
-    /// Wakes a router so it executes on the given tick.
+    /// Wakes a router so it executes on the given tick. The arena `wake`
+    /// folds in the cache dirty mark.
     pub fn wake_router(&mut self, router_id: RouterId, tick: factory_types::Ticks) {
-        self.segment.router_arrays.wake(router_id, tick);
-        self.segment.mark_router_dirty(router_id);
+        self.segment.router_arrays.wake(
+            router_id,
+            tick,
+            Some(&mut self.segment.sync_dirty_routers),
+        );
     }
 
     // =========================================================================
@@ -3227,7 +3242,10 @@ impl<'a> SegmentMutation<'a> {
             ) {
                 Ok(()) => {}
                 Err(e) => {
-                    segment.belt_sleep_arrays.remove(e.belt_id);
+                    // Rollback after add_edge_to_segment failure: the belt
+                    // was tombstoned before any cache observed it, so we
+                    // pass None — no removed bit needed.
+                    segment.belt_sleep_arrays.remove(e.belt_id, None);
                     failures.push((
                         op_index,
                         OperationFailure {
@@ -4081,7 +4099,8 @@ fn apply_tank_removal(
     };
     let capacity = super::fluid_api::remove_tank_from_segment(segment, tank_id)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
-    segment.mark_tank_removed(tank_id);
+    // `remove_tank_from_segment` already set the cache-removal bit via the
+    // bitmap arg threaded into `FluidTankArrays::remove`.
     result.removed_tanks.push((tank_id, capacity));
     Ok(())
 }
@@ -4435,11 +4454,14 @@ fn apply_recipe_op(
                             edge.disconnect_sink();
                         }
                     }
-                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
-                    // Topology change visible to belt cache (endpoint
-                    // disconnected because connected entity was removed
-                    // without cascade, or buffer ref was deallocated).
-                    segment.mark_belt_dirty(belt_id);
+                    // wake folds in the dirty mark — endpoint disconnect
+                    // is exactly the kind of topology change the belt cache
+                    // needs to observe.
+                    segment.belt_sleep_arrays.wake(
+                        belt_id,
+                        next_tick,
+                        Some(&mut segment.sync_dirty_belts),
+                    );
                 }
             }
 
@@ -4694,13 +4716,13 @@ fn apply_belt_modification(
         });
     }
 
-    // Wake the modified belt so it executes next tick and cache syncs
+    // Wake the modified belt so it executes next tick. wake folds in the
+    // dirty mark so the cache picks up new length / displaced items this
+    // sync rather than waiting for next-tick execution.
     let next_tick = segment.current_tick + 1;
-    segment.belt_sleep_arrays.wake(belt_id, next_tick);
-    // Mark dirty so the cache picks up the new length / displaced items
-    // immediately, without waiting for next-tick execution to set the bit
-    // in `sync_executed_belts`.
-    segment.mark_belt_dirty(belt_id);
+    segment
+        .belt_sleep_arrays
+        .wake(belt_id, next_tick, Some(&mut segment.sync_dirty_belts));
     Ok(())
 }
 
@@ -4737,8 +4759,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                             result.item_loss.belt_items.push((belt_id, items));
                         }
                     }
-                    segment.belt_sleep_arrays.remove(belt_id);
-                    segment.mark_belt_removed(belt_id);
+                    // remove folds in the cache-removal mark.
+                    segment
+                        .belt_sleep_arrays
+                        .remove(belt_id, Some(&mut segment.sync_removed_belts));
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -4765,11 +4789,14 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                             edge.disconnect_sink();
                         }
                     }
-                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
-                    // Topology change visible to belt cache (endpoint
-                    // disconnected because connected entity was removed
-                    // without cascade, or buffer ref was deallocated).
-                    segment.mark_belt_dirty(belt_id);
+                    // wake folds in the dirty mark — endpoint disconnect
+                    // is exactly the kind of topology change the belt cache
+                    // needs to observe.
+                    segment.belt_sleep_arrays.wake(
+                        belt_id,
+                        next_tick,
+                        Some(&mut segment.sync_dirty_belts),
+                    );
                 }
             }
 
@@ -4919,8 +4946,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             if id.idx() < segment.fluid_production_reported.len() {
                 segment.fluid_production_reported.clear_bit(id.idx());
             }
-            segment.factory_arrays.remove(id);
-            segment.mark_factory_removed(id);
+            // remove folds in the cache-removal mark.
+            segment
+                .factory_arrays
+                .remove(id, Some(&mut segment.sync_removed_factories));
             result.removed_factories.push(id);
         }
         RemovalOp::Storage(storage_ref, cascade) => {
@@ -4952,8 +4981,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                             result.item_loss.belt_items.push((belt_id, items));
                         }
                     }
-                    segment.belt_sleep_arrays.remove(belt_id);
-                    segment.mark_belt_removed(belt_id);
+                    // remove folds in the cache-removal mark.
+                    segment
+                        .belt_sleep_arrays
+                        .remove(belt_id, Some(&mut segment.sync_removed_belts));
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -4979,11 +5010,14 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                             edge.disconnect_sink();
                         }
                     }
-                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
-                    // Topology change visible to belt cache (endpoint
-                    // disconnected because connected entity was removed
-                    // without cascade, or buffer ref was deallocated).
-                    segment.mark_belt_dirty(belt_id);
+                    // wake folds in the dirty mark — endpoint disconnect
+                    // is exactly the kind of topology change the belt cache
+                    // needs to observe.
+                    segment.belt_sleep_arrays.wake(
+                        belt_id,
+                        next_tick,
+                        Some(&mut segment.sync_dirty_belts),
+                    );
                 }
             }
 
@@ -4998,9 +5032,11 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // Tombstone the slot. This bumps the per-slot generation sidecar
             // on the next `StorageArrays::add` into this slot, which is what
             // `Universe::validate_storage_ref` consults for wire-level stale-ref
-            // rejection. See #77.
-            segment.storages.remove(id);
-            segment.mark_storage_removed(id);
+            // rejection. See #77. The bitmap arg lets `remove` set the
+            // client cache-pruning bit atomically with tombstoning.
+            segment
+                .storages
+                .remove(id, Some(&mut segment.sync_removed_storages));
             result.removed_storages.push(id);
         }
         RemovalOp::Router(router_ref, cascade) => {
@@ -5032,8 +5068,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                             result.item_loss.belt_items.push((belt_id, items));
                         }
                     }
-                    segment.belt_sleep_arrays.remove(belt_id);
-                    segment.mark_belt_removed(belt_id);
+                    // remove folds in the cache-removal mark.
+                    segment
+                        .belt_sleep_arrays
+                        .remove(belt_id, Some(&mut segment.sync_removed_belts));
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -5059,16 +5097,23 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                             edge.disconnect_sink();
                         }
                     }
-                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
-                    // Topology change visible to belt cache (endpoint
-                    // disconnected because connected entity was removed
-                    // without cascade, or buffer ref was deallocated).
-                    segment.mark_belt_dirty(belt_id);
+                    // wake folds in the dirty mark — endpoint disconnect
+                    // is exactly the kind of topology change the belt cache
+                    // needs to observe.
+                    segment.belt_sleep_arrays.wake(
+                        belt_id,
+                        next_tick,
+                        Some(&mut segment.sync_dirty_belts),
+                    );
                 }
             }
 
-            // Remove router and drain its connection buffers
-            if let Some(buffer_ids) = segment.router_arrays.remove(id) {
+            // Remove router and drain its connection buffers. remove folds
+            // in the cache-removal mark.
+            if let Some(buffer_ids) = segment
+                .router_arrays
+                .remove(id, Some(&mut segment.sync_removed_routers))
+            {
                 let buffers = &mut segment.connection_buffers;
                 for buffer_id in &buffer_ids {
                     if let Some(stack) = buffers.drain_and_remove(*buffer_id) {
@@ -5076,7 +5121,6 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     }
                 }
             }
-            segment.mark_router_removed(id);
             result.removed_routers.push(id);
         }
         RemovalOp::Station(station_ref, cascade) => {
@@ -5117,8 +5161,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                             result.item_loss.belt_items.push((belt_id, items));
                         }
                     }
-                    segment.belt_sleep_arrays.remove(belt_id);
-                    segment.mark_belt_removed(belt_id);
+                    // remove folds in the cache-removal mark.
+                    segment
+                        .belt_sleep_arrays
+                        .remove(belt_id, Some(&mut segment.sync_removed_belts));
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -5143,11 +5189,14 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                             edge.disconnect_sink();
                         }
                     }
-                    segment.belt_sleep_arrays.wake(belt_id, next_tick);
-                    // Topology change visible to belt cache (endpoint
-                    // disconnected because connected entity was removed
-                    // without cascade, or buffer ref was deallocated).
-                    segment.mark_belt_dirty(belt_id);
+                    // wake folds in the dirty mark — endpoint disconnect
+                    // is exactly the kind of topology change the belt cache
+                    // needs to observe.
+                    segment.belt_sleep_arrays.wake(
+                        belt_id,
+                        next_tick,
+                        Some(&mut segment.sync_dirty_belts),
+                    );
                 }
             }
 
@@ -5197,8 +5246,11 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // Tombstone the station slot. `SegmentStationArrays::remove_station`
             // drops the per-station `StationSlots` heap and resets the cold
             // `StationConfig` via `Default`, freeing `slots` in one step.
-            segment.drone_state.station_arrays_mut().remove_station(id);
-            segment.mark_station_removed(id);
+            // remove_station folds in the cache-removal mark.
+            segment
+                .drone_state
+                .station_arrays_mut()
+                .remove_station(id, Some(&mut segment.sync_removed_stations));
             result.removed_stations.push(id);
         }
         RemovalOp::Belt(belt_ref) => {
@@ -5217,8 +5269,9 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
             }
 
-            segment.belt_sleep_arrays.remove(id);
-            segment.mark_belt_removed(id);
+            segment
+                .belt_sleep_arrays
+                .remove(id, Some(&mut segment.sync_removed_belts));
             result.removed_belts.push(id);
         }
     }
@@ -5447,12 +5500,14 @@ fn apply_resolved_reconnect(
         factories_to_wake.push(*fid);
     }
 
-    // Wake belt so it resumes execution
+    // Wake belt so it resumes execution. wake folds in the dirty mark so
+    // the cache observes the new endpoint topology this sync.
     let next_tick = segment.current_tick + 1;
-    segment.belt_sleep_arrays.wake(resolved.belt_id, next_tick);
-    // Mark dirty so the cache observes the new endpoint topology this
-    // sync rather than waiting for next-tick execution.
-    segment.mark_belt_dirty(resolved.belt_id);
+    segment.belt_sleep_arrays.wake(
+        resolved.belt_id,
+        next_tick,
+        Some(&mut segment.sync_dirty_belts),
+    );
 }
 
 /// Wakes routers/factories, recomputes execution order, and runs sanity check.
@@ -5462,17 +5517,22 @@ fn finalize_commit(
     factories_to_wake: &[FactoryId],
     registry: &SlotLimitConfigRegistry,
 ) {
-    // Wake all routers that had ports connected in this mutation
+    // Wake all routers that had ports connected in this mutation. wake
+    // folds in the cache dirty mark.
     let next_tick = segment.current_tick + 1;
     for router_id in routers_to_wake {
-        segment.router_arrays.wake(*router_id, next_tick);
-        segment.mark_router_dirty(*router_id);
+        segment
+            .router_arrays
+            .wake(*router_id, next_tick, Some(&mut segment.sync_dirty_routers));
     }
     // Wake factories whose output buffers got new belt connections.
     // They may be sleeping (output-blocked) and need to re-evaluate.
     for factory_id in factories_to_wake {
-        segment.factory_arrays.wake(*factory_id, next_tick);
-        segment.mark_factory_dirty(*factory_id);
+        segment.factory_arrays.wake(
+            *factory_id,
+            next_tick,
+            Some(&mut segment.sync_dirty_factories),
+        );
     }
 
     // Rebuild execution order and caches eagerly so callers can query

@@ -44,11 +44,11 @@ fn classification_groups_mid_cycle() {
 
     arrays.set_remaining_ticks_in_cycle(fid0, 5);
     arrays.mark_computed(fid0, 99);
-    arrays.wake(fid0, 100);
+    arrays.wake(fid0, 100, None);
 
     arrays.set_remaining_ticks_in_cycle(fid1, 3);
     arrays.mark_computed(fid1, 99);
-    arrays.wake(fid1, 100);
+    arrays.wake(fid1, 100, None);
 
     let factory_ids = vec![fid0, fid1];
     let result =
@@ -81,7 +81,7 @@ fn emit_outputs_batch_emits_outputs() {
     arrays.set_output_buffer_ids(fid, &[output_buffer_id]);
 
     arrays.set_remaining_ticks_in_cycle(fid, 1);
-    arrays.wake(fid, 100);
+    arrays.wake(fid, 100, None);
 
     let produced = arrays.emit_outputs_batch(&[fid], 100, &mut buffers);
 
@@ -118,7 +118,7 @@ fn consume_start_batch_consumes_inputs() {
     arrays.set_output_buffer_ids(fid, &[output_buffer_id]);
 
     arrays.set_remaining_ticks_in_cycle(fid, 0);
-    arrays.wake(fid, 100);
+    arrays.wake(fid, 100, None);
     buffers
         .get_mut(input_buffer_id)
         .unwrap()
@@ -162,7 +162,7 @@ fn consume_start_batch_one_tick_cycle() {
     arrays.set_output_buffer_ids(fid, &[output_buffer_id]);
 
     arrays.set_remaining_ticks_in_cycle(fid, 0);
-    arrays.wake(fid, 100);
+    arrays.wake(fid, 100, None);
     buffers
         .get_mut(input_buffer_id)
         .unwrap()

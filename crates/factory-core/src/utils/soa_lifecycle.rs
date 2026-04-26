@@ -361,12 +361,24 @@ pub trait WakeableArrays: TombstonedArrays {
 
     /// Schedules a wake at the given tick.
     /// If already scheduled for an earlier tick, keeps the earlier wake.
+    ///
+    /// `dirty_bitmap` (if `Some`) is set for the entity's slot when the
+    /// wake actually advances the schedule. Every wake implies the
+    /// entity's observable state changed, so client cache layers should
+    /// resync. Pass `None` for server-only builds that don't track cache
+    /// state.
     #[inline]
-    fn wake(&mut self, id: Self::Id, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick_slice_mut().get_mut(id.to_index())
+    fn wake(&mut self, id: Self::Id, tick: Ticks, dirty_bitmap: Option<&mut PackedBitmap>) {
+        let idx = id.to_index();
+        let slice = self.wake_at_tick_slice_mut();
+        let slice_len = slice.len();
+        if let Some(slot) = slice.get_mut(idx)
             && *slot > tick
         {
             *slot = tick;
+            if let Some(bitmap) = dirty_bitmap {
+                bitmap.set_with_grow(slice_len, idx);
+            }
         }
     }
 

@@ -320,6 +320,10 @@ pub(crate) fn apply_scheduled_mutations_impl(
         });
 
         match result {
+            // The CommitResult itself is no longer collected — cache sync is
+            // bitmap-driven via segment.sync_dirty_* / sync_removed_*. We
+            // only extract `id_mappings` here for downstream wire-protocol
+            // code, then drop the rest.
             Some(Ok(commit)) => {
                 tracing::debug!(
                     "Client applied mutation request_id={request_id} on segment {segment_id:?} at tick {apply_tick}",
@@ -327,11 +331,6 @@ pub(crate) fn apply_scheduled_mutations_impl(
                 let id_mappings = factory_protocol::mutation::build_id_mappings(&commit);
                 handle_mappings.insert(handle, id_mappings);
                 apply_ticks.insert(handle, apply_tick);
-                // The full CommitResult is no longer collected — cache
-                // sync is bitmap-driven via segment.sync_dirty_* /
-                // sync_removed_*. The `id_mappings` extracted above is
-                // the only piece downstream wire-protocol code needs.
-                let _ = (segment_id, commit);
             }
             Some(Err(cf)) => {
                 // Partial commit: some ops committed, others failed.
@@ -346,7 +345,6 @@ pub(crate) fn apply_scheduled_mutations_impl(
                 let id_mappings = factory_protocol::mutation::build_id_mappings(&cf.partial_result);
                 handle_mappings.insert(handle, id_mappings);
                 apply_ticks.insert(handle, apply_tick);
-                let _ = (segment_id, cf.partial_result);
             }
             None => {
                 tracing::warn!(

@@ -622,11 +622,10 @@ impl ClientServices {
         // `mutation_pump::prune_commit_caches` but driven by per-segment
         // bitmaps rather than `CommitResult.removed_*` vectors.
         //
-        // Note: tanks (`removed_tanks`) and fluid_nodes (`removed_fluid_nodes`)
-        // don't have segment-side removal bitmaps yet (their arenas use
-        // different shapes); those still flow through the legacy
-        // CommitResult-driven `prune_commit_caches`. Once tank/fluid_node
-        // arenas grow `len()` accessors, their bitmaps can join here.
+        // Coverage: factories, routers, storages, stations, belts, and
+        // tanks all have segment-side removal bitmaps and are pruned here.
+        // Fluid nodes don't appear because there's no client-side
+        // `unobserve_fluid_node` — they're not observed by any cache.
         let removed_factories = segment.removed_factories_bitmap();
         if removed_factories.any() {
             for idx in removed_factories.iter_set_bits() {

@@ -841,7 +841,15 @@ impl SegmentStationArrays {
     /// any future heap-owning config fields in one step. Callers are
     /// responsible for any cross-container cleanup (e.g., unlinking
     /// flights targeting this station) *before* invoking this.
-    pub fn remove_station(&mut self, id: StationId) -> bool {
+    ///
+    /// `removed_bitmap` (if `Some`) gets the slot's bit set so client cache
+    /// pruning can observe the tombstone. Pass `None` for server-only
+    /// builds that don't track cache state.
+    pub fn remove_station(
+        &mut self,
+        id: StationId,
+        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+    ) -> bool {
         if !self.is_valid(id) {
             return false;
         }
@@ -854,7 +862,11 @@ impl SegmentStationArrays {
         // StationConfig.slots. `add` overwrites both on reuse.
         self.slot_states[idx] = StationSlots::default();
         self.configs[idx] = StationConfig::default();
-        self.mark_removed(id)
+        let tombstoned = self.mark_removed(id);
+        if tombstoned && let Some(bitmap) = removed_bitmap {
+            bitmap.set_with_grow(self.is_awake.len(), idx);
+        }
+        tombstoned
     }
 
     /// Returns whether a station is awake.
@@ -864,13 +876,25 @@ impl SegmentStationArrays {
     }
 
     /// Wakes a station and clears any pending timed wake (redundant once awake).
+    ///
+    /// `dirty_bitmap` (if `Some`) is unconditionally set for the station's
+    /// slot — the caller invoking wake signals that observable state
+    /// changed (e.g. items added, drone count adjusted). Pass `None` for
+    /// server-only builds that don't track cache state, or for internal
+    /// idempotent re-wakes that genuinely have no observable effect (e.g.
+    /// drone-subsystem callbacks that the segment-level orchestration
+    /// already covered).
     #[inline]
-    pub fn wake(&mut self, id: StationId) {
-        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
+    pub fn wake(&mut self, id: StationId, dirty_bitmap: Option<&mut crate::utils::PackedBitmap>) {
+        let idx = id.idx();
+        if let Some(slot) = self.is_awake.get_mut(idx) {
             *slot = true;
         }
-        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
+        if let Some(slot) = self.wake_at_tick.get_mut(idx) {
             *slot = TICK_NEVER;
+        }
+        if let Some(bitmap) = dirty_bitmap {
+            bitmap.set_with_grow(self.is_awake.len(), idx);
         }
     }
 
@@ -1897,7 +1921,7 @@ mod tests {
         assert!(!arrays.is_awake(id));
 
         // Wake brings it back.
-        arrays.wake(id);
+        arrays.wake(id, None);
         assert!(arrays.is_awake(id));
 
         // Double-sleep is idempotent.
@@ -1906,8 +1930,8 @@ mod tests {
         assert!(!arrays.is_awake(id));
 
         // Double-wake is idempotent.
-        arrays.wake(id);
-        arrays.wake(id);
+        arrays.wake(id, None);
+        arrays.wake(id, None);
         assert!(arrays.is_awake(id));
     }
 

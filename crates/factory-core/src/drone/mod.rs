@@ -325,7 +325,7 @@ impl SegmentDroneState {
             }
 
             // Wake station when items arrive
-            self.station_arrays.wake(local_id);
+            self.station_arrays.wake(local_id, None);
         }
     }
 
@@ -441,7 +441,7 @@ impl SegmentDroneState {
                 .return_drone_for_mode(local_id, ret.transport_mode);
 
             // Wake station - drone now available for new trips
-            self.station_arrays.wake(local_id);
+            self.station_arrays.wake(local_id, None);
         }
     }
 
@@ -484,7 +484,7 @@ impl SegmentDroneState {
                     pr.slot_id,
                     pr.reserved_quantity,
                 );
-                station_arrays.wake(pr.station_id);
+                station_arrays.wake(pr.station_id, None);
                 false
             } else {
                 true
@@ -496,7 +496,7 @@ impl SegmentDroneState {
 
             // Process timed wakes
             if self.station_arrays.wake_at_tick(station_id) <= current_tick {
-                self.station_arrays.wake(station_id);
+                self.station_arrays.wake(station_id, None);
             }
 
             if !self.station_arrays.is_awake(station_id) {

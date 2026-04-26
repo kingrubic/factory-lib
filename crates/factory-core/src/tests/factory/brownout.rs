@@ -156,7 +156,7 @@ fn scales_factory_progress() {
 
     fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
     fixture.arrays.mark_computed(fid, 0);
-    fixture.arrays.wake(fid, 1);
+    fixture.arrays.wake(fid, 1, None);
 
     let power_delivered = 20 * (POWER_SCALE / 2);
     let _ = fixture.arrays.run_lazy(
@@ -183,7 +183,7 @@ fn truncation_at_low_elapsed() {
 
     fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
     fixture.arrays.mark_computed(fid, 0);
-    fixture.arrays.wake(fid, 1);
+    fixture.arrays.wake(fid, 1, None);
 
     let power_delivered = POWER_SCALE / 4;
     let _ = fixture.arrays.run_lazy(
@@ -210,7 +210,7 @@ fn accumulates_over_elapsed_time() {
 
     fixture.arrays.set_remaining_ticks_in_cycle(fid, 80);
     fixture.arrays.mark_computed(fid, 0);
-    fixture.arrays.wake(fid, 1);
+    fixture.arrays.wake(fid, 1, None);
 
     let power_delivered = 4 * (POWER_SCALE / 4);
     let _ = fixture.arrays.run_lazy(
@@ -238,7 +238,7 @@ fn power_fluctuation_during_sleep_uses_accumulated_power() {
     fixture.arrays.set_remaining_ticks_in_cycle(fid, 100);
     fixture.arrays.mark_computed(fid, 0);
     fixture.arrays.set_last_observed_power(fid, 0);
-    fixture.arrays.wake(fid, 1);
+    fixture.arrays.wake(fid, 1, None);
 
     let power_delivered = 50 * POWER_SCALE + 50 * (POWER_SCALE / 2);
     assert_eq!(power_delivered, 76800);
@@ -285,7 +285,7 @@ fn consumer_reports_online_when_starting_cycle() {
     assert!(!fixture.arrays.is_online(fid));
     assert_eq!(network.online_consumption(), 0);
 
-    fixture.arrays.wake(fid, 1);
+    fixture.arrays.wake(fid, 1, None);
     fixture.arrays.run_lazy(
         fid,
         1,
@@ -319,7 +319,7 @@ fn consumer_reports_offline_when_going_idle() {
         .unwrap()
         .buffer_push(INPUT_TYPE, 2);
 
-    fixture.arrays.wake(fid, 1);
+    fixture.arrays.wake(fid, 1, None);
     fixture.arrays.run_lazy(
         fid,
         1,
@@ -373,7 +373,7 @@ fn producer_reports_offline_when_going_idle() {
         .unwrap()
         .buffer_push(INPUT_TYPE, 2);
 
-    fixture.arrays.wake(fid, 1);
+    fixture.arrays.wake(fid, 1, None);
     fixture.arrays.run_lazy(
         fid,
         1,

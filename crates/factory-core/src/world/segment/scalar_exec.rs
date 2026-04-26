@@ -306,12 +306,16 @@ impl Segment {
         if routed {
             let rid_idx = router_id.idx();
             let next_tick = current_tick + 1;
+            // Disjoint field borrows so wake can fold the cache dirty
+            // mark in alongside the schedule.
+            let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+            let sync_dirty_belts = &mut self.sync_dirty_belts;
             for &belt_id in self.router_to_downstream_belts.get(rid_idx) {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                 self.batch_metrics.belts_event_wakes += 1;
             }
             for &belt_id in self.router_to_upstream_belts.get(rid_idx) {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                 self.batch_metrics.belts_event_wakes += 1;
             }
         }
@@ -409,7 +413,11 @@ impl Segment {
                     if let Some(ticks) = predicted_ticks
                         && ticks > 0
                     {
-                        self.factory_arrays.wake(factory_id, current_tick + ticks);
+                        self.factory_arrays.wake(
+                            factory_id,
+                            current_tick + ticks,
+                            Some(&mut self.sync_dirty_factories),
+                        );
                     }
                     // Set fluid consumer wake thresholds for targeted broadcast
                     self.factory_arrays
@@ -424,7 +432,11 @@ impl Segment {
                             .predict_drain_ticks(pids, &self.fluid_pool_drain_rates)
                         && ticks > 0
                     {
-                        self.factory_arrays.wake(factory_id, current_tick + ticks);
+                        self.factory_arrays.wake(
+                            factory_id,
+                            current_tick + ticks,
+                            Some(&mut self.sync_dirty_factories),
+                        );
                     }
                     // Set fluid producer wake thresholds for targeted broadcast
                     self.factory_arrays
@@ -519,12 +531,14 @@ impl Segment {
         // Wake downstream/upstream belts if produced
         if produced {
             let next_tick = current_tick + 1;
+            let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+            let sync_dirty_belts = &mut self.sync_dirty_belts;
             for &belt_id in self.factory_to_downstream_belts.get(factory_id.idx()) {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                 self.batch_metrics.belts_event_wakes += 1;
             }
             for &belt_id in self.factory_to_upstream_belts.get(factory_id.idx()) {
-                self.belt_sleep_arrays.wake(belt_id, next_tick);
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                 self.batch_metrics.belts_event_wakes += 1;
             }
         }

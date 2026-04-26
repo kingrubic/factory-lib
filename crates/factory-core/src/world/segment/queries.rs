@@ -13,7 +13,7 @@ use crate::production::factory::{
     BufferParams, BufferResizeResult, FactoryBufferConfig, FactoryBufferInfo, FactoryConfig,
     FactoryStatus, FluidBufferResizeResult, Recipe, RecipeChangeError, SetRecipeResult,
 };
-use crate::utils::{TombstonedArrays, WakeableArrays};
+use crate::utils::{PackedBitmap, TombstonedArrays, WakeableArrays};
 use crate::world::graph::GraphEdge;
 use factory_types::ConnectionBufferId;
 use factory_types::Ticks;
@@ -314,6 +314,7 @@ impl Segment {
             Self::wake_belts_feeding_buffers_into(
                 &self.graph_edges,
                 &mut self.belt_sleep_arrays,
+                &mut self.sync_dirty_belts,
                 input_ids,
                 next_tick,
             );
@@ -363,6 +364,7 @@ impl Segment {
             Self::wake_belts_feeding_buffers_into(
                 &self.graph_edges,
                 &mut self.belt_sleep_arrays,
+                &mut self.sync_dirty_belts,
                 &input_ids,
                 next_tick,
             );
@@ -371,8 +373,12 @@ impl Segment {
         // clear_recipe sets wake_at_tick = TICK_NEVER. Wake the factory once
         // so it appears in the executed bitmap on the next tick and caches sync.
         // The execution loop skips NoRecipe factories (batch_exec.rs:605),
-        // so this is a no-op beyond the cache sync.
-        self.factory_arrays.wake(id, self.current_tick + 1);
+        // so this is a no-op beyond the cache sync. wake folds in the dirty mark.
+        self.factory_arrays.wake(
+            id,
+            self.current_tick + 1,
+            Some(&mut self.sync_dirty_factories),
+        );
         Ok(displaced)
     }
 
@@ -383,9 +389,11 @@ impl Segment {
     ///
     /// Takes disjoint borrows so callers can pass a slice borrowed from
     /// `self.factory_arrays` without round-tripping through `to_vec()`.
+    /// `sync_dirty_belts` is threaded so the wake folds in the cache mark.
     fn wake_belts_feeding_buffers_into(
         graph_edges: &[GraphEdge],
         belt_sleep_arrays: &mut BeltSleepArrays,
+        sync_dirty_belts: &mut PackedBitmap,
         buffer_ids: &[ConnectionBufferId],
         next_tick: Ticks,
     ) {
@@ -394,7 +402,7 @@ impl Segment {
                 && let BufferRef::Buffer(buf_id) = to.buffer
                 && buffer_ids.contains(&buf_id)
             {
-                belt_sleep_arrays.wake(edge.belt, next_tick);
+                belt_sleep_arrays.wake(edge.belt, next_tick, Some(sync_dirty_belts));
             }
         }
     }

@@ -93,13 +93,21 @@ impl StorageArrays {
     /// or bloat `UniverseSnapshot` payloads. Positional reads into `items()`
     /// stay stable (the `Vec<Storage>` length is unchanged), but callers
     /// must still consult `is_alive` before treating a slot as live.
-    pub fn remove(&mut self, id: StorageId) -> bool {
+    ///
+    /// Sets the corresponding bit in `removed_bitmap` (if provided) so client
+    /// cache pruning can observe the tombstone. Pass `None` for server-only
+    /// builds that don't track cache state.
+    pub fn remove(&mut self, id: StorageId, removed_bitmap: Option<&mut PackedBitmap>) -> bool {
         if !self.is_valid(id) {
             return false;
         }
         let idx = id.idx();
         self.items[idx].clear_for_tombstone();
-        self.mark_removed(id)
+        let tombstoned = self.mark_removed(id);
+        if tombstoned && let Some(bitmap) = removed_bitmap {
+            bitmap.set_with_grow(self.items.len(), idx);
+        }
+        tombstoned
     }
 
     /// Returns the raw backing slice.
@@ -200,7 +208,7 @@ mod tests {
         assert_eq!(arr.alive_count(), 3);
         assert_eq!(arr.generation(0), Some(0));
 
-        assert!(arr.remove(b));
+        assert!(arr.remove(b, None));
         assert_eq!(arr.alive_count(), 2);
         assert_eq!(arr.dead_count(), 1);
 
@@ -220,7 +228,7 @@ mod tests {
         let a = arr.add(mk());
         assert!(arr.is_valid(a));
 
-        arr.remove(a);
+        arr.remove(a, None);
         assert!(!arr.is_valid(a));
 
         let b = arr.add(mk());
@@ -237,7 +245,7 @@ mod tests {
         let ids: Vec<_> = (0..10).map(|_| arr.add(mk())).collect();
         assert_eq!(arr.len(), 10);
         for id in ids.iter().skip(5) {
-            arr.remove(*id);
+            arr.remove(*id, None);
         }
         arr.compact_tail();
         assert_eq!(arr.len(), 5);
@@ -252,9 +260,9 @@ mod tests {
     fn compact_tail_preserves_interior_holes() {
         let mut arr = StorageArrays::new();
         let ids: Vec<_> = (0..10).map(|_| arr.add(mk())).collect();
-        arr.remove(ids[2]);
-        arr.remove(ids[4]);
-        arr.remove(ids[6]);
+        arr.remove(ids[2], None);
+        arr.remove(ids[4], None);
+        arr.remove(ids[6], None);
         arr.compact_tail();
         // Holes are interior — len unchanged.
         assert_eq!(arr.len(), 10);
@@ -266,9 +274,9 @@ mod tests {
         let mut arr = StorageArrays::new();
         let ids: Vec<_> = (0..5).map(|_| arr.add(mk())).collect();
         // Remove in reverse so LIFO would return 4 first; min-first returns 1.
-        arr.remove(ids[4]);
-        arr.remove(ids[3]);
-        arr.remove(ids[1]);
+        arr.remove(ids[4], None);
+        arr.remove(ids[3], None);
+        arr.remove(ids[1], None);
         let reused = arr.add(mk());
         assert_eq!(reused, StorageId::new(1));
     }
@@ -278,7 +286,7 @@ mod tests {
         let mut arr = StorageArrays::new();
         let ids: Vec<_> = (0..8).map(|_| arr.add(mk())).collect();
         for id in ids {
-            arr.remove(id);
+            arr.remove(id, None);
         }
         arr.compact_tail();
         assert_eq!(arr.len(), 0);
@@ -294,7 +302,7 @@ mod tests {
         let mut arr = StorageArrays::new();
         let id = arr.add(Storage::new(64, SlotLimitConfigId::default()));
         assert_eq!(arr.items()[id.idx()].capacity(), 64);
-        assert!(arr.remove(id));
+        assert!(arr.remove(id, None));
         assert_eq!(
             arr.items()[id.idx()].capacity(),
             0,
@@ -306,8 +314,8 @@ mod tests {
     fn remove_of_already_dead_slot_is_noop() {
         let mut arr = StorageArrays::new();
         let a = arr.add(mk());
-        assert!(arr.remove(a));
-        assert!(!arr.remove(a));
+        assert!(arr.remove(a, None));
+        assert!(!arr.remove(a, None));
         assert_eq!(arr.dead_count(), 1);
         assert_eq!(arr.free_list(), &BTreeSet::from([0u16]));
     }

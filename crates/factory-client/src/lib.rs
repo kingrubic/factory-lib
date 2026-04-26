@@ -1537,12 +1537,12 @@ impl<'a> ClientView<'a> {
     }
 }
 
-/// Phase 2 post-apply sync: refresh caches whose state is not driven by
-/// individual [`CommitResult`]s but by whole-universe end-of-tick state
-/// (per-segment entity sync + per-world APB / fluid-network-pool sync).
-/// Called from [`NetworkedClient::sync_render_caches`] and
-/// `factory_host::ListenHost::sync_render_caches` after the per-commit cache
-/// effects have been applied.
+/// Phase 2 post-tick sync: walks every segment's bitmap-driven dirty +
+/// removed signals (`apply_dirty_caches`) and post-tick executed /
+/// satisfaction state (`sync_entities`), then runs per-world APB +
+/// fluid-network-pool iterate-all sync. Called from
+/// [`NetworkedClient::sync_render_caches`] and
+/// `factory_host::ListenHost::sync_render_caches`.
 ///
 /// Borrows `&Universe + &mut SimState + &mut ClientServices`. `&mut SimState`
 /// is only needed for `world_sync_scratch` buffer reuse; `&Universe` suffices

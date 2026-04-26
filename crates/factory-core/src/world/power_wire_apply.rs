@@ -110,15 +110,23 @@ pub fn apply_power_topology_ops(
         }
     }
 
-    // Note: we deliberately do NOT mark `result.affected_factories` dirty
-    // in their segments here. The next tick's power phase
-    // (`World::wake_and_collect_power_changes`) recomputes satisfactions
-    // on the new topology and sets either `sync_satisfaction_changed`
-    // (for factories whose satisfaction state shifted) or wakes the
-    // factory (which sets `sync_executed_factories` after run()). Both
-    // bitmaps are consumed by `sync_entities` post-tick, so the cache
-    // sees the post-topology state by the next sync without an extra
-    // dirty-mark hop.
+    // Mark every affected factory dirty in its segment. The previous
+    // implementation relied on the next tick's power phase
+    // (`World::wake_and_collect_power_changes`) to set
+    // `sync_satisfaction_changed`, but that path SKIPS factories whose
+    // `network_id` is `None` (`segment/power.rs`'s
+    // `let Some(network_id) = config.network_id else { continue; };`),
+    // so a sleeping detached factory would silently retain stale
+    // `power_satisfaction` in the cache. It also misses the case where
+    // a factory moves between two networks with identical satisfaction.
+    // Marking dirty here is the explicit signal — no dependence on the
+    // power-phase heuristic.
+    for factory_ref in &result.affected_factories {
+        if let Some(segment_arc) = world.view().segment(factory_ref.segment) {
+            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+            seg.mark_factory_dirty(factory_ref.local);
+        }
+    }
     result
 }
 

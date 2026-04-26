@@ -565,6 +565,17 @@ pub(super) fn remove_fluid_node_from_segment(
         segment.remove_fluid_network(result.old_network);
     }
 
+    // Mark every affected factory dirty so the client cache observes the
+    // network membership change (split / removal). Same gap as the
+    // power-topology path: the next-tick fluid sat-changed wake path only
+    // iterates current network members, so a sleeping factory whose
+    // network was split won't be re-marked there.
+    for fr in &result.affected_factories {
+        if fr.segment == segment_id {
+            segment.mark_factory_dirty(fr.local);
+        }
+    }
+
     Ok(result)
 }
 
@@ -677,9 +688,17 @@ pub(super) fn connect_fluid_nodes_in_segment(
         flush_and_wake(segment, result.resulting_network);
     }
 
+    let affected_factories: Vec<FactoryRef> = affected_factories_set.into_iter().collect();
+    // Mark every affected factory dirty so the client cache observes the
+    // membership change after a connect/merge.
+    for fr in &affected_factories {
+        if fr.segment == segment_id {
+            segment.mark_factory_dirty(fr.local);
+        }
+    }
     Ok(FluidConnectionMutationResult {
         connection: result,
-        affected_factories: affected_factories_set.into_iter().collect(),
+        affected_factories,
     })
 }
 
@@ -746,9 +765,17 @@ pub(super) fn disconnect_fluid_nodes_in_segment(
         flush_and_wake(segment, result.network_b);
     }
 
+    let affected_factories: Vec<FactoryRef> = affected_factories_set.into_iter().collect();
+    // Mark every affected factory dirty so the client cache observes the
+    // membership change after a disconnect/split.
+    for fr in &affected_factories {
+        if fr.segment == segment_id {
+            segment.mark_factory_dirty(fr.local);
+        }
+    }
     Ok(FluidDisconnectionMutationResult {
         disconnection: result,
-        affected_factories: affected_factories_set.into_iter().collect(),
+        affected_factories,
     })
 }
 
@@ -822,8 +849,13 @@ pub(super) fn remove_tank_from_segment(
     // Detach entity from node graph
     segment.fluid_node_graph.detach_entity(entity)?;
 
-    // Remove tank from storage
-    segment.fluid_tanks_mut().remove(tank_id);
+    // Remove tank from storage. Pass the cache-removal bitmap so the
+    // tombstone is atomically signalled to client cache pruning — disjoint
+    // borrow on `Segment` fields rather than going through the
+    // `fluid_tanks_mut()` accessor (which would lock out `sync_removed_tanks`).
+    segment
+        .fluid_tanks
+        .remove(tank_id, Some(&mut segment.sync_removed_tanks));
 
     // Remove capacity from the network
     if let Some(nid) = network_id
@@ -1046,6 +1078,13 @@ pub(super) fn detach_fluid_input_from_network_in_segment(
         network.report_consumption_offline(rate);
     }
 
+    // Mark the factory dirty so client cache observes the membership change.
+    // A sleeping detached consumer would otherwise retain stale fluid
+    // satisfaction in the cache — the next-tick fluid sat-changed wake path
+    // (`segment/batch_exec.rs`) only iterates current network members, so
+    // the just-detached factory never appears there.
+    segment.mark_factory_dirty(factory);
+
     Ok(FluidDetachResult {
         previous_network: old_network,
         retained_level: level,
@@ -1149,6 +1188,11 @@ pub(super) fn detach_fluid_output_from_network_in_segment(
     if factory.idx() < segment.fluid_production_reported.len() {
         segment.fluid_production_reported.clear_bit(factory.idx());
     }
+
+    // Mark the factory dirty so client cache observes the membership change.
+    // Same gap as detach_fluid_input — sleeping detached producers would
+    // retain stale state otherwise.
+    segment.mark_factory_dirty(factory);
 
     Ok(FluidDetachResult {
         previous_network: old_network,

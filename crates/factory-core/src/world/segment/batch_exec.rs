@@ -112,6 +112,7 @@ impl Segment {
                 let fluid_networks = &self.fluid_networks;
                 let fluid_buffers = &self.fluid_buffers;
                 let factory_arrays = &mut self.factory_arrays;
+                let sync_dirty_factories = &mut self.sync_dirty_factories;
 
                 for &nid in &scratch {
                     if let Some(network) = fluid_networks.get(nid) {
@@ -119,14 +120,14 @@ impl Segment {
                             if fluid_buffers.consumer_has_wake_threshold(cid)
                                 && let Some(owner) = fluid_buffers.factory_for_consumer(cid)
                             {
-                                factory_arrays.wake(owner, next_tick);
+                                factory_arrays.wake(owner, next_tick, Some(sync_dirty_factories));
                             }
                         }
                         for &pid in network.producers() {
                             if fluid_buffers.producer_has_wake_threshold(pid)
                                 && let Some(owner) = fluid_buffers.producer_owner(pid)
                             {
-                                factory_arrays.wake(owner, next_tick);
+                                factory_arrays.wake(owner, next_tick, Some(sync_dirty_factories));
                             }
                         }
                     }
@@ -445,6 +446,8 @@ impl Segment {
         let next_tick = current_tick + 1;
         let factory_arrays = &mut self.factory_arrays;
         let router_arrays = &mut self.router_arrays;
+        let sync_dirty_factories = &mut self.sync_dirty_factories;
+        let sync_dirty_routers = &mut self.sync_dirty_routers;
         let topology_cache = &self.belt_io_topology_cache;
         let mut wake_events = 0u64;
         for (bid, result) in &advance_results {
@@ -452,13 +455,27 @@ impl Segment {
             if result.item_newly_at_front
                 && let Some(node) = cache.wake_on_front_item
             {
-                Self::wake_graph_node_disjoint(factory_arrays, router_arrays, node, next_tick);
+                Self::wake_graph_node_disjoint(
+                    factory_arrays,
+                    router_arrays,
+                    sync_dirty_factories,
+                    sync_dirty_routers,
+                    node,
+                    next_tick,
+                );
                 wake_events += 1;
             }
             if result.space_newly_at_back
                 && let Some(node) = cache.wake_on_back_space
             {
-                Self::wake_graph_node_disjoint(factory_arrays, router_arrays, node, next_tick);
+                Self::wake_graph_node_disjoint(
+                    factory_arrays,
+                    router_arrays,
+                    sync_dirty_factories,
+                    sync_dirty_routers,
+                    node,
+                    next_tick,
+                );
                 wake_events += 1;
             }
         }
@@ -903,7 +920,11 @@ impl Segment {
                         .predict_fill_ticks(consumer_ids, &self.fluid_satisfactions)
                     && ticks > 0
                 {
-                    self.factory_arrays.wake(fid, current_tick + ticks);
+                    self.factory_arrays.wake(
+                        fid,
+                        current_tick + ticks,
+                        Some(&mut self.sync_dirty_factories),
+                    );
                 }
             } else if !fluid_output_ok {
                 // Predict when producer buffers will have space based on pool drain rate
@@ -914,7 +935,11 @@ impl Segment {
                         .predict_drain_ticks(producer_ids, &self.fluid_pool_drain_rates)
                     && ticks > 0
                 {
-                    self.factory_arrays.wake(fid, current_tick + ticks);
+                    self.factory_arrays.wake(
+                        fid,
+                        current_tick + ticks,
+                        Some(&mut self.sync_dirty_factories),
+                    );
                 }
             }
         }
@@ -1028,11 +1053,12 @@ impl Segment {
         let factory_to_downstream = &self.factory_to_downstream_belts;
         let factory_to_upstream = &self.factory_to_upstream_belts;
         let belt_sleep = &mut self.belt_sleep_arrays;
+        let sync_dirty_belts = &mut self.sync_dirty_belts;
         let metrics = &mut self.batch_metrics;
 
         for &fid in &result.emitted {
             for &belt in factory_to_downstream.get(fid.idx()) {
-                belt_sleep.wake(belt, next_tick);
+                belt_sleep.wake(belt, next_tick, Some(sync_dirty_belts));
                 metrics.wake_events_emitted += 1;
                 metrics.belts_event_wakes += 1;
             }
@@ -1046,12 +1072,12 @@ impl Segment {
         let wake_started_span = tracing::trace_span!("wake_started_belts").entered();
         for &fid in &result.started {
             for &belt in factory_to_upstream.get(fid.idx()) {
-                belt_sleep.wake(belt, next_tick);
+                belt_sleep.wake(belt, next_tick, Some(sync_dirty_belts));
                 metrics.wake_events_emitted += 1;
                 metrics.belts_event_wakes += 1;
             }
             for &belt in factory_to_downstream.get(fid.idx()) {
-                belt_sleep.wake(belt, next_tick);
+                belt_sleep.wake(belt, next_tick, Some(sync_dirty_belts));
                 metrics.wake_events_emitted += 1;
                 metrics.belts_event_wakes += 1;
             }
@@ -1373,12 +1399,14 @@ impl Segment {
             if routed {
                 self.mark_router_dirty(rid);
                 let rid_idx = rid.idx();
+                let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+                let sync_dirty_belts = &mut self.sync_dirty_belts;
                 for &belt_id in self.router_to_downstream_belts.get(rid_idx) {
-                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                     self.batch_metrics.belts_event_wakes += 1;
                 }
                 for &belt_id in self.router_to_upstream_belts.get(rid_idx) {
-                    self.belt_sleep_arrays.wake(belt_id, next_tick);
+                    belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
                     self.batch_metrics.belts_event_wakes += 1;
                 }
             }

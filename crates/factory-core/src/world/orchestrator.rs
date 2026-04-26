@@ -1913,14 +1913,19 @@ impl Universe {
         let _span = info_span!("wake_research_factories").entered();
         let next_tick = self.current_tick + 1;
         for segment_arc in self.all_segment_arcs() {
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
+            let mut segment_guard = segment_arc.lock().expect("segment lock poisoned");
+            // Explicit reborrow off the MutexGuard so the disjoint field
+            // borrows below see a &mut Segment, not a &mut MutexGuard.
+            let segment: &mut Segment = &mut segment_guard;
             for fid in segment.factory_arrays.alive_factories().collect::<Vec<_>>() {
                 if segment.factory_arrays.config(fid).is_some_and(|c| {
                     c.research_contributions()
                         .iter()
                         .any(|contrib| contrib.research_type == rt)
                 }) {
-                    segment.factory_arrays.wake(fid, next_tick);
+                    let factory_arrays = &mut segment.factory_arrays;
+                    let sync_dirty_factories = &mut segment.sync_dirty_factories;
+                    factory_arrays.wake(fid, next_tick, Some(sync_dirty_factories));
                 }
             }
         }
@@ -3249,7 +3254,7 @@ mod router_sidecar_tests {
     fn remove_router(universe: &Universe, r: RouterRef) {
         let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        assert!(seg.router_arrays.remove(r.local).is_some());
+        assert!(seg.router_arrays.remove(r.local, None).is_some());
     }
 
     fn current_generation(universe: &Universe, r: RouterRef) -> Option<u16> {
@@ -3418,7 +3423,7 @@ mod belt_sidecar_tests {
     fn remove_belt(universe: &Universe, r: BeltRef) {
         let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        assert!(seg.belt_sleep_arrays.remove(r.local));
+        assert!(seg.belt_sleep_arrays.remove(r.local, None));
     }
 
     fn current_generation(universe: &Universe, r: BeltRef) -> Option<u16> {
@@ -3470,7 +3475,7 @@ mod belt_sidecar_tests {
             let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
             seg.belt_sleep_arrays.clear_scheduled_wake(r0.local);
-            seg.belt_sleep_arrays.wake(r0.local, 1_000_000);
+            seg.belt_sleep_arrays.wake(r0.local, 1_000_000, None);
             assert_eq!(seg.belt_sleep_arrays.get_wake_at_tick(r0.local), 1_000_000);
         }
         remove_belt(&universe, r0);
@@ -3732,7 +3737,7 @@ mod factory_sidecar_tests {
             let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
             seg.factory_arrays.clear_scheduled_wake(r0.local);
-            seg.factory_arrays.wake(r0.local, 1_000_000);
+            seg.factory_arrays.wake(r0.local, 1_000_000, None);
             assert_eq!(seg.factory_arrays.get_wake_at_tick(r0.local), 1_000_000);
         }
         remove_factory(&universe, r0);
@@ -4072,7 +4077,7 @@ mod station_sidecar_tests {
         let mut seg = seg_arc.lock().unwrap();
         seg.drone_state_mut()
             .station_arrays_mut()
-            .remove_station(r.local)
+            .remove_station(r.local, None)
     }
 
     fn current_generation(universe: &Universe, r: StationRef) -> Option<u16> {

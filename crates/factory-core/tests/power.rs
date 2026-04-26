@@ -16,5 +16,6 @@ mod power {
     mod satisfaction_reschedule;
     mod satisfaction_sync;
     mod station_demand;
+    mod topology_dirty_marks;
     mod topology_with_execution;
 }

@@ -123,7 +123,7 @@ fn stalls_without_inputs_or_outputs() {
     fixture.buffers.inc_item_count(output_buf, OUTPUT_TYPE, 8); // limit=10, need 3, only 2 free
 
     // Wake factory to process
-    fixture.arrays.wake(fid, 1);
+    fixture.arrays.wake(fid, 1, None);
 
     for tick in 5..10 {
         run_tick(&mut fixture, fid, tick);

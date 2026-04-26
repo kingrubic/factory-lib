@@ -1033,7 +1033,15 @@ impl FactoryArrays {
     /// sidecars are cleared, and the `FactoryConfig` is swapped for
     /// `Default`, freeing `recipe`, `fluid_inputs`, `fluid_outputs`, and
     /// any future heap-owning config fields in one step.
-    pub fn remove(&mut self, id: FactoryId) -> bool {
+    ///
+    /// `removed_bitmap` (if `Some`) gets the slot's bit set so client cache
+    /// pruning can observe the tombstone. Pass `None` for server-only builds
+    /// that don't track cache state.
+    pub fn remove(
+        &mut self,
+        id: FactoryId,
+        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+    ) -> bool {
         if !self.is_valid(id) {
             return false;
         }
@@ -1044,7 +1052,11 @@ impl FactoryArrays {
         self.fluid_consumer_ids.clear_entity(idx);
         self.fluid_producer_ids.clear_entity(idx);
         self.configs[idx] = FactoryConfig::default();
-        self.mark_removed(id)
+        let tombstoned = self.mark_removed(id);
+        if tombstoned && let Some(bitmap) = removed_bitmap {
+            bitmap.set_with_grow(self.wake_at_tick.len(), idx);
+        }
+        tombstoned
     }
 
     /// Returns the remaining ticks in cycle for a factory.
@@ -3285,9 +3297,12 @@ impl FactoryArrays {
                         continue;
                     };
 
-                    // Clear old wake and set new one (don't use wake() which keeps earlier times)
+                    // Clear old wake and set new one (don't use wake() which keeps earlier times).
+                    // No bitmap arg: this rescheduling is internal to the factory arena
+                    // and the satisfaction change that triggered it is already reflected via
+                    // `sync_satisfaction_changed` on Segment.
                     self.clear_scheduled_wake(fid);
-                    self.wake(fid, current_tick + expected_ticks);
+                    self.wake(fid, current_tick + expected_ticks, None);
                 }
             }
 
@@ -3631,7 +3646,7 @@ pub(crate) mod tests {
         let mut arr = FactoryArrays::new();
         let ids: Vec<_> = (0..10).map(|_| sample_factory(&mut arr, 3)).collect();
         for id in ids.iter().skip(5) {
-            arr.remove(*id);
+            arr.remove(*id, None);
         }
         arr.compact_tail();
         assert_eq!(arr.len(), 5);
@@ -3656,10 +3671,10 @@ pub(crate) mod tests {
         arrays.clear_scheduled_wake(fid);
 
         // Schedule wake for tick 100
-        arrays.wake(fid, 100);
+        arrays.wake(fid, 100, None);
 
         // Attempt to reschedule to tick 200 - should be ignored (keep earlier)
-        arrays.wake(fid, 200);
+        arrays.wake(fid, 200, None);
 
         // SoA should still show tick 100 (earlier wake kept)
         assert_eq!(arrays.get_wake_at_tick(fid), 100);
@@ -3679,10 +3694,10 @@ pub(crate) mod tests {
         arrays.clear_scheduled_wake(fid);
 
         // Schedule wake for tick 200
-        arrays.wake(fid, 200);
+        arrays.wake(fid, 200, None);
 
         // Reschedule to tick 100 (earlier)
-        arrays.wake(fid, 100);
+        arrays.wake(fid, 100, None);
 
         // SoA should show tick 100
         assert_eq!(arrays.get_wake_at_tick(fid), 100);
@@ -3702,7 +3717,7 @@ pub(crate) mod tests {
         arrays.clear_scheduled_wake(fid);
 
         // Schedule wake for tick 100
-        arrays.wake(fid, 100);
+        arrays.wake(fid, 100, None);
 
         // Cancel it
         arrays.clear_scheduled_wake(fid);
@@ -3724,13 +3739,13 @@ pub(crate) mod tests {
         arrays.clear_scheduled_wake(fid);
 
         // Schedule wake at tick 51
-        arrays.wake(fid, 51);
+        arrays.wake(fid, 51, None);
 
         // Wake not yet due at tick 50
         assert_eq!(arrays.get_wake_at_tick(fid), 51);
 
         // Wake again with same tick - should be de-duplicated (no-op)
-        arrays.wake(fid, 51);
+        arrays.wake(fid, 51, None);
 
         assert_eq!(
             arrays.get_wake_at_tick(fid),
@@ -3748,7 +3763,7 @@ pub(crate) mod tests {
         arrays.clear_scheduled_wake(fid);
 
         // Schedule wake at tick 51
-        arrays.wake(fid, 51);
+        arrays.wake(fid, 51, None);
 
         // Wake scheduled at tick 51 (not due at 50, due at 51+)
         assert_eq!(arrays.get_wake_at_tick(fid), 51);
@@ -3771,7 +3786,7 @@ pub(crate) mod tests {
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 95);
         arrays.clear_scheduled_wake(fid);
-        arrays.wake(fid, 100);
+        arrays.wake(fid, 100, None);
 
         // Process the same bucket tick - entry fires because wake_at_tick <= now
         // This tests the <= semantics (100 <= 100)
@@ -3800,7 +3815,7 @@ pub(crate) mod tests {
         arrays.set_remaining_ticks_in_cycle(fid, 5);
         arrays.mark_computed(fid, 95);
         arrays.clear_scheduled_wake(fid);
-        arrays.wake(fid, 100);
+        arrays.wake(fid, 100, None);
 
         // Processing tick 4196 (same bucket as 100: 4196 & 4095 = 100)
         // The entry (100, fid) is due because 100 <= 4196
@@ -3830,7 +3845,7 @@ pub(crate) mod tests {
 
         // Schedule 100 wakes at increasing ticks - only first should stick
         for tick in 0..100 {
-            arrays.wake(fid, tick * 10);
+            arrays.wake(fid, tick * 10, None);
         }
 
         // SoA should show first scheduled tick (0) since it's earliest
@@ -3857,12 +3872,12 @@ pub(crate) mod tests {
 
         // Factory starts cycle at tick 0, schedules wake at tick 100
         // (Simulating: factory consumed inputs, scheduled completion)
-        arrays.wake(fid, 100);
+        arrays.wake(fid, 100, None);
         arrays.set_remaining_ticks_in_cycle(fid, 100);
 
         // At tick 50, power drops - power system schedules wake for tick 51
         // (Simulating: StationPowerBuffers detects buffer empty, schedules wake)
-        arrays.wake(fid, 51); // Earlier wake replaces tick 100
+        arrays.wake(fid, 51, None); // Earlier wake replaces tick 100
 
         // wake_at_tick is now 51 (earlier wake wins)
         assert_eq!(arrays.get_wake_at_tick(fid), 51);
@@ -3898,7 +3913,7 @@ pub(crate) mod tests {
 
         // Power returns at tick 200 - power system schedules wake for tick 201
         // (Simulating: PowerNetwork distributes energy via satisfaction ratio)
-        arrays.wake(fid, 201);
+        arrays.wake(fid, 201, None);
 
         // Factory due to run at tick 201
         assert_eq!(arrays.get_wake_at_tick(fid), 201);
@@ -3909,7 +3924,7 @@ pub(crate) mod tests {
 
         // Factory resumes: schedules wake at 201 + 50 = 251
         arrays.clear_scheduled_wake(fid);
-        arrays.wake(fid, 251);
+        arrays.wake(fid, 251, None);
         arrays.mark_computed(fid, 201);
 
         // Process tick 251 - factory completes cycle
@@ -3930,13 +3945,13 @@ pub(crate) mod tests {
         arrays.clear_scheduled_wake(fid);
 
         // Factory starts cycle at tick 0, schedules completion at tick 100
-        arrays.wake(fid, 100);
+        arrays.wake(fid, 100, None);
         arrays.set_remaining_ticks_in_cycle(fid, 100);
         arrays.mark_computed(fid, 0);
 
         // Power drops at tick 30 (30 ticks of work done)
         // Factory wakes, remaining = 100 - 30 = 70
-        arrays.wake(fid, 31);
+        arrays.wake(fid, 31, None);
         let awake = arrays.drain_due(31);
         assert_eq!(awake.len(), 1);
 
@@ -3952,7 +3967,7 @@ pub(crate) mod tests {
         // Tick 100, 200, etc. - factory is NOT in any bucket (no scheduled wake)
 
         // Power returns at tick 500
-        arrays.wake(fid, 501);
+        arrays.wake(fid, 501, None);
         let awake = arrays.drain_due(501);
         assert_eq!(awake.len(), 1);
 
@@ -3960,7 +3975,7 @@ pub(crate) mod tests {
         // Total cycle should take 30 (before dropout) + 70 (after restore) = 100 active ticks
         // Wall clock: 0-30 (active), 30-500 (paused), 500-570 (active) = 600 total but only 100 active
         arrays.clear_scheduled_wake(fid);
-        arrays.wake(fid, 570); // 500 + 70 = 570
+        arrays.wake(fid, 570, None); // 500 + 70 = 570
         arrays.mark_computed(fid, 500);
 
         // Verify the scheduled wake is correct
@@ -3978,24 +3993,24 @@ pub(crate) mod tests {
         let fid = sample_factory(&mut arrays, 100);
 
         arrays.clear_scheduled_wake(fid);
-        arrays.wake(fid, 100);
+        arrays.wake(fid, 100, None);
         arrays.set_remaining_ticks_in_cycle(fid, 100);
 
         // First dropout at tick 20 (20 ticks done, 80 remaining)
-        arrays.wake(fid, 21);
+        arrays.wake(fid, 21, None);
         let _ = arrays.drain_due(21);
         arrays.clear_scheduled_wake(fid);
         arrays.clear_scheduled_wake(fid);
         arrays.set_remaining_ticks_in_cycle(fid, 80);
 
         // First restore at tick 50
-        arrays.wake(fid, 51);
+        arrays.wake(fid, 51, None);
         let _ = arrays.drain_due(51);
         arrays.clear_scheduled_wake(fid);
-        arrays.wake(fid, 130); // 50 + 80 = 130
+        arrays.wake(fid, 130, None); // 50 + 80 = 130
 
         // Second dropout at tick 70 (20 more ticks done, 60 remaining)
-        arrays.wake(fid, 71);
+        arrays.wake(fid, 71, None);
         let _ = arrays.drain_due(71);
         arrays.clear_scheduled_wake(fid);
         arrays.clear_scheduled_wake(fid);
@@ -4009,10 +4024,10 @@ pub(crate) mod tests {
         );
 
         // Second restore at tick 200
-        arrays.wake(fid, 201);
+        arrays.wake(fid, 201, None);
         let _ = arrays.drain_due(201);
         arrays.clear_scheduled_wake(fid);
-        arrays.wake(fid, 260); // 200 + 60 = 260
+        arrays.wake(fid, 260, None); // 200 + 60 = 260
 
         // Final completion at tick 260
         let awake = arrays.drain_due(260);
@@ -4198,8 +4213,8 @@ pub(crate) mod tests {
         // Set up mid-cycle state (power accounting has already updated remaining)
         arrays.set_remaining_ticks_in_cycle(fid0, 5);
         arrays.set_remaining_ticks_in_cycle(fid1, 3);
-        arrays.wake(fid0, 100);
-        arrays.wake(fid1, 100);
+        arrays.wake(fid0, 100, None);
+        arrays.wake(fid1, 100, None);
 
         let factories = vec![(fid0, POWER_SCALE), (fid1, POWER_SCALE)];
         arrays.reschedule_wakes_batch(&factories, 100);
@@ -4248,7 +4263,7 @@ pub(crate) mod tests {
 
         // wake() keeps earlier wake, so clear first then wake
         arrays.clear_scheduled_wake(fid1);
-        arrays.wake(fid1, 100);
+        arrays.wake(fid1, 100, None);
         assert_eq!(arrays.get_wake_at_tick(fid1), 100);
     }
 
@@ -4356,7 +4371,7 @@ pub(crate) mod tests {
         let fid2 = sample_factory(&mut arrays, 30);
 
         // Remove the middle factory
-        arrays.remove(fid1);
+        arrays.remove(fid1, None);
 
         let alive: Vec<_> = arrays.alive_factories().collect();
         assert_eq!(alive.len(), 2);

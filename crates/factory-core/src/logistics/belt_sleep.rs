@@ -144,7 +144,18 @@ impl BeltSleepArrays {
     /// Belts at [`DRAIN_CLEARED`](Self::DRAIN_CLEARED) (set by drain_due
     /// earlier this tick) are woken without lct reset — they're about to run
     /// and will have `mark_computed` called shortly.
-    pub fn wake(&mut self, id: BeltId, tick: Ticks) {
+    ///
+    /// `dirty_bitmap` (if `Some`) is set for the belt's slot — every wake
+    /// implies the belt's observable state changed (item arrived, topology
+    /// shift, etc.) so client cache layers should resync. Pass `None` for
+    /// server-only builds that don't track cache state, or for the rare
+    /// case where a wake genuinely has no observable effect.
+    pub fn wake(
+        &mut self,
+        id: BeltId,
+        tick: Ticks,
+        dirty_bitmap: Option<&mut crate::utils::PackedBitmap>,
+    ) {
         let idx = id.idx();
         if let Some(slot) = self.wake_at_tick.get_mut(idx)
             && *slot > tick
@@ -155,6 +166,9 @@ impl BeltSleepArrays {
                 *lct = tick.saturating_sub(1);
             }
             *slot = tick;
+            if let Some(bitmap) = dirty_bitmap {
+                bitmap.set_with_grow(self.wake_at_tick.len(), idx);
+            }
         }
     }
 
@@ -183,13 +197,25 @@ impl BeltSleepArrays {
     /// Note: The actual Belt in Segment::belts must also be handled separately.
     ///
     /// Clears the wake schedule and delegates the `is_alive` / `dead_count`
-    /// / `free_list` sequence to `TombstonedArrays::mark_removed`.
-    pub fn remove(&mut self, id: BeltId) -> bool {
+    /// / `free_list` sequence to `TombstonedArrays::mark_removed`. Sets the
+    /// corresponding bit in `removed_bitmap` (if provided) so client cache
+    /// pruning can observe the tombstone — pass `None` for server-only
+    /// builds that don't track cache state.
+    pub fn remove(
+        &mut self,
+        id: BeltId,
+        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+    ) -> bool {
         if !self.is_valid(id) {
             return false;
         }
-        self.wake_at_tick[id.idx()] = TICK_NEVER;
-        self.mark_removed(id)
+        let idx = id.idx();
+        self.wake_at_tick[idx] = TICK_NEVER;
+        let tombstoned = self.mark_removed(id);
+        if tombstoned && let Some(bitmap) = removed_bitmap {
+            bitmap.set_with_grow(self.wake_at_tick.len(), idx);
+        }
+        tombstoned
     }
 
     /// Returns the last computed tick for a belt.
@@ -356,7 +382,7 @@ mod tests {
         let mut arr = BeltSleepArrays::new();
         let ids: Vec<_> = (0..10).map(|_| arr.add(0)).collect();
         for id in ids.iter().skip(5) {
-            arr.remove(*id);
+            arr.remove(*id, None);
         }
         arr.compact_tail();
         assert_eq!(arr.len(), 5);
@@ -435,7 +461,7 @@ mod tests {
         arrays.add(0); // Belt 0: wake_at_tick = 1
         arrays.add(0); // Belt 1: wake_at_tick = 1
         arrays.clear_scheduled_wake(BeltId::new(0)); // Clear belt 0's wake
-        arrays.wake(BeltId::new(0), 10); // Schedule belt 0 for tick 10
+        arrays.wake(BeltId::new(0), 10, None); // Schedule belt 0 for tick 10
 
         // At tick 5, only belt 1 is due (belt 0 is at tick 10)
         let due = arrays.drain_due(5);
@@ -443,7 +469,7 @@ mod tests {
         assert_eq!(due[0], BeltId::new(1));
 
         // Belt 1's wake is now cleared (one-shot), reschedule it for tick 15
-        arrays.wake(BeltId::new(1), 15);
+        arrays.wake(BeltId::new(1), 15, None);
 
         // At tick 10, belt 0 is due
         let due = arrays.drain_due(10);
@@ -571,8 +597,8 @@ mod tests {
         let mut arrays = BeltSleepArrays::new();
         arrays.add(0);
         arrays.add(0);
-        arrays.wake(BeltId::new(0), 100);
-        arrays.wake(BeltId::new(1), 200);
+        arrays.wake(BeltId::new(0), 100, None);
+        arrays.wake(BeltId::new(1), 200, None);
 
         arrays.set_sleeping_batch(&[BeltId::new(0), BeltId::new(1)], 50);
 

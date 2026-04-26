@@ -85,13 +85,23 @@ impl FluidTankArrays {
 
     /// Removes a tank by ID.
     ///
-    /// Returns the tank's capacity if it existed and was removed.
-    pub fn remove(&mut self, id: FluidTankId) -> Option<FluidVolume> {
+    /// Returns the tank's capacity if it existed and was removed. Sets the
+    /// corresponding bit in `removed_bitmap` (if provided) so client cache
+    /// pruning can observe the tombstone — pass `None` for server-only
+    /// builds that don't track cache state.
+    pub fn remove(
+        &mut self,
+        id: FluidTankId,
+        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+    ) -> Option<FluidVolume> {
         if !self.is_valid(id) {
             return None;
         }
         let capacity = self.capacity[id.idx()];
         self.mark_removed(id);
+        if let Some(bitmap) = removed_bitmap {
+            bitmap.set_with_grow(self.generations.len(), id.idx());
+        }
         Some(capacity)
     }
 
@@ -181,7 +191,7 @@ mod tests {
         let tank = tanks.add(1000, node);
         assert_eq!(tanks.alive_count(), 1);
 
-        let removed = tanks.remove(tank);
+        let removed = tanks.remove(tank, None);
         assert_eq!(removed, Some(1000));
         assert_eq!(tanks.alive_count(), 0);
         assert_eq!(tanks.capacity(tank), None);
@@ -207,7 +217,7 @@ mod tests {
         let node = FluidNodeId(0);
 
         let tank = tanks.add(1000, node);
-        tanks.remove(tank);
+        tanks.remove(tank, None);
 
         // After tombstone (not yet reused), any access via the freed id
         // is liveness-rejected.
@@ -234,7 +244,7 @@ mod tests {
         let tank1 = tanks.add(1000, node);
         assert_eq!(tank1.idx(), 0);
 
-        tanks.remove(tank1);
+        tanks.remove(tank1, None);
         let tank2 = tanks.add(2000, node);
 
         // Should reuse slot 0
@@ -255,7 +265,7 @@ mod tests {
         let _tank2 = tanks.add(2000, node);
         let _tank3 = tanks.add(3000, node);
 
-        tanks.remove(tank1);
+        tanks.remove(tank1, None);
 
         let alive: Vec<FluidTankId> = tanks.alive_tanks().collect();
         assert_eq!(alive.len(), 2);
@@ -274,7 +284,7 @@ mod tests {
         let node = FluidNodeId(0);
         let ids: Vec<_> = (0..10).map(|i| tanks.add(1000 + i, node)).collect();
         for id in ids.iter().skip(5) {
-            tanks.remove(*id);
+            tanks.remove(*id, None);
         }
         tanks.compact_tail();
         assert_eq!(tanks.generations().len(), 5);

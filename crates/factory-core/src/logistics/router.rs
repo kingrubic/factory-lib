@@ -380,9 +380,10 @@ pub struct RouterClassificationResult {
 /// let splitter = router_arrays.add_buffer_only();
 /// let merger = router_arrays.add_buffer_only();
 ///
-/// // Wake both routers for initial execution at tick 1
-/// router_arrays.wake(splitter, 1);
-/// router_arrays.wake(merger, 1);
+/// // Wake both routers for initial execution at tick 1.
+/// // `None` for the dirty bitmap — server-only doc example.
+/// router_arrays.wake(splitter, 1, None);
+/// router_arrays.wake(merger, 1, None);
 ///
 /// // Check round-robin state
 /// let (input_idx, output_idx) = router_arrays.rr_indices(splitter);
@@ -520,8 +521,15 @@ impl RouterArrays {
     ///
     /// Clears connection lists + wake schedule, then delegates the
     /// `is_alive` / `dead_count` / `free_list` sequence to
-    /// `TombstonedArrays::mark_removed`.
-    pub fn remove(&mut self, id: RouterId) -> Option<Vec<ConnectionBufferId>> {
+    /// `TombstonedArrays::mark_removed`. `removed_bitmap` (if `Some`) gets
+    /// the slot's bit set so client cache pruning can observe the
+    /// tombstone — pass `None` for server-only builds that don't track
+    /// cache state.
+    pub fn remove(
+        &mut self,
+        id: RouterId,
+        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+    ) -> Option<Vec<ConnectionBufferId>> {
         if !self.is_valid(id) {
             return None;
         }
@@ -549,7 +557,10 @@ impl RouterArrays {
         self.preallocated_rr_outputs[idx].clear();
 
         self.wake_at_tick[idx] = TICK_NEVER;
-        self.mark_removed(id);
+        let tombstoned = self.mark_removed(id);
+        if tombstoned && let Some(bitmap) = removed_bitmap {
+            bitmap.set_with_grow(self.wake_at_tick.len(), idx);
+        }
         Some(buffer_ids)
     }
 
@@ -1391,7 +1402,7 @@ mod tests {
         let mut arr = RouterArrays::new();
         let ids: Vec<_> = (0..10).map(|_| arr.add_buffer_only()).collect();
         for id in ids.iter().skip(5) {
-            arr.remove(*id);
+            arr.remove(*id, None);
         }
         arr.compact_tail();
         assert_eq!(arr.len(), 5);
@@ -1431,7 +1442,7 @@ mod tests {
     fn router_info_returns_none_for_removed_router() {
         let mut arrays = RouterArrays::new();
         let id = arrays.add_buffer_only();
-        arrays.remove(id);
+        arrays.remove(id, None);
         assert!(arrays.router_info(id).is_none());
     }
 
