@@ -24,7 +24,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 ///
 /// Contains the full slot array (including empty slots) and computed
 /// cursor positions for showing where items will enter and leave.
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ObservedStorageState {
     pub storage_id: StorageId,
     pub capacity: u32,
@@ -36,6 +36,20 @@ pub struct ObservedStorageState {
     pub next_drain: Option<u32>,
     /// Index of the next slot that would be filled (`None` if full).
     pub next_fill: Option<u32>,
+}
+
+impl Default for ObservedStorageState {
+    fn default() -> Self {
+        Self {
+            storage_id: StorageId::NONE,
+            capacity: 0,
+            mode: StorageMode::default(),
+            occupied_count: 0,
+            slots: Vec::new(),
+            next_drain: None,
+            next_fill: None,
+        }
+    }
 }
 
 /// Controls whether items are pulled from the front (FIFO) or back (LIFO) of storage.

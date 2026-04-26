@@ -251,15 +251,12 @@ where
     /// returns `false`. Allocation-free in the steady state (the prune
     /// scratch `Vec` only allocates when something is pruned).
     ///
-    /// Disjoint field destructure (`observed` / `entries` / `needs_cleanup`)
-    /// lets the loop hold `&Vec<Id>` while each iteration takes
-    /// `&mut Entry` from `entries` — no per-tick `cache.observed().to_vec()`
-    /// clone.
+    /// Disjoint field destructure (`observed` / `entries`) lets the loop
+    /// hold `&Vec<Id>` while each iteration takes `&mut Entry` from
+    /// `entries` — no per-tick `cache.observed().to_vec()` clone.
     pub fn sync_from_segment(&mut self, segment: &Segment, tick: Ticks) {
         let Self {
-            observed,
-            entries,
-            needs_cleanup,
+            observed, entries, ..
         } = self;
         let mut prune: Vec<Id> = Vec::new();
         for &id in observed.iter() {
@@ -272,8 +269,11 @@ where
             for id in &prune {
                 entries.remove(id);
             }
-            observed.retain(|id| !prune.contains(id));
-            *needs_cleanup = true;
+            // `prune` is built by iterating `observed` in order, so it's
+            // already sorted — binary_search is valid. Retain leaves
+            // `entries` and `observed` in sync, so `needs_cleanup` stays
+            // unchanged (no orphans for cleanup_stale to scan).
+            observed.retain(|id| prune.binary_search(id).is_err());
         }
     }
 }
@@ -289,9 +289,7 @@ where
     /// steady state.
     pub fn sync_from_world_ref(&mut self, world: &WorldRef<'_>, tick: Ticks) {
         let Self {
-            observed,
-            entries,
-            needs_cleanup,
+            observed, entries, ..
         } = self;
         let mut prune: Vec<Id> = Vec::new();
         for &id in observed.iter() {
@@ -304,8 +302,9 @@ where
             for id in &prune {
                 entries.remove(id);
             }
-            observed.retain(|id| !prune.contains(id));
-            *needs_cleanup = true;
+            // See `sync_from_segment` — prune is sorted, retain keeps
+            // entries and observed in sync, no needs_cleanup change.
+            observed.retain(|id| prune.binary_search(id).is_err());
         }
     }
 }

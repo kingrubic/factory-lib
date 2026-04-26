@@ -21,10 +21,15 @@ use crate::entity_cache::SyncFromSegment;
 /// Cached storage state for efficient rendering.
 ///
 /// Wraps the canonical [`ObservedStorageState`] read surface as the entry's
-/// payload — every accessor delegates to `self.info`. The `slots` Vec is
-/// reused across syncs (the current sync still moves the freshly-allocated
-/// Vec from `Segment::storage_info`; an allocation-free `_into` getter is
-/// deferred until profiling demands it after dirty tracking lands).
+/// payload — every accessor delegates to `self.info`. Each sync overwrites
+/// `self.info` with a freshly-allocated [`ObservedStorageState`] from
+/// `Segment::storage_info`, so the `slots` Vec is reallocated every sync
+/// rather than reused. An allocation-free `observe_into(&mut self.info)`
+/// shape is deferred to the dirty-tracking follow-up (see
+/// `.tmp/followup-dirty-tracking.md`) — combined with dirty-only sync,
+/// the per-tick observed-storage count drops to the dirty set size, so
+/// the wasted reallocation only matters for entries that are actually
+/// changing.
 #[derive(Debug, Clone, Default)]
 pub struct StorageCacheEntry {
     info: ObservedStorageState,

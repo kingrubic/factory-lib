@@ -992,6 +992,11 @@ impl ClientServices {
     /// Syncs a single observed station's cache entry from the authoritative
     /// segment state. Used after `observe_station` so newly-observed stations
     /// get populated entries before the next tick.
+    ///
+    /// Mirrors [`sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// if the station is gone from the segment the just-created default
+    /// entry is dropped from both `entries` and `observed` so renderers
+    /// never see a phantom zero entry.
     pub fn sync_single_station(
         &mut self,
         universe: &Universe,
@@ -1007,7 +1012,10 @@ impl ClientServices {
             && cache.is_observed(station_id)
         {
             let entry = cache.get_or_create(station_id);
-            entry.sync_from_segment(station_id, &segment, tick);
+            if !entry.sync_from_segment(station_id, &segment, tick) {
+                cache.remove(station_id);
+                cache.unobserve(station_id);
+            }
         }
     }
 
@@ -1123,6 +1131,11 @@ impl ClientServices {
     /// Syncs a single observed router's cache entry from the authoritative
     /// segment state. Used after `observe_router` so newly-observed routers
     /// get populated entries before the next tick.
+    ///
+    /// Mirrors [`sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// if the router is gone from the segment (stale id, race against
+    /// removal) the just-created default entry is dropped from both
+    /// `entries` and `observed` so renderers never see a phantom zero entry.
     pub fn sync_single_router(
         &mut self,
         universe: &Universe,
@@ -1138,7 +1151,10 @@ impl ClientServices {
             && cache.is_observed(router_id)
         {
             let entry = cache.get_or_create(router_id);
-            entry.sync_from_segment(router_id, &segment, tick);
+            if !entry.sync_from_segment(router_id, &segment, tick) {
+                cache.remove(router_id);
+                cache.unobserve(router_id);
+            }
         }
     }
 
@@ -1254,6 +1270,11 @@ impl ClientServices {
     /// Syncs a single observed storage's cache entry from the authoritative
     /// segment state. Used after `observe_storage` so newly-observed storages
     /// get populated entries before the next tick.
+    ///
+    /// Mirrors [`sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// if the storage is gone from the segment the just-created default
+    /// entry is dropped from both `entries` and `observed` so renderers
+    /// never see a phantom zero entry.
     pub fn sync_single_storage(
         &mut self,
         universe: &Universe,
@@ -1269,7 +1290,10 @@ impl ClientServices {
             && cache.is_observed(storage_id)
         {
             let entry = cache.get_or_create(storage_id);
-            entry.sync_from_segment(storage_id, &segment, tick);
+            if !entry.sync_from_segment(storage_id, &segment, tick) {
+                cache.remove(storage_id);
+                cache.unobserve(storage_id);
+            }
         }
     }
 

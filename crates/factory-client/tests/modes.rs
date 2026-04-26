@@ -4414,3 +4414,206 @@ fn storage_cache_set_observation_populates_via_declarative_api() {
         .expect("entry populated by declarative set_observation");
     assert_eq!(entry.capacity(), 32);
 }
+
+/// `set_observation` with an empty router set against a segment that has
+/// existing observed routers must drain the cache for that segment. This
+/// exercises the `existing_routers` branch in `apply_observation_set` where
+/// `routers_by_segment.remove(&seg).unwrap_or_default()` returns the empty
+/// slice — it's the "switched camera, lost interest" code path.
+#[test]
+fn router_cache_set_observation_drains_to_empty() {
+    use factory_client::ObservationSet;
+    use factory_core::world::mutation::RouterSpec;
+    use factory_types::RouterId;
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    for _ in 0..2 {
+        host.client_view()
+            .mutate_segment(segment_id, |m| {
+                m.add_router(RouterSpec {
+                    priority_input_count: 1,
+                    rr_input_count: 0,
+                    priority_output_count: 1,
+                    rr_output_count: 0,
+                });
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    let router_a = RouterId::new(0);
+    let router_b = RouterId::new(1);
+    let world = host.sole_world().unwrap();
+
+    {
+        let mut obs = host.client_mut().observation_mut(world).unwrap();
+        obs.observe_router(segment_id, router_a);
+        obs.observe_router(segment_id, router_b);
+    }
+    assert_eq!(
+        host.render_view().observed_routers(segment_id).unwrap(),
+        &[router_a, router_b]
+    );
+
+    // Replace with the empty default — must drain everything.
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::default());
+
+    assert_eq!(
+        host.render_view()
+            .observed_routers(segment_id)
+            .unwrap_or(&[]),
+        &[] as &[RouterId],
+        "empty set_observation must drain all observed routers from existing-cache segments",
+    );
+    assert!(
+        host.render_view()
+            .router_cache(segment_id)
+            .map(|c| c.entry_count() == 0)
+            .unwrap_or(true),
+        "router cache entries must be dropped after drain-to-empty",
+    );
+}
+
+/// Storage equivalent of `router_cache_set_observation_drains_to_empty`.
+#[test]
+fn storage_cache_set_observation_drains_to_empty() {
+    use factory_client::ObservationSet;
+    use factory_core::world::mutation::StorageSpec;
+    use factory_types::StorageId;
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    for _ in 0..2 {
+        host.client_view()
+            .mutate_segment(segment_id, |m| {
+                m.add_storage(StorageSpec::new(8, cfg));
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    let storage_a = StorageId::new(0);
+    let storage_b = StorageId::new(1);
+    let world = host.sole_world().unwrap();
+
+    {
+        let mut obs = host.client_mut().observation_mut(world).unwrap();
+        obs.observe_storage(segment_id, storage_a);
+        obs.observe_storage(segment_id, storage_b);
+    }
+    assert_eq!(
+        host.render_view().observed_storages(segment_id).unwrap(),
+        &[storage_a, storage_b]
+    );
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .set_observation(&ObservationSet::default());
+
+    assert_eq!(
+        host.render_view()
+            .observed_storages(segment_id)
+            .unwrap_or(&[]),
+        &[] as &[StorageId],
+        "empty set_observation must drain all observed storages from existing-cache segments",
+    );
+    assert!(
+        host.render_view()
+            .storage_cache(segment_id)
+            .map(|c| c.entry_count() == 0)
+            .unwrap_or(true),
+        "storage cache entries must be dropped after drain-to-empty",
+    );
+}
+
+/// `observe_router` with a stale `RouterId` (one that doesn't exist in the
+/// segment) must not leave a phantom default cache entry behind. Pre-fix,
+/// `sync_single_router` discarded the `false` return from
+/// `sync_from_segment` and the just-created `Default` `RouterCacheEntry`
+/// stayed in the map — masquerading as a real router with zero connections.
+#[test]
+fn router_cache_observe_stale_id_does_not_create_phantom() {
+    use factory_types::RouterId;
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    let stale_id = RouterId::new(99);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_router(segment_id, stale_id);
+
+    assert!(
+        host.render_view()
+            .router_cache(segment_id)
+            .and_then(|c| c.get(stale_id))
+            .is_none(),
+        "stale router id must not produce a phantom default cache entry",
+    );
+    assert_eq!(
+        host.render_view()
+            .observed_routers(segment_id)
+            .unwrap_or(&[]),
+        &[] as &[RouterId],
+        "stale id must not remain in the observation set after sync_single_router prune",
+    );
+}
+
+/// Storage equivalent of `router_cache_observe_stale_id_does_not_create_phantom`.
+#[test]
+fn storage_cache_observe_stale_id_does_not_create_phantom() {
+    use factory_types::StorageId;
+
+    let mut host = ListenHost::new();
+    let segment = SegmentBuilder::new()
+        .build_for_world(host.universe(), host.universe().sole_world().unwrap());
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
+        .unwrap();
+
+    let stale_id = StorageId::new(42);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_storage(segment_id, stale_id);
+
+    assert!(
+        host.render_view()
+            .storage_cache(segment_id)
+            .and_then(|c| c.get(stale_id))
+            .is_none(),
+        "stale storage id must not produce a phantom default cache entry",
+    );
+    assert_eq!(
+        host.render_view()
+            .observed_storages(segment_id)
+            .unwrap_or(&[]),
+        &[] as &[StorageId],
+        "stale id must not remain in the observation set after sync_single_storage prune",
+    );
+}

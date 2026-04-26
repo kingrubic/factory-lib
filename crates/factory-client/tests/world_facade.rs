@@ -759,6 +759,87 @@ fn set_observation_skips_cross_world_refs() {
     );
 }
 
+/// Router equivalent of [`set_observation_skips_cross_world_refs`]: a
+/// `RouterRef` whose segment lives in world A, applied via world B's
+/// `observation_mut`, must be silently filtered. No router cache should be
+/// created for seg_a as a side effect of world B's apply.
+///
+/// (The `ObservationRef` facade doesn't expose `observed_routers` today, so
+/// the universe-scoped `render_view().router_cache(seg)` is the right
+/// observation here — the cross-world filter is verified by checking that
+/// no cache slot was materialized at all.)
+#[test]
+fn set_observation_skips_cross_world_router_refs() {
+    use factory_client::factory_core::world::mutation::RouterSpec;
+    let (mut client, world_a, world_b, seg_a, _seg_b) = two_world_client();
+
+    client
+        .world_mut(world_a)
+        .unwrap()
+        .mutate_segment(seg_a, |m| {
+            m.add_router(RouterSpec {
+                priority_input_count: 1,
+                rr_input_count: 0,
+                priority_output_count: 1,
+                rr_output_count: 0,
+            });
+        })
+        .unwrap()
+        .unwrap();
+
+    let router_a = RouterRef::new(seg_a, RouterId::new(0));
+
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .set_observation(&ObservationSet::with_routers(vec![router_a]));
+
+    assert!(
+        client.render_view().router_cache(seg_a).is_none(),
+        "cross-world apply on world B must not materialize a router cache for world A's segment"
+    );
+    assert_eq!(
+        client.render_view().observed_routers(seg_a).unwrap_or(&[]),
+        &[] as &[RouterId],
+        "world A's router observation must remain empty after world B's cross-world apply"
+    );
+}
+
+/// Storage equivalent of [`set_observation_skips_cross_world_refs`].
+#[test]
+fn set_observation_skips_cross_world_storage_refs() {
+    use factory_client::SlotLimitConfig;
+    use factory_client::factory_core::world::mutation::StorageSpec;
+    let (mut client, world_a, world_b, seg_a, _seg_b) = two_world_client();
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    client
+        .world_mut(world_a)
+        .unwrap()
+        .mutate_segment(seg_a, |m| {
+            m.add_storage(StorageSpec::new(8, cfg));
+        })
+        .unwrap()
+        .unwrap();
+
+    let storage_a = StorageRef::new(seg_a, StorageId::new(0));
+
+    client
+        .observation_mut(world_b)
+        .unwrap()
+        .set_observation(&ObservationSet::with_storages(vec![storage_a]));
+
+    assert!(
+        client.render_view().storage_cache(seg_a).is_none(),
+        "cross-world apply on world B must not materialize a storage cache for world A's segment"
+    );
+    assert_eq!(
+        client.render_view().observed_storages(seg_a).unwrap_or(&[]),
+        &[] as &[StorageId],
+        "world A's storage observation must remain empty after world B's cross-world apply"
+    );
+}
+
 #[test]
 fn extend_observation_adds_without_removing() {
     let (mut client, world, seg, seg1) = single_world_two_segments_two_factories();
