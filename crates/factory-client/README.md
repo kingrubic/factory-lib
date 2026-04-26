@@ -78,11 +78,10 @@ See [`docs/claude/client-integration.md`](../../docs/claude/client-integration.m
 
 | Type | Purpose |
 |---|---|
-| [`NetworkedClient`](src/lib.rs) | Top-level container: owns `SimHost` + `SimState` + `ClientServices` as three disjoint top-level fields. Drive via `process(ClientInput)` → `Vec<ClientOutput>`, or split-phase via `tick_sim()` + `apply_commits()` + `render_view()`. |
+| [`NetworkedClient`](src/lib.rs) | Top-level container: owns `SimHost` + `SimState` + `ClientServices` as three disjoint top-level fields. Drive via `process(ClientInput)` → `Vec<ClientOutput>`, or split-phase via `tick_sim()` + `sync_render_caches()` + `render_view()`. |
 | `SimState` | Sim-only state (request bookkeeping, scheduled mutations, state machine). Owned by `NetworkedClient`. Disjoint from `ClientServices` so Phase 1 (sim advance) doesn't touch render caches. |
-| `ClientServices` | Per-segment / per-world render caches. Mutated only in Phase 2 (`apply_commits`) and Phase 3 read via `render_view()`. |
+| `ClientServices` | Per-segment / per-world render caches. Mutated only in Phase 2 (`sync_render_caches`) and Phase 3 read via `render_view()`. |
 | `RenderView<'a>` | `&self`-flavoured Phase 3 facade returned by `client.render_view()` — disjoint from sim advance / cache sync. |
-| `CommitBatch` / `SimTickResult` | Phase 1 output: per-segment / per-world commits a renderer needs to learn about, plus per-tick `ClientOutput` events. |
 | `ClientView<'a>` | Transient `{ &mut Universe, &mut ClientServices }` bundle used by single-segment cache-sync paths (e.g. `mutate_segment`). The full three-phase tick path bypasses this. |
 | `ClientWorldRef` / `ClientWorldMut` | Per-world facades reached from `client.world(w)` / `client.world_mut(w)`. Deref to core `WorldRef` / `WorldMut` for session-scope queries. |
 | `ObservationRef` / `ObservationMut` | Per-world observation facades reached from `client.observation(w)` / `client.observation_mut(w)`. Deliberately decoupled from mutation. |

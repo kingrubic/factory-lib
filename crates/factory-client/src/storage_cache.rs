@@ -8,7 +8,7 @@
 //!
 //! Populated via [`SyncFromSegment`] dispatch from
 //! [`crate::EntityCache::sync_from_segment`], called by
-//! [`crate::ClientServices::sync_storages`] during Phase 2 (`apply_commits`)
+//! [`crate::ClientServices::sync_storages`] during Phase 2 (`sync_render_caches`)
 //! for every observed storage. Observation gates sync — unobserved storages
 //! incur zero memory and zero per-tick cost.
 

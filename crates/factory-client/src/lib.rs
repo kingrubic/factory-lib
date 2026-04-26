@@ -8,7 +8,7 @@
 //!
 //! The tick path is split into three phases with disjoint borrow shapes:
 //! - [`NetworkedClient::tick_sim`] — Phase 1, advances `&mut Universe + &mut SimState`.
-//! - [`NetworkedClient::apply_commits`] — Phase 2, syncs `&Universe + &mut SimState + &mut ClientServices`.
+//! - [`NetworkedClient::sync_render_caches`] — Phase 2, syncs `&Universe + &mut SimState + &mut ClientServices`.
 //! - [`NetworkedClient::render_view`] — Phase 3, returns a `&self` view.
 //!
 //! # Two Modes of Operation
@@ -93,7 +93,6 @@
 mod active_power_buffer_cache;
 mod belt_cache;
 mod buffer_cache;
-mod commit_batch;
 mod entity_cache;
 mod factory_cache;
 mod fluid_buffer_cache;
@@ -110,7 +109,6 @@ mod world_mutations;
 
 pub use active_power_buffer_cache::ActivePowerBufferCacheEntry;
 pub use belt_cache::{BeltCacheEntry, DisplayAt, LocalBeltCache};
-pub use commit_batch::{CommitBatch, SimTickResult};
 pub use entity_cache::{EntityCache, SyncFromSegment, SyncFromWorldRef};
 pub use factory_cache::FactoryCacheEntry;
 pub use fluid_buffer_cache::FluidBufferCacheEntry;
@@ -369,7 +367,7 @@ pub struct SimState {
 
 /// Owns a [`SimHost`](factory_core::SimHost) + [`SimState`] + [`ClientServices`]
 /// as three disjoint top-level fields. This shape lets [`Self::tick_sim`] (sim
-/// advance) and [`Self::apply_commits`] (cache sync) hold disjoint `&mut`
+/// advance) and [`Self::sync_render_caches`] (cache sync) hold disjoint `&mut`
 /// borrows, and lets render code hold `&ClientServices` via [`Self::render_view`].
 pub struct NetworkedClient {
     host: factory_core::SimHost,
@@ -383,7 +381,7 @@ pub struct NetworkedClient {
 /// [`ClientView::apply_commit_cache_effects`]).
 ///
 /// The full three-phase tick path lives on [`NetworkedClient::tick_sim`] /
-/// [`NetworkedClient::apply_commits`] and bypasses `ClientView` entirely.
+/// [`NetworkedClient::sync_render_caches`] and bypasses `ClientView` entirely.
 /// Constructed by [`NetworkedClient::view_mut`] and by
 /// `factory-host::ListenHost::client_view`.
 pub struct ClientView<'a> {
@@ -463,7 +461,7 @@ impl NetworkedClient {
 
     /// Phase 3 (render reads): returns a `&self`-flavoured view over the
     /// render caches for the rendering layer. Disjoint from
-    /// [`Self::tick_sim`] / [`Self::apply_commits`] (both `&mut self`),
+    /// [`Self::tick_sim`] / [`Self::sync_render_caches`] (both `&mut self`),
     /// so the borrow checker statically prevents rendering from racing
     /// with sim advance or cache sync.
     ///
@@ -498,26 +496,21 @@ impl NetworkedClient {
     }
 
     /// Phase 1 (sim advance): drain mutations scheduled at the next tick
-    /// boundary, run `Universe::run`, and collect everything the render
-    /// caches need to learn about into a [`CommitBatch`]. Does **not** touch
-    /// [`ClientServices`] — apply the returned batch via
-    /// [`Self::apply_commits`] to sync caches.
-    pub fn tick_sim(&mut self) -> SimTickResult<ClientOutput> {
+    /// boundary, run `Universe::run`, and return per-tick wire outputs.
+    /// Does **not** touch [`ClientServices`] — call
+    /// [`Self::sync_render_caches`] afterwards to push segment-level dirty
+    /// bitmap state into the render caches.
+    pub fn tick_sim(&mut self) -> Vec<ClientOutput> {
         if !matches!(self.sim_state.state, ClientState::Running) {
-            return SimTickResult {
-                commits: CommitBatch::default(),
-                outputs: vec![],
-            };
+            return vec![];
         }
 
-        let mut batch = CommitBatch::default();
         mutation_pump::apply_scheduled_mutations_impl(
             self.host.universe_mut(),
             &mut self.sim_state.requests.scheduled_mutations,
             &mut self.sim_state.requests.handle_mappings,
             &mut self.sim_state.requests.handle_mapping_apply_ticks,
             &mut self.sim_state.requests.request_to_handle,
-            &mut batch,
         );
         // Power-topology ops apply in the same pre-tick slot as segment
         // mutations. Segment mutations first so connect/disconnect ops
@@ -527,7 +520,6 @@ impl NetworkedClient {
             self.host.universe_mut(),
             &mut self.sim_state.requests.scheduled_power_topology,
             &mut self.sim_state.requests.request_to_handle,
-            &mut batch,
         );
 
         let world_run_span =
@@ -536,25 +528,22 @@ impl NetworkedClient {
         world_run_span.exit();
 
         let tick = self.host.universe().current_tick();
-        SimTickResult {
-            commits: batch,
-            outputs: vec![ClientOutput::TickCompleted { tick }],
-        }
+        vec![ClientOutput::TickCompleted { tick }]
     }
 
-    /// Phase 2 (apply commits): walk the [`CommitBatch`] produced by
-    /// [`Self::tick_sim`] and sync the render caches. Borrows
-    /// `&Universe + &mut SimState + &mut ClientServices` — disjoint from the
-    /// Phase-1 `&mut Universe + &mut SimState` shape.
+    /// Phase 2 (sync render caches): walk segment dirty + removed bitmaps
+    /// (set during Phase 1) plus post-tick executed/satisfaction state, and
+    /// push the deltas into the render caches. Borrows `&Universe + &mut
+    /// SimState + &mut ClientServices` — disjoint from the Phase-1
+    /// `&mut Universe + &mut SimState` shape.
     ///
     /// Phase 2 holds `&Universe` at the borrow level, but each per-segment
     /// sync briefly acquires the segment's `Arc<Mutex<Segment>>` via
-    /// interior mutability (factory / fluid-buffer cache resync, post-tick
-    /// `sync_entities`). Future MT designs must serialize Phase 2 against
-    /// any other path that holds the same segment lock.
-    pub fn apply_commits(&mut self, batch: CommitBatch) {
+    /// interior mutability (dirty-bitmap walks, factory / fluid-buffer cache
+    /// resync, post-tick `sync_entities`). Future MT designs must serialize
+    /// Phase 2 against any other path that holds the same segment lock.
+    pub fn sync_render_caches(&mut self) {
         let universe = self.host.universe();
-        mutation_pump::apply_commit_batch(universe, &mut self.services, &batch);
         post_tick_sync(universe, &mut self.sim_state, &mut self.services);
     }
 
@@ -865,9 +854,9 @@ impl NetworkedClient {
     /// Only works when state is `Running`. Returns `TickCompleted` output.
     /// Does not produce `SendTickAck` since there is no server.
     pub fn tick(&mut self) -> Vec<ClientOutput> {
-        let result = self.tick_sim();
-        self.apply_commits(result.commits);
-        result.outputs
+        let outputs = self.tick_sim();
+        self.sync_render_caches();
+        outputs
     }
 
     // === Direct Segment/Network Management (Offline Mode) ===
@@ -1396,11 +1385,8 @@ impl NetworkedClient {
         // before running the tick. Carried through today but not wired.
         let _ = incoming_flights;
 
-        let SimTickResult {
-            commits,
-            outputs: mut tick_outputs,
-        } = self.tick_sim();
-        self.apply_commits(commits);
+        let mut tick_outputs = self.tick_sim();
+        self.sync_render_caches();
         let mut outputs: Vec<ClientOutput> = Vec::new();
         outputs.append(&mut tick_outputs);
 
@@ -1554,8 +1540,8 @@ impl<'a> ClientView<'a> {
 /// Phase 2 post-apply sync: refresh caches whose state is not driven by
 /// individual [`CommitResult`]s but by whole-universe end-of-tick state
 /// (per-segment entity sync + per-world APB / fluid-network-pool sync).
-/// Called from [`NetworkedClient::apply_commits`] and
-/// `factory_host::ListenHost::apply_commits` after the per-commit cache
+/// Called from [`NetworkedClient::sync_render_caches`] and
+/// `factory_host::ListenHost::sync_render_caches` after the per-commit cache
 /// effects have been applied.
 ///
 /// Borrows `&Universe + &mut SimState + &mut ClientServices`. `&mut SimState`
@@ -1571,6 +1557,10 @@ pub(crate) fn post_tick_sync(
         if let Some(segment_arc) = universe.segment(segment_id) {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             let tick = segment.current_tick();
+            // Process bitmap-driven mutation-time deltas (dirty + removed)
+            // first, then post-tick execution/satisfaction state. Both share
+            // the same per-segment lock cycle.
+            services.apply_dirty_caches(universe, &segment, tick);
             services.sync_entities(&mut segment, tick);
         }
     }

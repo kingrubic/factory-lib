@@ -85,8 +85,8 @@ use factory_client::factory_core::world::mutation::{
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, Universe, WorldCountError};
 use factory_client::{
-    ActivePowerBufferCacheEntry, ClientView, ClientWorldMut, CommitBatch, EntityCache,
-    LocalBeltCache, NetworkedClient, SimTickResult,
+    ActivePowerBufferCacheEntry, ClientView, ClientWorldMut, EntityCache, LocalBeltCache,
+    NetworkedClient,
 };
 use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationRequest};
 use factory_protocol::power_topology::{
@@ -465,15 +465,14 @@ impl ListenHost {
     ///    `RejectMutation`, `SendUniverseSnapshot` for resync requests)
     ///    are collected into the same buffer as the tick outputs.
     /// 3. **Run the server tick** via `ServerView::force_tick` with
-    ///    cache-sink closures that push owned `CommitResult` clones
-    ///    directly into a [`factory_client::CommitBatch`]. The sinks cannot
-    ///    touch `&mut Universe` while the server holds it, hence the
-    ///    intermediate batch.
-    /// 4. **Apply the batch** via [`Self::apply_commits`], which forwards
-    ///    to [`factory_client::NetworkedClient::apply_commits`]. This
-    ///    walks segment + power-topology commits, then runs post-tick
-    ///    cache sync (APBs, fluid network pools). No local `Universe::run`
-    ///    — the server already ran it in step 3.
+    ///    no-op cache-sink closures — render-cache sync is bitmap-driven
+    ///    now (each commit sets bits in `segment.sync_dirty_*` /
+    ///    `sync_removed_*`, which Phase 2 reads).
+    /// 4. **Sync render caches** via [`Self::sync_render_caches`], which
+    ///    walks segment dirty + removed bitmaps, post-tick executed /
+    ///    satisfaction state, and runs iterate-all sync for APBs + fluid
+    ///    network pools. No local `Universe::run` — the server already
+    ///    ran it in step 3.
     /// 5. **Translate server outputs** addressed to the local client
     ///    into `LocalClientEvent`s and return them.
     ///
@@ -486,17 +485,17 @@ impl ListenHost {
     /// universe. Tests that need to observe resync flow should use
     /// [`server_view`](Self::server_view) directly.
     pub fn tick(&mut self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
-        let result = self.tick_sim(inputs);
-        self.apply_commits(result.commits);
-        result.outputs
+        let outputs = self.tick_sim(inputs);
+        self.sync_render_caches();
+        outputs
     }
 
     /// Phase 1 (sim advance): run the authoritative server tick over the
-    /// shared `Universe`, collect every cache-relevant effect into a
-    /// [`CommitBatch`], and translate the produced server outputs into
+    /// shared `Universe` and translate the produced server outputs into
     /// [`LocalClientEvent`]s. Does **not** touch [`factory_client::ClientServices`]
-    /// — apply the returned batch via [`Self::apply_commits`] to sync caches.
-    pub fn tick_sim(&mut self, inputs: Vec<LocalClientRequest>) -> SimTickResult<LocalClientEvent> {
+    /// — call [`Self::sync_render_caches`] afterwards to push the
+    /// segment-level dirty bitmap state into the render caches.
+    pub fn tick_sim(&mut self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
         // Step 1: stamp liveness for the local client so the liveness
         // timeout never fires on the in-process participant.
         let current = self.client.universe().current_tick();
@@ -538,41 +537,25 @@ impl ListenHost {
             server_out.extend(input_outputs);
         }
 
-        // Step 3: run the authoritative tick. Sinks push directly into the
-        // CommitBatch — the same shape Phase 2 consumes.
-        //
-        // The `commit.clone()` and `factories.to_vec()` are structural: the
-        // server holds `&mut Universe` for the duration of `force_tick`, so
-        // the sinks receive `&CommitResult` / `&[FactoryRef]` and must own
-        // the data to push it into the batch consumed after `force_tick`
-        // returns. Don't try to remove the clones without restructuring the
-        // sink ownership model.
-        let mut batch = CommitBatch::default();
+        // Step 3: run the authoritative tick. Sinks are no-ops because
+        // cache sync is bitmap-driven now; the server outputs translated
+        // below carry every wire-protocol artifact (id_mappings, item
+        // loss, etc.) the local client needs.
         {
             let mut view = ServerView::new(self.client.host_mut().universe_mut(), &mut self.server);
-            let tick_outputs = view.force_tick(
-                &mut |segment_id, commit| {
-                    batch.segment_commits.push((segment_id, commit.clone()));
-                },
-                &mut |world_id, factories| {
-                    batch
-                        .power_topology_commits
-                        .push((world_id, factories.to_vec()));
-                },
-            );
+            let tick_outputs = view.force_tick(&mut |_segment_id, _commit| {}, &mut |_, _| {});
             server_out.extend(tick_outputs);
         }
 
-        SimTickResult {
-            commits: batch,
-            outputs: translate_server_outputs(server_out),
-        }
+        translate_server_outputs(server_out)
     }
 
-    /// Phase 2 (apply commits): walk the [`CommitBatch`] produced by
-    /// [`Self::tick_sim`] and sync the render caches.
-    pub fn apply_commits(&mut self, batch: CommitBatch) {
-        self.client.apply_commits(batch);
+    /// Phase 2: walk segment dirty/removed bitmaps + post-tick executed
+    /// state and sync the render caches. Borrows `&Universe + &mut
+    /// SimState + &mut ClientServices` — disjoint from Phase 1's
+    /// `&mut Universe + &mut SimState + &mut ServerSubsystem`.
+    pub fn sync_render_caches(&mut self) {
+        self.client.sync_render_caches();
     }
 
     /// Returns disjoint `&mut` borrows of the four top-level pieces. Used by

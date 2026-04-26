@@ -119,7 +119,7 @@ loop {
     }
 
     // Render with interpolation. `render_view()` is `&self`-clean —
-    // disjoint from `tick_sim`/`apply_commits`, so the borrow checker
+    // disjoint from `tick_sim`/`sync_render_caches`, so the borrow checker
     // statically prevents rendering from racing with sim advance.
     let render = RenderTick::new(client.current_tick(), frame_fraction);
     let mut scratch: Vec<u32> = Vec::new();

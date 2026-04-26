@@ -606,8 +606,85 @@ impl ClientServices {
     /// over `dirty_factories_bitmap` hits both caches per id) — fluid
     /// buffers piggyback on the factory dirty signal because they're keyed
     /// by `FactoryId`.
-    pub(crate) fn apply_dirty_caches(&mut self, segment: &Segment, tick: Ticks) {
+    pub(crate) fn apply_dirty_caches(
+        &mut self,
+        universe: &Universe,
+        segment: &Segment,
+        tick: Ticks,
+    ) {
         let segment_id = segment.id();
+
+        // --- Removals (must precede dirty resyncs) ---
+        // Tombstoned entities can't be resynced — their generation is bumped,
+        // their slot may be reused, and reading them as "alive" yields ghost
+        // state. Walk the `sync_removed_*` bitmaps first and unobserve every
+        // affected id from each cache. Same pattern as
+        // `mutation_pump::prune_commit_caches` but driven by per-segment
+        // bitmaps rather than `CommitResult.removed_*` vectors.
+        //
+        // Note: tanks (`removed_tanks`) and fluid_nodes (`removed_fluid_nodes`)
+        // don't have segment-side removal bitmaps yet (their arenas use
+        // different shapes); those still flow through the legacy
+        // CommitResult-driven `prune_commit_caches`. Once tank/fluid_node
+        // arenas grow `len()` accessors, their bitmaps can join here.
+        let removed_factories = segment.removed_factories_bitmap();
+        if removed_factories.any() {
+            for idx in removed_factories.iter_set_bits() {
+                let id = FactoryId::new(idx as u16);
+                self.unobserve_factory(segment_id, id);
+                // SegmentBufferCache holds CachedFactoryBufferIds (input/output
+                // connection-buffer IDs per factory). The factory is gone —
+                // drop its entry so a recycled slot can't read stale buffer
+                // refs. Mirrors `prune_commit_caches`'s legacy invalidation
+                // path.
+                self.invalidate_factory_buffer_cache(segment_id, id);
+            }
+            if let Some(cache) = self.factory_caches.get_mut(&segment_id) {
+                cache.cleanup_stale();
+            }
+            if let Some(cache) = self.fluid_buffer_caches.get_mut(&segment_id) {
+                cache.cleanup_stale();
+            }
+        }
+        let removed_routers = segment.removed_routers_bitmap();
+        if removed_routers.any() {
+            for idx in removed_routers.iter_set_bits() {
+                self.unobserve_router(segment_id, RouterId::new(idx as u16));
+            }
+        }
+        let removed_storages = segment.removed_storages_bitmap();
+        if removed_storages.any() {
+            for idx in removed_storages.iter_set_bits() {
+                self.unobserve_storage(segment_id, StorageId::new(idx as u16));
+            }
+        }
+        let removed_stations = segment.removed_stations_bitmap();
+        if removed_stations.any() {
+            for idx in removed_stations.iter_set_bits() {
+                self.unobserve_station(segment_id, StationId::new(idx as u16));
+            }
+        }
+        let removed_belts = segment.removed_belts_bitmap();
+        if removed_belts.any() {
+            for idx in removed_belts.iter_set_bits() {
+                self.unobserve_belt(segment_id, BeltId::new(idx as u16));
+            }
+        }
+        let removed_tanks = segment.removed_tanks_bitmap();
+        if removed_tanks.any()
+            && let Some(world_id) = universe.world_for_segment(segment_id)
+        {
+            // Tanks live on segments but are observed per world
+            // (FluidNetworkPoolCache is keyed by WorldId). Look up the
+            // owning world once.
+            for idx in removed_tanks.iter_set_bits() {
+                let tank_ref = factory_types::FluidTankRef::new(
+                    segment_id,
+                    factory_types::FluidTankId::new(idx as u16),
+                );
+                self.unobserve_fluid_tank(world_id, tank_ref);
+            }
+        }
 
         // --- Factory + fluid-buffer (fused single pass) ---
         let dirty_factories = segment.dirty_factories_bitmap();
@@ -615,11 +692,14 @@ impl ClientServices {
             let Self {
                 factory_caches,
                 fluid_buffer_caches,
+                buffer_caches,
                 ..
             } = self;
             let mut factory_cache = factory_caches.get_mut(&segment_id);
             let mut fluid_cache = fluid_buffer_caches.get_mut(&segment_id);
-            if factory_cache.is_some() || fluid_cache.is_some() {
+            let mut buffer_cache = buffer_caches.get_mut(&segment_id);
+            if factory_cache.is_some() || fluid_cache.is_some() || buffer_cache.is_some() {
+                let factory_arrays = segment.factory_arrays();
                 for idx in dirty_factories.iter_set_bits() {
                     let id = FactoryId::new(idx as u16);
                     if let Some(cache) = factory_cache.as_deref_mut()
@@ -639,6 +719,19 @@ impl ClientServices {
                             cache.remove(id);
                             cache.unobserve(id);
                         }
+                    }
+                    // Invalidate the cached connection-buffer IDs only when
+                    // they actually differ from the segment's current IDs.
+                    // Recipe resize is the only mutation that changes buffer
+                    // IDs (push/pull leave them intact), so the comparison
+                    // is the cheap way to skip invalidation on the common
+                    // dirty causes (push/pull) while still catching resize.
+                    if let Some(cache) = buffer_cache.as_deref_mut()
+                        && let Some(cached) = cache.get(id)
+                        && (cached.inputs.as_slice() != factory_arrays.input_buffer_ids(id)
+                            || cached.outputs.as_slice() != factory_arrays.output_buffer_ids(id))
+                    {
+                        cache.invalidate(id);
                     }
                 }
             }
@@ -687,6 +780,30 @@ impl ClientServices {
                 }
             }
             cache.sync_dirty_from_segment(segment, tick);
+        }
+
+        // --- Belts (mutation-time) ---
+        // Distinct from `sync_executed_belts` (which fires at tick-end via
+        // `sync_entities`). `sync_dirty_belts` covers structural changes
+        // applied between ticks (add edge, extend / shrink, reconnect,
+        // non-cascade endpoint disconnect) so renderers see them this frame
+        // instead of waiting for the next tick's execution.
+        let dirty_belts = segment.dirty_belts_bitmap();
+        if dirty_belts.any()
+            && let Some(observed) = self.belt_observations.get(&segment_id)
+            && !observed.is_empty()
+        {
+            let belt_cache = self.belt_caches.entry(segment_id).or_default();
+            let belts = segment.belts();
+            for idx in dirty_belts.iter_set_bits() {
+                let belt_id = BeltId::new(idx as u16);
+                if observed.binary_search(&belt_id).is_err() {
+                    continue;
+                }
+                if let Some(belt) = belts.get(idx) {
+                    belt_cache.sync(belt_id, belt, tick);
+                }
+            }
         }
     }
 

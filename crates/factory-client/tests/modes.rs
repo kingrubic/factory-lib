@@ -3500,7 +3500,7 @@ fn tick_sim_does_not_mutate_services_caches() {
         .map(|e| e.sync_tick());
 
     // Phase 1 only: must not mutate any cache state.
-    let result = host.tick_sim(vec![]);
+    let _outputs = host.tick_sim(vec![]);
 
     let belt_count_after = host.client().services().belt_cache_count();
     let factory_count_after = host.client().services().factory_cache_count();
@@ -3532,11 +3532,11 @@ fn tick_sim_does_not_mutate_services_caches() {
         "tick_sim must not advance factory cache sync_tick"
     );
 
-    // Drain the batch so the host doesn't end the test mid-phase.
-    host.apply_commits(result.commits);
+    // Run Phase 2 so the host doesn't end the test mid-phase.
+    host.sync_render_caches();
 }
 
-/// The convenience `tick(...)` wrapper is implemented as `tick_sim` + `apply_commits`.
+/// The convenience `tick(...)` wrapper is implemented as `tick_sim` + `sync_render_caches`.
 /// If that ever drifts (e.g. an extra step gets snuck into `tick`), driving two
 /// identical hosts down the two paths must still produce bit-identical post-state.
 /// Catches accidental divergence between the convenience API and the explicit
@@ -3570,14 +3570,14 @@ fn manual_phases_match_convenience_tick() {
         // Path A: convenience wrapper.
         let _events_a = host_a.tick(vec![]);
         // Path B: explicit phase split.
-        let result_b = host_b.tick_sim(vec![]);
-        host_b.apply_commits(result_b.commits);
+        let _events_b = host_b.tick_sim(vec![]);
+        host_b.sync_render_caches();
     }
 
     assert_eq!(
         host_a.universe().state_hash(),
         host_b.universe().state_hash(),
-        "explicit tick_sim + apply_commits must produce identical universe state to tick()"
+        "explicit tick_sim + sync_render_caches must produce identical universe state to tick()"
     );
     assert_eq!(
         host_a.client().services().belt_cache_count(),

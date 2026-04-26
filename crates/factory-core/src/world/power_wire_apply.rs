@@ -110,6 +110,15 @@ pub fn apply_power_topology_ops(
         }
     }
 
+    // Note: we deliberately do NOT mark `result.affected_factories` dirty
+    // in their segments here. The next tick's power phase
+    // (`World::wake_and_collect_power_changes`) recomputes satisfactions
+    // on the new topology and sets either `sync_satisfaction_changed`
+    // (for factories whose satisfaction state shifted) or wakes the
+    // factory (which sets `sync_executed_factories` after run()). Both
+    // bitmaps are consumed by `sync_entities` post-tick, so the cache
+    // sees the post-topology state by the next sync without an extra
+    // dirty-mark hop.
     result
 }
 

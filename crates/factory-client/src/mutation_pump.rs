@@ -1,11 +1,12 @@
 //! Tick-pump free functions operating on disjoint borrows.
 //!
 //! [`apply_scheduled_mutations_impl`] and [`apply_scheduled_power_topology_impl`]
-//! are Phase-1 pumps: they advance `&mut Universe` and push the resulting
-//! commits into a [`CommitBatch`] without touching [`ClientServices`] — the
-//! render caches stay readable during sim advance. Phase-2 application of
-//! those commits runs via [`apply_commit_batch`] (or `apply_commit_cache_effects_impl`
-//! for single-mutation flows), which borrows `&Universe + &mut ClientServices`.
+//! are Phase-1 pumps: they advance `&mut Universe` and discard the resulting
+//! `CommitResult` after extracting cross-batch id mappings — render-cache
+//! sync is bitmap-driven now (Phase 2 reads `segment.sync_dirty_*` and
+//! `sync_removed_*`). Single-mutation cache-sync flows still use
+//! [`apply_commit_cache_effects_impl`] for same-frame coherency outside the
+//! tick pipeline.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -20,7 +21,6 @@ use factory_protocol::power_topology::PowerTopologyScheduled;
 use factory_protocol::resolver::resolve_cross_batch_refs;
 use factory_types::{FluidTankRef, SegmentId, Ticks};
 
-use crate::commit_batch::CommitBatch;
 use crate::services::ClientServices;
 
 /// Prune render caches in response to a `CommitResult`: removes cache entries
@@ -152,23 +152,7 @@ pub(crate) fn apply_dirty_segment_effects(
     };
     let segment = segment_arc.lock().expect("segment lock poisoned");
     let tick = segment.current_tick();
-    services.apply_dirty_caches(&segment, tick);
-}
-
-/// Phase 2: apply a [`CommitBatch`] to the render caches. Borrows
-/// `&Universe + &mut ClientServices` — disjoint from the Phase 1 sim-advance
-/// borrow shape (`&mut Universe + &mut SimState`).
-pub(crate) fn apply_commit_batch(
-    universe: &Universe,
-    services: &mut ClientServices,
-    batch: &CommitBatch,
-) {
-    for (segment_id, commit) in &batch.segment_commits {
-        apply_commit_cache_effects_impl(universe, services, *segment_id, commit);
-    }
-    for (world_id, factories) in &batch.power_topology_commits {
-        services.sync_factory_caches_batch(universe, *world_id, factories);
-    }
+    services.apply_dirty_caches(universe, &segment, tick);
 }
 
 /// Drop entries from `handle_mappings` whose `apply_at_tick +
@@ -243,7 +227,6 @@ pub(crate) fn apply_scheduled_mutations_impl(
     handle_mappings: &mut HashMap<ScheduledMutationHandle, IdMappings>,
     apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
-    batch: &mut CommitBatch,
 ) {
     let apply_tick = universe.current_tick() + 1;
 
@@ -344,7 +327,11 @@ pub(crate) fn apply_scheduled_mutations_impl(
                 let id_mappings = factory_protocol::mutation::build_id_mappings(&commit);
                 handle_mappings.insert(handle, id_mappings);
                 apply_ticks.insert(handle, apply_tick);
-                batch.segment_commits.push((segment_id, commit));
+                // The full CommitResult is no longer collected — cache
+                // sync is bitmap-driven via segment.sync_dirty_* /
+                // sync_removed_*. The `id_mappings` extracted above is
+                // the only piece downstream wire-protocol code needs.
+                let _ = (segment_id, commit);
             }
             Some(Err(cf)) => {
                 // Partial commit: some ops committed, others failed.
@@ -359,7 +346,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
                 let id_mappings = factory_protocol::mutation::build_id_mappings(&cf.partial_result);
                 handle_mappings.insert(handle, id_mappings);
                 apply_ticks.insert(handle, apply_tick);
-                batch.segment_commits.push((segment_id, cf.partial_result));
+                let _ = (segment_id, cf.partial_result);
             }
             None => {
                 tracing::warn!(
@@ -381,7 +368,6 @@ pub(crate) fn apply_scheduled_power_topology_impl(
     universe: &mut Universe,
     scheduled: &mut BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
-    batch: &mut CommitBatch,
 ) {
     let apply_tick = universe.current_tick() + 1;
     let requests = drain_due_scheduled(scheduled, apply_tick, "power-topology requests");
@@ -408,11 +394,9 @@ pub(crate) fn apply_scheduled_power_topology_impl(
             apply_tick,
             result.op_failures.len(),
         );
-        if !result.affected_factories.is_empty() {
-            batch
-                .power_topology_commits
-                .push((req.world_id, result.affected_factories));
-        }
+        // No batch push: power-topology effects propagate through the
+        // segment-level dirty bitmap (sync_satisfaction_changed during
+        // next tick's power phase) — see step 3 of the cleanup plan.
     }
 }
 

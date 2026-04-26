@@ -19,9 +19,9 @@ use crate::utils::{TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, GlobalPosition,
-    PowerNetworkId, ResearchTypeId, RouterId, SegmentId, StationId, StationRef, StationSlotId,
-    StorageId, Ticks, TransportCostConfigId, TransportMode,
+    BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, FluidTankId,
+    GlobalPosition, PowerNetworkId, ResearchTypeId, RouterId, SegmentId, StationId, StationRef,
+    StationSlotId, StorageId, Ticks, TransportCostConfigId, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -377,6 +377,46 @@ pub struct Segment {
     /// `prepare_sync_bitmaps`, cleared in `clear_dirty_bitmaps`).
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_dirty_stations: PackedBitmap,
+    /// Belts whose mutation-time state changed (add, extend/shrink, reconnect,
+    /// non-cascade endpoint disconnect) — dirty signal for the client belt
+    /// cache. Disjoint from `sync_executed_belts` (which is the execution
+    /// dispatch table populated by `run()`); the two cover different windows:
+    /// `sync_dirty_belts` for between-tick mutations that the cache should
+    /// see immediately, `sync_executed_belts` for execution-time item-flow
+    /// updates. Same lifecycle as `sync_dirty_routers / _storages /
+    /// _stations` (resize-only in `prepare_sync_bitmaps`, cleared in
+    /// `clear_dirty_bitmaps`).
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_dirty_belts: PackedBitmap,
+
+    /// Factories tombstoned (removed) this tick — dirty signal for the client
+    /// to prune cache entries before walking the dirty bitmaps. Same lifecycle
+    /// as `sync_dirty_*` (resize-only in `prepare_sync_bitmaps`, cleared in
+    /// `clear_dirty_bitmaps`). Set by mutation paths that tombstone factory
+    /// slots; consumed by `factory-client` cache pruning.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_removed_factories: PackedBitmap,
+    /// Routers tombstoned this tick. Same lifecycle as `sync_removed_factories`.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_removed_routers: PackedBitmap,
+    /// Storages tombstoned this tick. Same lifecycle as `sync_removed_factories`.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_removed_storages: PackedBitmap,
+    /// Stations tombstoned this tick. Same lifecycle as `sync_removed_factories`.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_removed_stations: PackedBitmap,
+    /// Belts tombstoned this tick. Same lifecycle as `sync_removed_factories`.
+    /// Set by both direct belt removal and cascade removals from removed
+    /// factories / routers / storages / stations / fluid nodes.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_removed_belts: PackedBitmap,
+    /// Fluid tanks tombstoned this tick. Same lifecycle as
+    /// `sync_removed_factories`. Consumed by the client's fluid-tank cache
+    /// pruning so a stale `FluidTankRef` in the per-world observed-tanks
+    /// list can't silently observe the next tank allocated in the freed
+    /// slot.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_removed_tanks: PackedBitmap,
 
     // === Compiled Execution State ===
     /// State for compiled (mega-factory) execution mode.
@@ -606,6 +646,16 @@ impl Segment {
             // Stations are added post-construction via mutations; bitmap
             // grows in `prepare_sync_bitmaps()` to match the latest count.
             sync_dirty_stations: PackedBitmap::new(0),
+            sync_dirty_belts: PackedBitmap::new(belt_count),
+            sync_removed_factories: PackedBitmap::new(factory_count),
+            sync_removed_routers: PackedBitmap::new(router_count),
+            sync_removed_storages: PackedBitmap::new(storage_count),
+            sync_removed_stations: PackedBitmap::new(0),
+            sync_removed_belts: PackedBitmap::new(belt_count),
+            // Tanks are added post-construction via mutations; bitmap grows
+            // in `prepare_sync_bitmaps()` and via `mark_tank_removed`'s
+            // defensive resize.
+            sync_removed_tanks: PackedBitmap::new(0),
             // Compiled execution state (starts in interpreted mode)
             compiled_state: None,
         };
@@ -1777,6 +1827,17 @@ impl Segment {
         self.sync_dirty_storages.resize(self.storages.len());
         self.sync_dirty_stations
             .resize(self.drone_state.station_arrays().len());
+        self.sync_dirty_belts.resize(self.belt_sleep_arrays.len());
+        // Removed bitmaps share the dirty lifecycle: resize without clearing
+        // so removals queued between ticks survive into `sync_entities`.
+        self.sync_removed_factories
+            .resize(self.factory_arrays.len());
+        self.sync_removed_routers.resize(self.router_arrays.len());
+        self.sync_removed_storages.resize(self.storages.len());
+        self.sync_removed_stations
+            .resize(self.drone_state.station_arrays().len());
+        self.sync_removed_belts.resize(self.belt_sleep_arrays.len());
+        self.sync_removed_tanks.resize(self.fluid_tanks.len());
     }
 
     /// Clears the per-tick dirty bitmaps for routers / storages / stations.
@@ -1791,6 +1852,13 @@ impl Segment {
         self.sync_dirty_routers.clear();
         self.sync_dirty_storages.clear();
         self.sync_dirty_stations.clear();
+        self.sync_dirty_belts.clear();
+        self.sync_removed_factories.clear();
+        self.sync_removed_routers.clear();
+        self.sync_removed_storages.clear();
+        self.sync_removed_stations.clear();
+        self.sync_removed_belts.clear();
+        self.sync_removed_tanks.clear();
     }
 
     /// Process factory timed wakes into the sync bitmap.
@@ -1892,6 +1960,52 @@ impl Segment {
         &self.sync_dirty_stations
     }
 
+    /// Returns the bitmap of belts whose mutation-time state changed this
+    /// tick (add, extend/shrink, reconnect, non-cascade endpoint
+    /// disconnect). Disjoint from `executed_belts_bitmap`, which covers
+    /// execution-time item-flow updates. Consumed by `factory-client` to
+    /// refresh belt cache entries that changed structurally without
+    /// necessarily executing.
+    pub fn dirty_belts_bitmap(&self) -> &PackedBitmap {
+        &self.sync_dirty_belts
+    }
+
+    /// Returns the bitmap of factories tombstoned this tick. Consumed by
+    /// `factory-client` cache pruning before walking the dirty bitmaps.
+    pub fn removed_factories_bitmap(&self) -> &PackedBitmap {
+        &self.sync_removed_factories
+    }
+
+    /// Returns the bitmap of routers tombstoned this tick.
+    pub fn removed_routers_bitmap(&self) -> &PackedBitmap {
+        &self.sync_removed_routers
+    }
+
+    /// Returns the bitmap of storages tombstoned this tick.
+    pub fn removed_storages_bitmap(&self) -> &PackedBitmap {
+        &self.sync_removed_storages
+    }
+
+    /// Returns the bitmap of stations tombstoned this tick.
+    pub fn removed_stations_bitmap(&self) -> &PackedBitmap {
+        &self.sync_removed_stations
+    }
+
+    /// Returns the bitmap of belts tombstoned this tick (direct removal or
+    /// cascade from removed factories / routers / storages / stations / fluid
+    /// nodes).
+    pub fn removed_belts_bitmap(&self) -> &PackedBitmap {
+        &self.sync_removed_belts
+    }
+
+    /// Returns the bitmap of fluid tanks tombstoned this tick. Consumed by
+    /// the client's per-world fluid-tank cache pruning so a stale
+    /// `FluidTankRef` in the observation set can't silently latch onto a
+    /// recycled slot.
+    pub fn removed_tanks_bitmap(&self) -> &PackedBitmap {
+        &self.sync_removed_tanks
+    }
+
     // === Internal Dirty-Bitmap Mutators ===
     //
     // Centralised "what does dirty mean for entity X" helpers — every
@@ -1985,6 +2099,112 @@ impl Segment {
         }
         if idx < self.sync_dirty_stations.len() {
             self.sync_dirty_stations.set(idx);
+        }
+    }
+
+    /// Marks a belt dirty for mutation-time cache sync. Disjoint from belt
+    /// execution scheduling (which goes through `belt_sleep_arrays.wake`).
+    /// Called from mutation paths that change a belt's structure or
+    /// connectivity (add edge, extend / shrink, reconnect, non-cascade
+    /// endpoint disconnect).
+    #[inline]
+    pub(crate) fn mark_belt_dirty(&mut self, id: BeltId) {
+        let needed_len = self.belt_sleep_arrays.len();
+        if self.sync_dirty_belts.len() < needed_len {
+            self.sync_dirty_belts.resize(needed_len);
+        }
+        let idx = id.idx();
+        if idx < self.sync_dirty_belts.len() {
+            self.sync_dirty_belts.set(idx);
+        }
+    }
+
+    // === Internal Removed-Bitmap Mutators ===
+    //
+    // Mirrors the `mark_*_dirty` family but tracks tombstoning. Each helper
+    // auto-resizes the bitmap to match the underlying SoA arena length so
+    // mutations that tombstone freshly-added entities (added in the same
+    // batch) are still recorded — matching `mark_*_dirty`'s defensive
+    // resize. Callers should invoke these immediately after the arena's
+    // tombstone (`segment.<arena>.remove(id)`) so the bit reflects the
+    // post-removal state.
+
+    /// Marks a factory as tombstoned this tick.
+    #[inline]
+    pub(crate) fn mark_factory_removed(&mut self, id: FactoryId) {
+        let needed_len = self.factory_arrays.len();
+        if self.sync_removed_factories.len() < needed_len {
+            self.sync_removed_factories.resize(needed_len);
+        }
+        let idx = id.idx();
+        if idx < self.sync_removed_factories.len() {
+            self.sync_removed_factories.set(idx);
+        }
+    }
+
+    /// Marks a router as tombstoned this tick.
+    #[inline]
+    pub(crate) fn mark_router_removed(&mut self, id: RouterId) {
+        let needed_len = self.router_arrays.len();
+        if self.sync_removed_routers.len() < needed_len {
+            self.sync_removed_routers.resize(needed_len);
+        }
+        let idx = id.idx();
+        if idx < self.sync_removed_routers.len() {
+            self.sync_removed_routers.set(idx);
+        }
+    }
+
+    /// Marks a storage as tombstoned this tick.
+    #[inline]
+    pub(crate) fn mark_storage_removed(&mut self, id: StorageId) {
+        let needed_len = self.storages.len();
+        if self.sync_removed_storages.len() < needed_len {
+            self.sync_removed_storages.resize(needed_len);
+        }
+        let idx = id.idx();
+        if idx < self.sync_removed_storages.len() {
+            self.sync_removed_storages.set(idx);
+        }
+    }
+
+    /// Marks a station as tombstoned this tick.
+    #[inline]
+    pub(crate) fn mark_station_removed(&mut self, id: StationId) {
+        let needed_len = self.drone_state.station_arrays().len();
+        if self.sync_removed_stations.len() < needed_len {
+            self.sync_removed_stations.resize(needed_len);
+        }
+        let idx = id.idx();
+        if idx < self.sync_removed_stations.len() {
+            self.sync_removed_stations.set(idx);
+        }
+    }
+
+    /// Marks a belt as tombstoned this tick. Used by both direct belt
+    /// removal and cascade removals from connected entities.
+    #[inline]
+    pub(crate) fn mark_belt_removed(&mut self, id: BeltId) {
+        let needed_len = self.belt_sleep_arrays.len();
+        if self.sync_removed_belts.len() < needed_len {
+            self.sync_removed_belts.resize(needed_len);
+        }
+        let idx = id.idx();
+        if idx < self.sync_removed_belts.len() {
+            self.sync_removed_belts.set(idx);
+        }
+    }
+
+    /// Marks a fluid tank as tombstoned this tick.
+    #[inline]
+    pub(crate) fn mark_tank_removed(&mut self, id: FluidTankId) {
+        let needed_len = self.fluid_tanks.len();
+        if self.sync_removed_tanks.len() < needed_len {
+            self.sync_removed_tanks.resize(needed_len);
+        }
+        let idx = id.idx();
+        if idx < self.sync_removed_tanks.len() {
+            self.sync_removed_tanks.set(idx);
         }
     }
 

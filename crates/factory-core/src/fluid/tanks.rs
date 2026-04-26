@@ -116,6 +116,18 @@ impl FluidTankArrays {
         self.generations.len().saturating_sub(self.dead_count)
     }
 
+    /// Returns the slot count, including tombstoned slots. This is the
+    /// upper bound for valid `FluidTankId` indices and the size used for
+    /// per-tank bitmaps (e.g. `Segment::sync_removed_tanks`).
+    pub fn len(&self) -> usize {
+        self.generations.len()
+    }
+
+    /// Returns true when no slots have ever been allocated (i.e. `len() == 0`).
+    pub fn is_empty(&self) -> bool {
+        self.generations.is_empty()
+    }
+
     /// Returns an iterator over all alive tank IDs.
     #[cfg(test)]
     fn alive_tanks(&self) -> impl Iterator<Item = FluidTankId> + '_ {

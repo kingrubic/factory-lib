@@ -242,8 +242,8 @@ ServerInput                             ServerOutput
 
 `NetworkedClient { host: SimHost, sim_state: SimState, services: ClientServices }` owns the client-side `SimHost` and exposes the three top-level fields as disjoint `&mut` borrows via `split_mut`. The tick path is split across three phases:
 
-- `tick_sim()` — Phase 1, advances `&mut Universe + &mut SimState`, returns a `CommitBatch`.
-- `apply_commits(batch)` — Phase 2, syncs `&Universe + &mut SimState + &mut ClientServices` with the batch.
+- `tick_sim()` — Phase 1, advances `&mut Universe + &mut SimState`, returns per-tick wire outputs. Cache-sync deltas are recorded in segment dirty/removed bitmaps as a side effect.
+- `sync_render_caches()` — Phase 2, walks segment dirty/removed bitmaps + post-tick state and pushes deltas into `&mut ClientServices`. Borrows `&Universe + &mut SimState + &mut ClientServices`.
 - `render_view()` — Phase 3, returns a `&self` view over the caches plus the universe.
 
 **Constructors:**
@@ -358,8 +358,8 @@ Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved
 
 1. **Stamp liveness** for the in-process local client at `universe.current_tick()`. The loopback never forgets to ack its own client.
 2. **Forward requests** as `ServerInput` events through `server_view().process(...)`, collecting their outputs.
-3. **Run the authoritative tick** via `ServerView::force_tick` with capturing `cache_sink` / `power_sink` closures that push directly into a `CommitBatch` (`tick_sim`).
-4. **Apply commits** to the render caches via `NetworkedClient::apply_commits(batch)` — this also runs the post-tick sync (APBs, fluid pools). No local `Universe::run` — the server already ran it in step 3.
+3. **Run the authoritative tick** via `ServerView::force_tick` with no-op `cache_sink` / `power_sink` closures (`tick_sim`). Cache-sync deltas land in segment dirty/removed bitmaps as a side effect.
+4. **Sync render caches** via `NetworkedClient::sync_render_caches()` — walks segment bitmaps, post-tick executed/satisfaction state, and runs iterate-all sync (APBs, fluid pools). No local `Universe::run` — the server already ran it in step 3.
 5. **Translate server outputs** into `LocalClientEvent`s via an exhaustive match on `ServerOutput`. Adding a new `ServerOutput` variant upstream forces a compile-time decision about whether it's observable at the local-client boundary.
 
 The in-process local client is registered under `factory_server::LISTEN_HOST_LOCAL_CLIENT = ClientHandle(u64::MAX)` — a reserved constant far from sequential test handles. `ListenHost::add_segment` / `insert_segment` mirror new segments onto the local client's assigned-segment list so gameplay `MutationRequest`s pass the server's ownership check without any explicit `AssignClient` plumbing.

@@ -48,7 +48,7 @@ phases can hold the borrows they need without aliasing:
 | Phase                    | Borrows                                              |
 |--------------------------|------------------------------------------------------|
 | 1. `tick_sim`            | `&mut Universe + &mut SimState`                      |
-| 2. `apply_commits`       | `&Universe + &mut SimState + &mut ClientServices`    |
+| 2. `sync_render_caches`       | `&Universe + &mut SimState + &mut ClientServices`    |
 | 3. `render_view` (read)  | `&ClientServices`                                    |
 
 ## Facades handed out by `NetworkedClient`
@@ -66,8 +66,8 @@ NetworkedClient::
   observation(id)     -> Option<ObservationRef<'_>>       │
   observation_mut(id) -> Option<ObservationMut<'_>>       ┘
 
-  tick_sim()          -> SimTickResult<ClientOutput>      ─ Phase 1 (sim advance)
-  apply_commits(batch)                                    ─ Phase 2 (cache sync)
+  tick_sim()          -> Vec<ClientOutput>                ─ Phase 1 (sim advance)
+  sync_render_caches()                                    ─ Phase 2 (cache sync)
   render_view()       -> RenderView<'_>                   ─ Phase 3 (read-only)
   split_mut()         -> (&mut SimHost, &mut SimState, &mut ClientServices)
 
@@ -132,7 +132,7 @@ each submitted request to the enclosing world.
 `RenderView` is the renderer-side facade — `&self` everywhere — produced
 by `client.render_view()` and `host.render_view()`. It is the entry point
 Phase 3 (render reads) uses; it is disjoint from the `&mut self` borrows
-held by `tick_sim` / `apply_commits`, so the borrow checker statically
+held by `tick_sim` / `sync_render_caches`, so the borrow checker statically
 prevents rendering from racing with sim advance or cache sync.
 
 `ClientView` is now used only by single-segment cache-sync paths

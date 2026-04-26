@@ -8,7 +8,7 @@
 //!
 //! Populated via [`SyncFromSegment`] dispatch from
 //! [`crate::EntityCache::sync_from_segment`], called by
-//! [`crate::ClientServices::sync_routers`] during Phase 2 (`apply_commits`)
+//! [`crate::ClientServices::sync_routers`] during Phase 2 (`sync_render_caches`)
 //! for every observed router. Observation gates sync — unobserved routers
 //! incur zero memory and zero per-tick cost.
 

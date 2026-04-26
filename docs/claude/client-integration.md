@@ -47,7 +47,7 @@ Deployments:
   ListenHost      = NetworkedClient + ServerSubsystem (bare)  (single-process, shared SimHost)
 ```
 
-Only one subsystem holds `&mut Universe` at any instant; the view types enforce this at compile time (no locks). `ListenHost::tick` alternates ownership — forward requests through a `ServerView`, run the authoritative tick, then drain the resulting `CommitBatch` through `apply_commits` to sync caches. No tick logic is duplicated; listen-host is pure composition.
+Only one subsystem holds `&mut Universe` at any instant; the view types enforce this at compile time (no locks). `ListenHost::tick` alternates ownership — forward requests through a `ServerView`, run the authoritative tick (which records segment dirty/removed bits as a side effect), then `sync_render_caches()` walks those bitmaps to update the caches. No tick logic is duplicated; listen-host is pure composition.
 
 ## Mental model: sim ticks and render frames are independent
 
@@ -129,7 +129,7 @@ NetworkedClient (or ListenHost wrapping one)
 
 - `observation_mut(w)` and `world_mut(w)` are disjoint borrows of different substructures — you can acquire one, drop it, then acquire the other.
 - `render_view()` is `&self`-clean; you can hold it for rendering without releasing other immutable borrows of the client.
-- `services_mut()` is needed only for sync-path code (e.g. inside `apply_commits`); renderer code should use `render_view()` instead.
+- `services_mut()` is needed only for sync-path code (e.g. inside `sync_render_caches`); renderer code should use `render_view()` instead.
 
 Single-world setups (the common case) use `client.sole_world().unwrap()` instead of threading a `WorldId` through every call. It returns `Err` on zero or multi-world universes.
 

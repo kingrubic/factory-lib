@@ -4081,6 +4081,7 @@ fn apply_tank_removal(
     };
     let capacity = super::fluid_api::remove_tank_from_segment(segment, tank_id)
         .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
+    segment.mark_tank_removed(tank_id);
     result.removed_tanks.push((tank_id, capacity));
     Ok(())
 }
@@ -4344,6 +4345,7 @@ fn add_edge_to_segment(
     };
 
     segment.add_graph_edge(graph_edge);
+    segment.mark_belt_dirty(belt_id);
     let belt_generation = segment
         .belt_sleep_arrays()
         .generation(belt_id.idx())
@@ -4434,6 +4436,10 @@ fn apply_recipe_op(
                         }
                     }
                     segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                    // Topology change visible to belt cache (endpoint
+                    // disconnected because connected entity was removed
+                    // without cascade, or buffer ref was deallocated).
+                    segment.mark_belt_dirty(belt_id);
                 }
             }
 
@@ -4691,6 +4697,10 @@ fn apply_belt_modification(
     // Wake the modified belt so it executes next tick and cache syncs
     let next_tick = segment.current_tick + 1;
     segment.belt_sleep_arrays.wake(belt_id, next_tick);
+    // Mark dirty so the cache picks up the new length / displaced items
+    // immediately, without waiting for next-tick execution to set the bit
+    // in `sync_executed_belts`.
+    segment.mark_belt_dirty(belt_id);
     Ok(())
 }
 
@@ -4728,6 +4738,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         }
                     }
                     segment.belt_sleep_arrays.remove(belt_id);
+                    segment.mark_belt_removed(belt_id);
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -4755,6 +4766,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         }
                     }
                     segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                    // Topology change visible to belt cache (endpoint
+                    // disconnected because connected entity was removed
+                    // without cascade, or buffer ref was deallocated).
+                    segment.mark_belt_dirty(belt_id);
                 }
             }
 
@@ -4905,6 +4920,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 segment.fluid_production_reported.clear_bit(id.idx());
             }
             segment.factory_arrays.remove(id);
+            segment.mark_factory_removed(id);
             result.removed_factories.push(id);
         }
         RemovalOp::Storage(storage_ref, cascade) => {
@@ -4937,6 +4953,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         }
                     }
                     segment.belt_sleep_arrays.remove(belt_id);
+                    segment.mark_belt_removed(belt_id);
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -4963,6 +4980,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         }
                     }
                     segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                    // Topology change visible to belt cache (endpoint
+                    // disconnected because connected entity was removed
+                    // without cascade, or buffer ref was deallocated).
+                    segment.mark_belt_dirty(belt_id);
                 }
             }
 
@@ -4979,6 +5000,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // `Universe::validate_storage_ref` consults for wire-level stale-ref
             // rejection. See #77.
             segment.storages.remove(id);
+            segment.mark_storage_removed(id);
             result.removed_storages.push(id);
         }
         RemovalOp::Router(router_ref, cascade) => {
@@ -5011,6 +5033,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         }
                     }
                     segment.belt_sleep_arrays.remove(belt_id);
+                    segment.mark_belt_removed(belt_id);
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -5037,6 +5060,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         }
                     }
                     segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                    // Topology change visible to belt cache (endpoint
+                    // disconnected because connected entity was removed
+                    // without cascade, or buffer ref was deallocated).
+                    segment.mark_belt_dirty(belt_id);
                 }
             }
 
@@ -5049,6 +5076,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     }
                 }
             }
+            segment.mark_router_removed(id);
             result.removed_routers.push(id);
         }
         RemovalOp::Station(station_ref, cascade) => {
@@ -5090,6 +5118,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         }
                     }
                     segment.belt_sleep_arrays.remove(belt_id);
+                    segment.mark_belt_removed(belt_id);
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -5115,6 +5144,10 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                         }
                     }
                     segment.belt_sleep_arrays.wake(belt_id, next_tick);
+                    // Topology change visible to belt cache (endpoint
+                    // disconnected because connected entity was removed
+                    // without cascade, or buffer ref was deallocated).
+                    segment.mark_belt_dirty(belt_id);
                 }
             }
 
@@ -5165,6 +5198,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // drops the per-station `StationSlots` heap and resets the cold
             // `StationConfig` via `Default`, freeing `slots` in one step.
             segment.drone_state.station_arrays_mut().remove_station(id);
+            segment.mark_station_removed(id);
             result.removed_stations.push(id);
         }
         RemovalOp::Belt(belt_ref) => {
@@ -5184,6 +5218,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             }
 
             segment.belt_sleep_arrays.remove(id);
+            segment.mark_belt_removed(id);
             result.removed_belts.push(id);
         }
     }
@@ -5415,6 +5450,9 @@ fn apply_resolved_reconnect(
     // Wake belt so it resumes execution
     let next_tick = segment.current_tick + 1;
     segment.belt_sleep_arrays.wake(resolved.belt_id, next_tick);
+    // Mark dirty so the cache observes the new endpoint topology this
+    // sync rather than waiting for next-tick execution.
+    segment.mark_belt_dirty(resolved.belt_id);
 }
 
 /// Wakes routers/factories, recomputes execution order, and runs sanity check.
@@ -6570,6 +6608,107 @@ mod tests {
             // No item loss expected (empty belt and factory)
             assert!(!result.item_loss.has_losses());
         }
+    }
+
+    #[test]
+    fn test_dirty_belts_bitmap_set_on_add_edge_and_cleared_on_sync() {
+        // Verifies sync_dirty_belts is populated by add_edge (mutation-time
+        // belt creation) and cleared by clear_dirty_bitmaps. This is what
+        // lets the client cache layer observe new belts without waiting for
+        // the next tick's execution to set sync_executed_belts.
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut segment = empty_segment();
+
+        let belt_id = BeltId::new(0);
+        assert_eq!(segment.dirty_belts_bitmap().count_ones(), 0);
+
+        {
+            let mut mutation = segment.begin_mutation();
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(100, cfg));
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            mutation.commit_default().unwrap();
+        }
+
+        // add_edge marked the belt dirty.
+        assert!(segment.dirty_belts_bitmap().get(belt_id.idx()));
+
+        // After sync clear, bitmap is empty.
+        segment.clear_dirty_bitmaps();
+        assert_eq!(segment.dirty_belts_bitmap().count_ones(), 0);
+    }
+
+    #[test]
+    fn test_removed_bitmaps_set_on_tombstone_and_cleared_on_sync() {
+        // Verifies the sync_removed_* bitmap lifecycle: tombstoning sets the
+        // corresponding bit, and `clear_dirty_bitmaps()` clears it. This is
+        // the segment-side foundation that lets the client cache layer prune
+        // tombstoned entries by walking the bitmaps instead of consuming the
+        // CommitResult.removed_* vectors.
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let mut segment = empty_segment();
+
+        let factory_id = FactoryId::new(0);
+        let storage_id = StorageId::new(0);
+        let belt_id = BeltId::new(0);
+        {
+            let mut mutation = segment.begin_mutation();
+            let factory = mutation.add_factory(FactorySpec::simple(
+                vec![],
+                vec![],
+                10,
+                0,
+                1,
+                TEST_CONFIG_ID,
+            ));
+            let storage = mutation.add_storage(StorageSpec::new(100, cfg));
+            mutation.add_edge(BuilderPendingEdgeSpec {
+                from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+                to: BuilderBeltEndpointRef::pending_storage(storage),
+                belt_length: 1000,
+                belt_speed: 100,
+            });
+            mutation.commit_default().unwrap();
+        }
+
+        // No removals yet — bitmaps have no set bits.
+        assert_eq!(segment.removed_factories_bitmap().count_ones(), 0);
+        assert_eq!(segment.removed_storages_bitmap().count_ones(), 0);
+        assert_eq!(segment.removed_belts_bitmap().count_ones(), 0);
+
+        {
+            let mut mutation = segment.begin_mutation();
+            mutation.remove_factory(factory_id);
+            mutation.remove_storage(storage_id);
+            mutation.commit_default().unwrap();
+        }
+
+        // Both the directly-removed entities AND the cascaded belt are
+        // marked. The order matters at consumption time (removals before
+        // dirty resyncs) but at the bitmap level, bits are simply set.
+        // mark_*_removed auto-resizes so the index is in bounds here.
+        assert!(segment.removed_factories_bitmap().get(factory_id.idx()));
+        assert!(segment.removed_storages_bitmap().get(storage_id.idx()));
+        assert!(segment.removed_belts_bitmap().get(belt_id.idx()));
+
+        // After the client syncs and calls clear_dirty_bitmaps(), every
+        // removed-bitmap is cleared so the next tick's removals start fresh.
+        segment.clear_dirty_bitmaps();
+        assert_eq!(segment.removed_factories_bitmap().count_ones(), 0);
+        assert_eq!(segment.removed_storages_bitmap().count_ones(), 0);
+        assert_eq!(segment.removed_belts_bitmap().count_ones(), 0);
     }
 
     #[test]
