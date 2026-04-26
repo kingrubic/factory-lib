@@ -122,28 +122,62 @@ pub(crate) fn apply_commit_cache_effects_impl(
     commit: &CommitResult,
 ) {
     prune_commit_caches(universe, services, segment_id, commit);
+    apply_dirty_factory_effects(universe, services, segment_id);
+}
 
-    let fluid_resized: Vec<FactoryId> = commit
-        .recipe_changes
-        .iter()
-        .filter_map(|change| match change {
-            RecipeChangeInfo::FluidBufferResize { factory, .. } => Some(*factory),
-            _ => None,
-        })
-        .collect();
-    if !fluid_resized.is_empty()
-        && let Some(segment_arc) = universe.segment(segment_id)
-    {
-        let segment = segment_arc.lock().expect("segment lock poisoned");
-        let tick = segment.current_tick();
-        if let Some(cache) = services.fluid_buffer_cache_mut(segment_id) {
-            for &factory_id in &fluid_resized {
-                if cache.is_observed(factory_id) {
-                    let entry = cache.get_or_create(factory_id);
-                    if !entry.sync_from_segment(factory_id, &segment, tick) {
-                        cache.remove(factory_id);
-                        cache.unobserve(factory_id);
-                    }
+/// Same-frame coherency: walk the segment's `dirty_factories_bitmap` for any
+/// factory mutated this tick (buffer push/pull, recipe resize, etc.) and sync
+/// both the factory cache and its piggybacking fluid-buffer cache. Used
+/// internally by [`apply_commit_cache_effects_impl`] but ALSO callable
+/// directly from non-`mutate_segment` paths (e.g. `factory_buffer_push`,
+/// `factory_buffer_pull`) that bypass the commit pipeline. Replaces the
+/// bespoke `RecipeChangeInfo::FluidBufferResize` walk that lived here —
+/// `mark_factory_dirty` fires from every factory-state mutation site, so the
+/// bitmap is the unified signal.
+///
+/// Bits are intentionally NOT cleared here. `sync_entities` (running later
+/// via `post_tick_sync`) reads the bitmap and clears it. The double-read is
+/// a bounded cost (O(dirty)) and keeps this hook simple — it doesn't need
+/// to know whether more bits will be added between now and `sync_entities`.
+pub(crate) fn apply_dirty_factory_effects(
+    universe: &Universe,
+    services: &mut ClientServices,
+    segment_id: SegmentId,
+) {
+    let Some(segment_arc) = universe.segment(segment_id) else {
+        return;
+    };
+    let segment = segment_arc.lock().expect("segment lock poisoned");
+    let dirty = segment.dirty_factories_bitmap();
+    if !dirty.any() {
+        return;
+    }
+    let tick = segment.current_tick();
+
+    // Factory cache.
+    if let Some(cache) = services.factory_cache_mut(segment_id) {
+        for idx in dirty.iter_set_bits() {
+            let id = FactoryId::new(idx as u16);
+            if cache.is_observed(id) {
+                let entry = cache.get_or_create(id);
+                if !entry.sync_from_segment(id, &segment, tick) {
+                    cache.remove(id);
+                    cache.unobserve(id);
+                }
+            }
+        }
+    }
+    // Fluid buffer cache (piggybacks on factory dirty signal — keyed by
+    // FactoryId, so any factory dirty for cache sync also implies its
+    // fluid buffers may have changed).
+    if let Some(cache) = services.fluid_buffer_cache_mut(segment_id) {
+        for idx in dirty.iter_set_bits() {
+            let id = FactoryId::new(idx as u16);
+            if cache.is_observed(id) {
+                let entry = cache.get_or_create(id);
+                if !entry.sync_from_segment(id, &segment, tick) {
+                    cache.remove(id);
+                    cache.unobserve(id);
                 }
             }
         }

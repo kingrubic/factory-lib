@@ -572,7 +572,16 @@ impl<'a> ClientWorldMut<'a> {
         port: FactoryBufferPort,
         stack: Stack,
     ) -> Result<u16, SegmentEntityError> {
-        self.core.factory_buffer_push(factory, port, stack)
+        let result = self.core.factory_buffer_push(factory, port, stack);
+        // Direct mutation path bypasses the commit pipeline — fire the
+        // dirty-bitmap-driven cache sync here so factory + fluid caches see
+        // the new buffer state same-frame.
+        crate::mutation_pump::apply_dirty_factory_effects(
+            self.core.universe_mut(),
+            self.services,
+            factory.segment,
+        );
+        result
     }
 
     pub fn factory_buffer_pull(
@@ -581,7 +590,13 @@ impl<'a> ClientWorldMut<'a> {
         port: FactoryBufferPort,
         count: u16,
     ) -> Result<Option<Stack>, SegmentEntityError> {
-        self.core.factory_buffer_pull(factory, port, count)
+        let result = self.core.factory_buffer_pull(factory, port, count);
+        crate::mutation_pump::apply_dirty_factory_effects(
+            self.core.universe_mut(),
+            self.services,
+            factory.segment,
+        );
+        result
     }
 
     // -------------------------------------------------------------------------

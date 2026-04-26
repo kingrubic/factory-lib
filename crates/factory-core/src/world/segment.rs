@@ -352,6 +352,14 @@ pub struct Segment {
     /// Set by the power phase before run(), cleared at the start of each run().
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) sync_satisfaction_changed: PackedBitmap,
+    /// Factories whose mutation-time state changed (buffer push/pull, recipe
+    /// change, etc.) — dirty signal for the client factory + fluid buffer
+    /// caches. **Disjoint from `sync_executed_factories`**, which serves as
+    /// the execution dispatch table; mixing the two would cause mutation-time
+    /// marks to spuriously trigger factory execution. Same lifecycle as
+    /// `sync_dirty_routers / _storages / _stations`.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) sync_dirty_factories: PackedBitmap,
     /// Routers whose state changed this tick — dirty signal for the client
     /// router cache. Populated by mutations and execution; cleared at the
     /// start of each `run()` along with the sibling executed bitmaps.
@@ -588,6 +596,7 @@ impl Segment {
             sync_executed_belts: PackedBitmap::new(belt_count),
             sync_executed_routers: PackedBitmap::new(router_count),
             sync_satisfaction_changed: PackedBitmap::new(factory_count),
+            sync_dirty_factories: PackedBitmap::new(factory_count),
             sync_dirty_routers: PackedBitmap::new(router_count),
             sync_dirty_storages: PackedBitmap::new(storage_count),
             // Stations are added post-construction via mutations; bitmap
@@ -650,6 +659,7 @@ impl Segment {
         self.sync_executed_belts = PackedBitmap::new(belt_count);
         self.sync_executed_routers = PackedBitmap::new(router_count);
         self.sync_satisfaction_changed = PackedBitmap::new(factory_count);
+        self.sync_dirty_factories = PackedBitmap::new(factory_count);
         self.sync_dirty_routers = PackedBitmap::new(router_count);
         self.sync_dirty_storages = PackedBitmap::new(storage_count);
         self.sync_dirty_stations = PackedBitmap::new(station_count);
@@ -1750,6 +1760,10 @@ impl Segment {
         // must survive to be consumed by `sync_entities` AFTER run()
         // completes. The client clears the bitmaps via
         // `Segment::clear_dirty_bitmaps()` at the end of `sync_entities`.
+        // `sync_dirty_factories` is disjoint from `sync_executed_factories`
+        // (which is the execution dispatch table — it has its own
+        // clear-and-resize lifecycle above).
+        self.sync_dirty_factories.resize(self.factory_arrays.len());
         self.sync_dirty_routers.resize(self.router_arrays.len());
         self.sync_dirty_storages.resize(self.storages.len());
         self.sync_dirty_stations
@@ -1764,6 +1778,7 @@ impl Segment {
     /// only resizes) so mutation-time dirty bits survive the run() lifecycle
     /// — see lifecycle comment on `prepare_sync_bitmaps`.
     pub fn clear_dirty_bitmaps(&mut self) {
+        self.sync_dirty_factories.clear();
         self.sync_dirty_routers.clear();
         self.sync_dirty_storages.clear();
         self.sync_dirty_stations.clear();
@@ -1841,6 +1856,14 @@ impl Segment {
         &self.sync_satisfaction_changed
     }
 
+    /// Returns the bitmap of factories whose mutation-time state changed
+    /// (buffer push/pull, recipe change). Disjoint from
+    /// `executed_factories_bitmap`, which is the execution dispatch table.
+    /// Consumed by `factory-client` for cache sync.
+    pub fn dirty_factories_bitmap(&self) -> &PackedBitmap {
+        &self.sync_dirty_factories
+    }
+
     /// Returns the bitmap of routers whose state changed this tick — dirty
     /// signal for the client router cache. Populated by mutations and
     /// execution; consumed by `factory-client` before the next tick clears it.
@@ -1873,6 +1896,24 @@ impl Segment {
     // without auto-resize, the dirty mark for the freshly-added entity
     // would silently drop. Out-of-bounds ids past the SoA length are
     // ignored (defensive — shouldn't happen if callers pass valid ids).
+
+    /// Marks a factory dirty for cache sync. Disjoint from waking the
+    /// factory for execution (which goes through `factory_arrays.wake` to
+    /// schedule it on `wake_at_tick`). Called from mutation paths that
+    /// change a factory's observable state without necessarily scheduling
+    /// it for the next tick — e.g. `factory_buffer_push`/`_pull`, recipe
+    /// resize, recipe set/clear.
+    #[inline]
+    pub(crate) fn mark_factory_dirty(&mut self, id: FactoryId) {
+        let needed_len = self.factory_arrays.len();
+        if self.sync_dirty_factories.len() < needed_len {
+            self.sync_dirty_factories.resize(needed_len);
+        }
+        let idx = id.idx();
+        if idx < self.sync_dirty_factories.len() {
+            self.sync_dirty_factories.set(idx);
+        }
+    }
 
     /// Marks a router dirty.
     #[inline]

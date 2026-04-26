@@ -628,33 +628,51 @@ impl ClientServices {
             belt_cache.sync_executed_bitmap_observed(segment, tick, observed);
         }
 
-        // Sync factories (only observed ones)
+        // Sync factories (only observed ones). Three bitmap inputs:
+        //   - executed: factories that ran this tick (execution dispatch table).
+        //   - dirty:    factories mutated this tick (buffer push/pull, recipe).
+        //   - satisfaction: factories whose power/fluid satisfaction changed.
+        // Full sync = executed ∪ dirty.
+        // Satisfaction-only fast path = satisfaction \ (executed ∪ dirty).
         let executed_bitmap = segment.executed_factories_bitmap();
+        let dirty_bitmap = segment.dirty_factories_bitmap();
         let satisfaction_bitmap = segment.satisfaction_changed_bitmap();
 
         let mut fluid_cache = self.fluid_buffer_caches.get_mut(&segment_id);
         if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id) {
-            // Sync executed factories
-            for idx in executed_bitmap.iter_set_bits() {
-                let id = FactoryId::new(idx as u16);
-                if factory_cache.is_observed(id) {
-                    let entry = factory_cache.get_or_create(id);
-                    entry.sync_from_segment(id, segment, tick);
-
-                    // Also sync fluid buffer cache for this factory
-                    if let Some(ref mut fc) = fluid_cache
-                        && fc.is_observed(id)
-                    {
-                        let fluid_entry = fc.get_or_create(id);
-                        fluid_entry.sync_from_segment(id, segment, tick);
-                    }
+            // Closure shared by the executed and dirty loops — same full-sync
+            // action; only the source bitmap differs. Captures &mut on the
+            // factory cache and the optional fluid cache.
+            let mut sync_full = |id: FactoryId| {
+                if !factory_cache.is_observed(id) {
+                    return;
                 }
+                let entry = factory_cache.get_or_create(id);
+                entry.sync_from_segment(id, segment, tick);
+                if let Some(ref mut fc) = fluid_cache
+                    && fc.is_observed(id)
+                {
+                    let fluid_entry = fc.get_or_create(id);
+                    fluid_entry.sync_from_segment(id, segment, tick);
+                }
+            };
+
+            // Executed factories: full sync.
+            for idx in executed_bitmap.iter_set_bits() {
+                sync_full(FactoryId::new(idx as u16));
+            }
+            // Mutation-dirty factories that didn't also run: full sync.
+            for idx in dirty_bitmap.iter_set_bits() {
+                if executed_bitmap.get(idx) {
+                    continue;
+                }
+                sync_full(FactoryId::new(idx as u16));
             }
 
-            // Sync factories with satisfaction changes (skip if already synced via executed bitmap)
+            // Satisfaction-only fast path: skip if already synced above.
             for idx in satisfaction_bitmap.iter_set_bits() {
-                if executed_bitmap.get(idx) {
-                    continue; // Already synced above — O(1) bit check replaces HashSet lookup
+                if executed_bitmap.get(idx) || dirty_bitmap.get(idx) {
+                    continue;
                 }
                 let id = FactoryId::new(idx as u16);
                 if factory_cache.is_observed(id) {

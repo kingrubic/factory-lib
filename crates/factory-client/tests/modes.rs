@@ -4986,3 +4986,178 @@ fn fluid_buffer_cache_observe_stale_id_does_not_create_phantom() {
         "stale id must not remain in the fluid-buffer observation set after sync_single_factory prune",
     );
 }
+
+// =========================================================================
+// PR 6 — Factory + fluid buffer dirty integration
+// =========================================================================
+
+/// Dirty isolation for factory cache: observe two factories, push items
+/// into ONE's input buffer, verify only that one's `sync_tick` advanced
+/// after the next tick. Mirrors the router/storage/station isolation tests.
+#[test]
+fn factory_cache_dirty_only_isolates_buffer_push_to_one_factory() {
+    use factory_client::FactoryBufferPort;
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::{FactorySpec, PendingFactoryId};
+    use factory_types::{FactoryRef, ItemBatch, Ticks};
+
+    let mut host = ListenHost::new();
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, empty_segment())
+        .unwrap();
+
+    let commit = host
+        .mutate_segment(segment_id, |m| {
+            m.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 2,
+                }],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+                SlotLimitConfigId(0),
+            ));
+            m.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 3,
+                    quantity: 1,
+                }],
+                vec![ItemBatch {
+                    item_type: 4,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+                SlotLimitConfigId(0),
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_a = commit.factory(PendingFactoryId(0)).unwrap();
+    let factory_b = commit.factory(PendingFactoryId(1)).unwrap();
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_factory(segment_id, factory_a);
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_factory(segment_id, factory_b);
+
+    let snapshot = |host: &ListenHost| -> (Ticks, Ticks) {
+        let view = host.render_view();
+        let cache = view.factory_cache(segment_id).unwrap();
+        (
+            cache.get(factory_a).unwrap().sync_tick(),
+            cache.get(factory_b).unwrap().sync_tick(),
+        )
+    };
+
+    // Run a couple of clearing ticks to drain residual dirty/executed bits
+    // from the initial `add_factory` commits and first-tick wake-ups.
+    host.tick(vec![]);
+    host.tick(vec![]);
+    let (a0, b0) = snapshot(&host);
+
+    // Push items into factory A's input buffer ONLY. This fires
+    // mark_factory_dirty on A and apply_commit_cache_effects_impl syncs
+    // same-frame. We then run a tick — which itself may execute the
+    // factory (executed bitmap), but B has nothing to do.
+    let factory_ref = FactoryRef::new(segment_id, factory_a);
+    host.factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 4))
+        .unwrap();
+
+    let (a_immediate, b_immediate) = snapshot(&host);
+    assert!(
+        a_immediate > a0,
+        "factory A's sync_tick must advance same-frame after buffer push: before={a0}, after={a_immediate}"
+    );
+    assert_eq!(
+        b_immediate, b0,
+        "factory B's sync_tick must NOT advance — it wasn't mutated: before={b0}, after={b_immediate}"
+    );
+}
+
+/// Same-frame coherency for factory cache: a buffer push (immediate
+/// mutation) must update the cache via `apply_commit_cache_effects_impl`
+/// without waiting for the next `host.tick()`. This is the critical user
+/// case — player picks up / drops items and the UI reflects it instantly.
+#[test]
+fn factory_cache_buffer_push_visible_same_frame() {
+    use factory_client::FactoryBufferPort;
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::{FactorySpec, PendingFactoryId};
+    use factory_types::{FactoryRef, ItemBatch};
+
+    let mut host = ListenHost::new();
+    let segment_id = SegmentId::new(0, 0);
+    host.insert_segment(host.sole_world().unwrap(), segment_id, empty_segment())
+        .unwrap();
+
+    let commit = host
+        .mutate_segment(segment_id, |m| {
+            m.add_factory(FactorySpec::simple(
+                vec![ItemBatch {
+                    item_type: 1,
+                    quantity: 2,
+                }],
+                vec![ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+                SlotLimitConfigId(0),
+            ));
+        })
+        .unwrap()
+        .unwrap();
+
+    let factory_id = commit.factory(PendingFactoryId(0)).unwrap();
+    let factory_ref = FactoryRef::new(segment_id, factory_id);
+    let world = host.sole_world().unwrap();
+
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_factory(segment_id, factory_id);
+
+    // Drain residual dirty/executed bits.
+    host.tick(vec![]);
+    host.tick(vec![]);
+    let pre_push_sync_tick = host
+        .render_view()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .sync_tick();
+
+    // Push items — but DO NOT call host.tick() afterwards. Same-frame
+    // coherency must come from apply_commit_cache_effects_impl.
+    host.factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 4))
+        .unwrap();
+
+    let post_push_sync_tick = host
+        .render_view()
+        .factory_cache(segment_id)
+        .unwrap()
+        .get(factory_id)
+        .unwrap()
+        .sync_tick();
+
+    assert!(
+        post_push_sync_tick > pre_push_sync_tick,
+        "factory_buffer_push must advance sync_tick same-frame (no tick() called): before={pre_push_sync_tick}, after={post_push_sync_tick}"
+    );
+}

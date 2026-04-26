@@ -2752,6 +2752,7 @@ impl<'a> SegmentMutation<'a> {
         self.segment
             .factory_arrays
             .wake(factory_id, self.segment.current_tick + 1);
+        self.segment.mark_factory_dirty(factory_id);
         Some(leftover)
     }
 
@@ -2790,6 +2791,7 @@ impl<'a> SegmentMutation<'a> {
         self.segment
             .factory_arrays
             .wake(factory_id, self.segment.current_tick + 1);
+        self.segment.mark_factory_dirty(factory_id);
         Some(Some(Stack::new(item_type, pulled)))
     }
 
@@ -4454,6 +4456,7 @@ fn apply_recipe_op(
                 displaced_inputs: r.displaced_inputs,
                 displaced_outputs: r.displaced_outputs,
             });
+            segment.mark_factory_dirty(id);
         }
         RecipeOp::ResizeFluid(
             _,
@@ -4510,6 +4513,11 @@ fn apply_recipe_op(
                     displaced_consumers: r.displaced_consumers,
                     displaced_producers: r.displaced_producers,
                 });
+            // Mark the factory dirty so the cache + fluid-buffer cache pick
+            // up the resize via the dirty-bitmap path. Replaces the bespoke
+            // RecipeChangeInfo::FluidBufferResize walk in
+            // factory-client::mutation_pump::apply_commit_cache_effects_impl.
+            segment.mark_factory_dirty(id);
         }
         RecipeOp::Set(_, recipe, ticks_per_cycle) => {
             // Skip factories that were removed in this same mutation batch
@@ -4553,6 +4561,7 @@ fn apply_recipe_op(
                 displaced_fluid_inputs: r.displaced_fluid_inputs,
                 displaced_fluid_outputs: r.displaced_fluid_outputs,
             });
+            segment.mark_factory_dirty(id);
         }
         RecipeOp::Clear(_) => {
             // Skip factories that were removed in this same mutation batch
@@ -4586,6 +4595,7 @@ fn apply_recipe_op(
                 factory: id,
                 displaced,
             });
+            segment.mark_factory_dirty(id);
         }
     }
     Ok(())
@@ -5415,6 +5425,7 @@ fn finalize_commit(
     // They may be sleeping (output-blocked) and need to re-evaluate.
     for factory_id in factories_to_wake {
         segment.factory_arrays.wake(*factory_id, next_tick);
+        segment.mark_factory_dirty(*factory_id);
     }
 
     // Rebuild execution order and caches eagerly so callers can query
