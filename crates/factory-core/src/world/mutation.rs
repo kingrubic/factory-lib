@@ -4639,7 +4639,9 @@ fn apply_recipe_op(
                 factory: id,
                 displaced,
             });
-            segment.mark_factory_dirty(id);
+            // No `mark_factory_dirty(id)` here — `clear_factory_recipe`
+            // already woke the factory via `factory_arrays.wake`, which
+            // folds the dirty mark into the schedule transition.
         }
     }
     Ok(())

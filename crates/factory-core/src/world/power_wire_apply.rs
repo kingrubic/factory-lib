@@ -110,23 +110,19 @@ pub fn apply_power_topology_ops(
         }
     }
 
-    // Mark every affected factory dirty in its segment. The previous
-    // implementation relied on the next tick's power phase
-    // (`World::wake_and_collect_power_changes`) to set
-    // `sync_satisfaction_changed`, but that path SKIPS factories whose
-    // `network_id` is `None` (`segment/power.rs`'s
-    // `let Some(network_id) = config.network_id else { continue; };`),
-    // so a sleeping detached factory would silently retain stale
-    // `power_satisfaction` in the cache. It also misses the case where
-    // a factory moves between two networks with identical satisfaction.
-    // Marking dirty here is the explicit signal — no dependence on the
-    // power-phase heuristic.
-    for factory_ref in &result.affected_factories {
-        if let Some(segment_arc) = world.view().segment(factory_ref.segment) {
-            let mut seg = segment_arc.lock().expect("segment lock poisoned");
-            seg.mark_factory_dirty(factory_ref.local);
-        }
-    }
+    // Every push into `result.affected_factories` above happens at a
+    // site that already marks the factory dirty in its owning segment:
+    // `sync_factory_network` folds the dirty mark in on every change
+    // (covers attach/detach + disconnect splits), and
+    // `sync_network_merge::remap_power_network` does the same for
+    // absorbed-side factories on a connect/merge. The merged-side
+    // factories on a connect with `merged_has_power` are woken (which
+    // marks dirty); the !merged_has_power case has no observable state
+    // change for surviving-side factories (satisfaction stays 0), so
+    // they don't need a dirty bit. The result.affected_factories list
+    // is now consumer-only — feeds the wire-protocol `power_sink` and
+    // ListenHost's `sync_factory_caches_batch` fan-out, neither of
+    // which inspects the dirty bitmap.
     result
 }
 
