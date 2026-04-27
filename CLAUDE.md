@@ -87,7 +87,7 @@ All three must pass before commits succeed.
 
 ## Workspace Structure
 
-This is a Cargo workspace for factory game simulation with QUIC-based networking:
+This is a Cargo workspace for factory game simulation with transport-agnostic client-server networking — the library defines the protocol messages (rkyv-serialized) and the embedding application handles socket I/O (QUIC, TCP, WebSocket, etc.):
 
 ```
 factory-lib/
@@ -96,7 +96,7 @@ factory-lib/
 │   ├── factory-types/           # Shared primitives + IDs (wire format)
 │   ├── factory-core/            # Deterministic segment simulation
 │   ├── factory-protocol/        # Network messages (rkyv serialization)
-│   ├── factory-server/          # Authoritative QUIC server
+│   ├── factory-server/          # Authoritative simulation server (transport-agnostic)
 │   └── factory-client/          # Game engine integration library
 ```
 
@@ -123,7 +123,7 @@ factory-lib/
 | **factory-types** | Shared ID types and primitives with rkyv derives for wire format |
 | **factory-core** | Deterministic simulation: segments, factories, belts, power, drones |
 | **factory-protocol** | Network messages: `ServerTick`, `ClientHello`, `ServerWelcome`, etc. |
-| **factory-server** | Authoritative server running full `World` simulation via QUIC |
+| **factory-server** | Authoritative simulation: ticks the full `World`, validates mutations, emits protocol messages — transport is the embedder's job |
 | **factory-client** | Client library for Bevy/Godot with local simulation + server sync |
 
 ## Key Type Aliases

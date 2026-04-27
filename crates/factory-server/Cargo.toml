@@ -13,4 +13,3 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 factory-client = { path = "../factory-client" }
-factory-host = { workspace = true }

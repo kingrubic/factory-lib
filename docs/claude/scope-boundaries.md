@@ -14,7 +14,8 @@ library and owns everything outside the sim.
 - Serialization of simulation state.
 - Client-side lazy cache + interpolation (`factory-client`) driven by explicit
   observation sets so the render layer can read smooth values via `RenderTick`.
-- QUIC protocol for server-authoritative play.
+- Wire-format protocol messages (`factory-protocol`, rkyv-serialized) for
+  server-authoritative play.
 
 ## Out of scope
 
@@ -37,6 +38,12 @@ library and owns everything outside the sim.
 - **Blueprints / copy-paste.** Segment-level batching is supported through
   the mutation API's op vectors; framing those ops as a player-facing
   "blueprint" is an upper-layer concern.
+- **Wire transport / socket I/O.** The library defines the protocol
+  *messages* (rkyv-serialized types in `factory-protocol`) and produces /
+  consumes them through `NetworkedClient` / `DedicatedServer`, but it does
+  not open sockets, run an event loop, manage TLS, or handle reconnection.
+  Picking and operating the transport (QUIC, TCP, WebSocket, …) is the
+  embedder's job.
 - **Payload shape on the wire.** The wire carries mechanism only: ops +
   IDs + origin + scheduling ticks + handle. Game-specific metadata
   (placement prefab id, player id for attribution, build-intent
