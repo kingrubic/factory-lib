@@ -892,15 +892,16 @@ impl World {
         // Remap all factories on the heir network (old_network → heir_network).
         // Mark each rekeyed factory dirty inline so sleeping factories on
         // the heir observe the new `network_id` in the client cache.
+        // `remap_power_network` does the marking internally via the
+        // `cache_tracking` arg, no intermediate Vec / closure.
         for segment in self.segments.values() {
             let mut seg_guard = segment.lock().expect("segment lock poisoned");
             let seg: &mut crate::world::segment::Segment = &mut seg_guard;
-            let factory_arrays = &mut seg.factory_arrays;
-            let arena_len = factory_arrays.len();
-            let cache_tracking = &mut seg.cache_tracking;
-            factory_arrays.remap_power_network(old_network, heir_network, |fid| {
-                cache_tracking.mark_factory_dirty(arena_len, fid);
-            });
+            seg.factory_arrays.remap_power_network(
+                old_network,
+                heir_network,
+                Some(&mut seg.cache_tracking),
+            );
         }
 
         // Handle each split-off component
@@ -1678,21 +1679,17 @@ impl World {
             old_theoretical_fuel,
         );
 
-        // Remap factory configs. The closure body (mark_factory_dirty)
-        // is the same work that would happen inside the seg-level helper;
-        // we inline it here via disjoint borrows of `factory_arrays` and
-        // `sync_dirty_factories` because the closure can't reborrow
-        // through `seg` while `factory_arrays.remap_power_network` holds
-        // a `&mut self` to it.
+        // Remap factory configs. `remap_power_network` marks each rekeyed
+        // factory dirty inline via the `cache_tracking` arg — no
+        // intermediate Vec / closure between the discovery and the mark.
         for segment in self.segments.values() {
             let mut seg_guard = segment.lock().expect("segment lock poisoned");
             let seg: &mut crate::world::segment::Segment = &mut seg_guard;
-            let factory_arrays = &mut seg.factory_arrays;
-            let arena_len = factory_arrays.len();
-            let cache_tracking = &mut seg.cache_tracking;
-            factory_arrays.remap_power_network(old_network, new_network, |fid| {
-                cache_tracking.mark_factory_dirty(arena_len, fid);
-            });
+            seg.factory_arrays.remap_power_network(
+                old_network,
+                new_network,
+                Some(&mut seg.cache_tracking),
+            );
         }
 
         // Release the absorbed network slot so it reenters the DenseMap

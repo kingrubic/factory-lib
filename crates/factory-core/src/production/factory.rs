@@ -1162,21 +1162,30 @@ impl FactoryArrays {
     /// Updates the power network assignment for all factories currently on the old network.
     /// Used when power networks merge or split.
     ///
-    /// `on_remap` is invoked once per factory whose `network_id` is actually
-    /// rewritten. Allows callers to mark the factory dirty for client cache
-    /// sync inline — no intermediate `Vec<FactoryId>` allocation, even when
-    /// many factories rekey (e.g. on large network merges or splits). Pass
-    /// a no-op closure (`|_| {}`) when no per-match action is needed.
+    /// `tracking` (if `Some`) gets each rekeyed factory's bit set in
+    /// `factory_dirty` inline — no intermediate `Vec<FactoryId>` allocation,
+    /// even when many factories rekey on a large merge or split, and no
+    /// closure / `dyn Fn` indirection. Pass `None` for server-only builds
+    /// or test code that doesn't track cache state.
     pub fn remap_power_network(
         &mut self,
         old_network: PowerNetworkId,
         new_network: PowerNetworkId,
-        mut on_remap: impl FnMut(FactoryId),
+        tracking: Option<&mut crate::utils::CacheTracking>,
     ) {
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = tracking;
+        #[cfg(feature = "client-cache-tracking")]
+        let mut tracking = tracking;
+        #[cfg(feature = "client-cache-tracking")]
+        let arena_len = self.configs.len();
         for (idx, config) in self.configs.iter_mut().enumerate() {
             if config.network_id == Some(old_network) {
                 config.network_id = Some(new_network);
-                on_remap(FactoryId::new(idx as u16));
+                #[cfg(feature = "client-cache-tracking")]
+                if let Some(t) = tracking.as_deref_mut() {
+                    t.mark_factory_dirty(arena_len, FactoryId::new(idx as u16));
+                }
             }
         }
     }

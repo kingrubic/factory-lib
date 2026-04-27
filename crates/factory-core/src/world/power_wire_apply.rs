@@ -309,10 +309,11 @@ fn apply_power_node_op(
             let (node_ref, pending_idx) =
                 resolve_node_for_remove(node, &pending.nodes, op_index, world_id)?;
             // `world.remove_power_node` marks heir-rekey and split-off
-            // factories dirty inline (via `remap_power_network`'s callback
-            // and `sync_factory_network`'s change-detection branch), so we
-            // don't surface them through `affected_factories` here — the
-            // dirty bits are already set in the owning segments' bitmaps.
+            // factories dirty inline (via `remap_power_network`'s
+            // `cache_tracking` arg and `sync_factory_network`'s
+            // change-detection branch), so we don't surface them through
+            // `affected_factories` here — the dirty bits are already set
+            // in the owning segments' bitmaps.
             world
                 .remove_power_node(node_ref)
                 .map_err(|e| apply_failed(op_index, &e))?;
