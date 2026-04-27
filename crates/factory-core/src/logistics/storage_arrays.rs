@@ -98,12 +98,15 @@ impl StorageArrays {
     /// cache pruning can observe the tombstone. Pass `None` for server-only
     /// builds that don't track cache state.
     pub fn remove(&mut self, id: StorageId, removed_bitmap: Option<&mut PackedBitmap>) -> bool {
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = removed_bitmap;
         if !self.is_valid(id) {
             return false;
         }
         let idx = id.idx();
         self.items[idx].clear_for_tombstone();
         let tombstoned = self.mark_removed(id);
+        #[cfg(feature = "client-cache-tracking")]
         if tombstoned && let Some(bitmap) = removed_bitmap {
             bitmap.set_with_grow(self.items.len(), idx);
         }

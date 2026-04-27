@@ -371,11 +371,15 @@ pub trait WakeableArrays: TombstonedArrays {
     fn wake(&mut self, id: Self::Id, tick: Ticks, dirty_bitmap: Option<&mut PackedBitmap>) {
         let idx = id.to_index();
         let slice = self.wake_at_tick_slice_mut();
+        #[cfg(feature = "client-cache-tracking")]
         let slice_len = slice.len();
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = dirty_bitmap;
         if let Some(slot) = slice.get_mut(idx)
             && *slot > tick
         {
             *slot = tick;
+            #[cfg(feature = "client-cache-tracking")]
             if let Some(bitmap) = dirty_bitmap {
                 bitmap.set_with_grow(slice_len, idx);
             }

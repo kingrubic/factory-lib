@@ -850,6 +850,8 @@ impl SegmentStationArrays {
         id: StationId,
         removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
     ) -> bool {
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = removed_bitmap;
         if !self.is_valid(id) {
             return false;
         }
@@ -863,6 +865,7 @@ impl SegmentStationArrays {
         self.slot_states[idx] = StationSlots::default();
         self.configs[idx] = StationConfig::default();
         let tombstoned = self.mark_removed(id);
+        #[cfg(feature = "client-cache-tracking")]
         if tombstoned && let Some(bitmap) = removed_bitmap {
             bitmap.set_with_grow(self.is_awake.len(), idx);
         }
@@ -887,12 +890,15 @@ impl SegmentStationArrays {
     #[inline]
     pub fn wake(&mut self, id: StationId, dirty_bitmap: Option<&mut crate::utils::PackedBitmap>) {
         let idx = id.idx();
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = dirty_bitmap;
         if let Some(slot) = self.is_awake.get_mut(idx) {
             *slot = true;
         }
         if let Some(slot) = self.wake_at_tick.get_mut(idx) {
             *slot = TICK_NEVER;
         }
+        #[cfg(feature = "client-cache-tracking")]
         if let Some(bitmap) = dirty_bitmap {
             bitmap.set_with_grow(self.is_awake.len(), idx);
         }

@@ -1042,6 +1042,8 @@ impl FactoryArrays {
         id: FactoryId,
         removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
     ) -> bool {
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = removed_bitmap;
         if !self.is_valid(id) {
             return false;
         }
@@ -1053,6 +1055,7 @@ impl FactoryArrays {
         self.fluid_producer_ids.clear_entity(idx);
         self.configs[idx] = FactoryConfig::default();
         let tombstoned = self.mark_removed(id);
+        #[cfg(feature = "client-cache-tracking")]
         if tombstoned && let Some(bitmap) = removed_bitmap {
             bitmap.set_with_grow(self.wake_at_tick.len(), idx);
         }

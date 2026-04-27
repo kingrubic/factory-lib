@@ -530,6 +530,8 @@ impl RouterArrays {
         id: RouterId,
         removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
     ) -> Option<Vec<ConnectionBufferId>> {
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = removed_bitmap;
         if !self.is_valid(id) {
             return None;
         }
@@ -557,7 +559,11 @@ impl RouterArrays {
         self.preallocated_rr_outputs[idx].clear();
 
         self.wake_at_tick[idx] = TICK_NEVER;
+        #[cfg(feature = "client-cache-tracking")]
         let tombstoned = self.mark_removed(id);
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = self.mark_removed(id);
+        #[cfg(feature = "client-cache-tracking")]
         if tombstoned && let Some(bitmap) = removed_bitmap {
             bitmap.set_with_grow(self.wake_at_tick.len(), idx);
         }

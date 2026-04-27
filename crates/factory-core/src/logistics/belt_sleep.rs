@@ -157,6 +157,8 @@ impl BeltSleepArrays {
         dirty_bitmap: Option<&mut crate::utils::PackedBitmap>,
     ) {
         let idx = id.idx();
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = dirty_bitmap;
         if let Some(slot) = self.wake_at_tick.get_mut(idx)
             && *slot > tick
         {
@@ -166,6 +168,7 @@ impl BeltSleepArrays {
                 *lct = tick.saturating_sub(1);
             }
             *slot = tick;
+            #[cfg(feature = "client-cache-tracking")]
             if let Some(bitmap) = dirty_bitmap {
                 bitmap.set_with_grow(self.wake_at_tick.len(), idx);
             }
@@ -206,12 +209,15 @@ impl BeltSleepArrays {
         id: BeltId,
         removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
     ) -> bool {
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = removed_bitmap;
         if !self.is_valid(id) {
             return false;
         }
         let idx = id.idx();
         self.wake_at_tick[idx] = TICK_NEVER;
         let tombstoned = self.mark_removed(id);
+        #[cfg(feature = "client-cache-tracking")]
         if tombstoned && let Some(bitmap) = removed_bitmap {
             bitmap.set_with_grow(self.wake_at_tick.len(), idx);
         }

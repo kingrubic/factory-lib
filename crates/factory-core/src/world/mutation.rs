@@ -6679,6 +6679,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "client-cache-tracking")]
     #[test]
     fn test_dirty_belts_bitmap_set_on_add_edge_and_cleared_on_sync() {
         // Verifies sync_dirty_belts is populated by add_edge (mutation-time
@@ -6719,6 +6720,7 @@ mod tests {
         assert_eq!(segment.dirty_belts_bitmap().count_ones(), 0);
     }
 
+    #[cfg(feature = "client-cache-tracking")]
     #[test]
     fn test_removed_bitmaps_set_on_tombstone_and_cleared_on_sync() {
         // Verifies the sync_removed_* bitmap lifecycle: tombstoning sets the

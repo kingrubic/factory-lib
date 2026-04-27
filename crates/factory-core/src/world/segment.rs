@@ -1866,24 +1866,33 @@ impl Segment {
         // of `sync_entities`. `sync_dirty_factories` is disjoint from
         // `sync_executed_factories` (which is the execution dispatch table —
         // it has its own clear-and-resize lifecycle above).
-        self.sync_dirty_factories.resize(self.factory_arrays.len());
-        self.sync_dirty_routers.resize(self.router_arrays.len());
-        self.sync_dirty_storages.resize(self.storages.len());
-        self.sync_dirty_stations
-            .resize(self.drone_state.station_arrays().len());
-        self.sync_dirty_belts.resize(self.belt_sleep_arrays.len());
-        // Removed bitmaps share the dirty lifecycle: resize without clearing
-        // so removals queued between ticks survive into `sync_entities`.
-        self.sync_removed_factories
-            .resize(self.factory_arrays.len());
-        self.sync_removed_routers.resize(self.router_arrays.len());
-        self.sync_removed_storages.resize(self.storages.len());
-        self.sync_removed_stations
-            .resize(self.drone_state.station_arrays().len());
-        self.sync_removed_belts.resize(self.belt_sleep_arrays.len());
-        self.sync_removed_tanks.resize(self.fluid_tanks.len());
-        self.sync_buffer_ids_changed
-            .resize(self.factory_arrays.len());
+        //
+        // Server-only builds (no `client-cache-tracking` feature) don't pay
+        // the resize cost: the bitmaps stay at their initial `len()` of 0
+        // and the corresponding `mark_*_dirty` mutators are no-op stubs, so
+        // there's nothing for `sync_entities` (or any consumer) to read.
+        #[cfg(feature = "client-cache-tracking")]
+        {
+            self.sync_dirty_factories.resize(self.factory_arrays.len());
+            self.sync_dirty_routers.resize(self.router_arrays.len());
+            self.sync_dirty_storages.resize(self.storages.len());
+            self.sync_dirty_stations
+                .resize(self.drone_state.station_arrays().len());
+            self.sync_dirty_belts.resize(self.belt_sleep_arrays.len());
+            // Removed bitmaps share the dirty lifecycle: resize without
+            // clearing so removals queued between ticks survive into
+            // `sync_entities`.
+            self.sync_removed_factories
+                .resize(self.factory_arrays.len());
+            self.sync_removed_routers.resize(self.router_arrays.len());
+            self.sync_removed_storages.resize(self.storages.len());
+            self.sync_removed_stations
+                .resize(self.drone_state.station_arrays().len());
+            self.sync_removed_belts.resize(self.belt_sleep_arrays.len());
+            self.sync_removed_tanks.resize(self.fluid_tanks.len());
+            self.sync_buffer_ids_changed
+                .resize(self.factory_arrays.len());
+        }
     }
 
     /// Clears the per-tick dirty bitmaps for routers / storages / stations.
@@ -1894,18 +1903,23 @@ impl Segment {
     /// only resizes) so mutation-time dirty bits survive the run() lifecycle
     /// — see lifecycle comment on `prepare_sync_bitmaps`.
     pub fn clear_dirty_bitmaps(&mut self) {
-        self.sync_dirty_factories.clear();
-        self.sync_dirty_routers.clear();
-        self.sync_dirty_storages.clear();
-        self.sync_dirty_stations.clear();
-        self.sync_dirty_belts.clear();
-        self.sync_removed_factories.clear();
-        self.sync_removed_routers.clear();
-        self.sync_removed_storages.clear();
-        self.sync_removed_stations.clear();
-        self.sync_removed_belts.clear();
-        self.sync_removed_tanks.clear();
-        self.sync_buffer_ids_changed.clear();
+        // Server-only builds skip the entire clear sweep — bitmaps stay
+        // at len 0 because no mutator ever populated them.
+        #[cfg(feature = "client-cache-tracking")]
+        {
+            self.sync_dirty_factories.clear();
+            self.sync_dirty_routers.clear();
+            self.sync_dirty_storages.clear();
+            self.sync_dirty_stations.clear();
+            self.sync_dirty_belts.clear();
+            self.sync_removed_factories.clear();
+            self.sync_removed_routers.clear();
+            self.sync_removed_storages.clear();
+            self.sync_removed_stations.clear();
+            self.sync_removed_belts.clear();
+            self.sync_removed_tanks.clear();
+            self.sync_buffer_ids_changed.clear();
+        }
     }
 
     /// Process factory timed wakes into the sync bitmap.
@@ -2094,23 +2108,26 @@ impl Segment {
     /// it for the next tick — e.g. `factory_buffer_push`/`_pull`, recipe
     /// resize, recipe set/clear.
     #[inline]
-    pub(crate) fn mark_factory_dirty(&mut self, id: FactoryId) {
+    pub(crate) fn mark_factory_dirty(&mut self, _id: FactoryId) {
+        #[cfg(feature = "client-cache-tracking")]
         self.sync_dirty_factories
-            .set_with_grow(self.factory_arrays.len(), id.idx());
+            .set_with_grow(self.factory_arrays.len(), _id.idx());
     }
 
     /// Marks a router dirty.
     #[inline]
-    pub(crate) fn mark_router_dirty(&mut self, id: RouterId) {
+    pub(crate) fn mark_router_dirty(&mut self, _id: RouterId) {
+        #[cfg(feature = "client-cache-tracking")]
         self.sync_dirty_routers
-            .set_with_grow(self.router_arrays.len(), id.idx());
+            .set_with_grow(self.router_arrays.len(), _id.idx());
     }
 
     /// Marks a storage dirty.
     #[inline]
-    pub(crate) fn mark_storage_dirty(&mut self, id: StorageId) {
+    pub(crate) fn mark_storage_dirty(&mut self, _id: StorageId) {
+        #[cfg(feature = "client-cache-tracking")]
         self.sync_dirty_storages
-            .set_with_grow(self.storages.len(), id.idx());
+            .set_with_grow(self.storages.len(), _id.idx());
     }
 
     /// Disjoint-borrow form of [`mark_storage_dirty`] for callers that hold
@@ -2120,18 +2137,20 @@ impl Segment {
     /// [`PackedBitmap::set_with_grow`].
     #[inline]
     pub(super) fn mark_storage_dirty_disjoint(
-        sync_dirty_storages: &mut PackedBitmap,
-        storages_len: usize,
-        id: StorageId,
+        _sync_dirty_storages: &mut PackedBitmap,
+        _storages_len: usize,
+        _id: StorageId,
     ) {
-        sync_dirty_storages.set_with_grow(storages_len, id.idx());
+        #[cfg(feature = "client-cache-tracking")]
+        _sync_dirty_storages.set_with_grow(_storages_len, _id.idx());
     }
 
     /// Marks a station dirty.
     #[inline]
-    pub(crate) fn mark_station_dirty(&mut self, id: StationId) {
+    pub(crate) fn mark_station_dirty(&mut self, _id: StationId) {
+        #[cfg(feature = "client-cache-tracking")]
         self.sync_dirty_stations
-            .set_with_grow(self.drone_state.station_arrays().len(), id.idx());
+            .set_with_grow(self.drone_state.station_arrays().len(), _id.idx());
     }
 
     /// Marks a belt dirty for mutation-time cache sync. Disjoint from belt
@@ -2140,9 +2159,10 @@ impl Segment {
     /// connectivity (add edge, extend / shrink, reconnect, non-cascade
     /// endpoint disconnect).
     #[inline]
-    pub(crate) fn mark_belt_dirty(&mut self, id: BeltId) {
+    pub(crate) fn mark_belt_dirty(&mut self, _id: BeltId) {
+        #[cfg(feature = "client-cache-tracking")]
         self.sync_dirty_belts
-            .set_with_grow(self.belt_sleep_arrays.len(), id.idx());
+            .set_with_grow(self.belt_sleep_arrays.len(), _id.idx());
     }
 
     /// Marks a factory's connection-buffer IDs as changed this tick.
@@ -2151,9 +2171,10 @@ impl Segment {
     /// leave them intact. The client cache uses this dedicated signal to
     /// skip the buffer-ID slice-compare on the hot push/pull dirty path.
     #[inline]
-    pub(crate) fn mark_factory_buffer_ids_changed(&mut self, id: FactoryId) {
+    pub(crate) fn mark_factory_buffer_ids_changed(&mut self, _id: FactoryId) {
+        #[cfg(feature = "client-cache-tracking")]
         self.sync_buffer_ids_changed
-            .set_with_grow(self.factory_arrays.len(), id.idx());
+            .set_with_grow(self.factory_arrays.len(), _id.idx());
     }
 
     // === Internal Removed-Bitmap Mutators ===

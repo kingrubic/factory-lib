@@ -94,11 +94,14 @@ impl FluidTankArrays {
         id: FluidTankId,
         removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
     ) -> Option<FluidVolume> {
+        #[cfg(not(feature = "client-cache-tracking"))]
+        let _ = removed_bitmap;
         if !self.is_valid(id) {
             return None;
         }
         let capacity = self.capacity[id.idx()];
         self.mark_removed(id);
+        #[cfg(feature = "client-cache-tracking")]
         if let Some(bitmap) = removed_bitmap {
             bitmap.set_with_grow(self.generations.len(), id.idx());
         }
