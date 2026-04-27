@@ -2526,6 +2526,15 @@ fn wire_validation_error_to_kind(
     }
 }
 
+// Compile-time Send + Sync assertion for `ServerSubsystem`. The future
+// concurrent listen-host wrapper holds it inside the sim-side Mutex
+// alongside `SimHost` + `SimState`. A regression that breaks `Send` /
+// `Sync` fails the build before any wrapper code touches it.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ServerSubsystem>();
+};
+
 #[cfg(test)]
 mod tests {
     use super::*;

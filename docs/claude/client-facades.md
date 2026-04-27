@@ -156,6 +156,36 @@ tick path bypasses it.
 | Manage drone networks / transport cost configs             | `client` directly (flat methods)     |
 | Query `Universe` state not covered by a facade             | `client.universe()` (read-only)      |
 | Work against `Universe` without cache sync (server/host)   | core tier: `universe.world(w)?`      |
+| Drive sim+render concurrently across threads               | `ConcurrentNetworkedClient` / `ConcurrentListenHost` (`concurrent` feature) |
+
+## Concurrent wrappers (`concurrent` feature)
+
+Behind the `concurrent` feature flag (off by default; pulls in
+`parking_lot`), `factory-client::concurrent::ConcurrentNetworkedClient`
+and `factory-host::concurrent::ConcurrentListenHost` wrap their bare
+counterparts with two locks:
+
+- `parking_lot::Mutex<SimSlot>` — sim-side state. Held by the sim thread
+  for the duration of [`tick_sim`]. Render reads are unaffected because
+  they don't touch sim state.
+- `parking_lot::RwLock<ClientServices>` — render caches. Render threads
+  hold read guards for each frame; the sim thread takes a brief write
+  guard during [`sync_render_caches`].
+
+**Lock order**: always **sim before services**. Every method that takes
+both locks acquires sim first.
+
+| Phase | Wrapper method | Locks held | Render impact |
+|---|---|---|---|
+| 1. tick_sim | `tick_sim()` | sim | none |
+| 2. sync | `sync_render_caches()` | sim + services-write | brief block (µs) |
+| 3. render | `render_view()` | services-read | concurrent reads OK |
+| obs | `with_observation(w, &#124;obs&#124; …)` | sim + services-write | brief block |
+
+Setup-time mutations stay on the bare type — build a `NetworkedClient` /
+`ListenHost`, configure it, then `ConcurrentX::from_inner(bare)` to wrap.
+Mid-run direct-universe mutation isn't supported on the wrapper;
+`into_inner` for the round-trip if a test really needs it.
 
 ## Maintenance convention
 

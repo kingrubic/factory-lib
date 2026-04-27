@@ -431,6 +431,81 @@ Cache sync is automatic during `process(ReceiveTick)` / `tick()`. Queries never 
 
 There is **no client-side prediction layer**. Ghost placement, rollback on rejection, and UI animation between `MutationAccepted` and `MutationApplied` are game-engine concerns — the library supplies the events but not the rendering (see [`multiplayer.md` § Prediction as overlay, not simulation](multiplayer.md)).
 
+## Multi-threaded sim/render (`concurrent` feature)
+
+Behind the `concurrent` feature flag, both `factory-client` and
+`factory-host` expose wrapper types that let a sim thread run ticks
+concurrently with one or more render threads. The render thread blocks
+only briefly during `sync_render_caches` (services-write window), not
+for the duration of `tick_sim`.
+
+```toml
+# Cargo.toml
+[dependencies]
+factory-host = { version = "*", features = ["concurrent"] }
+```
+
+Setup happens on the bare `ListenHost`; wrap when ready to share.
+
+```rust
+use std::sync::Arc;
+use std::thread;
+use factory_host::{ListenHost, LocalClientRequest};
+use factory_host::concurrent::ConcurrentListenHost;
+
+// 1. Build the host single-threaded with all setup-time state.
+let mut host = ListenHost::new();
+let world = host.sole_world().unwrap();
+let segment_id = host.add_segment(world, segment).unwrap();
+host.observe_segment_belts(segment_id);
+
+// 2. Wrap and share.
+let host = Arc::new(ConcurrentListenHost::from_inner(host));
+
+// 3. Sim thread: drive the tick loop.
+let sim_handle = {
+    let host = Arc::clone(&host);
+    thread::spawn(move || {
+        loop {
+            let inputs = drain_player_actions_this_frame();
+            let _events = host.tick(inputs);
+            // ...sleep until next tick...
+        }
+    })
+};
+
+// 4. Render thread: read every frame.
+loop {
+    let guard = host.render_view();
+    let view = guard.view();
+    if let Some(belts) = view.belt_cache(segment_id) {
+        for (belt_id, entry) in belts.iter() {
+            // ... render with sub-tick interpolation ...
+        }
+    }
+    drop(guard);  // releases the services-read lock
+}
+```
+
+**Lock structure** (see [`client-facades.md`](client-facades.md#concurrent-wrappers-concurrent-feature) for the full table):
+- Sim thread holds `Mutex<SimSlot>` during `tick_sim` (long phase). Render is **not** blocked.
+- Both locks are taken briefly during `sync_render_caches` (services-write window). Render is **briefly** blocked.
+- Render threads hold `RwLock<ClientServices>` reads concurrently.
+- Lock order: **sim before services**, always.
+
+**Mid-run observation changes** — call `host.with_sole_world_observation(|obs| obs.observe_factory(seg, id))` from any thread; takes both locks briefly.
+
+**Setup-time forwarders** (`add_segment`, `add_power_node`, …) are
+**not** on the wrapper. Build the bare `ListenHost` first; wrap when
+done. Tests that need to mutate the universe between ticks round-trip
+via `into_inner` + `from_inner` — the friction is intentional.
+
+**Wire input dispatch** for `ConcurrentNetworkedClient` (i.e.
+`process(ClientInput::*)`) is not exposed on the wrapper in v1. For
+networked clients in MT mode, drive the bare `NetworkedClient` for wire
+inputs and reach for the wrapper only for the explicit `tick_sim` /
+`sync_render_caches` / `render_view` split.
+
 ## What the library does NOT provide
 
 These are intentional gaps. See [`scope-boundaries.md`](scope-boundaries.md) for the full list.

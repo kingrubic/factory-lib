@@ -93,6 +93,8 @@
 mod active_power_buffer_cache;
 mod belt_cache;
 mod buffer_cache;
+#[cfg(feature = "concurrent")]
+pub mod concurrent;
 mod entity_cache;
 mod factory_cache;
 mod fluid_buffer_cache;
@@ -495,40 +497,36 @@ impl NetworkedClient {
         (&mut self.host, &mut self.sim_state, &mut self.services)
     }
 
+    /// Decomposes into the three owned sub-pieces. Used by the
+    /// concurrent wrapper's `from_inner` to project them into separate
+    /// locks. Pair with [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn into_parts(self) -> (factory_core::SimHost, SimState, ClientServices) {
+        (self.host, self.sim_state, self.services)
+    }
+
+    /// Reverse of [`Self::into_parts`]. Used by the concurrent wrapper's
+    /// `into_inner` to reassemble after dropping the locks.
+    #[doc(hidden)]
+    pub fn from_parts(
+        host: factory_core::SimHost,
+        sim_state: SimState,
+        services: ClientServices,
+    ) -> Self {
+        Self {
+            host,
+            sim_state,
+            services,
+        }
+    }
+
     /// Phase 1 (sim advance): drain mutations scheduled at the next tick
     /// boundary, run `Universe::run`, and return per-tick wire outputs.
     /// Does **not** touch [`ClientServices`] — call
     /// [`Self::sync_render_caches`] afterwards to push segment-level dirty
     /// bitmap state into the render caches.
     pub fn tick_sim(&mut self) -> Vec<ClientOutput> {
-        if !matches!(self.sim_state.state, ClientState::Running) {
-            return vec![];
-        }
-
-        mutation_pump::apply_scheduled_mutations_impl(
-            self.host.universe_mut(),
-            &mut self.sim_state.requests.scheduled_mutations,
-            &mut self.sim_state.requests.handle_mappings,
-            &mut self.sim_state.requests.handle_mapping_apply_ticks,
-            &mut self.sim_state.requests.request_to_handle,
-        );
-        // Power-topology ops apply in the same pre-tick slot as segment
-        // mutations. Segment mutations first so connect/disconnect ops
-        // can see factories that a segment mutation just added (the
-        // reverse order produces stale-ref warnings).
-        mutation_pump::apply_scheduled_power_topology_impl(
-            self.host.universe_mut(),
-            &mut self.sim_state.requests.scheduled_power_topology,
-            &mut self.sim_state.requests.request_to_handle,
-        );
-
-        let world_run_span =
-            tracing::info_span!("world_run", tick = self.host.universe().current_tick()).entered();
-        self.host.universe_mut().run();
-        world_run_span.exit();
-
-        let tick = self.host.universe().current_tick();
-        vec![ClientOutput::TickCompleted { tick }]
+        tick_sim_inner(&mut self.host, &mut self.sim_state)
     }
 
     /// Phase 2 (sync render caches): walk segment dirty + removed bitmaps
@@ -543,8 +541,7 @@ impl NetworkedClient {
     /// resync, post-tick `sync_entities`). Future MT designs must serialize
     /// Phase 2 against any other path that holds the same segment lock.
     pub fn sync_render_caches(&mut self) {
-        let universe = self.host.universe();
-        post_tick_sync(universe, &mut self.sim_state, &mut self.services);
+        sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
     }
 
     /// Returns a world-scoped read facade (core reads + cache reads). Returns
@@ -1537,12 +1534,74 @@ impl<'a> ClientView<'a> {
     }
 }
 
+/// Free-fn body of [`NetworkedClient::tick_sim`] operating on disjoint
+/// borrows of the bare sub-pieces. Lets future MT wrappers (and the
+/// listen-host wrapper in `factory-host`) acquire one lock guard for the
+/// sim slot (host + sim_state) and call into the same implementation
+/// the single-threaded path uses — no borrow-shape drift between modes.
+///
+/// Public because `factory-host`'s `ListenHost::sync_render_caches`
+/// reaches it via the same disjoint-borrow shape. Not for general use;
+/// prefer the `&mut self` methods on `NetworkedClient` / `ListenHost`.
+#[doc(hidden)]
+pub fn tick_sim_inner(
+    host: &mut factory_core::SimHost,
+    sim_state: &mut SimState,
+) -> Vec<ClientOutput> {
+    if !matches!(sim_state.state, ClientState::Running) {
+        return vec![];
+    }
+
+    mutation_pump::apply_scheduled_mutations_impl(
+        host.universe_mut(),
+        &mut sim_state.requests.scheduled_mutations,
+        &mut sim_state.requests.handle_mappings,
+        &mut sim_state.requests.handle_mapping_apply_ticks,
+        &mut sim_state.requests.request_to_handle,
+    );
+    // Power-topology ops apply in the same pre-tick slot as segment
+    // mutations. Segment mutations first so connect/disconnect ops
+    // can see factories that a segment mutation just added (the
+    // reverse order produces stale-ref warnings).
+    mutation_pump::apply_scheduled_power_topology_impl(
+        host.universe_mut(),
+        &mut sim_state.requests.scheduled_power_topology,
+        &mut sim_state.requests.request_to_handle,
+    );
+
+    let world_run_span =
+        tracing::info_span!("world_run", tick = host.universe().current_tick()).entered();
+    host.universe_mut().run();
+    world_run_span.exit();
+
+    let tick = host.universe().current_tick();
+    vec![ClientOutput::TickCompleted { tick }]
+}
+
+/// Free-fn body of [`NetworkedClient::sync_render_caches`] operating on
+/// disjoint borrows. Future MT wrappers project a sim-lock guard for
+/// `&host + &mut sim_state` and a services-write guard for
+/// `&mut services`, then call this directly — same body as the
+/// single-threaded path.
+///
+/// Public because `factory-host`'s `ListenHost::sync_render_caches`
+/// reaches it via the same disjoint-borrow shape. Not for general use;
+/// prefer the `&mut self` methods on `NetworkedClient` / `ListenHost`.
+#[doc(hidden)]
+pub fn sync_render_caches_inner(
+    host: &factory_core::SimHost,
+    sim_state: &mut SimState,
+    services: &mut ClientServices,
+) {
+    post_tick_sync(host.universe(), sim_state, services);
+}
+
 /// Phase 2 post-tick sync: walks every segment's bitmap-driven dirty +
-/// removed signals (`apply_dirty_caches`) and post-tick executed /
-/// satisfaction state (`sync_entities`), then runs per-world APB +
-/// fluid-network-pool iterate-all sync. Called from
-/// [`NetworkedClient::sync_render_caches`] and
-/// `factory_host::ListenHost::sync_render_caches`.
+/// removed signals (per-segment `apply_dirty_caches` walker) and post-tick
+/// executed / satisfaction state (`sync_entities`), then runs per-world
+/// APB + fluid-network-pool iterate-all sync. Called from
+/// [`NetworkedClient::sync_render_caches`] (via [`sync_render_caches_inner`])
+/// and `factory_host::ListenHost::sync_render_caches`.
 ///
 /// Borrows `&Universe + &mut SimState + &mut ClientServices`. `&mut SimState`
 /// is only needed for `world_sync_scratch` buffer reuse; `&Universe` suffices
@@ -1579,3 +1638,14 @@ pub(crate) fn post_tick_sync(
     }
     sync_span.exit();
 }
+
+// Compile-time Send + Sync assertions for the types the future
+// concurrent-mode wrapper will hold across thread boundaries (sim
+// thread + render thread). A regression that breaks `Send` / `Sync`
+// fails the build before any wrapper code touches them.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<NetworkedClient>();
+    assert_send_sync::<SimState>();
+    assert_send_sync::<ClientServices>();
+};

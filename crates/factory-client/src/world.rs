@@ -982,6 +982,20 @@ impl<'a> ObservationMut<'a> {
         }
     }
 
+    /// Public constructor used by sibling concurrent wrappers in other
+    /// crates (`factory-host::concurrent::ConcurrentListenHost::with_observation`)
+    /// so they can build an `ObservationMut` from the disjoint borrows
+    /// they project out of their lock guards. Not for general use —
+    /// prefer `client.observation_mut(world)`.
+    #[doc(hidden)]
+    pub fn from_parts(
+        services: &'a mut ClientServices,
+        universe: &'a mut Universe,
+        world_id: WorldId,
+    ) -> Self {
+        Self::new(services, universe, world_id)
+    }
+
     pub fn id(&self) -> WorldId {
         self.world_id
     }

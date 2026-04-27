@@ -34,6 +34,16 @@ impl<'a> RenderView<'a> {
         Self { services }
     }
 
+    /// Public constructor used by the concurrent wrapper's
+    /// `RenderViewGuard::view` to materialise a fresh borrow off a
+    /// services read guard each call. Same semantics as
+    /// [`ClientServices::render_view`] but available on consumers
+    /// outside `factory-client`.
+    #[doc(hidden)]
+    pub fn from_services(services: &'a ClientServices) -> Self {
+        Self { services }
+    }
+
     /// Per-segment factory cache.
     pub fn factory_cache(
         &self,

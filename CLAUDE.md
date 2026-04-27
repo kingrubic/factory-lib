@@ -67,6 +67,15 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 
 `factory-core/src/utils/cache_tracking.rs` documents the feature's full surface.
 
+### Concurrent Feature
+
+The `concurrent` feature on `factory-client` and `factory-host` adds the multi-threaded sim/render wrappers (`ConcurrentNetworkedClient`, `ConcurrentListenHost`) and pulls in `parking_lot`. Off by default — single-threaded users pay nothing. Wraps the bare types with `Mutex<SimSlot>` + `RwLock<ClientServices>` so a sim thread can run `tick_sim` without blocking render threads holding `render_view()` read guards. See `docs/claude/client-integration.md` ("Multi-threaded sim/render") and `docs/claude/client-facades.md` ("Concurrent wrappers") for the full design.
+
+```bash
+cargo check --features concurrent --workspace
+cargo nextest run --features sanity-check,concurrent
+```
+
 ## Pre-commit Hooks
 
 The repository has a pre-commit hook that:

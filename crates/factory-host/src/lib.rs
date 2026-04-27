@@ -71,6 +71,9 @@
 //! }
 //! ```
 
+#[cfg(feature = "concurrent")]
+pub mod concurrent;
+
 use factory_client::factory_core::fluid::{FluidConnectionMutationResult, FluidNodeError};
 use factory_client::factory_core::logistics::{SlotLimitConfig, Stack};
 use factory_client::factory_core::power::{
@@ -496,58 +499,7 @@ impl ListenHost {
     /// — call [`Self::sync_render_caches`] afterwards to push the
     /// segment-level dirty bitmap state into the render caches.
     pub fn tick_sim(&mut self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
-        // Step 1: stamp liveness for the local client so the liveness
-        // timeout never fires on the in-process participant.
-        let current = self.client.universe().current_tick();
-        self.server
-            .ack_client_for_listen_host(LISTEN_HOST_LOCAL_CLIENT, current);
-
-        // Step 2: forward local requests as ServerInputs under the local
-        // client handle.
-        let mut server_out: Vec<ServerOutput> = Vec::new();
-        for input in inputs {
-            let input_outputs = match input {
-                LocalClientRequest::Mutation(request) => {
-                    self.server_view().process(ServerInput::ClientMutation {
-                        client: LISTEN_HOST_LOCAL_CLIENT,
-                        request,
-                    })
-                }
-                LocalClientRequest::PowerTopology(request) => {
-                    self.server_view()
-                        .process(ServerInput::ClientPowerTopology {
-                            client: LISTEN_HOST_LOCAL_CLIENT,
-                            request,
-                        })
-                }
-                LocalClientRequest::RequestResync {
-                    at_tick,
-                    local_checksum,
-                } => {
-                    let default_world = self.client.universe().sole_world().unwrap();
-                    self.server_view()
-                        .process(ServerInput::ClientRequestResync {
-                            client: LISTEN_HOST_LOCAL_CLIENT,
-                            world: default_world,
-                            at_tick,
-                            local_checksum,
-                        })
-                }
-            };
-            server_out.extend(input_outputs);
-        }
-
-        // Step 3: run the authoritative tick. Sinks are no-ops because
-        // cache sync is bitmap-driven now; the server outputs translated
-        // below carry every wire-protocol artifact (id_mappings, item
-        // loss, etc.) the local client needs.
-        {
-            let mut view = ServerView::new(self.client.host_mut().universe_mut(), &mut self.server);
-            let tick_outputs = view.force_tick(&mut |_segment_id, _commit| {}, &mut |_, _| {});
-            server_out.extend(tick_outputs);
-        }
-
-        translate_server_outputs(server_out)
+        tick_sim_inner(self.client.host_mut(), &mut self.server, inputs)
     }
 
     /// Phase 2: walk segment dirty/removed bitmaps + post-tick executed
@@ -555,7 +507,8 @@ impl ListenHost {
     /// SimState + &mut ClientServices` — disjoint from Phase 1's
     /// `&mut Universe + &mut SimState + &mut ServerSubsystem`.
     pub fn sync_render_caches(&mut self) {
-        self.client.sync_render_caches();
+        let (host, sim_state, services) = self.client.split_mut();
+        factory_client::sync_render_caches_inner(host, sim_state, services);
     }
 
     /// Returns disjoint `&mut` borrows of the four top-level pieces. Used by
@@ -571,6 +524,37 @@ impl ListenHost {
     ) {
         let (host, sim_state, services) = self.client.split_mut();
         (host, &mut self.server, sim_state, services)
+    }
+
+    /// Decomposes into the four owned sub-pieces. Used by the
+    /// concurrent wrapper's `from_inner` to project them into separate
+    /// locks. Pair with [`Self::from_parts`].
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        factory_core::SimHost,
+        ServerSubsystem,
+        factory_client::SimState,
+        factory_client::ClientServices,
+    ) {
+        let (host, sim_state, services) = self.client.into_parts();
+        (host, self.server, sim_state, services)
+    }
+
+    /// Reverse of [`Self::into_parts`]. Used by the concurrent wrapper's
+    /// `into_inner` to reassemble after dropping the locks.
+    #[doc(hidden)]
+    pub fn from_parts(
+        host: factory_core::SimHost,
+        server: ServerSubsystem,
+        sim_state: factory_client::SimState,
+        services: factory_client::ClientServices,
+    ) -> Self {
+        Self {
+            client: NetworkedClient::from_parts(host, sim_state, services),
+            server,
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1083,6 +1067,70 @@ impl ListenHost {
     }
 }
 
+/// Free-fn body of [`ListenHost::tick_sim`] operating on disjoint
+/// borrows of the bare sub-pieces (sim host + server). Lets future MT
+/// wrappers acquire one lock guard for the sim slot (host + sim_state +
+/// server) and call into the same implementation the single-threaded
+/// path uses — no borrow-shape drift between modes.
+pub(crate) fn tick_sim_inner(
+    host: &mut factory_core::SimHost,
+    server: &mut ServerSubsystem,
+    inputs: Vec<LocalClientRequest>,
+) -> Vec<LocalClientEvent> {
+    // Step 1: stamp liveness for the local client so the liveness
+    // timeout never fires on the in-process participant.
+    let current = host.universe().current_tick();
+    server.ack_client_for_listen_host(LISTEN_HOST_LOCAL_CLIENT, current);
+
+    // Step 2: forward local requests as ServerInputs under the local
+    // client handle.
+    let mut server_out: Vec<ServerOutput> = Vec::new();
+    for input in inputs {
+        let input_outputs = match input {
+            LocalClientRequest::Mutation(request) => ServerView::new(host.universe_mut(), server)
+                .process(ServerInput::ClientMutation {
+                    client: LISTEN_HOST_LOCAL_CLIENT,
+                    request,
+                }),
+            LocalClientRequest::PowerTopology(request) => {
+                ServerView::new(host.universe_mut(), server).process(
+                    ServerInput::ClientPowerTopology {
+                        client: LISTEN_HOST_LOCAL_CLIENT,
+                        request,
+                    },
+                )
+            }
+            LocalClientRequest::RequestResync {
+                at_tick,
+                local_checksum,
+            } => {
+                let default_world = host.universe().sole_world().unwrap();
+                ServerView::new(host.universe_mut(), server).process(
+                    ServerInput::ClientRequestResync {
+                        client: LISTEN_HOST_LOCAL_CLIENT,
+                        world: default_world,
+                        at_tick,
+                        local_checksum,
+                    },
+                )
+            }
+        };
+        server_out.extend(input_outputs);
+    }
+
+    // Step 3: run the authoritative tick. Sinks are no-ops because
+    // cache sync is bitmap-driven now; the server outputs translated
+    // below carry every wire-protocol artifact (id_mappings, item
+    // loss, etc.) the local client needs.
+    {
+        let mut view = ServerView::new(host.universe_mut(), server);
+        let tick_outputs = view.force_tick(&mut |_segment_id, _commit| {}, &mut |_, _| {});
+        server_out.extend(tick_outputs);
+    }
+
+    translate_server_outputs(server_out)
+}
+
 /// Translates `ServerOutput`s produced during `ListenHost::tick` into
 /// the `LocalClientEvent` surface exposed to listen-host callers.
 ///
@@ -1190,3 +1238,13 @@ impl Default for ListenHost {
         Self::new()
     }
 }
+
+// Compile-time Send + Sync assertion for `ListenHost`. The future
+// concurrent wrapper (`ConcurrentListenHost`) holds the inner pieces
+// across thread boundaries via `parking_lot::Mutex<SimSlot>` +
+// `parking_lot::RwLock<ClientServices>`. A regression that breaks
+// `Send` / `Sync` fails the build before wrapper code touches it.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<ListenHost>();
+};

@@ -8,6 +8,11 @@ license.workspace = true
 [features]
 default = []
 sanity-check = ["factory-core/sanity-check"]
+# Adds the `ConcurrentNetworkedClient` wrapper for sim+render thread
+# splitting (parking_lot::Mutex<SimSlot> + parking_lot::RwLock<ClientServices>).
+# Single-threaded users pay nothing — the wrapper module and the
+# parking_lot dep are gated behind this flag.
+concurrent = ["dep:parking_lot"]
 
 [dependencies]
 factory-types = { workspace = true }
@@ -19,6 +24,7 @@ factory-types = { workspace = true }
 factory-core = { workspace = true, features = ["client-cache-tracking"] }
 factory-protocol = { workspace = true }
 tracing = { workspace = true }
+parking_lot = { workspace = true, optional = true }
 
 [dev-dependencies]
 factory-core = { workspace = true, features = ["testing"] }

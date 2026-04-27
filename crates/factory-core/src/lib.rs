@@ -76,5 +76,18 @@ impl SimHost {
     }
 }
 
+// Compile-time Send + Sync assertions for the types that the
+// concurrent-mode wrapper in `factory-client` / `factory-host` will hold
+// across thread boundaries (sim thread + render thread). These are
+// const-evaluated, so a regression that breaks `Send` / `Sync` fails the
+// build before any wrapper code touches them.
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<SimHost>();
+    assert_send_sync::<world::Universe>();
+    assert_send_sync::<world::segment::Segment>();
+    assert_send_sync::<utils::CacheTracking>();
+};
+
 #[cfg(test)]
 mod tests;

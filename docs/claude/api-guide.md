@@ -36,6 +36,7 @@ SimState (factory-client)  ← Game engine integration, rendering caches
 | Query entity counts | `NetworkedClient` | `client.world(w)?.factory_count(seg)`, `client.world(w)?.belt_count(seg)`, `client.world(w)?.storage_count(seg)` |
 | Query via universe (read-only) | `client.universe()` | `segment_count()`, raw `Universe` accessors not on the facade |
 | Observation (renderer culling targets) | `NetworkedClient` | `client.observation_mut(w)?.set_observed_factories(seg, &ids)` |
+| Drive sim+render concurrently across threads | `factory-host` (with `concurrent` feature) | `Arc::new(ConcurrentListenHost::from_inner(host))`, `host.tick(inputs)` from sim thread, `host.render_view().view().*` from render thread |
 | Build test segments | `SegmentBuilder` | `factory()`, `storage()`, `connect_factories()`, `build_for_world(&universe, world)` |
 
 ## Do NOT Access Internal Arrays Directly
