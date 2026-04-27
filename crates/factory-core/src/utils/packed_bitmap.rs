@@ -94,8 +94,18 @@ impl PackedBitmap {
     }
 
     /// Clears all bits (fast memset operation).
+    ///
+    /// Short-circuits when the bitmap is already empty — `any()` is a
+    /// branchy walk of `self.data` looking for any non-zero word, which
+    /// is bandwidth-equivalent to the memset but breaks out at the first
+    /// hit. Server-style workloads where dirty bitmaps stay near-empty
+    /// most ticks save the full memset; populated bitmaps see one extra
+    /// branch before paying the same memset cost as before.
     #[inline]
     pub fn clear(&mut self) {
+        if !self.any() {
+            return;
+        }
         // This compiles to a single memset - much faster than Vec<bool>.fill(false)
         for word in &mut self.data {
             *word = 0;
@@ -123,7 +133,15 @@ impl PackedBitmap {
 
     /// Resizes the bitmap to the given length, preserving existing bits.
     /// New bits are initialized to false.
+    ///
+    /// Short-circuits when `new_len == self.len` — the steady-state case
+    /// for tracking bitmaps after the first tick where the underlying
+    /// arena hasn't grown. Saves the `Vec::resize` call + the trailing-bit
+    /// mask on every per-tick `prepare_sync_bitmaps` invocation.
     pub fn resize(&mut self, new_len: usize) {
+        if new_len == self.len {
+            return;
+        }
         let new_words = new_len.div_ceil(64);
         self.data.resize(new_words, 0);
         self.len = new_len;

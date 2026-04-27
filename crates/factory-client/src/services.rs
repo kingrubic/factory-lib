@@ -613,6 +613,7 @@ impl ClientServices {
         tick: Ticks,
     ) {
         let segment_id = segment.id();
+        let _span = tracing::trace_span!("apply_dirty_caches", segment_id = ?segment_id).entered();
 
         // --- Removals (must precede dirty resyncs) ---
         // Tombstoned entities can't be resynced — their generation is bumped,

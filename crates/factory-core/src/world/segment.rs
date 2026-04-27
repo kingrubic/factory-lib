@@ -1850,6 +1850,7 @@ impl Segment {
     /// set bits on `sync_satisfaction_changed` and before `run()` populates the
     /// executed bitmaps. Handles entities added via mutation since the last tick.
     pub fn prepare_sync_bitmaps(&mut self) {
+        let _span = tracing::trace_span!("prepare_sync_bitmaps").entered();
         self.sync_executed_factories
             .clear_and_resize(self.factory_arrays.len());
         self.sync_executed_belts
@@ -1903,6 +1904,7 @@ impl Segment {
     /// only resizes) so mutation-time dirty bits survive the run() lifecycle
     /// — see lifecycle comment on `prepare_sync_bitmaps`.
     pub fn clear_dirty_bitmaps(&mut self) {
+        let _span = tracing::trace_span!("clear_dirty_bitmaps").entered();
         // Server-only builds skip the entire clear sweep — bitmaps stay
         // at len 0 because no mutator ever populated them.
         #[cfg(feature = "client-cache-tracking")]
