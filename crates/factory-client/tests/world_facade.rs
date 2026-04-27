@@ -1615,8 +1615,9 @@ fn removed_belt_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
         .unwrap()
         .observe_belt(seg_id, belt_id);
 
-    // Remove the belt via mutation. prune_commit_caches should pull the id
-    // out of belt_observations.
+    // Remove the belt via mutation. The bitmap-driven removal walk in
+    // `apply_dirty_caches` (reading `cache_tracking.belt_removed`)
+    // should pull the id out of belt_observations.
     client
         .world_mut(world)
         .unwrap()
@@ -1660,7 +1661,7 @@ fn removed_tank_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
     );
 
     // Remove t_a. `remove_tank` routes through mutate_segment → commit →
-    // prune_commit_caches.
+    // bitmap-driven `apply_dirty_caches` (reads `cache_tracking.tank_removed`).
     client
         .world_mut(world)
         .unwrap()

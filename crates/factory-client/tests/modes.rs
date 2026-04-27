@@ -3837,7 +3837,8 @@ fn station_cache_unobserve_drops_entry() {
 }
 
 /// Removing a station via mutation prunes the cache entry through
-/// `prune_commit_caches`.
+/// the bitmap-driven removal walk in `apply_dirty_caches` (reads
+/// `cache_tracking.station_removed`).
 #[test]
 fn station_cache_pruned_on_removal_commit() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
@@ -3879,8 +3880,9 @@ fn station_cache_pruned_on_removal_commit() {
             .is_some()
     );
 
-    // Remove via mutation. The commit's `removed_stations` flows through
-    // prune_commit_caches → unobserve_station, dropping the entry.
+    // Remove via mutation. The segment's `cache_tracking.station_removed`
+    // bitmap flows through `apply_dirty_caches` → `unobserve_station`,
+    // dropping the entry.
     host.client_view()
         .mutate_segment(segment_id, |m| {
             m.remove_station_only(station_id);
@@ -3893,7 +3895,7 @@ fn station_cache_pruned_on_removal_commit() {
             .station_cache(segment_id)
             .and_then(|c| c.get(station_id))
             .is_none(),
-        "removed station's cache entry must be pruned by prune_commit_caches"
+        "removed station's cache entry must be pruned via the segment's removal bitmap walk"
     );
     assert_eq!(
         host.render_view().observed_stations(segment_id),
@@ -3901,13 +3903,13 @@ fn station_cache_pruned_on_removal_commit() {
         "observation set must drop the removed id (partition stays as empty)"
     );
 
-    // Slot-reuse phase: the prune_commit_caches comment explicitly defends
-    // against "a reused slot's new station can't be silently observed."
-    // Re-add a station; it will land in the freed slot 0 (free_list-driven
-    // reuse). Without the prune above, the leftover observation entry would
-    // still cite slot 0 and the cache would silently re-bind to the new
-    // station. After the prune, the new station must be visible only after
-    // an explicit `observe_station`.
+    // Slot-reuse phase: the removal walk in `apply_dirty_caches`
+    // explicitly defends against "a reused slot's new station can't be
+    // silently observed." Re-add a station; it will land in the freed
+    // slot 0 (free_list-driven reuse). Without the prune above, the
+    // leftover observation entry would still cite slot 0 and the cache
+    // would silently re-bind to the new station. After the prune, the
+    // new station must be visible only after an explicit `observe_station`.
     host.client_view()
         .mutate_segment(segment_id, |m| {
             m.add_station(StationSpec {
@@ -4350,7 +4352,8 @@ fn router_cache_dirty_only_isolates_mutation_to_one_entry() {
 }
 
 /// Removing a router via mutation prunes the cache entry through
-/// `prune_commit_caches`.
+/// the bitmap-driven removal walk in `apply_dirty_caches` (reads
+/// `cache_tracking.router_removed`).
 #[test]
 fn router_cache_pruned_on_removal_commit() {
     use factory_core::world::mutation::{BuilderRouterRef, RouterSpec};
@@ -4389,8 +4392,9 @@ fn router_cache_pruned_on_removal_commit() {
             .is_some()
     );
 
-    // Remove via mutation. The commit's `removed_routers` flows through
-    // prune_commit_caches → unobserve_router, dropping the entry.
+    // Remove via mutation. The segment's `cache_tracking.router_removed`
+    // bitmap flows through `apply_dirty_caches` → `unobserve_router`,
+    // dropping the entry.
     host.client_view()
         .mutate_segment(segment_id, |m| {
             m.remove_router_only(BuilderRouterRef::Existing(router_id));
@@ -4403,7 +4407,7 @@ fn router_cache_pruned_on_removal_commit() {
             .router_cache(segment_id)
             .and_then(|c| c.get(router_id))
             .is_none(),
-        "removed router's cache entry must be pruned by prune_commit_caches"
+        "removed router's cache entry must be pruned via the segment's removal bitmap walk"
     );
     assert_eq!(
         host.render_view().observed_routers(segment_id),
@@ -4616,7 +4620,8 @@ fn storage_cache_dirty_only_isolates_mutation_to_one_entry() {
 }
 
 /// Removing a storage via mutation prunes the cache entry through
-/// `prune_commit_caches`.
+/// the bitmap-driven removal walk in `apply_dirty_caches` (reads
+/// `cache_tracking.storage_removed`).
 #[test]
 fn storage_cache_pruned_on_removal_commit() {
     use factory_core::world::mutation::{BuilderStorageRef, StorageSpec};
@@ -4651,8 +4656,9 @@ fn storage_cache_pruned_on_removal_commit() {
             .is_some()
     );
 
-    // Remove via mutation. The commit's `removed_storages` flows through
-    // prune_commit_caches → unobserve_storage, dropping the entry.
+    // Remove via mutation. The segment's `cache_tracking.storage_removed`
+    // bitmap flows through `apply_dirty_caches` → `unobserve_storage`,
+    // dropping the entry.
     host.client_view()
         .mutate_segment(segment_id, |m| {
             m.remove_storage_only(BuilderStorageRef::Existing(storage_id));
@@ -4665,7 +4671,7 @@ fn storage_cache_pruned_on_removal_commit() {
             .storage_cache(segment_id)
             .and_then(|c| c.get(storage_id))
             .is_none(),
-        "removed storage's cache entry must be pruned by prune_commit_caches"
+        "removed storage's cache entry must be pruned via the segment's removal bitmap walk"
     );
     assert_eq!(
         host.render_view().observed_storages(segment_id),

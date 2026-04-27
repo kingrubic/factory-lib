@@ -4,11 +4,13 @@
 //! are Phase-1 pumps: they advance `&mut Universe` and discard the
 //! resulting `CommitResult` after extracting cross-batch id mappings —
 //! render-cache sync is fully bitmap-driven (Phase 2 reads
-//! `segment.sync_dirty_*`, `sync_removed_*`, and
-//! `sync_buffer_ids_changed`). Single-mutation cache-sync flows go
-//! through [`apply_commit_cache_effects_impl`] for same-frame coherency
-//! outside the tick pipeline; that helper now ignores the
-//! `CommitResult` and routes through the same bitmap walk.
+//! [`Segment::cache_tracking`][factory_core::world::Segment::cache_tracking],
+//! the per-segment [`CacheTracking`][factory_core::utils::CacheTracking]
+//! substruct that bundles every dirty / removed / buffer-ids-changed
+//! signal). Single-mutation cache-sync flows go through
+//! [`apply_commit_cache_effects_impl`] for same-frame coherency outside
+//! the tick pipeline; that helper now ignores the `CommitResult` and
+//! routes through the same bitmap walk.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -27,8 +29,8 @@ use crate::services::ClientServices;
 
 /// Apply cache-effect consequences of a single-mutation commit.
 ///
-/// Pure same-frame coherency hook: locks the segment, walks the bitmap
-/// suite (`sync_dirty_*`, `sync_removed_*`, `sync_buffer_ids_changed`)
+/// Pure same-frame coherency hook: locks the segment, walks every
+/// `CacheTracking` bitmap (dirty + removed + buffer-ids-changed)
 /// populated by the mutation, and syncs the matching cache entries.
 /// Used by `ClientView::mutate_segment` and the world-facade direct
 /// `mutate_segment` path. The full tick path (`tick_sim` →

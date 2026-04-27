@@ -363,10 +363,11 @@ impl<'a> ClientWorldMut<'a> {
     ) -> Result<FluidVolume, FluidNodeError> {
         let result = self.core.remove_tank(segment_id, tank_id)?;
         // Drop the tank ref from observation — `FluidTankId` slots are
-        // tombstoned and reused, so a stale ref would silently observe the
-        // next tank allocated at this slot. The direct `Universe::remove_tank`
-        // path does not fire `prune_commit_caches`, so handle the cleanup
-        // here.
+        // tombstoned and reused, so a stale ref would silently observe
+        // the next tank allocated at this slot. The direct
+        // `Universe::remove_tank` path bypasses the segment's
+        // `cache_tracking.tank_removed` walk in `apply_dirty_caches`,
+        // so we handle the cleanup here.
         let world_id = self.core.id();
         self.services
             .unobserve_fluid_tank(world_id, FluidTankRef::new(segment_id, tank_id));
@@ -1134,7 +1135,7 @@ impl<'a> ObservationMut<'a> {
     // -------------------------------------------------------------------------
     // Station observation (per-segment).
     //
-    // Stations are segment-local. Synced via the `sync_dirty_stations` bitmap
+    // Stations are segment-local. Synced via `cache_tracking.station_dirty`
     // during `sync_entities` — `execute_station_slot` over-marks every
     // visited station so an executing slot's energy/slot state stays fresh,
     // while idle observed stations skip the resync.
@@ -1186,7 +1187,7 @@ impl<'a> ObservationMut<'a> {
     // Router observation (per-segment).
     //
     // Routers are segment-local. Topology counts (priority/RR input/output
-    // counts) are discrete and synced via the `sync_dirty_routers` bitmap
+    // counts) are discrete and synced via `cache_tracking.router_dirty`
     // during `sync_entities` — most ticks the dirty set is empty, making
     // the per-tick cost O(dirty) rather than O(observed).
     // -------------------------------------------------------------------------
@@ -1236,7 +1237,7 @@ impl<'a> ObservationMut<'a> {
     // Storage observation (per-segment).
     //
     // Storages are segment-local. Slot contents and cursor positions are
-    // discrete state synced via the `sync_dirty_storages` bitmap during
+    // discrete state synced via `cache_tracking.storage_dirty` during
     // `sync_entities` — most ticks the dirty set is empty, making the
     // per-tick cost O(dirty) rather than O(observed).
     // -------------------------------------------------------------------------

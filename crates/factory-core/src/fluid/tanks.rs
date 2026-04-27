@@ -131,7 +131,7 @@ impl FluidTankArrays {
 
     /// Returns the slot count, including tombstoned slots. This is the
     /// upper bound for valid `FluidTankId` indices and the size used for
-    /// per-tank bitmaps (e.g. `Segment::sync_removed_tanks`).
+    /// per-tank bitmaps (e.g. `CacheTracking::tank_removed`).
     pub fn len(&self) -> usize {
         self.generations.len()
     }

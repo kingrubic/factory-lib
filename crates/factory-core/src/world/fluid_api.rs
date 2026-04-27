@@ -849,10 +849,11 @@ pub(super) fn remove_tank_from_segment(
     // Detach entity from node graph
     segment.fluid_node_graph.detach_entity(entity)?;
 
-    // Remove tank from storage. Pass the cache-removal bitmap so the
-    // tombstone is atomically signalled to client cache pruning — disjoint
-    // borrow on `Segment` fields rather than going through the
-    // `fluid_tanks_mut()` accessor (which would lock out `sync_removed_tanks`).
+    // Remove tank from storage. Pass `cache_tracking` so the tombstone
+    // is atomically signalled to client cache pruning via
+    // `CacheTracking::tank_removed`. Disjoint borrow on `Segment`
+    // fields rather than going through the `fluid_tanks_mut()`
+    // accessor (which would lock out `cache_tracking`).
     segment
         .fluid_tanks
         .remove(tank_id, Some(&mut segment.cache_tracking));

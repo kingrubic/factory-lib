@@ -54,6 +54,18 @@ The `sanity-check` feature flag enables runtime invariant checking (`debug_asser
 
 The `stress-tests` feature flag scales up stress test constants (more entities, more ticks). Without it, stress tests run with smaller configurations (~10 producers, ~200 ticks) that still exercise the same code paths. With it, tests use the full scale (~50 producers, ~2500-5000 ticks). Use `--all-features` to include stress tests, or `--features sanity-check` for fast per-commit runs.
 
+### Client-Cache-Tracking Feature
+
+The `client-cache-tracking` feature gates the per-segment `CacheTracking` substruct's mutators (`mark_*_dirty`, `mark_*_removed`, `mark_factory_buffer_ids_changed`, `prepare`, `clear`). Server-only builds (binaries depending on `factory-server` but not `factory-client`) compile every mutator to a no-op. The feature is implied by `sanity-check` and `testing`, and is declared unconditionally on `factory-client`'s `factory-core` dep — so the typical dev workflow always has it enabled. To verify the off-feature path doesn't bitrot:
+
+```bash
+cargo check -p factory-server --no-default-features
+cargo nextest run -p factory-core --no-default-features
+cargo clippy --all-targets --no-default-features -- -D warnings
+```
+
+`factory-core/src/utils/cache_tracking.rs` documents the feature's full surface.
+
 ## Pre-commit Hooks
 
 The repository has a pre-commit hook that:

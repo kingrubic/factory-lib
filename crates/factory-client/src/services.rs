@@ -618,14 +618,13 @@ impl ClientServices {
         // --- Removals (must precede dirty resyncs) ---
         // Tombstoned entities can't be resynced — their generation is bumped,
         // their slot may be reused, and reading them as "alive" yields ghost
-        // state. Walk the `sync_removed_*` bitmaps first and unobserve every
-        // affected id from each cache. Same pattern as
-        // `mutation_pump::prune_commit_caches` but driven by per-segment
-        // bitmaps rather than `CommitResult.removed_*` vectors.
+        // state. Walk the `cache_tracking.*_removed` bitmaps first and
+        // unobserve every affected id from each cache.
         //
         // Coverage: factories, routers, storages, stations, belts, and
-        // tanks all have segment-side removal bitmaps and are pruned here.
-        // Fluid nodes don't appear because there's no client-side
+        // tanks all have segment-side removal bitmaps (set atomically by
+        // arena `remove()` methods) and are pruned here. Fluid nodes
+        // don't appear because there's no client-side
         // `unobserve_fluid_node` — they're not observed by any cache.
         let removed_factories = segment.removed_factories_bitmap();
         if removed_factories.any() {
@@ -635,8 +634,7 @@ impl ClientServices {
                 // SegmentBufferCache holds CachedFactoryBufferIds (input/output
                 // connection-buffer IDs per factory). The factory is gone —
                 // drop its entry so a recycled slot can't read stale buffer
-                // refs. Mirrors `prune_commit_caches`'s legacy invalidation
-                // path.
+                // refs.
                 self.invalidate_factory_buffer_cache(segment_id, id);
             }
             if let Some(cache) = self.factory_caches.get_mut(&segment_id) {
@@ -725,10 +723,11 @@ impl ClientServices {
         // --- Buffer-ID invalidation (recipe resize only) ---
         // Disjoint from the dirty-factory walk above: recipe resize is the
         // only mutation that changes input/output buffer IDs, so the
-        // segment exposes a dedicated bitmap (`sync_buffer_ids_changed`)
-        // populated only at resize sites in `apply_recipe_op`. Push/pull
-        // and recipe set/clear hit `dirty_factories` but NOT this bitmap,
-        // so the hot push/pull path skips the invalidation entirely.
+        // segment exposes a dedicated bitmap
+        // (`CacheTracking::factory_buffer_ids_changed`) populated only at
+        // resize sites in `apply_recipe_op`. Push/pull and recipe
+        // set/clear hit `factory_dirty` but NOT this bitmap, so the hot
+        // push/pull path skips the invalidation entirely.
         let buffer_ids_changed = segment.buffer_ids_changed_bitmap();
         if buffer_ids_changed.any() {
             for idx in buffer_ids_changed.iter_set_bits() {
@@ -784,10 +783,11 @@ impl ClientServices {
 
         // --- Belts (mutation-time) ---
         // Distinct from `sync_executed_belts` (which fires at tick-end via
-        // `sync_entities`). `sync_dirty_belts` covers structural changes
-        // applied between ticks (add edge, extend / shrink, reconnect,
-        // non-cascade endpoint disconnect) so renderers see them this frame
-        // instead of waiting for the next tick's execution.
+        // `sync_entities`). `cache_tracking.belt_dirty` covers structural
+        // changes applied between ticks (add edge, extend / shrink,
+        // reconnect, non-cascade endpoint disconnect) so renderers see
+        // them this frame instead of waiting for the next tick's
+        // execution.
         let dirty_belts = segment.dirty_belts_bitmap();
         if dirty_belts.any()
             && let Some(observed) = self.belt_observations.get(&segment_id)
@@ -821,13 +821,15 @@ impl ClientServices {
     ///
     /// Call this after `segment.run()` to update all caches in one call.
     ///
-    /// Takes `&mut Segment` so it can clear the per-tick dirty bitmaps
-    /// (`sync_dirty_routers / _storages / _stations`) once their bits have
-    /// been propagated into the per-cache `EntityCache::dirty` sets. The
-    /// dirty bitmaps' lifecycle differs from `executed_*` bitmaps: they
-    /// accumulate mutation-time bits set in `apply_pending_mutations` and
-    /// execution-time bits set during `run()`, so `prepare_sync_bitmaps`
-    /// only resizes them — clearing happens here, after consumption.
+    /// Takes `&mut Segment` so it can clear the per-tick `CacheTracking`
+    /// bitmaps (`router_dirty` / `storage_dirty` / `station_dirty` and
+    /// the matching `*_removed` + `factory_buffer_ids_changed`) once
+    /// their bits have been propagated into the per-cache
+    /// `EntityCache::dirty` sets. The cache-tracking bitmaps' lifecycle
+    /// differs from `executed_*` bitmaps: they accumulate mutation-time
+    /// bits set in `apply_pending_mutations` and execution-time bits
+    /// set during `run()`, so `prepare_sync_bitmaps` only resizes them
+    /// — clearing happens here, after consumption.
     pub fn sync_entities(&mut self, segment: &mut Segment, tick: Ticks) {
         let segment_id = segment.id();
 
@@ -904,21 +906,21 @@ impl ClientServices {
             }
         }
 
-        // Sync stations (dirty-only via `sync_dirty_stations` bitmap; stale
-        // ids pruned in-place). Gate on partition existence so segments
-        // without observed stations skip the helper entirely (avoids one
-        // HashMap probe per segment per tick — matches the belt / factory
-        // paths above).
+        // Sync stations (dirty-only via `cache_tracking.station_dirty`;
+        // stale ids pruned in-place). Gate on partition existence so
+        // segments without observed stations skip the helper entirely
+        // (avoids one HashMap probe per segment per tick — matches the
+        // belt / factory paths above).
         if self.station_caches.contains_key(&segment_id) {
             self.sync_stations(segment, tick);
         }
-        // Sync routers (dirty-only via `sync_dirty_routers` bitmap; stale
-        // ids pruned in-place).
+        // Sync routers (dirty-only via `cache_tracking.router_dirty`;
+        // stale ids pruned in-place).
         if self.router_caches.contains_key(&segment_id) {
             self.sync_routers(segment, tick);
         }
-        // Sync storages (dirty-only via `sync_dirty_storages` bitmap; stale
-        // ids pruned in-place).
+        // Sync storages (dirty-only via `cache_tracking.storage_dirty`;
+        // stale ids pruned in-place).
         if self.storage_caches.contains_key(&segment_id) {
             self.sync_storages(segment, tick);
         }
@@ -1207,11 +1209,12 @@ impl ClientServices {
 
     /// Removes a station from the observation set for a segment.
     ///
-    /// Eagerly drops the cached entry to harden the slot-reuse defense in
-    /// `prune_commit_caches` — `StationId` is a tombstoned narrow index, and
-    /// a leftover entry could be silently re-bound to the next station that
-    /// reclaims the freed slot. Matches `unobserve_belt`'s eager-remove
-    /// pattern; diverges from `unobserve_factory` / `unobserve_active_power_buffer`,
+    /// Eagerly drops the cached entry to harden the slot-reuse defense
+    /// in `apply_dirty_caches`'s station-removal walk — `StationId` is
+    /// a tombstoned narrow index, and a leftover entry could be
+    /// silently re-bound to the next station that reclaims the freed
+    /// slot. Matches `unobserve_belt`'s eager-remove pattern; diverges
+    /// from `unobserve_factory` / `unobserve_active_power_buffer`,
     /// which leave entries for the next `cleanup_*_cache` sweep.
     pub fn unobserve_station(&mut self, segment_id: SegmentId, id: StationId) {
         if let Some(cache) = self.station_caches.get_mut(&segment_id) {

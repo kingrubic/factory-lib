@@ -112,7 +112,7 @@ impl Segment {
         let next_tick = self.current_tick + 1;
 
         // Disjoint field borrows: fluid_networks and fluid_buffers are read-only,
-        // factory_arrays + sync_dirty_factories are mutably borrowed — all disjoint
+        // factory_arrays + cache_tracking are mutably borrowed — all disjoint
         // fields of Segment.
         let Some(network) = self.fluid_networks.get(network_id) else {
             return;
