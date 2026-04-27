@@ -1489,15 +1489,15 @@ fn build_snapshot_and_pending_mutations(
     let world_set: std::collections::HashSet<WorldId> = worlds.iter().copied().collect();
     let pending_mutations: Vec<MutationScheduled> = server
         .pending_mutations
-        .iter()
-        .flat_map(|(_, mutations)| mutations.iter())
+        .values()
+        .flat_map(|mutations| mutations.iter())
         .filter(|m| segment_set.contains(&m.wire.segment_id))
         .map(|m| m.wire.clone())
         .collect();
     let pending_power_topology: Vec<PowerTopologyScheduled> = server
         .pending_power_topology
-        .iter()
-        .flat_map(|(_, reqs)| reqs.iter())
+        .values()
+        .flat_map(|reqs| reqs.iter())
         .filter(|r| world_set.contains(&r.wire.world_id))
         .map(|r| r.wire.clone())
         .collect();

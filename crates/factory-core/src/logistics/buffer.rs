@@ -880,8 +880,7 @@ impl OutputItemBuffer {
         let mut slots_remaining = max_stacks;
 
         let mut full_stack_count = 0u32;
-        if output_size > 0 {
-            let possible_full = items_available / output_size;
+        if let Some(possible_full) = items_available.checked_div(output_size) {
             full_stack_count = possible_full.min(slots_remaining);
             items_available -= full_stack_count * output_size;
             slots_remaining -= full_stack_count;

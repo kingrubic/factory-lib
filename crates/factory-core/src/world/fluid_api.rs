@@ -487,11 +487,9 @@ fn split_fluid_network(
 
     // Calculate how much goes to network B using integer arithmetic.
     // B gets floor(level * cap_b / total_cap), A gets the remainder.
-    let level_b = if total_tank_capacity > 0 {
-        pre_level * tank_capacity_b as u64 / total_tank_capacity
-    } else {
-        pre_level / 2
-    };
+    let level_b = (pre_level * tank_capacity_b as u64)
+        .checked_div(total_tank_capacity)
+        .unwrap_or(pre_level / 2);
     let level_a = pre_level - level_b;
 
     // Update network A (keep what's left)
@@ -1528,12 +1526,10 @@ fn split_fluid_network_n_way(
     for (i, &cap) in tank_caps.iter().enumerate() {
         if i == n - 1 {
             levels.push(remaining_level);
-        } else if total_tank_cap > 0 {
-            let share = pre_level * cap / total_tank_cap;
-            levels.push(share);
-            remaining_level -= share;
         } else {
-            let share = pre_level / n as u64;
+            let share = (pre_level * cap)
+                .checked_div(total_tank_cap)
+                .unwrap_or(pre_level / n as u64);
             levels.push(share);
             remaining_level -= share;
         }
