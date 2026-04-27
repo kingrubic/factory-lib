@@ -14,6 +14,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Networking](docs/claude/networking.md) — client-server architecture, protocol messages, mutation flow
 - [Multiplayer](docs/claude/multiplayer.md) — lockstep model, tickrate decisions, deployment modes, prediction-as-overlay rationale
 - [ID Generation Sidecar](docs/claude/id-generation.md) — narrow IDs + per-array sidecars + `Validated*Ref` ingress (why not `{index, gen}` types)
+- [Storage Strategies](docs/claude/storage-strategies.md) — per-entity inventory of containers (SoA, DenseMap, BTreeMap, etc.) and the DenseMap+monotonic anti-pattern
 - [Scope Boundaries](docs/claude/scope-boundaries.md) — what this library does and does not do (sim only, not renderer)
 
 ## Build and Test Commands

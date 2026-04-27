@@ -585,7 +585,7 @@ impl World {
 
         // Recompute passive_supply per network from node_passive_generators
         let mut expected_passive_supply: HashMap<PowerNetworkId, Power> = HashMap::new();
-        for (node_id, gen_ids) in self.node_passive_generators.iter() {
+        for (&node_id, gen_ids) in self.node_passive_generators.iter() {
             if let Some(network_id) = self.power_node_graph.network_for_node(node_id) {
                 for &gen_id in gen_ids {
                     if self.passive_generator_arrays.is_alive.get(gen_id.idx()) {
@@ -598,7 +598,7 @@ impl World {
 
         // Recompute passive_consumption per network from node_passive_consumers
         let mut expected_passive_consumption: HashMap<PowerNetworkId, Power> = HashMap::new();
-        for (node_id, consumer_ids) in self.node_passive_consumers.iter() {
+        for (&node_id, consumer_ids) in self.node_passive_consumers.iter() {
             if let Some(network_id) = self.power_node_graph.network_for_node(node_id) {
                 for &cid in consumer_ids {
                     if self.passive_consumer_arrays.is_alive.get(cid.idx()) {
@@ -760,7 +760,7 @@ impl World {
     pub fn remove_power_node(&mut self, node_id: PowerNodeId) -> Result<(), PowerNodeError> {
         // Detach any energy buffers on this node before removal
         let network_id = self.power_node_graph.network_for_node(node_id);
-        let buffers_on_node = self.node_buffers.remove(node_id).unwrap_or_default();
+        let buffers_on_node = self.node_buffers.remove(&node_id).unwrap_or_default();
 
         for &buf_id in &buffers_on_node {
             debug_assert!(self.energy_buffer_arrays.is_valid(buf_id));
@@ -784,7 +784,7 @@ impl World {
         // Detach passive consumers on this node before removal
         let consumers_on_node = self
             .node_passive_consumers
-            .remove(node_id)
+            .remove(&node_id)
             .unwrap_or_default();
         for &consumer_id in &consumers_on_node {
             debug_assert!(self.passive_consumer_arrays.is_valid(consumer_id));
@@ -798,7 +798,10 @@ impl World {
         }
 
         // Detach active power buffers on this node before removal
-        let active_bufs_on_node = self.node_active_buffers.remove(node_id).unwrap_or_default();
+        let active_bufs_on_node = self
+            .node_active_buffers
+            .remove(&node_id)
+            .unwrap_or_default();
         for &buf_id in &active_bufs_on_node {
             debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
             let idx = buf_id.idx();
@@ -819,7 +822,7 @@ impl World {
         // Detach passive generators on this node before removal
         let passive_gens_on_node = self
             .node_passive_generators
-            .remove(node_id)
+            .remove(&node_id)
             .unwrap_or_default();
         for &gen_id in &passive_gens_on_node {
             debug_assert!(self.passive_generator_arrays.is_valid(gen_id));
@@ -835,7 +838,7 @@ impl World {
         // Detach cyclic generators on this node before removal
         let cyclic_gens_on_node = self
             .node_cyclic_generators
-            .remove(node_id)
+            .remove(&node_id)
             .unwrap_or_default();
         for &gen_id in &cyclic_gens_on_node {
             debug_assert!(self.cyclic_generator_arrays.is_valid(gen_id));
@@ -946,7 +949,7 @@ impl World {
 
             // Include active buffer charging demand in online_consumption transfer
             for &node_id in &nodes_in_new {
-                if let Some(buf_ids) = self.node_active_buffers.get(node_id) {
+                if let Some(buf_ids) = self.node_active_buffers.get(&node_id) {
                     for &buf_id in buf_ids {
                         debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
                         let idx = buf_id.idx();
@@ -989,7 +992,7 @@ impl World {
             // Transfer passive consumption for passive consumers on moved nodes
             let mut passive_consumption_moving: Power = 0;
             for &node_id in &nodes_in_new {
-                if let Some(consumer_ids) = self.node_passive_consumers.get(node_id) {
+                if let Some(consumer_ids) = self.node_passive_consumers.get(&node_id) {
                     for &consumer_id in consumer_ids {
                         debug_assert!(self.passive_consumer_arrays.is_valid(consumer_id));
                         passive_consumption_moving +=
@@ -1009,7 +1012,7 @@ impl World {
             // Transfer passive generator supply for generators on moved nodes
             let mut passive_supply_moving: Power = 0;
             for &node_id in &nodes_in_new {
-                if let Some(gen_ids) = self.node_passive_generators.get(node_id) {
+                if let Some(gen_ids) = self.node_passive_generators.get(&node_id) {
                     for &gen_id in gen_ids {
                         debug_assert!(self.passive_generator_arrays.is_valid(gen_id));
                         passive_supply_moving +=
@@ -1029,7 +1032,7 @@ impl World {
             // Transfer cyclic generator supply for generators on moved nodes
             let mut cyclic_supply_moving: Vec<(PowerCycleId, Power)> = Vec::new();
             for &node_id in &nodes_in_new {
-                if let Some(gen_ids) = self.node_cyclic_generators.get(node_id) {
+                if let Some(gen_ids) = self.node_cyclic_generators.get(&node_id) {
                     for &gen_id in gen_ids {
                         debug_assert!(self.cyclic_generator_arrays.is_valid(gen_id));
                         let idx = gen_id.idx();
@@ -1060,7 +1063,7 @@ impl World {
             let nodes_set: HashSet<PowerNodeId> = nodes_in_new.into_iter().collect();
             let mut capacity_moving: Energy = 0;
             for &node_id in &nodes_set {
-                if let Some(buf_ids) = self.node_buffers.get(node_id) {
+                if let Some(buf_ids) = self.node_buffers.get(&node_id) {
                     for &buf_id in buf_ids {
                         debug_assert!(self.energy_buffer_arrays.is_valid(buf_id));
                         capacity_moving +=
@@ -1215,7 +1218,7 @@ impl World {
 
             // Include active buffer charging demand in online_consumption transfer
             for &node_id in &nodes_in_new_network {
-                if let Some(buf_ids) = self.node_active_buffers.get(node_id) {
+                if let Some(buf_ids) = self.node_active_buffers.get(&node_id) {
                     for &buf_id in buf_ids {
                         debug_assert!(self.active_power_buffer_arrays.is_valid(buf_id));
                         let idx = buf_id.idx();
@@ -1261,7 +1264,7 @@ impl World {
             // Transfer passive consumption for passive consumers on moved nodes
             let mut passive_consumption_moving: Power = 0;
             for &node_id in &nodes_in_new_network {
-                if let Some(consumer_ids) = self.node_passive_consumers.get(node_id) {
+                if let Some(consumer_ids) = self.node_passive_consumers.get(&node_id) {
                     for &consumer_id in consumer_ids {
                         debug_assert!(self.passive_consumer_arrays.is_valid(consumer_id));
                         passive_consumption_moving +=
@@ -1281,7 +1284,7 @@ impl World {
             // Transfer passive generator supply for generators on moved nodes
             let mut passive_supply_moving: Power = 0;
             for &node_id in &nodes_in_new_network {
-                if let Some(gen_ids) = self.node_passive_generators.get(node_id) {
+                if let Some(gen_ids) = self.node_passive_generators.get(&node_id) {
                     for &gen_id in gen_ids {
                         debug_assert!(self.passive_generator_arrays.is_valid(gen_id));
                         passive_supply_moving +=
@@ -1301,7 +1304,7 @@ impl World {
             // Transfer cyclic generator supply for generators on moved nodes
             let mut cyclic_supply_moving: Vec<(PowerCycleId, Power)> = Vec::new();
             for &node_id in &nodes_in_new_network {
-                if let Some(gen_ids) = self.node_cyclic_generators.get(node_id) {
+                if let Some(gen_ids) = self.node_cyclic_generators.get(&node_id) {
                     for &gen_id in gen_ids {
                         debug_assert!(self.cyclic_generator_arrays.is_valid(gen_id));
                         let idx = gen_id.idx();
@@ -1332,7 +1335,7 @@ impl World {
 
             let mut capacity_moving: Energy = 0;
             for &node_id in &nodes_in_new {
-                if let Some(buf_ids) = self.node_buffers.get(node_id) {
+                if let Some(buf_ids) = self.node_buffers.get(&node_id) {
                     for &buf_id in buf_ids {
                         debug_assert!(self.energy_buffer_arrays.is_valid(buf_id));
                         capacity_moving +=
@@ -1895,7 +1898,7 @@ impl World {
         let node_id = self.passive_generator_arrays.node[idx];
 
         if !node_id.is_none() {
-            if let Some(ids) = self.node_passive_generators.get_mut(node_id) {
+            if let Some(ids) = self.node_passive_generators.get_mut(&node_id) {
                 ids.retain(|&g| g != id);
             }
             if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
@@ -1959,7 +1962,7 @@ impl World {
 
         self.passive_generator_arrays.node[idx] = PowerNodeId::NONE;
 
-        if let Some(ids) = self.node_passive_generators.get_mut(node_id) {
+        if let Some(ids) = self.node_passive_generators.get_mut(&node_id) {
             ids.retain(|&g| g != id);
         }
         if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
@@ -2033,7 +2036,7 @@ impl World {
         let node_id = self.cyclic_generator_arrays.node[idx];
 
         if !node_id.is_none() {
-            if let Some(ids) = self.node_cyclic_generators.get_mut(node_id) {
+            if let Some(ids) = self.node_cyclic_generators.get_mut(&node_id) {
                 ids.retain(|&g| g != id);
             }
             if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
@@ -2072,7 +2075,7 @@ impl World {
 
         let (charge, network): (CompactEnergy, _) = if !node_id.is_none() {
             // Remove from reverse index
-            if let Some(buf_ids) = self.node_buffers.get_mut(node_id) {
+            if let Some(buf_ids) = self.node_buffers.get_mut(&node_id) {
                 buf_ids.retain(|&b| b != id);
             }
             let network_id = self.power_node_graph.network_for_node(node_id);
@@ -2172,7 +2175,7 @@ impl World {
         self.energy_buffer_arrays.node[idx] = PowerNodeId::NONE;
 
         // Remove from reverse index
-        if let Some(buf_ids) = self.node_buffers.get_mut(node_id) {
+        if let Some(buf_ids) = self.node_buffers.get_mut(&node_id) {
             buf_ids.retain(|&b| b != id);
         }
 
@@ -2239,7 +2242,7 @@ impl World {
         let node_id = self.passive_consumer_arrays.node[idx];
 
         if !node_id.is_none() {
-            if let Some(ids) = self.node_passive_consumers.get_mut(node_id) {
+            if let Some(ids) = self.node_passive_consumers.get_mut(&node_id) {
                 ids.retain(|&c| c != id);
             }
             if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
@@ -2303,7 +2306,7 @@ impl World {
 
         self.passive_consumer_arrays.node[idx] = PowerNodeId::NONE;
 
-        if let Some(ids) = self.node_passive_consumers.get_mut(node_id) {
+        if let Some(ids) = self.node_passive_consumers.get_mut(&node_id) {
             ids.retain(|&c| c != id);
         }
         if let Some(network_id) = self.power_node_graph.network_for_node(node_id)
@@ -2385,7 +2388,7 @@ impl World {
         let node_id = self.active_power_buffer_arrays.node[idx];
 
         if !node_id.is_none() {
-            if let Some(ids) = self.node_active_buffers.get_mut(node_id) {
+            if let Some(ids) = self.node_active_buffers.get_mut(&node_id) {
                 ids.retain(|&b| b != id);
             }
             if self.active_power_buffer_arrays.is_charging_online[idx]
@@ -2447,7 +2450,7 @@ impl World {
 
         self.active_power_buffer_arrays.node[idx] = PowerNodeId::NONE;
 
-        if let Some(ids) = self.node_active_buffers.get_mut(node_id) {
+        if let Some(ids) = self.node_active_buffers.get_mut(&node_id) {
             ids.retain(|&b| b != id);
         }
         if self.active_power_buffer_arrays.is_charging_online[idx] {

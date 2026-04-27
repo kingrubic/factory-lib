@@ -69,6 +69,7 @@ use factory_types::{
     PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldCoords,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeMap;
 use std::fmt;
 
 use super::power_api::{
@@ -96,23 +97,23 @@ pub struct UniverseSnapshot {
     /// Energy buffer SoA arrays.
     pub(crate) energy_buffer_arrays: EnergyBufferArrays,
     /// Reverse index: buffers attached to each power node.
-    pub(crate) node_buffers: DenseMap<PowerNodeId, Vec<EnergyBufferId>>,
+    pub(crate) node_buffers: BTreeMap<PowerNodeId, Vec<EnergyBufferId>>,
 
     /// Passive consumer SoA arrays.
     pub(crate) passive_consumer_arrays: PassiveConsumerArrays,
-    pub(crate) node_passive_consumers: DenseMap<PowerNodeId, Vec<PassiveConsumerId>>,
+    pub(crate) node_passive_consumers: BTreeMap<PowerNodeId, Vec<PassiveConsumerId>>,
 
     /// Active power buffer SoA arrays.
     pub(crate) active_power_buffer_arrays: ActivePowerBufferArrays,
-    pub(crate) node_active_buffers: DenseMap<PowerNodeId, Vec<ActivePowerBufferId>>,
+    pub(crate) node_active_buffers: BTreeMap<PowerNodeId, Vec<ActivePowerBufferId>>,
 
     /// Passive generator SoA arrays (always-on power supply).
     pub(crate) passive_generator_arrays: PassiveGeneratorArrays,
-    pub(crate) node_passive_generators: DenseMap<PowerNodeId, Vec<PassiveGeneratorId>>,
+    pub(crate) node_passive_generators: BTreeMap<PowerNodeId, Vec<PassiveGeneratorId>>,
 
     /// Cyclic generator SoA arrays (solar, wind, etc.).
     pub(crate) cyclic_generator_arrays: CyclicGeneratorArrays,
-    pub(crate) node_cyclic_generators: DenseMap<PowerNodeId, Vec<CyclicGeneratorId>>,
+    pub(crate) node_cyclic_generators: BTreeMap<PowerNodeId, Vec<CyclicGeneratorId>>,
 
     /// All drone networks with their IDs.
     pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
