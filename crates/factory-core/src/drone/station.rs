@@ -842,16 +842,17 @@ impl SegmentStationArrays {
     /// responsible for any cross-container cleanup (e.g., unlinking
     /// flights targeting this station) *before* invoking this.
     ///
-    /// `removed_bitmap` (if `Some`) gets the slot's bit set so client cache
-    /// pruning can observe the tombstone. Pass `None` for server-only
-    /// builds that don't track cache state.
+    /// `tracking` (if `Some`) gets the station's bit set in
+    /// `station_removed` so client cache pruning can observe the
+    /// tombstone. Pass `None` for server-only builds that don't track
+    /// cache state.
     pub fn remove_station(
         &mut self,
         id: StationId,
-        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+        tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> bool {
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = removed_bitmap;
+        let _ = tracking;
         if !self.is_valid(id) {
             return false;
         }
@@ -864,12 +865,14 @@ impl SegmentStationArrays {
         // StationConfig.slots. `add` overwrites both on reuse.
         self.slot_states[idx] = StationSlots::default();
         self.configs[idx] = StationConfig::default();
-        let tombstoned = self.mark_removed(id);
+        // After the early-return on `!is_valid`, `mark_removed` always
+        // succeeds.
+        self.mark_removed(id);
         #[cfg(feature = "client-cache-tracking")]
-        if tombstoned && let Some(bitmap) = removed_bitmap {
-            bitmap.set_with_grow(self.is_awake.len(), idx);
+        if let Some(t) = tracking {
+            t.mark_station_removed(self.is_awake.len(), id);
         }
-        tombstoned
+        true
     }
 
     /// Returns whether a station is awake.
@@ -880,18 +883,18 @@ impl SegmentStationArrays {
 
     /// Wakes a station and clears any pending timed wake (redundant once awake).
     ///
-    /// `dirty_bitmap` (if `Some`) is unconditionally set for the station's
-    /// slot — the caller invoking wake signals that observable state
-    /// changed (e.g. items added, drone count adjusted). Pass `None` for
-    /// server-only builds that don't track cache state, or for internal
-    /// idempotent re-wakes that genuinely have no observable effect (e.g.
-    /// drone-subsystem callbacks that the segment-level orchestration
+    /// `tracking` (if `Some`) gets the station's `station_dirty` bit
+    /// set unconditionally — the caller invoking wake signals that
+    /// observable state changed (e.g. items added, drone count
+    /// adjusted). Pass `None` for server-only builds, or for internal
+    /// idempotent re-wakes that genuinely have no observable effect
+    /// (e.g. drone-subsystem callbacks that segment-level orchestration
     /// already covered).
     #[inline]
-    pub fn wake(&mut self, id: StationId, dirty_bitmap: Option<&mut crate::utils::PackedBitmap>) {
+    pub fn wake(&mut self, id: StationId, tracking: Option<&mut crate::utils::CacheTracking>) {
         let idx = id.idx();
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = dirty_bitmap;
+        let _ = tracking;
         if let Some(slot) = self.is_awake.get_mut(idx) {
             *slot = true;
         }
@@ -899,8 +902,8 @@ impl SegmentStationArrays {
             *slot = TICK_NEVER;
         }
         #[cfg(feature = "client-cache-tracking")]
-        if let Some(bitmap) = dirty_bitmap {
-            bitmap.set_with_grow(self.is_awake.len(), idx);
+        if let Some(t) = tracking {
+            t.mark_station_dirty(self.is_awake.len(), id);
         }
     }
 

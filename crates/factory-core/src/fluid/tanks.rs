@@ -85,25 +85,25 @@ impl FluidTankArrays {
 
     /// Removes a tank by ID.
     ///
-    /// Returns the tank's capacity if it existed and was removed. Sets the
-    /// corresponding bit in `removed_bitmap` (if provided) so client cache
-    /// pruning can observe the tombstone — pass `None` for server-only
-    /// builds that don't track cache state.
+    /// Returns the tank's capacity if it existed and was removed.
+    /// `tracking` (if `Some`) gets the tank's bit set in `tank_removed`
+    /// so client cache pruning can observe the tombstone — pass `None`
+    /// for server-only builds that don't track cache state.
     pub fn remove(
         &mut self,
         id: FluidTankId,
-        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+        tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> Option<FluidVolume> {
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = removed_bitmap;
+        let _ = tracking;
         if !self.is_valid(id) {
             return None;
         }
         let capacity = self.capacity[id.idx()];
         self.mark_removed(id);
         #[cfg(feature = "client-cache-tracking")]
-        if let Some(bitmap) = removed_bitmap {
-            bitmap.set_with_grow(self.generations.len(), id.idx());
+        if let Some(t) = tracking {
+            t.mark_tank_removed(self.generations.len(), id);
         }
         Some(capacity)
     }

@@ -2764,7 +2764,7 @@ impl<'a> SegmentMutation<'a> {
         self.segment.factory_arrays.wake(
             factory_id,
             next_tick,
-            Some(&mut self.segment.sync_dirty_factories),
+            Some(&mut self.segment.cache_tracking),
         );
         Some(leftover)
     }
@@ -2806,7 +2806,7 @@ impl<'a> SegmentMutation<'a> {
         self.segment.factory_arrays.wake(
             factory_id,
             next_tick,
-            Some(&mut self.segment.sync_dirty_factories),
+            Some(&mut self.segment.cache_tracking),
         );
         Some(Some(Stack::new(item_type, pulled)))
     }
@@ -2856,9 +2856,11 @@ impl<'a> SegmentMutation<'a> {
         let arrays = self.segment.drone_state.station_arrays_mut();
         let count_before = arrays.station_slots(id)?.item_count(sl)?;
         arrays.add_items(id, slot, quantity);
-        // wake folds in the cache dirty mark; sync_dirty_stations is a
-        // disjoint field on Segment relative to drone_state.
-        arrays.wake(id, Some(&mut self.segment.sync_dirty_stations));
+        // wake folds in the cache dirty mark; `cache_tracking` is a
+        // disjoint field on Segment relative to `drone_state`, so we
+        // hand it to `arrays.wake` even while `arrays` itself was
+        // borrowed via `drone_state.station_arrays_mut()`.
+        arrays.wake(id, Some(&mut self.segment.cache_tracking));
         Some(count_before + quantity)
     }
 
@@ -2875,7 +2877,7 @@ impl<'a> SegmentMutation<'a> {
         let count = arrays.station_slots(id)?.item_count(sl)?;
         let removed = quantity.min(count);
         arrays.remove_items(id, slot, removed);
-        arrays.wake(id, Some(&mut self.segment.sync_dirty_stations));
+        arrays.wake(id, Some(&mut self.segment.cache_tracking));
         Some(removed)
     }
 
@@ -2896,7 +2898,7 @@ impl<'a> SegmentMutation<'a> {
         arrays
             .set_drone_count(id, mode, new_total)
             .expect("new_total >= in_flight is guaranteed when adding drones");
-        arrays.wake(id, Some(&mut self.segment.sync_dirty_stations));
+        arrays.wake(id, Some(&mut self.segment.cache_tracking));
         Some(new_total)
     }
 
@@ -2960,21 +2962,17 @@ impl<'a> SegmentMutation<'a> {
     /// Wakes a belt so it executes on the given tick. The arena `wake`
     /// folds in the cache dirty mark, matching `wake_router`'s contract.
     pub fn wake_belt(&mut self, belt_id: BeltId, tick: factory_types::Ticks) {
-        self.segment.belt_sleep_arrays.wake(
-            belt_id,
-            tick,
-            Some(&mut self.segment.sync_dirty_belts),
-        );
+        self.segment
+            .belt_sleep_arrays
+            .wake(belt_id, tick, Some(&mut self.segment.cache_tracking));
     }
 
     /// Wakes a router so it executes on the given tick. The arena `wake`
     /// folds in the cache dirty mark.
     pub fn wake_router(&mut self, router_id: RouterId, tick: factory_types::Ticks) {
-        self.segment.router_arrays.wake(
-            router_id,
-            tick,
-            Some(&mut self.segment.sync_dirty_routers),
-        );
+        self.segment
+            .router_arrays
+            .wake(router_id, tick, Some(&mut self.segment.cache_tracking));
     }
 
     // =========================================================================
@@ -4460,7 +4458,7 @@ fn apply_recipe_op(
                     segment.belt_sleep_arrays.wake(
                         belt_id,
                         next_tick,
-                        Some(&mut segment.sync_dirty_belts),
+                        Some(&mut segment.cache_tracking),
                     );
                 }
             }
@@ -4731,7 +4729,7 @@ fn apply_belt_modification(
     let next_tick = segment.current_tick + 1;
     segment
         .belt_sleep_arrays
-        .wake(belt_id, next_tick, Some(&mut segment.sync_dirty_belts));
+        .wake(belt_id, next_tick, Some(&mut segment.cache_tracking));
     Ok(())
 }
 
@@ -4771,7 +4769,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     // remove folds in the cache-removal mark.
                     segment
                         .belt_sleep_arrays
-                        .remove(belt_id, Some(&mut segment.sync_removed_belts));
+                        .remove(belt_id, Some(&mut segment.cache_tracking));
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -4804,7 +4802,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     segment.belt_sleep_arrays.wake(
                         belt_id,
                         next_tick,
-                        Some(&mut segment.sync_dirty_belts),
+                        Some(&mut segment.cache_tracking),
                     );
                 }
             }
@@ -4958,7 +4956,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // remove folds in the cache-removal mark.
             segment
                 .factory_arrays
-                .remove(id, Some(&mut segment.sync_removed_factories));
+                .remove(id, Some(&mut segment.cache_tracking));
             result.removed_factories.push(id);
         }
         RemovalOp::Storage(storage_ref, cascade) => {
@@ -4993,7 +4991,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     // remove folds in the cache-removal mark.
                     segment
                         .belt_sleep_arrays
-                        .remove(belt_id, Some(&mut segment.sync_removed_belts));
+                        .remove(belt_id, Some(&mut segment.cache_tracking));
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -5025,7 +5023,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     segment.belt_sleep_arrays.wake(
                         belt_id,
                         next_tick,
-                        Some(&mut segment.sync_dirty_belts),
+                        Some(&mut segment.cache_tracking),
                     );
                 }
             }
@@ -5045,7 +5043,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // client cache-pruning bit atomically with tombstoning.
             segment
                 .storages
-                .remove(id, Some(&mut segment.sync_removed_storages));
+                .remove(id, Some(&mut segment.cache_tracking));
             result.removed_storages.push(id);
         }
         RemovalOp::Router(router_ref, cascade) => {
@@ -5080,7 +5078,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     // remove folds in the cache-removal mark.
                     segment
                         .belt_sleep_arrays
-                        .remove(belt_id, Some(&mut segment.sync_removed_belts));
+                        .remove(belt_id, Some(&mut segment.cache_tracking));
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -5112,7 +5110,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     segment.belt_sleep_arrays.wake(
                         belt_id,
                         next_tick,
-                        Some(&mut segment.sync_dirty_belts),
+                        Some(&mut segment.cache_tracking),
                     );
                 }
             }
@@ -5121,7 +5119,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // in the cache-removal mark.
             if let Some(buffer_ids) = segment
                 .router_arrays
-                .remove(id, Some(&mut segment.sync_removed_routers))
+                .remove(id, Some(&mut segment.cache_tracking))
             {
                 let buffers = &mut segment.connection_buffers;
                 for buffer_id in &buffer_ids {
@@ -5173,7 +5171,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     // remove folds in the cache-removal mark.
                     segment
                         .belt_sleep_arrays
-                        .remove(belt_id, Some(&mut segment.sync_removed_belts));
+                        .remove(belt_id, Some(&mut segment.cache_tracking));
                     result.removed_belts.push(belt_id);
                 }
             } else {
@@ -5204,7 +5202,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                     segment.belt_sleep_arrays.wake(
                         belt_id,
                         next_tick,
-                        Some(&mut segment.sync_dirty_belts),
+                        Some(&mut segment.cache_tracking),
                     );
                 }
             }
@@ -5259,7 +5257,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             segment
                 .drone_state
                 .station_arrays_mut()
-                .remove_station(id, Some(&mut segment.sync_removed_stations));
+                .remove_station(id, Some(&mut segment.cache_tracking));
             result.removed_stations.push(id);
         }
         RemovalOp::Belt(belt_ref) => {
@@ -5280,7 +5278,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
 
             segment
                 .belt_sleep_arrays
-                .remove(id, Some(&mut segment.sync_removed_belts));
+                .remove(id, Some(&mut segment.cache_tracking));
             result.removed_belts.push(id);
         }
     }
@@ -5515,7 +5513,7 @@ fn apply_resolved_reconnect(
     segment.belt_sleep_arrays.wake(
         resolved.belt_id,
         next_tick,
-        Some(&mut segment.sync_dirty_belts),
+        Some(&mut segment.cache_tracking),
     );
 }
 
@@ -5532,16 +5530,14 @@ fn finalize_commit(
     for router_id in routers_to_wake {
         segment
             .router_arrays
-            .wake(*router_id, next_tick, Some(&mut segment.sync_dirty_routers));
+            .wake(*router_id, next_tick, Some(&mut segment.cache_tracking));
     }
     // Wake factories whose output buffers got new belt connections.
     // They may be sleeping (output-blocked) and need to re-evaluate.
     for factory_id in factories_to_wake {
-        segment.factory_arrays.wake(
-            *factory_id,
-            next_tick,
-            Some(&mut segment.sync_dirty_factories),
-        );
+        segment
+            .factory_arrays
+            .wake(*factory_id, next_tick, Some(&mut segment.cache_tracking));
     }
 
     // Rebuild execution order and caches eagerly so callers can query
@@ -6682,10 +6678,11 @@ mod tests {
     #[cfg(feature = "client-cache-tracking")]
     #[test]
     fn test_dirty_belts_bitmap_set_on_add_edge_and_cleared_on_sync() {
-        // Verifies sync_dirty_belts is populated by add_edge (mutation-time
-        // belt creation) and cleared by clear_dirty_bitmaps. This is what
-        // lets the client cache layer observe new belts without waiting for
-        // the next tick's execution to set sync_executed_belts.
+        // Verifies cache_tracking.belt_dirty is populated by add_edge
+        // (mutation-time belt creation) and cleared by clear_dirty_bitmaps.
+        // This is what lets the client cache layer observe new belts
+        // without waiting for the next tick's execution to set
+        // sync_executed_belts.
         let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         let mut segment = empty_segment();
 
@@ -6723,11 +6720,11 @@ mod tests {
     #[cfg(feature = "client-cache-tracking")]
     #[test]
     fn test_removed_bitmaps_set_on_tombstone_and_cleared_on_sync() {
-        // Verifies the sync_removed_* bitmap lifecycle: tombstoning sets the
-        // corresponding bit, and `clear_dirty_bitmaps()` clears it. This is
-        // the segment-side foundation that lets the client cache layer prune
-        // tombstoned entries by walking the bitmaps instead of consuming the
-        // CommitResult.removed_* vectors.
+        // Verifies the cache_tracking.*_removed bitmap lifecycle:
+        // tombstoning sets the corresponding bit, and `clear_dirty_bitmaps()`
+        // clears it. This is the segment-side foundation that lets the
+        // client cache layer prune tombstoned entries by walking the
+        // bitmaps instead of consuming the CommitResult.removed_* vectors.
         let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         let mut segment = empty_segment();
 

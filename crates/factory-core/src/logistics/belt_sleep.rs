@@ -145,20 +145,20 @@ impl BeltSleepArrays {
     /// earlier this tick) are woken without lct reset — they're about to run
     /// and will have `mark_computed` called shortly.
     ///
-    /// `dirty_bitmap` (if `Some`) is set for the belt's slot — every wake
+    /// `tracking` (if `Some`) gets the belt's dirty bit set — every wake
     /// implies the belt's observable state changed (item arrived, topology
     /// shift, etc.) so client cache layers should resync. Pass `None` for
-    /// server-only builds that don't track cache state, or for the rare
-    /// case where a wake genuinely has no observable effect.
+    /// server-only builds, test code, or the rare case where a wake
+    /// genuinely has no observable effect.
     pub fn wake(
         &mut self,
         id: BeltId,
         tick: Ticks,
-        dirty_bitmap: Option<&mut crate::utils::PackedBitmap>,
+        tracking: Option<&mut crate::utils::CacheTracking>,
     ) {
         let idx = id.idx();
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = dirty_bitmap;
+        let _ = tracking;
         if let Some(slot) = self.wake_at_tick.get_mut(idx)
             && *slot > tick
         {
@@ -169,8 +169,8 @@ impl BeltSleepArrays {
             }
             *slot = tick;
             #[cfg(feature = "client-cache-tracking")]
-            if let Some(bitmap) = dirty_bitmap {
-                bitmap.set_with_grow(self.wake_at_tick.len(), idx);
+            if let Some(t) = tracking {
+                t.mark_belt_dirty(self.wake_at_tick.len(), id);
             }
         }
     }
@@ -200,28 +200,29 @@ impl BeltSleepArrays {
     /// Note: The actual Belt in Segment::belts must also be handled separately.
     ///
     /// Clears the wake schedule and delegates the `is_alive` / `dead_count`
-    /// / `free_list` sequence to `TombstonedArrays::mark_removed`. Sets the
-    /// corresponding bit in `removed_bitmap` (if provided) so client cache
-    /// pruning can observe the tombstone — pass `None` for server-only
-    /// builds that don't track cache state.
+    /// / `free_list` sequence to `TombstonedArrays::mark_removed`. Sets
+    /// the belt's bit in `tracking.belt_removed` (if provided) so client
+    /// cache pruning can observe the tombstone — pass `None` for server-
+    /// only builds that don't track cache state.
     pub fn remove(
         &mut self,
         id: BeltId,
-        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+        tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> bool {
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = removed_bitmap;
+        let _ = tracking;
         if !self.is_valid(id) {
             return false;
         }
-        let idx = id.idx();
-        self.wake_at_tick[idx] = TICK_NEVER;
-        let tombstoned = self.mark_removed(id);
+        self.wake_at_tick[id.idx()] = TICK_NEVER;
+        // After the early-return on `!is_valid`, `mark_removed` always
+        // succeeds.
+        self.mark_removed(id);
         #[cfg(feature = "client-cache-tracking")]
-        if tombstoned && let Some(bitmap) = removed_bitmap {
-            bitmap.set_with_grow(self.wake_at_tick.len(), idx);
+        if let Some(t) = tracking {
+            t.mark_belt_removed(self.wake_at_tick.len(), id);
         }
-        tombstoned
+        true
     }
 
     /// Returns the last computed tick for a belt.
@@ -364,6 +365,15 @@ impl WakeableArrays for BeltSleepArrays {
                 target.set(idx);
             }
         }
+    }
+
+    #[inline]
+    fn mark_dirty_in_tracking(
+        tracking: &mut crate::utils::CacheTracking,
+        arena_len: usize,
+        id: BeltId,
+    ) {
+        tracking.mark_belt_dirty(arena_len, id);
     }
 }
 

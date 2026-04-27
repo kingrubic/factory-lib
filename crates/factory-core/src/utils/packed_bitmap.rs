@@ -57,10 +57,18 @@ impl PackedBitmap {
     /// Auto-resize then set a bit. Used by tracking bitmaps whose underlying
     /// arena length can grow between `prepare_sync_bitmaps()` calls (e.g.
     /// freshly-added entities tombstoned in the same batch). Out-of-bounds
-    /// indices past `arena_len` are silently ignored — defensive against
-    /// callers passing stale ids.
+    /// indices past `arena_len` are silently ignored in release builds —
+    /// defensive against callers passing stale ids — but `--features
+    /// sanity-check` promotes this to a `debug_assert!` so stale-id callers
+    /// surface immediately rather than silently dropping the cache signal.
     #[inline]
     pub fn set_with_grow(&mut self, arena_len: usize, idx: usize) {
+        debug_assert!(
+            idx < arena_len,
+            "set_with_grow: idx {} out of bounds (arena_len {})",
+            idx,
+            arena_len
+        );
         if self.len < arena_len {
             self.resize(arena_len);
         }

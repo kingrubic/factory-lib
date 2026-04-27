@@ -859,6 +859,10 @@ impl World {
 
         // Handle network splits: recompute_networks_for_components assigns NEW IDs
         // to ALL surviving components, so the old network ID is now orphaned.
+        // `reconcile_node_removal_split` marks every rekeyed/reassigned
+        // factory dirty inline — no `Vec<FactoryRef>` flows back through the
+        // call chain, the client cache state is updated where the work is
+        // already happening.
         if !removal.resulting_networks.is_empty() {
             self.reconcile_node_removal_split(removal.old_network, &removal.resulting_networks);
         }
@@ -885,11 +889,18 @@ impl World {
             self.power_networks.insert(heir_network, old_net);
         }
 
-        // Remap all factories on the heir network (old_network → heir_network)
+        // Remap all factories on the heir network (old_network → heir_network).
+        // Mark each rekeyed factory dirty inline so sleeping factories on
+        // the heir observe the new `network_id` in the client cache.
         for segment in self.segments.values() {
-            let mut seg = segment.lock().expect("segment lock poisoned");
-            seg.factory_arrays
-                .remap_power_network(old_network, heir_network);
+            let mut seg_guard = segment.lock().expect("segment lock poisoned");
+            let seg: &mut crate::world::segment::Segment = &mut seg_guard;
+            let factory_arrays = &mut seg.factory_arrays;
+            let arena_len = factory_arrays.len();
+            let cache_tracking = &mut seg.cache_tracking;
+            factory_arrays.remap_power_network(old_network, heir_network, |fid| {
+                cache_tracking.mark_factory_dirty(arena_len, fid);
+            });
         }
 
         // Handle each split-off component
@@ -925,6 +936,9 @@ impl World {
                             online_fuel_capacity_moving += power;
                         }
                     }
+                    // sync_factory_network folds the dirty mark in when
+                    // the network actually changes; no separate
+                    // affected_factories collection needed.
                     self.sync_factory_network(factory_ref, Some(new_network));
                 }
             }
@@ -1130,12 +1144,8 @@ impl World {
                         // field borrows below see a &mut Segment.
                         let seg: &mut Segment = &mut seg_guard;
                         let factory_arrays = &mut seg.factory_arrays;
-                        let sync_dirty_factories = &mut seg.sync_dirty_factories;
-                        factory_arrays.wake(
-                            factory_ref.local,
-                            next_tick,
-                            Some(sync_dirty_factories),
-                        );
+                        let cache_tracking = &mut seg.cache_tracking;
+                        factory_arrays.wake(factory_ref.local, next_tick, Some(cache_tracking));
                     }
                 }
             }
@@ -1668,11 +1678,21 @@ impl World {
             old_theoretical_fuel,
         );
 
-        // Remap factory configs
+        // Remap factory configs. The closure body (mark_factory_dirty)
+        // is the same work that would happen inside the seg-level helper;
+        // we inline it here via disjoint borrows of `factory_arrays` and
+        // `sync_dirty_factories` because the closure can't reborrow
+        // through `seg` while `factory_arrays.remap_power_network` holds
+        // a `&mut self` to it.
         for segment in self.segments.values() {
-            let mut seg = segment.lock().expect("segment lock poisoned");
-            seg.factory_arrays
-                .remap_power_network(old_network, new_network);
+            let mut seg_guard = segment.lock().expect("segment lock poisoned");
+            let seg: &mut crate::world::segment::Segment = &mut seg_guard;
+            let factory_arrays = &mut seg.factory_arrays;
+            let arena_len = factory_arrays.len();
+            let cache_tracking = &mut seg.cache_tracking;
+            factory_arrays.remap_power_network(old_network, new_network, |fid| {
+                cache_tracking.mark_factory_dirty(arena_len, fid);
+            });
         }
 
         // Release the absorbed network slot so it reenters the DenseMap
@@ -1685,6 +1705,12 @@ impl World {
 
     /// Sync a single factory's network assignment.
     /// Used when attaching/detaching from power nodes.
+    ///
+    /// Marks the factory dirty when the assignment actually changed, so
+    /// the client cache observes the `network_id` shift even if the
+    /// factory is sleeping (the next-tick power phase skips factories
+    /// whose `network_id` is `None`, and may not fire a satisfaction-
+    /// changed signal when both networks have identical satisfaction).
     pub(super) fn sync_factory_network(
         &mut self,
         factory_ref: FactoryRef,
@@ -1692,11 +1718,16 @@ impl World {
     ) {
         // Direct O(1) lookup using the segment ID from the FactoryRef
         if let Some(segment) = self.segments.get(&factory_ref.segment) {
-            segment
-                .lock()
-                .expect("segment lock poisoned")
+            let mut seg = segment.lock().expect("segment lock poisoned");
+            let old_network = seg
                 .factory_arrays
+                .config(factory_ref.local)
+                .and_then(|c| c.network_id);
+            seg.factory_arrays
                 .set_factory_network(factory_ref.local, network);
+            if old_network != network {
+                seg.mark_factory_dirty(factory_ref.local);
+            }
         }
     }
 

@@ -1034,16 +1034,17 @@ impl FactoryArrays {
     /// `Default`, freeing `recipe`, `fluid_inputs`, `fluid_outputs`, and
     /// any future heap-owning config fields in one step.
     ///
-    /// `removed_bitmap` (if `Some`) gets the slot's bit set so client cache
-    /// pruning can observe the tombstone. Pass `None` for server-only builds
-    /// that don't track cache state.
+    /// `tracking` (if `Some`) gets the factory's bit set in
+    /// `factory_removed` so client cache pruning can observe the
+    /// tombstone. Pass `None` for server-only builds that don't track
+    /// cache state.
     pub fn remove(
         &mut self,
         id: FactoryId,
-        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+        tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> bool {
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = removed_bitmap;
+        let _ = tracking;
         if !self.is_valid(id) {
             return false;
         }
@@ -1054,12 +1055,14 @@ impl FactoryArrays {
         self.fluid_consumer_ids.clear_entity(idx);
         self.fluid_producer_ids.clear_entity(idx);
         self.configs[idx] = FactoryConfig::default();
-        let tombstoned = self.mark_removed(id);
+        // After the early-return on `!is_valid`, `mark_removed` always
+        // succeeds.
+        self.mark_removed(id);
         #[cfg(feature = "client-cache-tracking")]
-        if tombstoned && let Some(bitmap) = removed_bitmap {
-            bitmap.set_with_grow(self.wake_at_tick.len(), idx);
+        if let Some(t) = tracking {
+            t.mark_factory_removed(self.wake_at_tick.len(), id);
         }
-        tombstoned
+        true
     }
 
     /// Returns the remaining ticks in cycle for a factory.
@@ -1158,14 +1161,22 @@ impl FactoryArrays {
 
     /// Updates the power network assignment for all factories currently on the old network.
     /// Used when power networks merge or split.
+    ///
+    /// `on_remap` is invoked once per factory whose `network_id` is actually
+    /// rewritten. Allows callers to mark the factory dirty for client cache
+    /// sync inline — no intermediate `Vec<FactoryId>` allocation, even when
+    /// many factories rekey (e.g. on large network merges or splits). Pass
+    /// a no-op closure (`|_| {}`) when no per-match action is needed.
     pub fn remap_power_network(
         &mut self,
         old_network: PowerNetworkId,
         new_network: PowerNetworkId,
+        mut on_remap: impl FnMut(FactoryId),
     ) {
-        for config in &mut self.configs {
+        for (idx, config) in self.configs.iter_mut().enumerate() {
             if config.network_id == Some(old_network) {
                 config.network_id = Some(new_network);
+                on_remap(FactoryId::new(idx as u16));
             }
         }
     }
@@ -3597,6 +3608,15 @@ impl WakeableArrays for FactoryArrays {
 
     fn drain_due_parts(&mut self) -> (&PackedBitmap, &mut [Ticks]) {
         (&self.is_alive, &mut self.wake_at_tick)
+    }
+
+    #[inline]
+    fn mark_dirty_in_tracking(
+        tracking: &mut crate::utils::CacheTracking,
+        arena_len: usize,
+        id: FactoryId,
+    ) {
+        tracking.mark_factory_dirty(arena_len, id);
     }
 }
 

@@ -521,17 +521,17 @@ impl RouterArrays {
     ///
     /// Clears connection lists + wake schedule, then delegates the
     /// `is_alive` / `dead_count` / `free_list` sequence to
-    /// `TombstonedArrays::mark_removed`. `removed_bitmap` (if `Some`) gets
-    /// the slot's bit set so client cache pruning can observe the
-    /// tombstone — pass `None` for server-only builds that don't track
-    /// cache state.
+    /// `TombstonedArrays::mark_removed`. `tracking` (if `Some`) gets the
+    /// router's bit set in `router_removed` so client cache pruning can
+    /// observe the tombstone — pass `None` for server-only builds that
+    /// don't track cache state.
     pub fn remove(
         &mut self,
         id: RouterId,
-        removed_bitmap: Option<&mut crate::utils::PackedBitmap>,
+        tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> Option<Vec<ConnectionBufferId>> {
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = removed_bitmap;
+        let _ = tracking;
         if !self.is_valid(id) {
             return None;
         }
@@ -559,13 +559,12 @@ impl RouterArrays {
         self.preallocated_rr_outputs[idx].clear();
 
         self.wake_at_tick[idx] = TICK_NEVER;
+        // After the early-return on `!is_valid`, `mark_removed` always
+        // succeeds.
+        self.mark_removed(id);
         #[cfg(feature = "client-cache-tracking")]
-        let tombstoned = self.mark_removed(id);
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = self.mark_removed(id);
-        #[cfg(feature = "client-cache-tracking")]
-        if tombstoned && let Some(bitmap) = removed_bitmap {
-            bitmap.set_with_grow(self.wake_at_tick.len(), idx);
+        if let Some(t) = tracking {
+            t.mark_router_removed(self.wake_at_tick.len(), id);
         }
         Some(buffer_ids)
     }
@@ -1387,6 +1386,15 @@ impl WakeableArrays for RouterArrays {
 
     fn drain_due_parts(&mut self) -> (&PackedBitmap, &mut [Ticks]) {
         (&self.is_alive, &mut self.wake_at_tick)
+    }
+
+    #[inline]
+    fn mark_dirty_in_tracking(
+        tracking: &mut crate::utils::CacheTracking,
+        arena_len: usize,
+        id: RouterId,
+    ) {
+        tracking.mark_router_dirty(arena_len, id);
     }
 }
 

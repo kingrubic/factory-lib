@@ -1924,8 +1924,8 @@ impl Universe {
                         .any(|contrib| contrib.research_type == rt)
                 }) {
                     let factory_arrays = &mut segment.factory_arrays;
-                    let sync_dirty_factories = &mut segment.sync_dirty_factories;
-                    factory_arrays.wake(fid, next_tick, Some(sync_dirty_factories));
+                    let cache_tracking = &mut segment.cache_tracking;
+                    factory_arrays.wake(fid, next_tick, Some(cache_tracking));
                 }
             }
         }

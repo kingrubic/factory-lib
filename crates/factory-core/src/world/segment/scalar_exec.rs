@@ -309,13 +309,13 @@ impl Segment {
             // Disjoint field borrows so wake can fold the cache dirty
             // mark in alongside the schedule.
             let belt_sleep_arrays = &mut self.belt_sleep_arrays;
-            let sync_dirty_belts = &mut self.sync_dirty_belts;
+            let cache_tracking = &mut self.cache_tracking;
             for &belt_id in self.router_to_downstream_belts.get(rid_idx) {
-                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
                 self.batch_metrics.belts_event_wakes += 1;
             }
             for &belt_id in self.router_to_upstream_belts.get(rid_idx) {
-                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
                 self.batch_metrics.belts_event_wakes += 1;
             }
         }
@@ -416,7 +416,7 @@ impl Segment {
                         self.factory_arrays.wake(
                             factory_id,
                             current_tick + ticks,
-                            Some(&mut self.sync_dirty_factories),
+                            Some(&mut self.cache_tracking),
                         );
                     }
                     // Set fluid consumer wake thresholds for targeted broadcast
@@ -435,7 +435,7 @@ impl Segment {
                         self.factory_arrays.wake(
                             factory_id,
                             current_tick + ticks,
-                            Some(&mut self.sync_dirty_factories),
+                            Some(&mut self.cache_tracking),
                         );
                     }
                     // Set fluid producer wake thresholds for targeted broadcast
@@ -532,13 +532,13 @@ impl Segment {
         if produced {
             let next_tick = current_tick + 1;
             let belt_sleep_arrays = &mut self.belt_sleep_arrays;
-            let sync_dirty_belts = &mut self.sync_dirty_belts;
+            let cache_tracking = &mut self.cache_tracking;
             for &belt_id in self.factory_to_downstream_belts.get(factory_id.idx()) {
-                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
                 self.batch_metrics.belts_event_wakes += 1;
             }
             for &belt_id in self.factory_to_upstream_belts.get(factory_id.idx()) {
-                belt_sleep_arrays.wake(belt_id, next_tick, Some(sync_dirty_belts));
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
                 self.batch_metrics.belts_event_wakes += 1;
             }
         }

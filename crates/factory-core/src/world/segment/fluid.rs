@@ -119,20 +119,20 @@ impl Segment {
         };
         let fluid_buffers = &self.fluid_buffers;
         let factory_arrays = &mut self.factory_arrays;
-        let sync_dirty_factories = &mut self.sync_dirty_factories;
+        let cache_tracking = &mut self.cache_tracking;
 
         for &cid in network.consumers() {
             if fluid_buffers.consumer_has_wake_threshold(cid)
                 && let Some(owner) = fluid_buffers.factory_for_consumer(cid)
             {
-                factory_arrays.wake(owner, next_tick, Some(sync_dirty_factories));
+                factory_arrays.wake(owner, next_tick, Some(cache_tracking));
             }
         }
         for &pid in network.producers() {
             if fluid_buffers.producer_has_wake_threshold(pid)
                 && let Some(owner) = fluid_buffers.producer_owner(pid)
             {
-                factory_arrays.wake(owner, next_tick, Some(sync_dirty_factories));
+                factory_arrays.wake(owner, next_tick, Some(cache_tracking));
             }
         }
     }
@@ -250,11 +250,11 @@ impl Segment {
                 let next_tick = self.current_tick + 1;
                 let fluid_buffers = &mut self.fluid_buffers;
                 let factory_arrays = &mut self.factory_arrays;
-                let sync_dirty_factories = &mut self.sync_dirty_factories;
+                let cache_tracking = &mut self.cache_tracking;
                 let drain_accepted = &mut self.fluid_drain_accepted;
                 let drain_remaining = &mut self.fluid_drain_remaining;
                 fluid_buffers.apply_proportional_drain(drain_accepted, drain_remaining, |fid| {
-                    factory_arrays.wake(fid, next_tick, Some(sync_dirty_factories));
+                    factory_arrays.wake(fid, next_tick, Some(cache_tracking));
                 });
             }
         }

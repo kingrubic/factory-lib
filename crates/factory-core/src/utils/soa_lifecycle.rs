@@ -73,7 +73,7 @@
 //! [`WakeableArrays::sanity_check_wake_invariants`]. Every container's
 //! `sanity_check()` method should call both.
 
-use crate::utils::PackedBitmap;
+use crate::utils::{CacheTracking, PackedBitmap};
 use factory_types::{DenseId, TICK_NEVER, Ticks};
 use std::collections::BTreeSet;
 
@@ -359,29 +359,41 @@ pub trait WakeableArrays: TombstonedArrays {
             .unwrap_or(TICK_NEVER)
     }
 
+    /// Marks `id` dirty in the entity-type-appropriate slot of
+    /// `tracking`. Each impl picks the right `CacheTracking` field
+    /// (e.g. `FactoryArrays` → `factory_dirty`, `RouterArrays` →
+    /// `router_dirty`).
+    ///
+    /// Used by [`Self::wake`]'s default impl to fold the cache mark into
+    /// the wake operation when the schedule actually advances. Adding a
+    /// new wakeable arena requires only one impl of this method — the
+    /// shared `wake` body stays unchanged.
+    fn mark_dirty_in_tracking(tracking: &mut CacheTracking, arena_len: usize, id: Self::Id);
+
     /// Schedules a wake at the given tick.
     /// If already scheduled for an earlier tick, keeps the earlier wake.
     ///
-    /// `dirty_bitmap` (if `Some`) is set for the entity's slot when the
-    /// wake actually advances the schedule. Every wake implies the
-    /// entity's observable state changed, so client cache layers should
-    /// resync. Pass `None` for server-only builds that don't track cache
-    /// state.
+    /// `tracking` (if `Some`) gets a dirty bit set for the entity's slot
+    /// when the wake actually advances the schedule. Every wake implies
+    /// the entity's observable state changed, so client cache layers
+    /// should resync. Pass `None` for server-only builds, test code, or
+    /// internal idempotent re-wakes that genuinely have no observable
+    /// effect.
     #[inline]
-    fn wake(&mut self, id: Self::Id, tick: Ticks, dirty_bitmap: Option<&mut PackedBitmap>) {
+    fn wake(&mut self, id: Self::Id, tick: Ticks, tracking: Option<&mut CacheTracking>) {
         let idx = id.to_index();
         let slice = self.wake_at_tick_slice_mut();
         #[cfg(feature = "client-cache-tracking")]
         let slice_len = slice.len();
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = dirty_bitmap;
+        let _ = tracking;
         if let Some(slot) = slice.get_mut(idx)
             && *slot > tick
         {
             *slot = tick;
             #[cfg(feature = "client-cache-tracking")]
-            if let Some(bitmap) = dirty_bitmap {
-                bitmap.set_with_grow(slice_len, idx);
+            if let Some(t) = tracking {
+                Self::mark_dirty_in_tracking(t, slice_len, id);
             }
         }
     }

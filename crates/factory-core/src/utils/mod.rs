@@ -9,6 +9,7 @@
 
 pub mod batch_ops;
 pub mod builders;
+pub mod cache_tracking;
 pub mod dense_map;
 pub mod flat_vec_map;
 pub mod metrics;
@@ -18,6 +19,7 @@ pub mod soa_lifecycle;
 pub(crate) mod soa_macros;
 
 // Re-export SoA lifecycle traits
+pub use cache_tracking::{ArenaLens, CacheTracking};
 pub use soa_lifecycle::{TombstonedArrays, WakeableArrays};
 
 // Re-export builder types

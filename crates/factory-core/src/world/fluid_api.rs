@@ -855,7 +855,7 @@ pub(super) fn remove_tank_from_segment(
     // `fluid_tanks_mut()` accessor (which would lock out `sync_removed_tanks`).
     segment
         .fluid_tanks
-        .remove(tank_id, Some(&mut segment.sync_removed_tanks));
+        .remove(tank_id, Some(&mut segment.cache_tracking));
 
     // Remove capacity from the network
     if let Some(nid) = network_id
@@ -1047,6 +1047,15 @@ pub(super) fn attach_fluid_input_to_network_in_segment(
         network.report_consumption_online(rate);
     }
 
+    // Mark the factory dirty so the client cache observes the membership
+    // change. Symmetric with `detach_fluid_input_from_network_in_segment` —
+    // a sleeping factory transitioning `network_id = None → Some(_)` would
+    // otherwise silently retain stale fluid satisfaction in the cache: the
+    // next-tick fluid sat-changed wake path only iterates current network
+    // members and only fires when the network's satisfaction *changed*, so
+    // an attach into an already-satisfied network never reaches the cache.
+    segment.mark_factory_dirty(factory);
+
     Ok(FluidAttachResult {
         network: network_id,
     })
@@ -1145,6 +1154,12 @@ pub(super) fn attach_fluid_output_to_network_in_segment(
     {
         network.report_production_online(rate);
     }
+
+    // Mark the factory dirty so the client cache observes the membership
+    // change. Symmetric with `detach_fluid_output_from_network_in_segment`
+    // — sleeping producers attaching to a network would otherwise retain
+    // stale state.
+    segment.mark_factory_dirty(factory);
 
     Ok(FluidAttachResult {
         network: network_id,

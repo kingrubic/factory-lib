@@ -94,23 +94,29 @@ impl StorageArrays {
     /// stay stable (the `Vec<Storage>` length is unchanged), but callers
     /// must still consult `is_alive` before treating a slot as live.
     ///
-    /// Sets the corresponding bit in `removed_bitmap` (if provided) so client
-    /// cache pruning can observe the tombstone. Pass `None` for server-only
-    /// builds that don't track cache state.
-    pub fn remove(&mut self, id: StorageId, removed_bitmap: Option<&mut PackedBitmap>) -> bool {
+    /// `tracking` (if `Some`) gets the storage's bit set in
+    /// `storage_removed` so client cache pruning can observe the
+    /// tombstone. Pass `None` for server-only builds that don't track
+    /// cache state.
+    pub fn remove(
+        &mut self,
+        id: StorageId,
+        tracking: Option<&mut crate::utils::CacheTracking>,
+    ) -> bool {
         #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = removed_bitmap;
+        let _ = tracking;
         if !self.is_valid(id) {
             return false;
         }
-        let idx = id.idx();
-        self.items[idx].clear_for_tombstone();
-        let tombstoned = self.mark_removed(id);
+        self.items[id.idx()].clear_for_tombstone();
+        // After the early-return on `!is_valid`, `mark_removed` always
+        // succeeds.
+        self.mark_removed(id);
         #[cfg(feature = "client-cache-tracking")]
-        if tombstoned && let Some(bitmap) = removed_bitmap {
-            bitmap.set_with_grow(self.items.len(), idx);
+        if let Some(t) = tracking {
+            t.mark_storage_removed(self.items.len(), id);
         }
-        tombstoned
+        true
     }
 
     /// Returns the raw backing slice.
