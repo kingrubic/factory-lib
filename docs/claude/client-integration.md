@@ -500,11 +500,17 @@ loop {
 done. Tests that need to mutate the universe between ticks round-trip
 via `into_inner` + `from_inner` — the friction is intentional.
 
-**Wire input dispatch** for `ConcurrentNetworkedClient` (i.e.
-`process(ClientInput::*)`) is not exposed on the wrapper in v1. For
-networked clients in MT mode, drive the bare `NetworkedClient` for wire
-inputs and reach for the wrapper only for the explicit `tick_sim` /
-`sync_render_caches` / `render_view` split.
+**Wire input dispatch** for `ConcurrentNetworkedClient` is exposed via
+`process(ClientInput)`. The wrapper runs each variant under its own lock
+cadence — `ReceiveTick` holds sim continuously across the sim phase,
+the brief services-write window for sync, and the post-sync wire
+bookkeeping (id-mapping drift, applied-mutation emission, checksum
+desync, `SendTickAck`); services-write is **not** held across the long
+universe `run` or the post-sync work, so render reads are unblocked
+except for the brief sync window. `ReceiveUniverseSnapshot` holds both
+locks for the duration (allocation, brief by nature). All other
+variants are sim-only. See `client-facades.md` for the per-variant
+table.
 
 ## What the library does NOT provide
 

@@ -17,15 +17,16 @@
 //! the sole writer of the sim lock; render threads hold only read guards
 //! on services. With this discipline there is no deadlock pattern.
 //!
-//! ## What's not exposed (v1)
+//! ## Wire-driven entry point
 //!
-//! - **[`crate::ClientInput::process`] dispatch.** The wire-driven entry
-//!   point still lives on the bare [`crate::NetworkedClient`]. To drive a
-//!   networked client from a transport layer in MT mode, round-trip via
-//!   [`Self::into_inner`] / [`Self::from_inner`]. v2 will add a
-//!   `process_inner` free fn so the wrapper can dispatch under the right
-//!   locks without holding services-write across the long-phase
-//!   `ReceiveTick` variant.
+//! [`Self::process`] dispatches a [`crate::ClientInput`] under the right
+//! lock cadence per variant. `ReceiveTick` runs the sim phase under
+//! sim-only, opens a brief services-write window for the cache sync,
+//! then closes it before running the post-sync wire bookkeeping —
+//! services-write is held only across `sync_render_caches_inner`, not
+//! across the long universe `run`. `ReceiveUniverseSnapshot` holds both
+//! locks for the duration (it's allocation, not simulation). All other
+//! variants are sim-only.
 //!
 //! ## Setup-time pattern
 //!
@@ -44,8 +45,12 @@ use factory_core::world::Universe;
 use factory_types::WorldId;
 
 use crate::{
-    ClientOutput, ClientServices, NetworkedClient, RenderView, SimState, sync_render_caches_inner,
-    tick_sim_inner, world::ObservationMut,
+    ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
+    handle_disconnected_inner, handle_load_segment_inner, handle_mutation_cancelled_inner,
+    handle_mutation_rejected_inner, handle_mutation_scheduled_inner,
+    handle_power_topology_rejected_inner, handle_power_topology_scheduled_inner,
+    handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_welcome_inner,
+    handle_world_snapshot_inner, sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
 };
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
@@ -59,7 +64,8 @@ pub struct SimSlot {
 
 /// Multi-threaded wrapper around [`NetworkedClient`].
 ///
-/// See module docs for the lock structure, lock order, and v1 limitations.
+/// See module docs for the lock structure, lock order, and the
+/// per-variant cadence used by [`Self::process`].
 pub struct ConcurrentNetworkedClient {
     sim: Mutex<SimSlot>,
     services: RwLock<ClientServices>,
@@ -117,6 +123,119 @@ impl ConcurrentNetworkedClient {
         let outputs = self.tick_sim();
         self.sync_render_caches();
         outputs
+    }
+
+    /// Wire-driven dispatch — same observable behaviour as
+    /// [`NetworkedClient::process`], but with per-variant lock cadence:
+    ///
+    /// - [`ClientInput::ReceiveTick`]: sim mutex held continuously across
+    ///   sim phase + sync + post-sync. Services-write is acquired only
+    ///   for the brief `sync_render_caches_inner` window nested inside,
+    ///   so render reads are unblocked for the long universe `run` and
+    ///   for the post-sync wire bookkeeping.
+    /// - [`ClientInput::ReceiveUniverseSnapshot`]: both locks held for
+    ///   the duration (allocation, not simulation — brief by nature).
+    /// - All other variants: sim mutex only.
+    ///
+    /// Lock order: **sim before services**, always.
+    pub fn process(&self, input: ClientInput) -> Vec<ClientOutput> {
+        match input {
+            ClientInput::ReceiveTick {
+                tick: _, // TODO(netcode): Validate server tick matches expected next tick
+                incoming_flights,
+                mutations_applied,
+                power_topology_applied,
+                world_checksums,
+            } => {
+                let mut sim = self.sim.lock();
+                // Outer guard mirrors the bare `NetworkedClient::handle_tick`:
+                // skip the entire phase chain if not Running.
+                if !matches!(sim.sim_state.state, ClientState::Running) {
+                    return vec![];
+                }
+                let SimSlot { host, sim_state } = &mut *sim;
+
+                // Sim phase (long) — services free for render reads.
+                let mut outputs = handle_tick_sim_phase_inner(host, sim_state, incoming_flights);
+
+                // Sync phase (brief) — services-write window. Nested
+                // scope drops the write guard before the post-sync phase
+                // runs.
+                {
+                    let mut services = self.services.write();
+                    sync_render_caches_inner(host, sim_state, &mut services);
+                }
+
+                // Post-sync wire bookkeeping (sim-only). Services
+                // already released; render reads can fire concurrently.
+                outputs.extend(handle_tick_post_sync_phase_inner(
+                    host,
+                    sim_state,
+                    mutations_applied,
+                    power_topology_applied,
+                    world_checksums,
+                ));
+                outputs
+            }
+            ClientInput::ReceiveUniverseSnapshot {
+                snapshot,
+                pending_mutations,
+                pending_power_topology,
+                handle_id_mappings,
+            } => {
+                let mut sim = self.sim.lock();
+                let mut services = self.services.write();
+                let SimSlot { host, sim_state } = &mut *sim;
+                handle_world_snapshot_inner(
+                    host,
+                    sim_state,
+                    &mut services,
+                    *snapshot,
+                    pending_mutations,
+                    pending_power_topology,
+                    handle_id_mappings,
+                )
+            }
+            ClientInput::ReceiveWelcome {
+                assigned_segments,
+                initial_tick: _, // TODO(netcode): Use initial_tick to sync universe tick counter on mid-session join
+            } => {
+                let mut sim = self.sim.lock();
+                handle_welcome_inner(&mut sim.sim_state, assigned_segments)
+            }
+            ClientInput::LoadSegment {
+                segment_id,
+                segment,
+            } => {
+                let mut sim = self.sim.lock();
+                let SimSlot { host, sim_state } = &mut *sim;
+                handle_load_segment_inner(host, sim_state, segment_id, *segment)
+            }
+            ClientInput::ReceiveMutationScheduled(scheduled) => {
+                let mut sim = self.sim.lock();
+                handle_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
+            }
+            ClientInput::ReceiveMutationRejected(rejected) => {
+                let mut sim = self.sim.lock();
+                handle_mutation_rejected_inner(&mut sim.sim_state, rejected)
+            }
+            ClientInput::ReceivePowerTopologyScheduled(scheduled) => {
+                let mut sim = self.sim.lock();
+                handle_power_topology_scheduled_inner(&mut sim.sim_state, scheduled)
+            }
+            ClientInput::ReceivePowerTopologyRejected(rejected) => {
+                let mut sim = self.sim.lock();
+                handle_power_topology_rejected_inner(&mut sim.sim_state, rejected)
+            }
+            ClientInput::ReceiveMutationCancelled(msg) => {
+                let mut sim = self.sim.lock();
+                handle_mutation_cancelled_inner(&mut sim.sim_state, msg)
+            }
+            ClientInput::Disconnected => {
+                let mut sim = self.sim.lock();
+                handle_disconnected_inner(&mut sim.sim_state)
+            }
+        }
     }
 
     /// Render entry point. Returns a guard holding a services read lock;

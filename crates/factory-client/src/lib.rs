@@ -825,24 +825,7 @@ impl NetworkedClient {
                 pending_power_topology,
                 handle_id_mappings,
             ),
-            ClientInput::Disconnected => {
-                self.sim_state.state = ClientState::Disconnected;
-                // Clear the in-flight resync flag so that a reconnected
-                // client doesn't stay stuck in "awaiting resync" from a
-                // previous session.
-                self.sim_state.awaiting_resync = false;
-                // Drop every per-session bookkeeping map: handles, ids,
-                // and mappings allocated under the previous session are
-                // not valid against whatever new session reconnects.
-                // Leaving them populated would let `cancel(request_id)`
-                // emit a wire envelope for a handle the server no
-                // longer recognises.
-                self.sim_state.requests.pending.clear();
-                self.sim_state.requests.request_to_handle.clear();
-                self.sim_state.requests.handle_mappings.clear();
-                self.sim_state.requests.handle_mapping_apply_ticks.clear();
-                vec![]
-            }
+            ClientInput::Disconnected => handle_disconnected_inner(&mut self.sim_state),
         }
     }
 
@@ -954,274 +937,29 @@ impl NetworkedClient {
     // === Private Implementation ===
 
     fn handle_mutation_scheduled(&mut self, scheduled: MutationScheduled) -> Vec<ClientOutput> {
-        let request_id = scheduled.request_id;
-        let apply_at_tick = scheduled.apply_at_tick;
-        let handle = scheduled.handle;
-
-        // Only consume the pending-map entry if this broadcast originated
-        // from _this_ client. Matching strictly against `my_client_id`
-        // (when known) closes the cross-client `request_id` collision
-        // window: two clients can each have pending `request_id = 0`
-        // in-flight, and without the id check one client's broadcast
-        // would false-positive against the other's pending map. If
-        // `my_client_id` is unset (listen-host / offline), fall back to
-        // "any `Client(_)` origin" — correct for single-client sessions.
-        let is_ours = match (scheduled.origin, self.sim_state.my_client_id) {
-            (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
-                sender == my_id
-            }
-            (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
-            (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
-        } && self
-            .sim_state
-            .requests
-            .pending
-            .remove(&request_id)
-            .is_some();
-
-        // Record the server-allocated handle under our local request_id
-        // so `WorldMutationClient::cancel(request_id)` can resolve it.
-        // Entries are cleaned up in the apply / rejected / cancelled
-        // paths below.
-        if is_ours {
-            self.sim_state
-                .requests
-                .request_to_handle
-                .insert(request_id, handle);
-        }
-
-        // Deduplicate by handle. Handles are unique across both
-        // families and origins; request_id alone would collide across
-        // multiple server-origin entries that all carry request_id=0.
-        let already_queued = self
-            .sim_state
-            .requests
-            .scheduled_mutations
-            .values()
-            .any(|v| v.iter().any(|m| m.handle == handle));
-        if !already_queued {
-            // Queue for application at the scheduled tick
-            self.sim_state
-                .requests
-                .scheduled_mutations
-                .entry(apply_at_tick)
-                .or_default()
-                .push(scheduled);
-        }
-
-        if is_ours {
-            vec![ClientOutput::MutationAccepted {
-                request_id,
-                apply_at_tick,
-            }]
-        } else {
-            vec![]
-        }
+        handle_mutation_scheduled_inner(&mut self.sim_state, scheduled)
     }
 
     fn handle_mutation_rejected(&mut self, rejected: MutationRejected) -> Vec<ClientOutput> {
-        let request_id = rejected.request_id;
-
-        // Two arrival shapes both surface as `MutationRejected`:
-        //   - Schedule-time reject (segment-not-assigned, segment-missing,
-        //     etc.) — the entry is still in `pending` and was never moved
-        //     into `request_to_handle` (no broadcast yet).
-        //   - Apply-time reject — `MutationScheduled` already moved the
-        //     entry from `pending` into `request_to_handle`.
-        // Drop from both maps and surface the rejection if either had it.
-        // Bitwise-OR rather than `||` so neither side short-circuits:
-        // both removes must run unconditionally.
-        let was_ours = self
-            .sim_state
-            .requests
-            .pending
-            .remove(&request_id)
-            .is_some()
-            | self
-                .sim_state
-                .requests
-                .request_to_handle
-                .remove(&request_id)
-                .is_some();
-
-        if was_ours {
-            vec![ClientOutput::MutationRejected {
-                request_id,
-                error: rejected.error,
-            }]
-        } else {
-            vec![]
-        }
+        handle_mutation_rejected_inner(&mut self.sim_state, rejected)
     }
 
     fn handle_power_topology_scheduled(
         &mut self,
         scheduled: PowerTopologyScheduled,
     ) -> Vec<ClientOutput> {
-        let request_id = scheduled.request_id;
-        let apply_at_tick = scheduled.apply_at_tick;
-        let handle = scheduled.handle;
-
-        // Strict origin match — see sibling `handle_mutation_scheduled`
-        // for rationale.
-        let is_ours = match (scheduled.origin, self.sim_state.my_client_id) {
-            (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
-                sender == my_id
-            }
-            (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
-            (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
-        } && self
-            .sim_state
-            .requests
-            .pending
-            .remove(&request_id)
-            .is_some();
-
-        if is_ours {
-            self.sim_state
-                .requests
-                .request_to_handle
-                .insert(request_id, handle);
-        }
-
-        let already_queued = self
-            .sim_state
-            .requests
-            .scheduled_power_topology
-            .values()
-            .any(|v| v.iter().any(|m| m.handle == handle));
-        if !already_queued {
-            self.sim_state
-                .requests
-                .scheduled_power_topology
-                .entry(apply_at_tick)
-                .or_default()
-                .push(scheduled);
-        }
-
-        if is_ours {
-            vec![ClientOutput::PowerTopologyAccepted {
-                request_id,
-                apply_at_tick,
-            }]
-        } else {
-            vec![]
-        }
+        handle_power_topology_scheduled_inner(&mut self.sim_state, scheduled)
     }
 
     fn handle_mutation_cancelled(&mut self, msg: MutationCancelled) -> Vec<ClientOutput> {
-        let handle = msg.handle;
-        let reason = msg.reason;
-
-        // Drop the request_id → handle mapping so `cancel(request_id)`
-        // reports `UnknownRequestId` for an entry that's terminally
-        // cancelled.
-        self.sim_state
-            .requests
-            .request_to_handle
-            .retain(|_, h| *h != handle);
-
-        // Find the handle in the segment-scheduled queue and remove it.
-        let mutation_tick =
-            self.sim_state
-                .requests
-                .scheduled_mutations
-                .iter()
-                .find_map(|(tick, entries)| {
-                    entries.iter().any(|m| m.handle == handle).then_some(*tick)
-                });
-        if let Some(tick) = mutation_tick {
-            let entries = self
-                .sim_state
-                .requests
-                .scheduled_mutations
-                .get_mut(&tick)
-                .unwrap();
-            entries.retain(|m| m.handle != handle);
-            if entries.is_empty() {
-                self.sim_state.requests.scheduled_mutations.remove(&tick);
-            }
-            return vec![ClientOutput::MutationCancelled { handle, reason }];
-        }
-
-        // Not in segment queue — scan power-topology queue.
-        let power_tick = self
-            .sim_state
-            .requests
-            .scheduled_power_topology
-            .iter()
-            .find_map(|(tick, entries)| {
-                entries.iter().any(|r| r.handle == handle).then_some(*tick)
-            });
-        if let Some(tick) = power_tick {
-            let entries = self
-                .sim_state
-                .requests
-                .scheduled_power_topology
-                .get_mut(&tick)
-                .unwrap();
-            entries.retain(|r| r.handle != handle);
-            if entries.is_empty() {
-                self.sim_state
-                    .requests
-                    .scheduled_power_topology
-                    .remove(&tick);
-            }
-            return vec![ClientOutput::MutationCancelled { handle, reason }];
-        }
-
-        // Never saw this handle (joined after schedule, already applied,
-        // duplicate cancel, or a late-arriving `ApplyFailed` broadcast for
-        // an entry the client already drained locally). For `ApplyFailed`
-        // still surface the event to the game layer — the local apply
-        // already ran, but the signal is useful for desync diagnostics
-        // and debug breadcrumbs. For explicit cancels (ServerRequested /
-        // ClientRequested) drop silently since the queue entry is gone
-        // and the game layer has nothing to tear down.
-        match reason {
-            CancellationReason::ApplyFailed => {
-                vec![ClientOutput::MutationCancelled { handle, reason }]
-            }
-            CancellationReason::ServerRequested | CancellationReason::ClientRequested => {
-                tracing::debug!(
-                    "Received MutationCancelled for unknown handle {:?} (reason {:?})",
-                    handle,
-                    reason
-                );
-                vec![]
-            }
-        }
+        handle_mutation_cancelled_inner(&mut self.sim_state, msg)
     }
 
     fn handle_power_topology_rejected(
         &mut self,
         rejected: PowerTopologyRejected,
     ) -> Vec<ClientOutput> {
-        let request_id = rejected.request_id;
-
-        // See `handle_mutation_rejected` for the two arrival shapes and
-        // why both maps must be drained.
-        let was_ours = self
-            .sim_state
-            .requests
-            .pending
-            .remove(&request_id)
-            .is_some()
-            | self
-                .sim_state
-                .requests
-                .request_to_handle
-                .remove(&request_id)
-                .is_some();
-
-        if was_ours {
-            vec![ClientOutput::PowerTopologyRejected {
-                request_id,
-                error: rejected.error,
-            }]
-        } else {
-            vec![]
-        }
+        handle_power_topology_rejected_inner(&mut self.sim_state, rejected)
     }
 
     fn handle_world_snapshot(
@@ -1231,101 +969,19 @@ impl NetworkedClient {
         pending_power_topology: Vec<PowerTopologyScheduled>,
         handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>,
     ) -> Vec<ClientOutput> {
-        info!(
-            "Received universe snapshot at tick {} with {} segments",
-            snapshot.current_tick,
-            snapshot.segments.len()
-        );
-
-        // Replace local universe with the snapshot state
-        *self.host.universe_mut() = Universe::from_snapshot(snapshot);
-
-        // Queue pending mutations for future application
-        self.sim_state.requests.scheduled_mutations.clear();
-        for mutation in pending_mutations {
-            self.sim_state
-                .requests
-                .scheduled_mutations
-                .entry(mutation.apply_at_tick)
-                .or_default()
-                .push(mutation);
-        }
-        // Queue pending power-topology requests for future application,
-        // keyed by the server's `apply_at_tick` so client + server apply
-        // the same op batch at the same tick after resync.
-        self.sim_state.requests.scheduled_power_topology.clear();
-        for req in pending_power_topology {
-            self.sim_state
-                .requests
-                .scheduled_power_topology
-                .entry(req.apply_at_tick)
-                .or_default()
-                .push(req);
-        }
-
-        // Clear in-flight requests (stale after snapshot). Both
-        // `pending` (pre-broadcast) and `request_to_handle`
-        // (post-broadcast) entries reference handles whose server-side
-        // state was rebuilt from scratch by the snapshot, so a later
-        // `cancel(request_id)` against a leftover entry would target a
-        // handle the snapshot intentionally discarded.
-        self.sim_state.requests.pending.clear();
-        self.sim_state.requests.request_to_handle.clear();
-        // Reset the cross-batch-ref mirror to exactly the handles the
-        // server ships as reachable from `pending_mutations` —
-        // anything else is pre-snapshot and unreachable. Use the
-        // snapshot's tick as the `apply_at_tick` so every restored
-        // entry sits at the freshest edge of the liveness-timeout
-        // retention window (they get GC'd the same way post-apply
-        // entries do, no special-casing needed).
-        self.sim_state.requests.handle_mappings.clear();
-        self.sim_state.requests.handle_mapping_apply_ticks.clear();
-        let snapshot_tick = self.host.universe().current_tick();
-        for (handle, mappings) in handle_id_mappings {
-            self.sim_state
-                .requests
-                .handle_mappings
-                .insert(handle, mappings);
-            self.sim_state
-                .requests
-                .handle_mapping_apply_ticks
-                .insert(handle, snapshot_tick);
-        }
-
-        // Snapshot delivery clears any in-flight resync request: the local
-        // universe is now authoritative and the next checksum comparison
-        // starts from a clean slate.
-        self.sim_state.awaiting_resync = false;
-
-        // Clear and rebuild render caches for the new universe state
-        self.services = ClientServices::new();
-
-        // Clear pending segment loads (snapshot replaces the LoadSegment flow)
-        self.sim_state.pending_segments.clear();
-
-        self.sim_state.state = ClientState::Running;
-        vec![ClientOutput::Ready]
+        handle_world_snapshot_inner(
+            &mut self.host,
+            &mut self.sim_state,
+            &mut self.services,
+            snapshot,
+            pending_mutations,
+            pending_power_topology,
+            handle_id_mappings,
+        )
     }
 
     fn handle_welcome(&mut self, assigned_segments: Vec<SegmentId>) -> Vec<ClientOutput> {
-        self.sim_state.pending_segments = assigned_segments;
-        self.sim_state.state = ClientState::LoadingSegments {
-            loaded: 0,
-            total: self.sim_state.pending_segments.len(),
-        };
-
-        info!(
-            "Received welcome with {} segments",
-            self.sim_state.pending_segments.len()
-        );
-
-        // Request first segment (or go directly to Ready if none)
-        if let Some(&segment_id) = self.sim_state.pending_segments.first() {
-            vec![ClientOutput::NeedSegment { segment_id }]
-        } else {
-            self.sim_state.state = ClientState::Running;
-            vec![ClientOutput::Ready]
-        }
+        handle_welcome_inner(&mut self.sim_state, assigned_segments)
     }
 
     fn handle_load_segment(
@@ -1333,37 +989,7 @@ impl NetworkedClient {
         segment_id: SegmentId,
         segment: Segment,
     ) -> Vec<ClientOutput> {
-        // Add segment to universe
-        let world_id = self.host.universe().sole_world().unwrap();
-        if let Err(e) = self
-            .host
-            .universe_mut()
-            .insert_segment(world_id, segment_id, segment)
-        {
-            tracing::error!("Failed to load segment {:?}: {:?}", segment_id, e);
-            return vec![];
-        }
-
-        // Remove from pending
-        self.sim_state
-            .pending_segments
-            .retain(|&id| id != segment_id);
-
-        // Update state
-        if let ClientState::LoadingSegments { loaded, total } = &mut self.sim_state.state {
-            *loaded += 1;
-            info!("Loaded segment {:?} ({}/{})", segment_id, *loaded, *total);
-        }
-
-        // Request next or transition to Running
-        if let Some(&next_segment) = self.sim_state.pending_segments.first() {
-            vec![ClientOutput::NeedSegment {
-                segment_id: next_segment,
-            }]
-        } else {
-            self.sim_state.state = ClientState::Running;
-            vec![ClientOutput::Ready]
-        }
+        handle_load_segment_inner(&mut self.host, &mut self.sim_state, segment_id, segment)
     }
 
     fn handle_tick(
@@ -1378,104 +1004,16 @@ impl NetworkedClient {
             return vec![];
         }
 
-        // TODO(netcode): apply incoming_flights to the local universe
-        // before running the tick. Carried through today but not wired.
-        let _ = incoming_flights;
-
-        let mut tick_outputs = self.tick_sim();
-        self.sync_render_caches();
-        let mut outputs: Vec<ClientOutput> = Vec::new();
-        outputs.append(&mut tick_outputs);
-
-        // Cross-check every authoritative `AppliedMutation.id_mappings`
-        // against the entry the client locally built in
-        // `handle_mappings` at apply time. Mismatch is an early
-        // desync signal — lockstep guarantees identical
-        // mappings across participants, so any divergence means the
-        // client's local apply differed from the server's. Trigger a
-        // resync immediately instead of waiting for the next
-        // `CHECKSUM_INTERVAL_TICKS` cadence (checksum drift
-        // eventually catches it, but often many ticks later — giving
-        // bad state time to propagate via cross-batch refs).
-        let mut id_mapping_drift = false;
-        for applied in &mutations_applied {
-            let Some(local) = self.sim_state.requests.handle_mappings.get(&applied.handle) else {
-                // Client skipped inserting (apply failure locally) —
-                // that's surfaced via the shared cross-batch resolver
-                // on later batches as `UnresolvedHandle`. No extra
-                // action needed here.
-                continue;
-            };
-            if local != &applied.id_mappings {
-                warn!(
-                    "Client id_mappings drift on handle {:?}: local != authoritative; requesting resync",
-                    applied.handle,
-                );
-                id_mapping_drift = true;
-            }
-        }
-        if id_mapping_drift && !self.sim_state.awaiting_resync {
-            let at_tick = self.host.universe().current_tick();
-            let local_checksum = self.host.universe().state_hash();
-            self.sim_state.awaiting_resync = true;
-            outputs.push(ClientOutput::RequestResync {
-                at_tick,
-                local_checksum,
-            });
-        }
-
-        // Emit MutationApplied outputs for each applied mutation (ID mapping confirmation)
-        for applied in mutations_applied {
-            outputs.push(ClientOutput::MutationApplied(Box::new(applied)));
-        }
-
-        // Emit PowerTopologyApplied outputs (pending-ID mapping confirmation).
-        for applied in power_topology_applied {
-            outputs.push(ClientOutput::PowerTopologyApplied(Box::new(applied)));
-        }
-
-        // Desync detection: if the server broadcast an authoritative checksum
-        // for this tick, hash the local universe and compare. Mismatch emits a
-        // single `RequestResync` output; the client then suppresses further
-        // resync requests (via `awaiting_resync`) until a `UniverseSnapshot`
-        // arrives and clears the flag, so a persistent mismatch can't spam
-        // the server.
-        if !world_checksums.is_empty() && !self.sim_state.awaiting_resync {
-            // For now, single default world — compare the first checksum
-            let local_hash = self.host.universe().state_hash();
-            for &(world_id, server_hash) in world_checksums.iter() {
-                if local_hash != server_hash {
-                    let at_tick = self.host.universe().current_tick();
-                    warn!(
-                        "Client-side desync detected at tick {} (world {:?}): \
-                         local={:016x}, server={:016x}; requesting resync",
-                        at_tick, world_id, local_hash, server_hash
-                    );
-                    self.sim_state.awaiting_resync = true;
-                    outputs.push(ClientOutput::RequestResync {
-                        at_tick,
-                        local_checksum: local_hash,
-                    });
-                    break; // one resync request per tick
-                }
-            }
-        }
-
-        // In networked mode, send ack — BUT suppress while awaiting a
-        // resync snapshot. If the client keeps acking while desynced, a
-        // pre-snapshot ack can fool the server into transitioning back to
-        // Healthy before the snapshot arrives (or even if it's lost in
-        // transit). Suppressing acks lets the server's
-        // `LIVENESS_TIMEOUT_TICKS` drift check fire cleanly when the
-        // snapshot is lost, and the first post-snapshot ack (after
-        // handle_world_snapshot clears the flag) is the genuine signal
-        // that the client is back in sync.
-        if !self.sim_state.awaiting_resync {
-            outputs.push(ClientOutput::SendTickAck {
-                tick: self.current_tick(),
-            });
-        }
-
+        let mut outputs =
+            handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, incoming_flights);
+        sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
+        outputs.extend(handle_tick_post_sync_phase_inner(
+            &self.host,
+            &mut self.sim_state,
+            mutations_applied,
+            power_topology_applied,
+            world_checksums,
+        ));
         outputs
     }
 }
@@ -1578,6 +1116,134 @@ pub fn tick_sim_inner(
     vec![ClientOutput::TickCompleted { tick }]
 }
 
+/// Sim phase of [`NetworkedClient::handle_tick`] — the long-running
+/// half. Touches `host` (universe.run + scheduled-mutation apply) and
+/// `sim_state` (request bookkeeping). Disjoint from the post-sync
+/// phase's borrows so the concurrent wrapper can hold the sim mutex
+/// here and re-borrow for the post-sync phase without contention.
+///
+/// `incoming_flights` is currently consumed but not wired into the
+/// universe — see TODO(netcode) inside.
+#[doc(hidden)]
+pub fn handle_tick_sim_phase_inner(
+    host: &mut factory_core::SimHost,
+    sim_state: &mut SimState,
+    incoming_flights: Vec<DroneFlightSchedule>,
+) -> Vec<ClientOutput> {
+    // TODO(netcode): apply incoming_flights to the local universe
+    // before running the tick. Carried through today but not wired.
+    let _ = incoming_flights;
+    tick_sim_inner(host, sim_state)
+}
+
+/// Post-sync wire bookkeeping phase of [`NetworkedClient::handle_tick`].
+/// Runs after `sync_render_caches_inner` finishes (services-write window
+/// closed). Performs id-mapping drift detection,
+/// `MutationApplied`/`PowerTopologyApplied` emission, checksum desync
+/// detection, and the conditional `SendTickAck`.
+///
+/// Takes `&SimHost` (not `&mut`) — this phase only reads the universe.
+/// The borrow shape is intentional: a future reordering can't introduce
+/// universe writes here without changing the signature.
+#[doc(hidden)]
+pub fn handle_tick_post_sync_phase_inner(
+    host: &factory_core::SimHost,
+    sim_state: &mut SimState,
+    mutations_applied: Vec<AppliedMutation>,
+    power_topology_applied: Vec<AppliedPowerTopology>,
+    world_checksums: Arc<[(WorldId, u64)]>,
+) -> Vec<ClientOutput> {
+    let mut outputs: Vec<ClientOutput> = Vec::new();
+
+    // Cross-check every authoritative `AppliedMutation.id_mappings`
+    // against the entry the client locally built in `handle_mappings`
+    // at apply time. Mismatch is an early desync signal — lockstep
+    // guarantees identical mappings across participants, so any
+    // divergence means the client's local apply differed from the
+    // server's. Trigger a resync immediately instead of waiting for
+    // the next `CHECKSUM_INTERVAL_TICKS` cadence (checksum drift
+    // eventually catches it, but often many ticks later — giving bad
+    // state time to propagate via cross-batch refs).
+    let mut id_mapping_drift = false;
+    for applied in &mutations_applied {
+        let Some(local) = sim_state.requests.handle_mappings.get(&applied.handle) else {
+            // Client skipped inserting (apply failure locally) —
+            // surfaced via the shared cross-batch resolver on later
+            // batches as `UnresolvedHandle`. No extra action needed.
+            continue;
+        };
+        if local != &applied.id_mappings {
+            warn!(
+                "Client id_mappings drift on handle {:?}: local != authoritative; requesting resync",
+                applied.handle,
+            );
+            id_mapping_drift = true;
+        }
+    }
+    if id_mapping_drift && !sim_state.awaiting_resync {
+        let at_tick = host.universe().current_tick();
+        let local_checksum = host.universe().state_hash();
+        sim_state.awaiting_resync = true;
+        outputs.push(ClientOutput::RequestResync {
+            at_tick,
+            local_checksum,
+        });
+    }
+
+    // Emit MutationApplied outputs for each applied mutation (ID mapping confirmation)
+    for applied in mutations_applied {
+        outputs.push(ClientOutput::MutationApplied(Box::new(applied)));
+    }
+
+    // Emit PowerTopologyApplied outputs (pending-ID mapping confirmation).
+    for applied in power_topology_applied {
+        outputs.push(ClientOutput::PowerTopologyApplied(Box::new(applied)));
+    }
+
+    // Desync detection: if the server broadcast an authoritative checksum
+    // for this tick, hash the local universe and compare. Mismatch emits a
+    // single `RequestResync` output; the client then suppresses further
+    // resync requests (via `awaiting_resync`) until a `UniverseSnapshot`
+    // arrives and clears the flag, so a persistent mismatch can't spam
+    // the server.
+    if !world_checksums.is_empty() && !sim_state.awaiting_resync {
+        let local_hash = host.universe().state_hash();
+        for &(world_id, server_hash) in world_checksums.iter() {
+            if local_hash != server_hash {
+                let at_tick = host.universe().current_tick();
+                warn!(
+                    "Client-side desync detected at tick {} (world {:?}): \
+                     local={:016x}, server={:016x}; requesting resync",
+                    at_tick, world_id, local_hash, server_hash
+                );
+                sim_state.awaiting_resync = true;
+                outputs.push(ClientOutput::RequestResync {
+                    at_tick,
+                    local_checksum: local_hash,
+                });
+                break; // one resync request per tick
+            }
+        }
+    }
+
+    // In networked mode, send ack — BUT suppress while awaiting a
+    // resync snapshot. If the client keeps acking while desynced, a
+    // pre-snapshot ack can fool the server into transitioning back to
+    // Healthy before the snapshot arrives (or even if it's lost in
+    // transit). Suppressing acks lets the server's
+    // `LIVENESS_TIMEOUT_TICKS` drift check fire cleanly when the
+    // snapshot is lost, and the first post-snapshot ack (after
+    // `handle_world_snapshot_inner` clears the flag) is the genuine
+    // signal that the client is back in sync.
+    if !sim_state.awaiting_resync {
+        outputs.push(ClientOutput::SendTickAck {
+            tick: host.universe().current_tick(),
+        });
+    }
+
+    outputs
+}
+
 /// Free-fn body of [`NetworkedClient::sync_render_caches`] operating on
 /// disjoint borrows. Future MT wrappers project a sim-lock guard for
 /// `&host + &mut sim_state` and a services-write guard for
@@ -1637,6 +1303,428 @@ pub(crate) fn post_tick_sync(
         services.sync_fluid_network_pools(universe, world_id, tick);
     }
     sync_span.exit();
+}
+
+/// Free-fn body of [`NetworkedClient::handle_welcome`]. Sim-only —
+/// touches `sim_state` only. Public so the concurrent wrapper can
+/// dispatch under the sim mutex without round-tripping through the bare
+/// type.
+#[doc(hidden)]
+pub fn handle_welcome_inner(
+    sim_state: &mut SimState,
+    assigned_segments: Vec<SegmentId>,
+) -> Vec<ClientOutput> {
+    sim_state.pending_segments = assigned_segments;
+    sim_state.state = ClientState::LoadingSegments {
+        loaded: 0,
+        total: sim_state.pending_segments.len(),
+    };
+
+    info!(
+        "Received welcome with {} segments",
+        sim_state.pending_segments.len()
+    );
+
+    if let Some(&segment_id) = sim_state.pending_segments.first() {
+        vec![ClientOutput::NeedSegment { segment_id }]
+    } else {
+        sim_state.state = ClientState::Running;
+        vec![ClientOutput::Ready]
+    }
+}
+
+/// Free-fn body of [`NetworkedClient::handle_load_segment`]. Touches
+/// `host` (universe insert) + `sim_state` (pending list / state).
+#[doc(hidden)]
+pub fn handle_load_segment_inner(
+    host: &mut factory_core::SimHost,
+    sim_state: &mut SimState,
+    segment_id: SegmentId,
+    segment: Segment,
+) -> Vec<ClientOutput> {
+    let world_id = host.universe().sole_world().unwrap();
+    if let Err(e) = host
+        .universe_mut()
+        .insert_segment(world_id, segment_id, segment)
+    {
+        tracing::error!("Failed to load segment {:?}: {:?}", segment_id, e);
+        return vec![];
+    }
+
+    sim_state.pending_segments.retain(|&id| id != segment_id);
+
+    if let ClientState::LoadingSegments { loaded, total } = &mut sim_state.state {
+        *loaded += 1;
+        info!("Loaded segment {:?} ({}/{})", segment_id, *loaded, *total);
+    }
+
+    if let Some(&next_segment) = sim_state.pending_segments.first() {
+        vec![ClientOutput::NeedSegment {
+            segment_id: next_segment,
+        }]
+    } else {
+        sim_state.state = ClientState::Running;
+        vec![ClientOutput::Ready]
+    }
+}
+
+/// Free-fn body of [`NetworkedClient::handle_mutation_scheduled`].
+/// Sim-only — touches `sim_state.requests` only.
+#[doc(hidden)]
+pub fn handle_mutation_scheduled_inner(
+    sim_state: &mut SimState,
+    scheduled: MutationScheduled,
+) -> Vec<ClientOutput> {
+    let request_id = scheduled.request_id;
+    let apply_at_tick = scheduled.apply_at_tick;
+    let handle = scheduled.handle;
+
+    // Only consume the pending-map entry if this broadcast originated
+    // from _this_ client. Matching strictly against `my_client_id`
+    // (when known) closes the cross-client `request_id` collision
+    // window: two clients can each have pending `request_id = 0`
+    // in-flight, and without the id check one client's broadcast
+    // would false-positive against the other's pending map. If
+    // `my_client_id` is unset (listen-host / offline), fall back to
+    // "any `Client(_)` origin" — correct for single-client sessions.
+    let is_ours = match (scheduled.origin, sim_state.my_client_id) {
+        (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => sender == my_id,
+        (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
+        (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+    } && sim_state.requests.pending.remove(&request_id).is_some();
+
+    // Record the server-allocated handle under our local request_id
+    // so `WorldMutationClient::cancel(request_id)` can resolve it.
+    // Entries are cleaned up in the apply / rejected / cancelled
+    // paths below.
+    if is_ours {
+        sim_state
+            .requests
+            .request_to_handle
+            .insert(request_id, handle);
+    }
+
+    // Deduplicate by handle. Handles are unique across both
+    // families and origins; request_id alone would collide across
+    // multiple server-origin entries that all carry request_id=0.
+    let already_queued = sim_state
+        .requests
+        .scheduled_mutations
+        .values()
+        .any(|v| v.iter().any(|m| m.handle == handle));
+    if !already_queued {
+        sim_state
+            .requests
+            .scheduled_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(scheduled);
+    }
+
+    if is_ours {
+        vec![ClientOutput::MutationAccepted {
+            request_id,
+            apply_at_tick,
+        }]
+    } else {
+        vec![]
+    }
+}
+
+/// Free-fn body of [`NetworkedClient::handle_mutation_rejected`].
+/// Sim-only — touches `sim_state.requests` only.
+#[doc(hidden)]
+pub fn handle_mutation_rejected_inner(
+    sim_state: &mut SimState,
+    rejected: MutationRejected,
+) -> Vec<ClientOutput> {
+    let request_id = rejected.request_id;
+
+    // Two arrival shapes both surface as `MutationRejected`:
+    //   - Schedule-time reject (segment-not-assigned, segment-missing,
+    //     etc.) — the entry is still in `pending` and was never moved
+    //     into `request_to_handle` (no broadcast yet).
+    //   - Apply-time reject — `MutationScheduled` already moved the
+    //     entry from `pending` into `request_to_handle`.
+    // Drop from both maps and surface the rejection if either had it.
+    // Bitwise-OR rather than `||` so neither side short-circuits:
+    // both removes must run unconditionally.
+    let was_ours = sim_state.requests.pending.remove(&request_id).is_some()
+        | sim_state
+            .requests
+            .request_to_handle
+            .remove(&request_id)
+            .is_some();
+
+    if was_ours {
+        vec![ClientOutput::MutationRejected {
+            request_id,
+            error: rejected.error,
+        }]
+    } else {
+        vec![]
+    }
+}
+
+/// Free-fn body of [`NetworkedClient::handle_power_topology_scheduled`].
+/// Sim-only — touches `sim_state.requests` only.
+#[doc(hidden)]
+pub fn handle_power_topology_scheduled_inner(
+    sim_state: &mut SimState,
+    scheduled: PowerTopologyScheduled,
+) -> Vec<ClientOutput> {
+    let request_id = scheduled.request_id;
+    let apply_at_tick = scheduled.apply_at_tick;
+    let handle = scheduled.handle;
+
+    // Strict origin match — see sibling `handle_mutation_scheduled_inner`
+    // for rationale.
+    let is_ours = match (scheduled.origin, sim_state.my_client_id) {
+        (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => sender == my_id,
+        (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
+        (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+    } && sim_state.requests.pending.remove(&request_id).is_some();
+
+    if is_ours {
+        sim_state
+            .requests
+            .request_to_handle
+            .insert(request_id, handle);
+    }
+
+    let already_queued = sim_state
+        .requests
+        .scheduled_power_topology
+        .values()
+        .any(|v| v.iter().any(|m| m.handle == handle));
+    if !already_queued {
+        sim_state
+            .requests
+            .scheduled_power_topology
+            .entry(apply_at_tick)
+            .or_default()
+            .push(scheduled);
+    }
+
+    if is_ours {
+        vec![ClientOutput::PowerTopologyAccepted {
+            request_id,
+            apply_at_tick,
+        }]
+    } else {
+        vec![]
+    }
+}
+
+/// Free-fn body of [`NetworkedClient::handle_power_topology_rejected`].
+/// Sim-only — touches `sim_state.requests` only.
+#[doc(hidden)]
+pub fn handle_power_topology_rejected_inner(
+    sim_state: &mut SimState,
+    rejected: PowerTopologyRejected,
+) -> Vec<ClientOutput> {
+    let request_id = rejected.request_id;
+
+    // See `handle_mutation_rejected_inner` for the two arrival shapes
+    // and why both maps must be drained.
+    let was_ours = sim_state.requests.pending.remove(&request_id).is_some()
+        | sim_state
+            .requests
+            .request_to_handle
+            .remove(&request_id)
+            .is_some();
+
+    if was_ours {
+        vec![ClientOutput::PowerTopologyRejected {
+            request_id,
+            error: rejected.error,
+        }]
+    } else {
+        vec![]
+    }
+}
+
+/// Free-fn body of [`NetworkedClient::handle_mutation_cancelled`].
+/// Sim-only — touches `sim_state.requests` only.
+#[doc(hidden)]
+pub fn handle_mutation_cancelled_inner(
+    sim_state: &mut SimState,
+    msg: MutationCancelled,
+) -> Vec<ClientOutput> {
+    let handle = msg.handle;
+    let reason = msg.reason;
+
+    // Drop the request_id → handle mapping so `cancel(request_id)`
+    // reports `UnknownRequestId` for an entry that's terminally
+    // cancelled.
+    sim_state
+        .requests
+        .request_to_handle
+        .retain(|_, h| *h != handle);
+
+    // Find the handle in the segment-scheduled queue and remove it.
+    let mutation_tick = sim_state
+        .requests
+        .scheduled_mutations
+        .iter()
+        .find_map(|(tick, entries)| entries.iter().any(|m| m.handle == handle).then_some(*tick));
+    if let Some(tick) = mutation_tick {
+        let entries = sim_state
+            .requests
+            .scheduled_mutations
+            .get_mut(&tick)
+            .unwrap();
+        entries.retain(|m| m.handle != handle);
+        if entries.is_empty() {
+            sim_state.requests.scheduled_mutations.remove(&tick);
+        }
+        return vec![ClientOutput::MutationCancelled { handle, reason }];
+    }
+
+    // Not in segment queue — scan power-topology queue.
+    let power_tick = sim_state
+        .requests
+        .scheduled_power_topology
+        .iter()
+        .find_map(|(tick, entries)| entries.iter().any(|r| r.handle == handle).then_some(*tick));
+    if let Some(tick) = power_tick {
+        let entries = sim_state
+            .requests
+            .scheduled_power_topology
+            .get_mut(&tick)
+            .unwrap();
+        entries.retain(|r| r.handle != handle);
+        if entries.is_empty() {
+            sim_state.requests.scheduled_power_topology.remove(&tick);
+        }
+        return vec![ClientOutput::MutationCancelled { handle, reason }];
+    }
+
+    // Never saw this handle (joined after schedule, already applied,
+    // duplicate cancel, or a late-arriving `ApplyFailed` broadcast for
+    // an entry the client already drained locally). For `ApplyFailed`
+    // still surface the event to the game layer — the local apply
+    // already ran, but the signal is useful for desync diagnostics
+    // and debug breadcrumbs. For explicit cancels (ServerRequested /
+    // ClientRequested) drop silently since the queue entry is gone
+    // and the game layer has nothing to tear down.
+    match reason {
+        CancellationReason::ApplyFailed => {
+            vec![ClientOutput::MutationCancelled { handle, reason }]
+        }
+        CancellationReason::ServerRequested | CancellationReason::ClientRequested => {
+            tracing::debug!(
+                "Received MutationCancelled for unknown handle {:?} (reason {:?})",
+                handle,
+                reason
+            );
+            vec![]
+        }
+    }
+}
+
+/// Free-fn body for the `Disconnected` arm of
+/// [`NetworkedClient::process`]. Sim-only — clears every per-session
+/// bookkeeping map and transitions to `Disconnected`.
+#[doc(hidden)]
+pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> {
+    sim_state.state = ClientState::Disconnected;
+    // Clear the in-flight resync flag so that a reconnected client
+    // doesn't stay stuck in "awaiting resync" from a previous session.
+    sim_state.awaiting_resync = false;
+    // Drop every per-session bookkeeping map: handles, ids, and
+    // mappings allocated under the previous session are not valid
+    // against whatever new session reconnects. Leaving them populated
+    // would let `cancel(request_id)` emit a wire envelope for a
+    // handle the server no longer recognises.
+    sim_state.requests.pending.clear();
+    sim_state.requests.request_to_handle.clear();
+    sim_state.requests.handle_mappings.clear();
+    sim_state.requests.handle_mapping_apply_ticks.clear();
+    vec![]
+}
+
+/// Free-fn body of [`NetworkedClient::handle_world_snapshot`].
+/// Destructive — replaces `host.universe()`, resets `sim_state.requests`,
+/// and clears `services` to a fresh [`ClientServices`].
+#[doc(hidden)]
+pub fn handle_world_snapshot_inner(
+    host: &mut factory_core::SimHost,
+    sim_state: &mut SimState,
+    services: &mut ClientServices,
+    snapshot: UniverseSnapshot,
+    pending_mutations: Vec<MutationScheduled>,
+    pending_power_topology: Vec<PowerTopologyScheduled>,
+    handle_id_mappings: Vec<(ScheduledMutationHandle, IdMappings)>,
+) -> Vec<ClientOutput> {
+    info!(
+        "Received universe snapshot at tick {} with {} segments",
+        snapshot.current_tick,
+        snapshot.segments.len()
+    );
+
+    *host.universe_mut() = Universe::from_snapshot(snapshot);
+
+    sim_state.requests.scheduled_mutations.clear();
+    for mutation in pending_mutations {
+        sim_state
+            .requests
+            .scheduled_mutations
+            .entry(mutation.apply_at_tick)
+            .or_default()
+            .push(mutation);
+    }
+    // Queue pending power-topology requests for future application,
+    // keyed by the server's `apply_at_tick` so client + server apply
+    // the same op batch at the same tick after resync.
+    sim_state.requests.scheduled_power_topology.clear();
+    for req in pending_power_topology {
+        sim_state
+            .requests
+            .scheduled_power_topology
+            .entry(req.apply_at_tick)
+            .or_default()
+            .push(req);
+    }
+
+    // Clear in-flight requests (stale after snapshot). Both
+    // `pending` (pre-broadcast) and `request_to_handle` (post-broadcast)
+    // entries reference handles whose server-side state was rebuilt
+    // from scratch by the snapshot, so a later `cancel(request_id)`
+    // against a leftover entry would target a handle the snapshot
+    // intentionally discarded.
+    sim_state.requests.pending.clear();
+    sim_state.requests.request_to_handle.clear();
+    // Reset the cross-batch-ref mirror to exactly the handles the
+    // server ships as reachable from `pending_mutations` — anything
+    // else is pre-snapshot and unreachable. Use the snapshot's tick
+    // as the `apply_at_tick` so every restored entry sits at the
+    // freshest edge of the liveness-timeout retention window (they
+    // get GC'd the same way post-apply entries do, no special-casing
+    // needed).
+    sim_state.requests.handle_mappings.clear();
+    sim_state.requests.handle_mapping_apply_ticks.clear();
+    let snapshot_tick = host.universe().current_tick();
+    for (handle, mappings) in handle_id_mappings {
+        sim_state.requests.handle_mappings.insert(handle, mappings);
+        sim_state
+            .requests
+            .handle_mapping_apply_ticks
+            .insert(handle, snapshot_tick);
+    }
+
+    // Snapshot delivery clears any in-flight resync request: the local
+    // universe is now authoritative and the next checksum comparison
+    // starts from a clean slate.
+    sim_state.awaiting_resync = false;
+
+    // Clear and rebuild render caches for the new universe state.
+    *services = ClientServices::new();
+
+    sim_state.pending_segments.clear();
+
+    sim_state.state = ClientState::Running;
+    vec![ClientOutput::Ready]
 }
 
 // Compile-time Send + Sync assertions for the types the future

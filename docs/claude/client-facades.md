@@ -181,6 +181,23 @@ both locks acquires sim first.
 | 2. sync | `sync_render_caches()` | sim + services-write | brief block (µs) |
 | 3. render | `render_view()` | services-read | concurrent reads OK |
 | obs | `with_observation(w, &#124;obs&#124; …)` | sim + services-write | brief block |
+| wire | `process(ClientInput)` (NetworkedClient only) | per-variant | see below |
+
+`ConcurrentNetworkedClient::process` dispatches a `ClientInput` under
+per-variant lock cadence:
+
+- `ReceiveTick`: sim mutex held continuously across the sim phase, the
+  brief services-write window (just `sync_render_caches_inner`), and the
+  post-sync wire bookkeeping (id-mapping drift, `MutationApplied` /
+  `PowerTopologyApplied` emission, checksum desync, `SendTickAck`). The
+  long universe `run` and the post-sync work do **not** hold
+  services-write — render reads block only for the brief sync window.
+- `ReceiveUniverseSnapshot`: both locks held for the duration. It's
+  allocation, not simulation, so the window is brief by nature.
+- All other variants (`ReceiveWelcome`, `LoadSegment`,
+  `ReceiveMutationScheduled` / `Rejected` / `Cancelled`,
+  `ReceivePowerTopologyScheduled` / `Rejected`, `Disconnected`):
+  sim mutex only.
 
 Setup-time mutations stay on the bare type — build a `NetworkedClient` /
 `ListenHost`, configure it, then `ConcurrentX::from_inner(bare)` to wrap.
