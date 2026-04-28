@@ -48,6 +48,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
+use factory_core::CHECKSUM_INTERVAL_TICKS;
 use factory_core::world::{CommitResult, Universe, UniverseSnapshot, apply_power_topology_ops};
 use factory_protocol::mutation::{
     AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
@@ -115,15 +116,19 @@ pub enum ServerInput {
     /// before the unified drift check fires.
     ///
     /// `at_tick` is the client's local tick at the time it noticed the
-    /// mismatch; `local_checksum` is the client's hash at that tick.
-    /// Both are passed through for logging / future delta-resync optimisations
-    /// and are not load-bearing for the snapshot response itself.
+    /// mismatch; `local_checksum` is `Some(hash)` on a per-world hash
+    /// mismatch and `None` when the client did not recognize a world the
+    /// server checksummed (structural divergence — e.g. a freshly
+    /// reconnected client whose `assigned_worlds` set drifted out of
+    /// sync). Both fields are passed through for logging / future
+    /// delta-resync optimisations and are not load-bearing for the
+    /// snapshot response itself.
     ///
     /// [`Universe::state_hash`]: factory_core::world::Universe::state_hash
     ClientRequestResync {
         client: ClientHandle,
         at_tick: Ticks,
-        local_checksum: u64,
+        local_checksum: Option<u64>,
     },
 }
 
@@ -1621,13 +1626,17 @@ fn handle_client_request_resync_impl(
     server: &mut ServerSubsystem,
     client: ClientHandle,
     at_tick: Ticks,
-    local_checksum: u64,
+    local_checksum: Option<u64>,
 ) -> Vec<ServerOutput> {
     let current = universe.current_tick();
+    let checksum_str = match local_checksum {
+        Some(h) => format!("{h:016x}"),
+        None => "none".to_string(),
+    };
     let Some(state) = server.clients.get(&client) else {
         warn!(
-            "Resync request from unknown client {:?} (at_tick={}, checksum={:016x})",
-            client, at_tick, local_checksum
+            "Resync request from unknown client {:?} (at_tick={}, checksum={})",
+            client, at_tick, checksum_str
         );
         return vec![];
     };
@@ -1635,8 +1644,8 @@ fn handle_client_request_resync_impl(
     if state.sync_state == ClientSyncState::AwaitingResync {
         debug!(
             "Client {:?} already AwaitingResync; dropping duplicate resync request \
-             (at_tick={}, checksum={:016x})",
-            client, at_tick, local_checksum
+             (at_tick={}, checksum={})",
+            client, at_tick, checksum_str
         );
         return vec![];
     }
@@ -1665,9 +1674,9 @@ fn handle_client_request_resync_impl(
     // bytes cheaply, rather than calling state_hash() (which does a second
     // full snapshot + xxh3) just for a log line.
     warn!(
-        "Client {:?} requested resync: client_tick={}, client_checksum={:016x}, \
+        "Client {:?} requested resync: client_tick={}, client_checksum={}, \
          server_tick={}",
-        client, at_tick, local_checksum, current,
+        client, at_tick, checksum_str, current,
     );
 
     // Transition to AwaitingResync after the snapshot is built. Reset
@@ -2067,23 +2076,33 @@ fn execute_tick_impl(
     // Build outputs
     let mut outputs = Vec::with_capacity(server.clients.len() + 1);
 
-    // Per-world checksums are unimplemented; always emit empty so clients
-    // skip lockstep comparison every tick. `Universe::state_hash()` already
-    // covers the entire universe post-Phase-1, so the per-world wire field
-    // is a future optimisation for narrowing-down *which* world drifted —
-    // not a correctness requirement. Until it lands, single-world and
-    // multi-world setups behave identically here.
-    //
-    // TODO(multi-world checksum): wire per-world `state_hash()` and emit one
-    // entry per world (or a single universe-wide hash). See
-    // `.tmp/multi-world-plan.md` ("Out of scope" → "Per-world
-    // checksum/resync").
-    let _ = current;
-    let world_checksums: Arc<[(WorldId, u64)]> = Arc::from([]);
+    // Per-world checksums on `CHECKSUM_INTERVAL_TICKS` cadence: hash each
+    // world once, then per-client filter into the wire payload using
+    // `state.assigned_worlds`. Off-cadence ticks emit empty so clients
+    // skip the comparison cheaply.
+    let world_hashes: BTreeMap<WorldId, u64> = if current.is_multiple_of(CHECKSUM_INTERVAL_TICKS) {
+        universe
+            .worlds_iter()
+            .map(|(id, w)| (id, w.state_hash()))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
 
     // SendTick for each client
     for (&client, state) in &server.clients {
         let incoming_flights = collect_incoming_flights(universe, &state.assigned_segments);
+
+        let world_checksums: Arc<[(WorldId, u64)]> = if world_hashes.is_empty() {
+            Arc::from([])
+        } else {
+            state
+                .assigned_worlds
+                .iter()
+                .filter_map(|wid| world_hashes.get(wid).map(|&h| (*wid, h)))
+                .collect::<Vec<_>>()
+                .into()
+        };
 
         outputs.push(ServerOutput::SendTick {
             client,
@@ -2091,7 +2110,7 @@ fn execute_tick_impl(
             incoming_flights,
             mutations_applied: applied.clone(),
             power_topology_applied: power_topology_applied.clone(),
-            world_checksums: Arc::clone(&world_checksums),
+            world_checksums,
         });
     }
 

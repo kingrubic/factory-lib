@@ -234,6 +234,101 @@ impl World {
     pub fn segment(&self, id: SegmentId) -> Option<&Arc<Mutex<Segment>>> {
         self.segments.get(&id)
     }
+
+    /// Builds a [`WorldSnapshot`] capturing this world's per-world
+    /// power state and coords. Segments are *not* included — they live
+    /// on [`Universe`] and are written separately by
+    /// [`Universe::snapshot`] into [`UniverseSnapshot::segments`].
+    ///
+    /// Crate-internal: this is the implementation detail behind
+    /// [`Universe::snapshot`] and [`World::state_hash`]. External
+    /// callers should not use this directly because the returned value
+    /// is incomplete — use [`World::state_hash`] for hashing or
+    /// [`Universe::snapshot`] for a round-trippable snapshot.
+    ///
+    /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
+    /// [`UniverseSnapshot::segments`]: super::snapshot::UniverseSnapshot::segments
+    pub(crate) fn snapshot(&self) -> super::snapshot::WorldSnapshot {
+        let power_networks: Vec<_> = self
+            .power_networks
+            .iter()
+            .map(|(id, net)| (id, net.clone()))
+            .collect();
+
+        super::snapshot::WorldSnapshot {
+            coords: self.coords,
+            power_networks,
+            power_network_generations: self.power_network_generations.clone(),
+            power_node_graph: self.power_node_graph.clone(),
+            energy_buffer_arrays: self.energy_buffer_arrays.clone(),
+            node_buffers: self.node_buffers.clone(),
+            passive_consumer_arrays: self.passive_consumer_arrays.clone(),
+            node_passive_consumers: self.node_passive_consumers.clone(),
+            active_power_buffer_arrays: self.active_power_buffer_arrays.clone(),
+            node_active_buffers: self.node_active_buffers.clone(),
+            passive_generator_arrays: self.passive_generator_arrays.clone(),
+            node_passive_generators: self.node_passive_generators.clone(),
+            cyclic_generator_arrays: self.cyclic_generator_arrays.clone(),
+            node_cyclic_generators: self.node_cyclic_generators.clone(),
+            power_cycles: self.power_cycles.clone(),
+        }
+    }
+
+    /// Returns a 64-bit hash of this world's full canonical state —
+    /// per-world power state, coords, and every segment owned by this
+    /// world. Locks each `Arc<Mutex<Segment>>` in [`World::segments`]
+    /// to clone+serialize.
+    ///
+    /// MVP implementation: serializes a [`WorldHashRepr`] (this world's
+    /// [`WorldSnapshot`] + segment payload) via rkyv and hashes the
+    /// resulting bytes with xxh3. Correct by construction — anything
+    /// excluded from `WorldSnapshot` *and* from `Segment`'s rkyv
+    /// derives is excluded from the hash. Universe-level state (drone
+    /// networks, research, registries, `current_tick`) is intentionally
+    /// not covered here; callers that need a universe-wide checksum
+    /// should use [`Universe::state_hash`].
+    ///
+    /// **Quiescence**: call between simulation phases — typically
+    /// immediately before or after [`Universe::run`]. `PowerNetwork`
+    /// stores cumulative-power counters as `AtomicU64`; calling
+    /// `state_hash` mid-phase reads those atomics under a relaxed load
+    /// and may return nondeterministic values.
+    ///
+    /// Intended for per-world lockstep desync detection and
+    /// [`ServerTick::world_checksums`]. *Canonical-but-slow*: allocates
+    /// the full per-world + per-segment serialized buffer on every
+    /// call. The incremental cached-hash follow-up is tracked in gh
+    /// #67.
+    ///
+    /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
+    /// [`ServerTick::world_checksums`]: factory_protocol::ServerTick::world_checksums
+    pub fn state_hash(&self) -> u64 {
+        // BTreeMap iteration is sorted by key, so segment order is
+        // deterministic across runs / threads / hosts.
+        let segments: Vec<(SegmentId, super::segment::Segment)> = self
+            .segments
+            .iter()
+            .map(|(&id, seg_arc)| (id, seg_arc.lock().unwrap().clone()))
+            .collect();
+        let repr = WorldHashRepr {
+            snapshot: self.snapshot(),
+            segments,
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&repr)
+            .expect("WorldHashRepr rkyv serialization is infallible for valid worlds");
+        xxhash_rust::xxh3::xxh3_64(&bytes)
+    }
+}
+
+/// Internal representation hashed by [`World::state_hash`]. Pairs a
+/// world's [`WorldSnapshot`] with the segment payload owned by that
+/// world. Not part of the save format — never reaches disk or wire.
+///
+/// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
+#[derive(rkyv::Archive, rkyv::Serialize)]
+struct WorldHashRepr {
+    snapshot: super::snapshot::WorldSnapshot,
+    segments: Vec<(SegmentId, super::segment::Segment)>,
 }
 
 /// The universe contains all worlds, power networks, drone logistics,
@@ -2638,7 +2733,7 @@ impl Universe {
         let worlds: Vec<_> = self
             .worlds
             .iter()
-            .map(|(id, world)| (id, snapshot_world(world)))
+            .map(|(id, world)| (id, world.snapshot()))
             .collect();
 
         let drone_networks: Vec<_> = self
@@ -2686,6 +2781,15 @@ impl Universe {
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&snapshot)
             .expect("UniverseSnapshot rkyv serialization is infallible for valid worlds");
         xxhash_rust::xxh3::xxh3_64(&bytes)
+    }
+
+    /// Returns the per-world hash for a single world, or `None` if no
+    /// world with `id` exists. Thin convenience over
+    /// [`World::state_hash`] for callers that hold only a [`WorldId`]
+    /// (e.g. the desync-detection path on the client side). See
+    /// [`World::state_hash`] for coverage and quiescence requirements.
+    pub fn world_state_hash(&self, id: WorldId) -> Option<u64> {
+        self.worlds.get(id).map(|w| w.state_hash())
     }
 
     /// Reconstructs a `Universe` from a deserialized snapshot.
@@ -2864,34 +2968,6 @@ impl Default for Universe {
 fn grow_generations_to_fit(gens: &mut Vec<u16>, idx: usize) {
     if gens.len() <= idx {
         gens.resize(idx + 1, 0);
-    }
-}
-
-/// Builds a per-world `WorldSnapshot` by cloning the per-world fields off
-/// `World`. Segments live on `Universe` and are written separately.
-fn snapshot_world(world: &World) -> super::snapshot::WorldSnapshot {
-    let power_networks: Vec<_> = world
-        .power_networks
-        .iter()
-        .map(|(id, net)| (id, net.clone()))
-        .collect();
-
-    super::snapshot::WorldSnapshot {
-        coords: world.coords,
-        power_networks,
-        power_network_generations: world.power_network_generations.clone(),
-        power_node_graph: world.power_node_graph.clone(),
-        energy_buffer_arrays: world.energy_buffer_arrays.clone(),
-        node_buffers: world.node_buffers.clone(),
-        passive_consumer_arrays: world.passive_consumer_arrays.clone(),
-        node_passive_consumers: world.node_passive_consumers.clone(),
-        active_power_buffer_arrays: world.active_power_buffer_arrays.clone(),
-        node_active_buffers: world.node_active_buffers.clone(),
-        passive_generator_arrays: world.passive_generator_arrays.clone(),
-        node_passive_generators: world.node_passive_generators.clone(),
-        cyclic_generator_arrays: world.cyclic_generator_arrays.clone(),
-        node_cyclic_generators: world.node_cyclic_generators.clone(),
-        power_cycles: world.power_cycles.clone(),
     }
 }
 

@@ -1469,6 +1469,141 @@ fn snapshot_round_trips_multi_world() {
     assert_eq!(restored.storage_item_count(store_b).unwrap(), items_b);
 }
 
+/// Per-world `state_hash` determinism (gh #67, gh #93): two
+/// identically-constructed 2-world universes — one sequential, one
+/// parallel — must produce byte-identical per-world hashes at every
+/// tick. Also asserts that the two worlds within a universe hash to
+/// different values once they've each produced state, which catches a
+/// "we hashed the wrong world's snapshot" bug, and that an unknown
+/// `WorldId` returns `None`.
+#[test]
+fn world_state_hash_per_world_determinism() {
+    use factory_types::WorldCoords;
+
+    fn build(thread_count: usize) -> (Universe, factory_types::WorldId, factory_types::WorldId) {
+        let mut universe = Universe::new_with_threads(thread_count);
+        let world_a = universe.add_world(WorldCoords::default());
+        let (node_a, _) =
+            super::super::common::add_power_network_in(&mut universe, world_a, 50_000);
+        let world_b = universe.add_world(WorldCoords::default());
+        let (node_b, _) =
+            super::super::common::add_power_network_in(&mut universe, world_b, 50_000);
+
+        let cfg = slot_cfg(&mut universe, u16::MAX);
+
+        let seg_a = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(ITEM_A, 2, 30).with_power_consumer(node_a, 100))
+            .storage(2000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_for_world(&universe, world_a);
+        universe.add_segment(world_a, seg_a).unwrap();
+
+        let seg_b = SegmentBuilder::new()
+            .factory(FactoryBuilder::source(ITEM_B, 4, 30).with_power_consumer(node_b, 100))
+            .storage(2000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_for_world(&universe, world_b);
+        universe.add_segment(world_b, seg_b).unwrap();
+
+        (universe, world_a, world_b)
+    }
+
+    let (mut seq, seq_a, seq_b) = build(1);
+    let (mut par, par_a, par_b) = build(4);
+
+    // Worlds get the same ids in both universes since they're allocated
+    // in the same order; relying on that to compare hashes by id.
+    assert_eq!(seq_a, par_a);
+    assert_eq!(seq_b, par_b);
+
+    // Initial per-world hashes must match across thread counts.
+    assert_eq!(seq.world_state_hash(seq_a), par.world_state_hash(par_a));
+    assert_eq!(seq.world_state_hash(seq_b), par.world_state_hash(par_b));
+
+    // Unknown world id returns None.
+    assert!(seq.world_state_hash(factory_types::WorldId(999)).is_none());
+
+    let tick_count = 500;
+    for tick in 0..tick_count {
+        seq.run();
+        par.run();
+        assert_eq!(
+            seq.world_state_hash(seq_a),
+            par.world_state_hash(par_a),
+            "world A state_hash diverged at tick {tick}"
+        );
+        assert_eq!(
+            seq.world_state_hash(seq_b),
+            par.world_state_hash(par_b),
+            "world B state_hash diverged at tick {tick}"
+        );
+    }
+
+    // After both worlds have run with different recipes (ITEM_A vs
+    // ITEM_B), their per-world hashes must differ — sanity check that
+    // we're not accidentally hashing the same world twice.
+    assert_ne!(
+        seq.world_state_hash(seq_a),
+        seq.world_state_hash(seq_b),
+        "world A and B hashed identically — likely hashing the wrong world's snapshot"
+    );
+}
+
+/// Coverage check (gh #93 review): `World::state_hash` must observe
+/// segment-local state, not just the per-world power topology. Builds
+/// two worlds whose power state is byte-identical (same generator
+/// power, same consumer count and draw, same node-graph shape) but
+/// whose segment recipes differ. A power-only hash would tie the two
+/// worlds; a proper per-world hash distinguishes them.
+#[test]
+fn world_state_hash_observes_segment_state() {
+    use factory_types::WorldCoords;
+
+    let mut universe = Universe::new_sequential();
+    let world_a = universe.add_world(WorldCoords::default());
+    let (node_a, _) = super::super::common::add_power_network_in(&mut universe, world_a, 50_000);
+    let world_b = universe.add_world(WorldCoords::default());
+    let (node_b, _) = super::super::common::add_power_network_in(&mut universe, world_b, 50_000);
+
+    let cfg = slot_cfg(&mut universe, u16::MAX);
+
+    // Identical structure (same recipe duration, same power draw),
+    // different *item type* — that delta lives in segment state, not
+    // in any per-world power field.
+    let seg_a = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 2, 30).with_power_consumer(node_a, 100))
+        .storage(2000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_for_world(&universe, world_a);
+    universe.add_segment(world_a, seg_a).unwrap();
+
+    let seg_b = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_B, 2, 30).with_power_consumer(node_b, 100))
+        .storage(2000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_for_world(&universe, world_b);
+    universe.add_segment(world_b, seg_b).unwrap();
+
+    assert_ne!(
+        universe.world_state_hash(world_a),
+        universe.world_state_hash(world_b),
+        "world_state_hash collapsed two worlds whose only difference is segment-local recipe \
+         — segment state is missing from the hash"
+    );
+
+    // Tick a few times so the factories produce items into storage.
+    // After production, the storage contents differ — also segment
+    // state — so the hashes must continue to diverge as state evolves.
+    for _ in 0..50 {
+        universe.run();
+    }
+    assert_ne!(
+        universe.world_state_hash(world_a),
+        universe.world_state_hash(world_b),
+        "world_state_hash collapsed two worlds whose storage contents differ"
+    );
+}
+
 /// Determinism: a 2-world universe and a snapshot-restored copy must produce
 /// byte-identical state when run forward an equal number of ticks.
 #[test]

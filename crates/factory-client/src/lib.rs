@@ -322,13 +322,20 @@ pub enum ClientOutput {
     },
     /// Tick completed locally.
     TickCompleted { tick: Ticks },
-    /// Local `Universe::state_hash` diverged from the authoritative checksum
-    /// broadcast in `ServerTick::world_checksums`. Game layer should forward
-    /// this to the server as `ServerInput::ClientRequestResync { at_tick,
-    /// local_checksum }` so the server ships a fresh `UniverseSnapshot`.
-    /// The client auto-rate-limits: no further `RequestResync` outputs
-    /// fire until the snapshot arrives and clears the in-flight flag.
-    RequestResync { at_tick: Ticks, local_checksum: u64 },
+    /// Local per-world hash diverged from an authoritative checksum
+    /// broadcast in `ServerTick::world_checksums`, or the client did not
+    /// recognize a world the server checksummed. Game layer should
+    /// forward this to the server as `ServerInput::ClientRequestResync
+    /// { at_tick, local_checksum }` so the server ships a fresh
+    /// `UniverseSnapshot`. `local_checksum` is `Some(hash)` on a hash
+    /// mismatch and `None` on structural divergence (the client doesn't
+    /// know about the world at all). The client auto-rate-limits: no
+    /// further `RequestResync` outputs fire until the snapshot arrives
+    /// and clears the in-flight flag.
+    RequestResync {
+        at_tick: Ticks,
+        local_checksum: Option<u64>,
+    },
 }
 
 /// Sim-only state carried alongside the `Universe` inside
@@ -1220,7 +1227,7 @@ pub fn handle_tick_post_sync_phase_inner(
     }
     if id_mapping_drift && !sim_state.awaiting_resync {
         let at_tick = host.universe().current_tick();
-        let local_checksum = host.universe().state_hash();
+        let local_checksum = Some(host.universe().state_hash());
         sim_state.awaiting_resync = true;
         outputs.push(ClientOutput::RequestResync {
             at_tick,
@@ -1238,22 +1245,32 @@ pub fn handle_tick_post_sync_phase_inner(
         outputs.push(ClientOutput::PowerTopologyApplied(Box::new(applied)));
     }
 
-    // Desync detection: if the server broadcast an authoritative checksum
-    // for this tick, hash the local universe and compare. Mismatch emits a
-    // single `RequestResync` output; the client then suppresses further
-    // resync requests (via `awaiting_resync`) until a `UniverseSnapshot`
+    // Desync detection: for each authoritative per-world checksum the
+    // server broadcast this tick, hash the matching local world and
+    // compare. Mismatch — or a server-named world the client doesn't
+    // know about (structural divergence) — emits a single
+    // `RequestResync` output; the client then suppresses further resync
+    // requests (via `awaiting_resync`) until a `UniverseSnapshot`
     // arrives and clears the flag, so a persistent mismatch can't spam
     // the server.
     if !world_checksums.is_empty() && !sim_state.awaiting_resync {
-        let local_hash = host.universe().state_hash();
         for &(world_id, server_hash) in world_checksums.iter() {
-            if local_hash != server_hash {
+            let local_hash = host.universe().world_state_hash(world_id);
+            let mismatch = local_hash != Some(server_hash);
+            if mismatch {
                 let at_tick = host.universe().current_tick();
-                warn!(
-                    "Client-side desync detected at tick {} (world {:?}): \
-                     local={:016x}, server={:016x}; requesting resync",
-                    at_tick, world_id, local_hash, server_hash
-                );
+                match local_hash {
+                    Some(h) => warn!(
+                        "Client-side desync detected at tick {} (world {:?}): \
+                         local={:016x}, server={:016x}; requesting resync",
+                        at_tick, world_id, h, server_hash
+                    ),
+                    None => warn!(
+                        "Client-side structural divergence at tick {} (world {:?} \
+                         not present locally, server={:016x}); requesting resync",
+                        at_tick, world_id, server_hash
+                    ),
+                }
                 sim_state.awaiting_resync = true;
                 outputs.push(ClientOutput::RequestResync {
                     at_tick,

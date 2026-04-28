@@ -1186,8 +1186,10 @@ fn two_worlds_isolation_under_starvation() {
 
 /// Multi-world determinism across thread counts. Builds the same two-world
 /// layout twice (1 worker vs 4 workers) and compares per-world per-segment
-/// output every tick. `state_hash()` is single-world only (gh #93), so we
-/// compare segment outputs directly instead.
+/// factory output every tick. Complements
+/// `world_state_hash_per_world_determinism` in `tests/world/snapshot.rs`,
+/// which compares per-world hashes for the same scenario — keep both
+/// because output counts catch divergences a hash collision could mask.
 #[test]
 fn two_worlds_determinism_threads() {
     fn build(thread_count: usize) -> (Universe, SegmentId, SegmentId) {

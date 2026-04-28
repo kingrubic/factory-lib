@@ -101,13 +101,11 @@ pub struct ServerTick {
     pub power_topology_scheduled: Vec<PowerTopologyScheduled>,
     /// Per-World authoritative checksums, emitted every
     /// `CHECKSUM_INTERVAL_TICKS` ticks (empty on off-cadence ticks).
-    /// Each entry is `(WorldId, hash)` for the client's subscribed worlds.
-    /// The client compares each against its local per-world hash and emits
-    /// a `ClientRequestResync` on mismatch.
-    ///
-    /// Today the server emits a single `(sole_world_id, Universe::state_hash())`
-    /// entry because the execution loop only ticks the single world; per-world
-    /// hashing lands with gh #93.
+    /// Each entry is `(WorldId, hash)` for the client's subscribed
+    /// worlds (filtered server-side from `state.assigned_worlds`). The
+    /// client compares each against its local `World::state_hash()` and
+    /// emits a `ClientRequestResync` on mismatch or on a structural
+    /// divergence (a world the client doesn't know about).
     pub world_checksums: Vec<(WorldId, u64)>,
 }
 

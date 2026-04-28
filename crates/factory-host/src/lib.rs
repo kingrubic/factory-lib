@@ -136,7 +136,10 @@ pub enum LocalClientRequest {
     /// variant is exercised only by tests, but it exists so the
     /// loopback surface is complete. Routed through
     /// `ServerView::process(ServerInput::ClientRequestResync)`.
-    RequestResync { at_tick: Ticks, local_checksum: u64 },
+    RequestResync {
+        at_tick: Ticks,
+        local_checksum: Option<u64>,
+    },
 }
 
 /// Per-tick event observable by the game layer running the listen-host.

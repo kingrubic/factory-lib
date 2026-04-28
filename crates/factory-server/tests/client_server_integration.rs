@@ -1180,7 +1180,7 @@ fn client_request_resync_emits_snapshot() {
     let outputs = server.process(ServerInput::ClientRequestResync {
         client: handle,
         at_tick: server.current_tick(),
-        local_checksum: 0xDEADBEEF,
+        local_checksum: Some(0xDEADBEEF),
     });
 
     let saw_snapshot = outputs.iter().any(|o| {
@@ -1214,7 +1214,7 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
     let first = server.process(ServerInput::ClientRequestResync {
         client: handle,
         at_tick: 0,
-        local_checksum: 0,
+        local_checksum: Some(0),
     });
     assert!(first.iter().any(|o| matches!(
         o,
@@ -1229,7 +1229,7 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
     let second = server.process(ServerInput::ClientRequestResync {
         client: handle,
         at_tick: 0,
-        local_checksum: 0,
+        local_checksum: Some(0),
     });
     assert!(
         !second.iter().any(|o| matches!(
@@ -1259,7 +1259,7 @@ fn resync_recovers_client_to_healthy() {
     let outputs = server.process(ServerInput::ClientRequestResync {
         client: handle,
         at_tick: server.current_tick(),
-        local_checksum: 0,
+        local_checksum: Some(0),
     });
     dispatch_to_client_no_ack(&outputs, handle, &mut client);
 
@@ -1293,7 +1293,7 @@ fn resync_timeout_disconnects_client() {
     server.process(ServerInput::ClientRequestResync {
         client: handle,
         at_tick: 0,
-        local_checksum: 0,
+        local_checksum: Some(0),
     });
     assert_eq!(
         server.client_sync_state(handle),
@@ -1345,7 +1345,7 @@ fn resync_state_correctness_after_recovery() {
     let outputs = server.process(ServerInput::ClientRequestResync {
         client: handle,
         at_tick: server.current_tick(),
-        local_checksum: 0,
+        local_checksum: Some(0),
     });
     dispatch_to_client_no_ack(&outputs, handle, &mut client);
     assert_eq!(
