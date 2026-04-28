@@ -87,10 +87,7 @@ use factory_client::factory_core::world::mutation::{
 };
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, Universe, WorldCountError};
-use factory_client::{
-    ActivePowerBufferCacheEntry, ClientView, ClientWorldMut, EntityCache, LocalBeltCache,
-    NetworkedClient,
-};
+use factory_client::{ClientView, ClientWorldMut, EntityCache, LocalBeltCache, NetworkedClient};
 use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationRequest};
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyRequest,
@@ -276,16 +273,6 @@ impl ListenHost {
             .expect("ListenHost::world_mut_unchecked: world id not present")
     }
 
-    /// Same as [`Self::world_mut_unchecked`] but for the observation facade.
-    fn observation_mut_unchecked(
-        &mut self,
-        world_id: WorldId,
-    ) -> factory_client::ObservationMut<'_> {
-        self.client
-            .observation_mut(world_id)
-            .expect("ListenHost::observation_mut_unchecked: world id not present")
-    }
-
     /// Returns the core [`factory_core::world::WorldMut`] for `world_id`.
     ///
     /// The `_unchecked` suffix here is a pair of convenience guarantees, not
@@ -335,8 +322,13 @@ impl ListenHost {
 
     /// Returns the single world ID when exactly one world exists.
     ///
-    /// Use in single-world host setup code; errors loudly the moment a second
-    /// world is added, forcing callers to handle multi-world explicitly.
+    /// Fixture guard for tests/demos and single-world host setup; errors the
+    /// moment a second world is added so callers are forced to handle
+    /// multi-world explicitly. The seven single-world observation forwarders
+    /// that previously routed through this accessor have been removed —
+    /// multi-world callers should reach observation/cache state via
+    /// `client_mut().observation_mut(world)` or
+    /// `client().services().active_power_buffer_cache(world)` directly.
     pub fn sole_world(&self) -> Result<WorldId, WorldCountError> {
         self.client.universe().sole_world()
     }
@@ -595,29 +587,6 @@ impl ListenHost {
         self.client.services().factory_cache(segment)
     }
 
-    /// Adds a factory to the observation set for a segment.
-    pub fn observe_factory(&mut self, segment: SegmentId, id: FactoryId) {
-        let world = self.client.sole_world().expect("listen-host single world");
-        self.observation_mut_unchecked(world)
-            .observe_factory(segment, id);
-    }
-
-    /// Replaces the observed factory set for a segment.
-    pub fn set_observed_factories(&mut self, segment: SegmentId, ids: &[FactoryId]) {
-        let world = self.client.sole_world().expect("listen-host single world");
-        self.observation_mut_unchecked(world)
-            .set_observed_factories(segment, ids);
-    }
-
-    /// Observes every currently-alive belt in the segment. Preserves
-    /// the "all belts stay cached for free" default when called once at
-    /// segment-load time.
-    pub fn observe_segment_belts(&mut self, segment: SegmentId) {
-        let world = self.client.sole_world().expect("listen-host single world");
-        self.observation_mut_unchecked(world)
-            .observe_segment_belts(segment);
-    }
-
     // --- Direct universe-setup mutators -----------------------------------------
     //
     // These forward straight to `NetworkedClient`, which mutates the shared
@@ -851,32 +820,6 @@ impl ListenHost {
             .drain_active_power_buffer(id, amount)?;
         self.client.sync_apb_cache_after_mutation(world, id);
         Ok(())
-    }
-
-    /// Observation cache for the listen-host's sole world's active power buffers.
-    ///
-    /// Returns `None` if no APB has been observed yet (the cache is created
-    /// lazily on first observe). For multi-world setups, reach the cache via
-    /// `client().observation(world_id)?.active_power_buffer_cache()`.
-    pub fn active_power_buffer_cache(
-        &self,
-    ) -> Option<&EntityCache<ActivePowerBufferId, ActivePowerBufferCacheEntry>> {
-        let world = self.client.sole_world().expect("listen-host single world");
-        self.client.services().active_power_buffer_cache(world)
-    }
-
-    /// Replaces the observed active power buffer set.
-    pub fn set_observed_active_power_buffers(&mut self, ids: &[ActivePowerBufferId]) {
-        let world = self.client.sole_world().expect("listen-host single world");
-        self.observation_mut_unchecked(world)
-            .set_observed_active_power_buffers(ids);
-    }
-
-    /// Adds a single active power buffer to the observation set.
-    pub fn observe_active_power_buffer(&mut self, id: ActivePowerBufferId) {
-        let world = self.client.sole_world().expect("listen-host single world");
-        self.observation_mut_unchecked(world)
-            .observe_active_power_buffer(id);
     }
 
     /// Returns the current satisfaction ratio for a power network.

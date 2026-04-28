@@ -22,7 +22,7 @@ use factory_client::SlotLimitConfig;
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::world::{FactorySpec, segment::Segment};
-use factory_client::factory_types::{FactoryId, PowerRole, SegmentId};
+use factory_client::factory_types::{FactoryId, PowerRole, SegmentId, WorldId};
 use factory_host::ListenHost;
 use factory_host::concurrent::ConcurrentListenHost;
 
@@ -208,9 +208,10 @@ fn observation_can_be_mutated_from_another_thread() {
     // From the test thread, change observation a few times while sim
     // is running. Each call takes both locks briefly.
     for _ in 0..10 {
-        host.with_sole_world_observation(|obs| {
+        host.with_observation(WorldId(0), |obs| {
             obs.set_observed_factories(segment_id, &[FactoryId::new(0)]);
-        });
+        })
+        .expect("WorldId(0) must exist");
         thread::yield_now();
     }
 

@@ -154,6 +154,7 @@ pub enum ServerOutput {
     SendWelcome {
         client: ClientHandle,
         assigned_segments: Vec<SegmentId>,
+        assigned_worlds: Vec<WorldId>,
         initial_tick: Ticks,
     },
     /// Broadcast a scheduled mutation to all clients.
@@ -1590,6 +1591,7 @@ fn handle_assign_client_impl(
         ServerOutput::SendWelcome {
             client,
             assigned_segments: segments,
+            assigned_worlds: worlds,
             initial_tick: current,
         },
         ServerOutput::SendUniverseSnapshot {
@@ -2070,18 +2072,24 @@ fn execute_tick_impl(
     // Compute per-World checksums once per cadence tick. Off-cadence ticks
     // send an empty slice (clients skip comparison). Wrapped in `Arc<[_]>` so
     // all clients share the same allocation this tick.
-    let world_checksums: Arc<[(WorldId, u64)]> =
-        if current.is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS) {
-            // For now, single default world — hash the full universe state.
-            // Per-world hashing lands with gh #93.
-            Arc::from([(universe.sole_world().unwrap(), universe.state_hash())])
-        } else {
-            Arc::from([])
-        };
+    //
+    // TODO(multi-world checksum): per-world `state_hash()` is not yet wired
+    // up. Until it is, we only emit checksums when the universe is single-
+    // world; multi-world ticks send an empty slice and clients on those
+    // setups simply skip lockstep comparison. See `.tmp/multi-world-plan.md`
+    // ("Out of scope" → "Per-world checksum/resync").
+    let world_checksums: Arc<[(WorldId, u64)]> = if current
+        .is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS)
+        && universe.world_count() == 1
+    {
+        Arc::from([(WorldId(0), universe.state_hash())])
+    } else {
+        Arc::from([])
+    };
 
     // SendTick for each client
     for (&client, state) in &server.clients {
-        let incoming_flights = collect_incoming_flights(&state.assigned_segments);
+        let incoming_flights = collect_incoming_flights(universe, &state.assigned_segments);
 
         outputs.push(ServerOutput::SendTick {
             client,
@@ -2430,9 +2438,50 @@ fn apply_single_mutation(
     })
 }
 
-fn collect_incoming_flights(_segments: &[SegmentId]) -> Vec<DroneFlightSchedule> {
-    // TODO: Collect cross-segment drone flights destined for these segments
-    vec![]
+/// Projects active outbound `TransportMode::Global` drone flights destined for
+/// `assigned_segments` into wire-format [`DroneFlightSchedule`] records.
+///
+/// Iterates `Universe::drone_networks_iter()` in `DroneNetworkId` order so the
+/// emitted Vec is deterministic across thread counts. Only flights whose
+/// destination station's segment is in the client's assigned set are returned;
+/// already-arrived flights are excluded — those are handled by the destination
+/// segment's own inbound delivery path.
+fn collect_incoming_flights(
+    universe: &Universe,
+    assigned_segments: &[SegmentId],
+) -> Vec<DroneFlightSchedule> {
+    if assigned_segments.is_empty() {
+        return Vec::new();
+    }
+
+    // Linear scan; the assigned-segments slice is small per client.
+    let assigned_contains = |seg: SegmentId| assigned_segments.contains(&seg);
+
+    let current_tick = universe.current_tick();
+    let mut out = Vec::new();
+    for (_net_id, network_arc) in universe.drone_networks_iter() {
+        let net = network_arc.lock().unwrap();
+        for f in net.flight_arrays().iter_active_global_outbound() {
+            if !assigned_contains(f.to_station.segment) {
+                continue;
+            }
+            if f.arrival_tick <= current_tick {
+                continue;
+            }
+            // travel_ticks is one-way travel time; depart = arrival - travel.
+            let departure_tick = f.arrival_tick.saturating_sub(f.travel_ticks);
+            out.push(DroneFlightSchedule {
+                flight_id: f.flight_id,
+                origin_station: f.from_station,
+                destination_station: f.to_station,
+                cargo_item: f.item_type,
+                cargo_count: f.quantity,
+                arrival_tick: f.arrival_tick,
+                departure_tick,
+            });
+        }
+    }
+    out
 }
 
 /// Liveness enforcement: check all clients against
@@ -2619,10 +2668,12 @@ mod tests {
             ServerOutput::SendWelcome {
                 client,
                 assigned_segments,
+                assigned_worlds,
                 initial_tick,
             } => {
                 assert_eq!(*client, ClientHandle(1));
                 assert_eq!(assigned_segments.len(), 1);
+                assert_eq!(assigned_worlds, &vec![factory_types::WorldId(0)]);
                 assert_eq!(*initial_tick, 0);
             }
             _ => panic!("Expected SendWelcome"),
@@ -2643,6 +2694,32 @@ mod tests {
             }
             _ => panic!("Expected SendUniverseSnapshot"),
         }
+    }
+
+    #[test]
+    fn welcome_echoes_multi_world_assignment() {
+        // Phase 3 regression: a multi-world AssignClient must produce a
+        // welcome whose `assigned_worlds` field matches the requested set.
+        let mut universe = Universe::new_sequential();
+        let world_a = universe.sole_world().unwrap();
+        let world_b = universe.add_world(factory_types::WorldCoords::default());
+
+        let mut subsystem = DedicatedServer::new(universe);
+        let outputs = subsystem.process(ServerInput::AssignClient {
+            client: ClientHandle(1),
+            worlds: vec![world_a, world_b],
+        });
+
+        let welcome = outputs
+            .iter()
+            .find_map(|o| match o {
+                ServerOutput::SendWelcome {
+                    assigned_worlds, ..
+                } => Some(assigned_worlds.clone()),
+                _ => None,
+            })
+            .expect("AssignClient must emit SendWelcome");
+        assert_eq!(welcome, vec![world_a, world_b]);
     }
 
     #[test]

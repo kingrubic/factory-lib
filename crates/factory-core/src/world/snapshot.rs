@@ -67,6 +67,7 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use factory_types::{
     ActivePowerBufferId, CyclicGeneratorId, DroneNetworkId, EnergyBufferId, PassiveConsumerId,
     PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldCoords,
+    WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;
@@ -78,18 +79,24 @@ use super::power_api::{
 };
 use super::segment::Segment;
 
-/// A serializable snapshot of the entire Universe state.
+/// Per-world serializable state. Pairs with [`UniverseSnapshot`] to capture
+/// the per-world fields off the in-memory `World` struct.
 ///
-/// All `Arc<Mutex<T>>` / `Arc<RwLock<T>>` wrappers are flattened to owned values.
-/// After deserialization, call [`Universe::from_snapshot`] to reconstruct the
-/// `Universe` with fresh `Arc` wrappers and rebuilt derived state.
+/// `World::id` is reconstructed from the position of this snapshot in
+/// `UniverseSnapshot::worlds`; `World::segment_ids_cache` is rebuilt from the
+/// segments routed to this world via `UniverseSnapshot::segment_to_world`.
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct UniverseSnapshot {
-    /// All segments with their IDs.
-    pub segments: Vec<(SegmentId, Segment)>,
+pub struct WorldSnapshot {
+    /// World position in Universe coordinate space.
+    pub coords: WorldCoords,
 
     /// All power networks with their IDs.
     pub power_networks: Vec<(PowerNetworkId, PowerNetwork)>,
+
+    /// Per-slot generation sidecar for `PowerNetworkId`. Grows in
+    /// lockstep with `power_networks` and is consulted only at wire
+    /// ingress via `Universe::validate_power_network_ref` (#83 Part B).
+    pub power_network_generations: Vec<u16>,
 
     /// Power node graph (topology + entity attachments).
     pub power_node_graph: PowerNodeGraph,
@@ -115,6 +122,29 @@ pub struct UniverseSnapshot {
     pub(crate) cyclic_generator_arrays: CyclicGeneratorArrays,
     pub(crate) node_cyclic_generators: BTreeMap<PowerNodeId, Vec<CyclicGeneratorId>>,
 
+    /// Registered power cycles (solar, wind, etc.).
+    pub power_cycles: Vec<PowerCycle>,
+}
+
+/// A serializable snapshot of the entire Universe state.
+///
+/// All `Arc<Mutex<T>>` / `Arc<RwLock<T>>` wrappers are flattened to owned values.
+/// After deserialization, call [`Universe::from_snapshot`] to reconstruct the
+/// `Universe` with fresh `Arc` wrappers and rebuilt derived state.
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct UniverseSnapshot {
+    /// All worlds with their IDs, in id order.
+    pub worlds: Vec<(WorldId, WorldSnapshot)>,
+
+    /// All segments with their IDs (universe-scoped — segment IDs are unique
+    /// across worlds). Use `segment_to_world` to recover ownership.
+    pub segments: Vec<(SegmentId, Segment)>,
+
+    /// Reverse index: segment id → owning world id. Persisted directly so
+    /// `from_snapshot` can route each segment to the correct world without
+    /// inferring it from segment ranges.
+    pub segment_to_world: BTreeMap<SegmentId, WorldId>,
+
     /// All drone networks with their IDs.
     pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
 
@@ -139,21 +169,8 @@ pub struct UniverseSnapshot {
     /// Blocked research bitmap.
     pub research_blocked_bitmap: PackedBitmap,
 
-    /// Registered power cycles (solar, wind, etc.).
-    pub power_cycles: Vec<PowerCycle>,
-
     /// ID generation counter.
     pub next_segment: usize,
-
-    /// Default world's position in Universe coordinate space.
-    /// (Snapshot is for a single-world Universe for now; multi-world
-    /// snapshots will store a Vec<(WorldId, WorldCoords)> later.)
-    pub default_world_coords: WorldCoords,
-
-    /// Per-slot generation sidecar for `PowerNetworkId`. Grows in
-    /// lockstep with `power_networks` and is consulted only at wire
-    /// ingress via `Universe::validate_power_network_ref` (#83 Part B).
-    pub power_network_generations: Vec<u16>,
 
     /// Per-slot generation sidecar for `DroneNetworkId`. Grows in
     /// lockstep with `drone_networks` and is consulted only at wire
@@ -236,9 +253,15 @@ impl From<std::io::Error> for SaveError {
 
 impl fmt::Debug for UniverseSnapshot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let total_power_networks: usize = self
+            .worlds
+            .iter()
+            .map(|(_, w)| w.power_networks.len())
+            .sum();
         f.debug_struct("UniverseSnapshot")
+            .field("worlds", &self.worlds.len())
             .field("segments", &self.segments.len())
-            .field("power_networks", &self.power_networks.len())
+            .field("power_networks", &total_power_networks)
             .field("drone_networks", &self.drone_networks.len())
             .field("current_tick", &self.current_tick)
             .finish()

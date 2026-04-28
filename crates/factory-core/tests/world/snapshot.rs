@@ -1369,13 +1369,127 @@ fn save_bytes_rejects_truncated_gzip() {
     }
 }
 
-/// Multi-world `UniverseSnapshot` is not implemented (gh #93). Calling
-/// `snapshot()` on a multi-world `Universe` must panic loudly so callers
-/// don't silently lose non-default world state.
+// =========================================================================
+// Multi-World Snapshot
+// =========================================================================
+//
+// gh #93: snapshot/save-load works across N worlds. Each world has its own
+// power graph; the universe-scoped reverse index `segment_to_world` is the
+// only thing that ties segments back to their world.
+
+/// Builds a 2-world universe, each world with its own powered source factory
+/// and storage. Returns the universe plus per-world segment ids and storage
+/// refs so callers can compare across the roundtrip.
+fn build_two_world_universe() -> (
+    Universe,
+    factory_types::WorldId,
+    factory_types::WorldId,
+    factory_types::SegmentId,
+    factory_types::SegmentId,
+    StorageRef,
+    StorageRef,
+) {
+    use factory_types::WorldCoords;
+
+    let (mut universe, node_a, _net_a) = setup_powered_world(50_000);
+    let world_a = universe.sole_world().unwrap();
+    let world_b = universe.add_world(WorldCoords::default());
+    let (node_b, _net_b) =
+        super::super::common::add_power_network_in(&mut universe, world_b, 50_000);
+
+    let cfg = slot_cfg(&mut universe, u16::MAX);
+
+    let seg_a = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_A, 2, 30).with_power_consumer(node_a, 100))
+        .storage(2000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_for_world(&universe, world_a);
+    let seg_a_id = universe.add_segment(world_a, seg_a).unwrap();
+
+    let seg_b = SegmentBuilder::new()
+        .factory(FactoryBuilder::source(ITEM_B, 4, 30).with_power_consumer(node_b, 100))
+        .storage(2000, cfg)
+        .connect_factory_to_storage(0, 0)
+        .build_for_world(&universe, world_b);
+    let seg_b_id = universe.add_segment(world_b, seg_b).unwrap();
+
+    let store_a = StorageRef::new(seg_a_id, StorageId::new(0));
+    let store_b = StorageRef::new(seg_b_id, StorageId::new(0));
+
+    (
+        universe, world_a, world_b, seg_a_id, seg_b_id, store_a, store_b,
+    )
+}
+
+/// Replaces the previous `snapshot_panics_on_multi_world`. A 2-world universe
+/// must survive snapshot → rkyv → from_snapshot with byte-equal `state_hash`
+/// and preserved per-world topology (`segment_to_world`, world coords,
+/// per-world power networks).
 #[test]
-#[should_panic(expected = "gh #93")]
-fn snapshot_panics_on_multi_world() {
-    let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-    let _ = universe.snapshot();
+fn snapshot_round_trips_multi_world() {
+    let (mut universe, world_a, world_b, seg_a_id, seg_b_id, store_a, store_b) =
+        build_two_world_universe();
+
+    // Run a bit so each world has nontrivial production state.
+    for _ in 0..200 {
+        universe.run();
+    }
+
+    let items_a = universe.storage_item_count(store_a).unwrap();
+    let items_b = universe.storage_item_count(store_b).unwrap();
+    assert!(items_a > 0, "world A should have produced items");
+    assert!(items_b > 0, "world B should have produced items");
+
+    let hash_before = universe.state_hash();
+    let restored = snapshot_roundtrip(&universe);
+
+    assert_eq!(
+        restored.state_hash(),
+        hash_before,
+        "state_hash must be invariant across snapshot round-trip"
+    );
+
+    // Topology assertions — `segment_to_world` is the structural piece this
+    // phase is fixing.
+    assert_eq!(restored.world_for_segment(seg_a_id), Some(world_a));
+    assert_eq!(restored.world_for_segment(seg_b_id), Some(world_b));
+    assert_eq!(restored.worlds().count(), 2);
+
+    // Storage state survived intact.
+    assert_eq!(restored.storage_item_count(store_a).unwrap(), items_a);
+    assert_eq!(restored.storage_item_count(store_b).unwrap(), items_b);
+}
+
+/// Determinism: a 2-world universe and a snapshot-restored copy must produce
+/// byte-identical state when run forward an equal number of ticks.
+#[test]
+fn snapshot_multi_world_determinism() {
+    let (mut universe, _world_a, _world_b, _seg_a_id, _seg_b_id, store_a, store_b) =
+        build_two_world_universe();
+
+    for _ in 0..100 {
+        universe.run();
+    }
+
+    let mut restored = snapshot_roundtrip(&universe);
+
+    for _ in 0..200 {
+        universe.run();
+        restored.run();
+        assert_eq!(
+            universe.state_hash(),
+            restored.state_hash(),
+            "multi-world state diverged after restore at tick {}",
+            universe.current_tick()
+        );
+    }
+
+    assert_eq!(
+        universe.storage_item_count(store_a).unwrap(),
+        restored.storage_item_count(store_a).unwrap()
+    );
+    assert_eq!(
+        universe.storage_item_count(store_b).unwrap(),
+        restored.storage_item_count(store_b).unwrap()
+    );
 }

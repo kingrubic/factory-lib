@@ -139,8 +139,7 @@ impl ConcurrentListenHost {
 
     /// Mutate the observation set under both locks. See
     /// [`ConcurrentNetworkedClient::with_observation`](factory_client::concurrent::ConcurrentNetworkedClient::with_observation)
-    /// for the closure pattern. For listen-host with a single world,
-    /// [`Self::with_sole_world_observation`] is the convenient shortcut.
+    /// for the closure pattern.
     pub fn with_observation<F, R>(&self, world: WorldId, f: F) -> Option<R>
     where
         F: FnOnce(&mut ObservationMut<'_>) -> R,
@@ -150,25 +149,6 @@ impl ConcurrentListenHost {
         sim.host.universe().world(world)?;
         let mut obs = ObservationMut::from_parts(&mut services, sim.host.universe_mut(), world);
         Some(f(&mut obs))
-    }
-
-    /// Convenience for the single-world listen-host setup: looks up the
-    /// sole world id and calls [`Self::with_observation`] with it.
-    /// Panics if the universe doesn't have exactly one world (matches
-    /// the bare [`ListenHost`]'s `sole_world().expect(...)` pattern).
-    pub fn with_sole_world_observation<F, R>(&self, f: F) -> R
-    where
-        F: FnOnce(&mut ObservationMut<'_>) -> R,
-    {
-        let world = {
-            let sim = self.sim.lock();
-            sim.host
-                .universe()
-                .sole_world()
-                .expect("listen-host single world")
-        };
-        self.with_observation(world, f)
-            .expect("world must exist after sole_world() check")
     }
 
     /// Escape hatch: borrow the sim slot under the sim Mutex. Intended

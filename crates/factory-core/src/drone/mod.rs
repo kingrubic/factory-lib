@@ -165,7 +165,9 @@ pub use config::{
     DisplacedItems, DroneModeConfig, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig,
     TransportCostConfig, TransportCostConfigRegistry, TripCost,
 };
-pub use flight::{DroneFlightState, FlightArrays, ObservedFlightState};
+pub use flight::{
+    DroneFlightState, FlightArrays, FlightRequest, GlobalOutboundFlight, ObservedFlightState,
+};
 pub use messages::{
     CapacityUpdate, CargoDelivery, DemandRequest, DispatchFailure, DispatchFailureReason,
     DispatchNotification, DroneReturn,

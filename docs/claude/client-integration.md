@@ -141,8 +141,9 @@ Single-world setups (the common case) use `client.sole_world().unwrap()` instead
 
 ```
 AwaitingWelcome
-  └── ClientInput::ReceiveWelcome { assigned_segments, initial_tick }
+  └── ClientInput::ReceiveWelcome { assigned_segments, assigned_worlds, initial_tick }
       ├── emits: ClientOutput::NeedSegment { .. } for each assigned segment
+      ├── stores assigned_worlds (queryable via `client.assigned_worlds()`)
       └── state → LoadingSegments { loaded: 0, total: N }
 
 LoadingSegments { loaded, total }
@@ -457,7 +458,10 @@ use factory_host::concurrent::ConcurrentListenHost;
 let mut host = ListenHost::new();
 let world = host.sole_world().unwrap();
 let segment_id = host.add_segment(world, segment).unwrap();
-host.observe_segment_belts(segment_id);
+host.client_mut()
+    .observation_mut(world)
+    .unwrap()
+    .observe_segment_belts(segment_id);
 
 // 2. Wrap and share.
 let host = Arc::new(ConcurrentListenHost::from_inner(host));
@@ -493,7 +497,7 @@ loop {
 - Render threads hold `RwLock<ClientServices>` reads concurrently.
 - Lock order: **sim before services**, always.
 
-**Mid-run observation changes** — call `host.with_sole_world_observation(|obs| obs.observe_factory(seg, id))` from any thread; takes both locks briefly.
+**Mid-run observation changes** — call `host.with_observation(world, |obs| obs.observe_factory(seg, id))` from any thread; takes both locks briefly.
 
 **Setup-time forwarders** (`add_segment`, `add_power_node`, …) are
 **not** on the wrapper. Build the bare `ListenHost` first; wrap when

@@ -414,12 +414,21 @@ impl Universe {
         self.worlds.iter().map(|(id, _)| id)
     }
 
+    /// Returns the number of worlds in the universe. Always at least 1 — the
+    /// default world is created in [`Universe::new`].
+    pub fn world_count(&self) -> usize {
+        self.worlds.len()
+    }
+
     /// Returns the single world ID when exactly one world exists.
     ///
-    /// Use this in tests, demos, and single-world client code paths as a
-    /// deliberate opt-in: the `Result` forces callers to handle the
-    /// multi-world case the moment a second world is added, instead of
-    /// silently routing to a "default" world.
+    /// Intended as a fixture guard for tests, demos, and single-world setups
+    /// where the caller wants to assert "this universe is single-world" at a
+    /// single chokepoint. The `Result` forces explicit multi-world handling
+    /// the moment a second world is added — callers writing multi-world code
+    /// should pass an explicit `WorldId` (typically `WorldId(0)` for the
+    /// default world, or a captured `add_world()` return) rather than
+    /// reaching for this accessor.
     pub fn sole_world(&self) -> Result<WorldId, WorldCountError> {
         let mut iter = self.worlds.iter();
         let first = iter.next().ok_or(WorldCountError::NoWorlds)?.0;
@@ -1626,6 +1635,16 @@ impl Universe {
         self.drone_networks.len()
     }
 
+    /// Iterates `(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)` over every
+    /// drone network in `DroneNetworkId` order. Iteration order is stable
+    /// across thread counts (DenseMap is index-keyed) — required for
+    /// determinism when projecting in-flight cargo for client broadcast.
+    pub fn drone_networks_iter(
+        &self,
+    ) -> impl Iterator<Item = (DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> + '_ {
+        self.drone_networks.iter()
+    }
+
     // === Transport Cost Configuration ===
 
     /// Registers a transport cost config and returns its ID.
@@ -2638,17 +2657,6 @@ impl Universe {
     /// their contents into owned values. Call during a sync barrier (no
     /// concurrent segment execution) for consistent state.
     pub fn snapshot(&self) -> super::snapshot::UniverseSnapshot {
-        // UniverseSnapshot is single-world today. Multi-world serialization is
-        // pending; see gh #93. Hard assert (not `debug_assert!`) so release
-        // builds also fail loudly rather than silently dropping non-default
-        // world state.
-        assert!(
-            self.worlds.len() == 1,
-            "Universe::snapshot() is single-world today; see gh #93. \
-             Universe contains {} worlds.",
-            self.worlds.len()
-        );
-
         let segments: Vec<_> = self
             .segment_ids()
             .map(|id| {
@@ -2657,12 +2665,10 @@ impl Universe {
             })
             .collect();
 
-        let dw = self.default_world();
-
-        let power_networks: Vec<_> = dw
-            .power_networks
+        let worlds: Vec<_> = self
+            .worlds
             .iter()
-            .map(|(id, net)| (id, net.clone()))
+            .map(|(id, world)| (id, snapshot_world(world)))
             .collect();
 
         let drone_networks: Vec<_> = self
@@ -2675,19 +2681,9 @@ impl Universe {
             .collect();
 
         super::snapshot::UniverseSnapshot {
+            worlds,
             segments,
-            power_networks,
-            power_node_graph: dw.power_node_graph.clone(),
-            energy_buffer_arrays: dw.energy_buffer_arrays.clone(),
-            node_buffers: dw.node_buffers.clone(),
-            passive_consumer_arrays: dw.passive_consumer_arrays.clone(),
-            node_passive_consumers: dw.node_passive_consumers.clone(),
-            active_power_buffer_arrays: dw.active_power_buffer_arrays.clone(),
-            node_active_buffers: dw.node_active_buffers.clone(),
-            passive_generator_arrays: dw.passive_generator_arrays.clone(),
-            node_passive_generators: dw.node_passive_generators.clone(),
-            cyclic_generator_arrays: dw.cyclic_generator_arrays.clone(),
-            node_cyclic_generators: dw.node_cyclic_generators.clone(),
+            segment_to_world: self.segment_to_world.clone(),
             drone_networks,
             current_tick: self.current_tick,
             stack_size_config: self.stack_size_config.clone(),
@@ -2696,10 +2692,7 @@ impl Universe {
             research_accumulator: self.research_accumulator.clone(),
             research_caps: self.research_caps.clone(),
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
-            power_cycles: dw.power_cycles.clone(),
             next_segment: self.next_segment,
-            default_world_coords: dw.coords,
-            power_network_generations: dw.power_network_generations.clone(),
             drone_network_generations: self.drone_network_generations.clone(),
         }
     }
@@ -2735,39 +2728,67 @@ impl Universe {
     /// Uses sequential execution (single-threaded). Call
     /// [`Universe::set_thread_count`] afterwards if parallel execution is needed.
     pub fn from_snapshot(snapshot: super::snapshot::UniverseSnapshot) -> Self {
-        let mut default_world = World::new(WorldId(0));
-        let mut segment_to_world = BTreeMap::new();
+        let mut worlds: DenseMap<WorldId, World> = DenseMap::new();
 
-        for (id, mut segment) in snapshot.segments {
-            segment.rebuild_derived_state();
-            default_world
-                .segments
-                .insert(id, Arc::new(Mutex::new(segment)));
-            default_world.segment_ids_cache.insert(id);
-            segment_to_world.insert(id, WorldId(0));
-        }
-        default_world.coords = snapshot.default_world_coords;
+        // Restore each world at its original `WorldId`. `DenseMap::insert`
+        // preserves externally-assigned keys, including any free-list gaps
+        // that may exist in future once world removal is supported.
+        //
+        // The snapshot must contain `WorldId(0)` — `Universe::new` always
+        // creates the default world at id 0, and there is no public API to
+        // remove a world today. Defended below with a debug_assert.
+        for (world_id, world_snapshot) in snapshot.worlds {
+            let mut world = World::new_with_coords(world_id, world_snapshot.coords);
 
-        // Restore power networks onto the default world
-        {
-            let mut power_network_generations = snapshot.power_network_generations;
-            for (id, network) in snapshot.power_networks {
-                default_world.power_networks.insert(id, network);
+            let mut power_network_generations = world_snapshot.power_network_generations;
+            for (id, network) in world_snapshot.power_networks {
+                world.power_networks.insert(id, network);
                 grow_generations_to_fit(&mut power_network_generations, id.idx());
             }
-            default_world.power_network_generations = power_network_generations;
-            default_world.power_node_graph = snapshot.power_node_graph;
-            default_world.energy_buffer_arrays = snapshot.energy_buffer_arrays;
-            default_world.node_buffers = snapshot.node_buffers;
-            default_world.passive_consumer_arrays = snapshot.passive_consumer_arrays;
-            default_world.node_passive_consumers = snapshot.node_passive_consumers;
-            default_world.active_power_buffer_arrays = snapshot.active_power_buffer_arrays;
-            default_world.node_active_buffers = snapshot.node_active_buffers;
-            default_world.passive_generator_arrays = snapshot.passive_generator_arrays;
-            default_world.node_passive_generators = snapshot.node_passive_generators;
-            default_world.cyclic_generator_arrays = snapshot.cyclic_generator_arrays;
-            default_world.node_cyclic_generators = snapshot.node_cyclic_generators;
-            default_world.power_cycles = snapshot.power_cycles;
+            world.power_network_generations = power_network_generations;
+            world.power_node_graph = world_snapshot.power_node_graph;
+            world.energy_buffer_arrays = world_snapshot.energy_buffer_arrays;
+            world.node_buffers = world_snapshot.node_buffers;
+            world.passive_consumer_arrays = world_snapshot.passive_consumer_arrays;
+            world.node_passive_consumers = world_snapshot.node_passive_consumers;
+            world.active_power_buffer_arrays = world_snapshot.active_power_buffer_arrays;
+            world.node_active_buffers = world_snapshot.node_active_buffers;
+            world.passive_generator_arrays = world_snapshot.passive_generator_arrays;
+            world.node_passive_generators = world_snapshot.node_passive_generators;
+            world.cyclic_generator_arrays = world_snapshot.cyclic_generator_arrays;
+            world.node_cyclic_generators = world_snapshot.node_cyclic_generators;
+            world.power_cycles = world_snapshot.power_cycles;
+
+            worlds.insert(world_id, world);
+        }
+
+        let default_world_id = WorldId(0);
+        debug_assert!(
+            worlds.contains_key(default_world_id),
+            "snapshot is missing the default world (WorldId(0)); \
+             Universe::new always creates it"
+        );
+
+        // Route each segment to its owning world via the persisted reverse
+        // index. Rebuilds `World::segment_ids_cache` along the way.
+        let segment_to_world = snapshot.segment_to_world;
+        for (id, mut segment) in snapshot.segments {
+            segment.rebuild_derived_state();
+            let world_id = segment_to_world.get(&id).copied().unwrap_or_else(|| {
+                panic!(
+                    "snapshot segment_to_world missing entry for segment {:?}",
+                    id
+                )
+            });
+            let world = worlds.get_mut(world_id).unwrap_or_else(|| {
+                panic!(
+                    "snapshot segment_to_world points segment {:?} at \
+                     missing world {:?}",
+                    id, world_id
+                )
+            });
+            world.segments.insert(id, Arc::new(Mutex::new(segment)));
+            world.segment_ids_cache.insert(id);
         }
 
         let mut drone_networks = DenseMap::new();
@@ -2778,13 +2799,6 @@ impl Universe {
             drone_networks.insert(id, Arc::new(Mutex::new(network)));
             grow_generations_to_fit(&mut drone_network_generations, id.idx());
         }
-
-        let mut worlds = DenseMap::new();
-        // Preserve the `WorldId(0)` invariant: default_world was constructed
-        // with id = WorldId(0), and DenseMap::allocate on an empty map hands
-        // out index 0, so the in-struct id still matches the key.
-        let default_world_id = worlds.allocate(default_world);
-        debug_assert_eq!(default_world_id, WorldId(0));
 
         Self {
             worlds,
@@ -2889,6 +2903,34 @@ impl Default for Universe {
 fn grow_generations_to_fit(gens: &mut Vec<u16>, idx: usize) {
     if gens.len() <= idx {
         gens.resize(idx + 1, 0);
+    }
+}
+
+/// Builds a per-world `WorldSnapshot` by cloning the per-world fields off
+/// `World`. Segments live on `Universe` and are written separately.
+fn snapshot_world(world: &World) -> super::snapshot::WorldSnapshot {
+    let power_networks: Vec<_> = world
+        .power_networks
+        .iter()
+        .map(|(id, net)| (id, net.clone()))
+        .collect();
+
+    super::snapshot::WorldSnapshot {
+        coords: world.coords,
+        power_networks,
+        power_network_generations: world.power_network_generations.clone(),
+        power_node_graph: world.power_node_graph.clone(),
+        energy_buffer_arrays: world.energy_buffer_arrays.clone(),
+        node_buffers: world.node_buffers.clone(),
+        passive_consumer_arrays: world.passive_consumer_arrays.clone(),
+        node_passive_consumers: world.node_passive_consumers.clone(),
+        active_power_buffer_arrays: world.active_power_buffer_arrays.clone(),
+        node_active_buffers: world.node_active_buffers.clone(),
+        passive_generator_arrays: world.passive_generator_arrays.clone(),
+        node_passive_generators: world.node_passive_generators.clone(),
+        cyclic_generator_arrays: world.cyclic_generator_arrays.clone(),
+        node_cyclic_generators: world.node_cyclic_generators.clone(),
+        power_cycles: world.power_cycles.clone(),
     }
 }
 

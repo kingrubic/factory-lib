@@ -443,11 +443,13 @@ fn join_client_via_snapshot(
         match output {
             ServerOutput::SendWelcome {
                 assigned_segments,
+                assigned_worlds,
                 initial_tick,
                 ..
             } => {
                 client.process(ClientInput::ReceiveWelcome {
                     assigned_segments: assigned_segments.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
                 });
             }
@@ -766,12 +768,14 @@ fn snapshot_replaces_load_segment_flow() {
     for output in &outputs {
         if let ServerOutput::SendWelcome {
             assigned_segments,
+            assigned_worlds,
             initial_tick,
             ..
         } = output
         {
             client.process(ClientInput::ReceiveWelcome {
                 assigned_segments: assigned_segments.clone(),
+                assigned_worlds: assigned_worlds.clone(),
                 initial_tick: *initial_tick,
             });
         }
@@ -874,11 +878,13 @@ fn multiple_segments_snapshot_sync() {
         match output {
             ServerOutput::SendWelcome {
                 assigned_segments,
+                assigned_worlds,
                 initial_tick,
                 ..
             } => {
                 client.process(ClientInput::ReceiveWelcome {
                     assigned_segments: assigned_segments.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
                 });
             }

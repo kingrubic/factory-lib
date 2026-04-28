@@ -141,6 +141,11 @@ pub struct DroneFlightSchedule {
 pub struct ServerWelcome {
     /// Segments assigned to this client (connected graph via belt edges).
     pub assigned_segments: Vec<SegmentId>,
+    /// Worlds assigned to this client. Multi-tenant servers may give each
+    /// client a subset of the universe's worlds; clients enumerate this list
+    /// to render world-selection UI without having to introspect the full
+    /// universe.
+    pub assigned_worlds: Vec<WorldId>,
     /// Current tick when client joins.
     pub initial_tick: Ticks,
 }

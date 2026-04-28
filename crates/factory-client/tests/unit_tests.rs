@@ -33,7 +33,9 @@ use factory_protocol::mutation::{
 };
 use factory_protocol::{CancellationReason, MutationCancelled, ScheduledMutationHandle};
 use factory_server::{ClientHandle, ServerInput};
-use factory_types::{FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId};
+use factory_types::{
+    FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId, WorldId,
+};
 
 /// Creates an empty segment for testing.
 fn empty_segment() -> Segment {
@@ -69,6 +71,7 @@ fn receive_welcome_transitions_to_loading() {
 
     let outputs = client.process(ClientInput::ReceiveWelcome {
         assigned_segments: vec![SegmentId::new(0, 0), SegmentId::new(1, 0)],
+        assigned_worlds: vec![factory_types::WorldId(0)],
         initial_tick: 0,
     });
 
@@ -94,6 +97,7 @@ fn receive_welcome_with_no_segments_transitions_to_running() {
 
     let outputs = client.process(ClientInput::ReceiveWelcome {
         assigned_segments: vec![],
+        assigned_worlds: vec![],
         initial_tick: 0,
     });
 
@@ -108,6 +112,7 @@ fn load_segment_updates_state() {
 
     client.process(ClientInput::ReceiveWelcome {
         assigned_segments: vec![SegmentId::new(0, 0)],
+        assigned_worlds: vec![factory_types::WorldId(0)],
         initial_tick: 0,
     });
 
@@ -136,6 +141,7 @@ fn receive_tick_produces_ack_and_completed() {
     let mut networked_client = NetworkedClient::new();
     networked_client.process(ClientInput::ReceiveWelcome {
         assigned_segments: vec![SegmentId::new(0, 0)],
+        assigned_worlds: vec![factory_types::WorldId(0)],
         initial_tick: 0,
     });
     networked_client.process(ClientInput::LoadSegment {
@@ -1156,9 +1162,17 @@ fn observe_active_buffer_populates_cache() {
     client.attach_active_power_buffer(buf, node).unwrap();
 
     // Observe — should immediately sync
-    client.observe_active_power_buffer(buf);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_active_power_buffer(buf);
 
-    let cache = client.active_power_buffer_cache().unwrap();
+    let cache = client
+        .client()
+        .services()
+        .active_power_buffer_cache(WorldId(0))
+        .unwrap();
     let entry = cache.get(buf).unwrap();
     assert_eq!(entry.capacity(), 10240);
     // Before any tick runs, charge is 0
@@ -1175,12 +1189,20 @@ fn active_buffer_cache_syncs_on_tick() {
 
     let buf = client.add_active_power_buffer(client.sole_world().unwrap(), 10240, 100);
     client.attach_active_power_buffer(buf, node).unwrap();
-    client.observe_active_power_buffer(buf);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_active_power_buffer(buf);
 
     // Run one tick — buffer charges
     client.tick(vec![]);
 
-    let cache = client.active_power_buffer_cache().unwrap();
+    let cache = client
+        .client()
+        .services()
+        .active_power_buffer_cache(WorldId(0))
+        .unwrap();
     let entry = cache.get(buf).unwrap();
     let charge = entry.charge(RenderTick::at_tick(client.current_tick()));
     assert!(charge > 0.0, "Buffer should have charged after one tick");
@@ -1196,12 +1218,20 @@ fn active_buffer_cache_interpolates_between_ticks() {
 
     let buf = client.add_active_power_buffer(client.sole_world().unwrap(), 10240, 100);
     client.attach_active_power_buffer(buf, node).unwrap();
-    client.observe_active_power_buffer(buf);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_active_power_buffer(buf);
 
     client.tick(vec![]);
 
     let tick = client.current_tick();
-    let cache = client.active_power_buffer_cache().unwrap();
+    let cache = client
+        .client()
+        .services()
+        .active_power_buffer_cache(WorldId(0))
+        .unwrap();
     let entry = cache.get(buf).unwrap();
 
     let at_tick = entry.charge(RenderTick::at_tick(tick));
@@ -1224,7 +1254,11 @@ fn drain_resyncs_active_buffer_cache() {
 
     let buf = client.add_active_power_buffer(client.sole_world().unwrap(), 10240, 100);
     client.attach_active_power_buffer(buf, node).unwrap();
-    client.observe_active_power_buffer(buf);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_active_power_buffer(buf);
 
     // Run several ticks to accumulate charge
     for _ in 0..20 {
@@ -1233,7 +1267,9 @@ fn drain_resyncs_active_buffer_cache() {
 
     let tick = client.current_tick();
     let charge_before = client
-        .active_power_buffer_cache()
+        .client()
+        .services()
+        .active_power_buffer_cache(WorldId(0))
         .unwrap()
         .get(buf)
         .unwrap()
@@ -1250,7 +1286,9 @@ fn drain_resyncs_active_buffer_cache() {
 
     // Cache should immediately reflect the lower charge
     let charge_after = client
-        .active_power_buffer_cache()
+        .client()
+        .services()
+        .active_power_buffer_cache(WorldId(0))
         .unwrap()
         .get(buf)
         .unwrap()
@@ -1266,11 +1304,17 @@ fn remove_active_buffer_cleans_up_cache() {
     let mut client = ListenHost::new();
 
     let buf = client.add_active_power_buffer(client.sole_world().unwrap(), 10240, 100);
-    client.observe_active_power_buffer(buf);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_active_power_buffer(buf);
 
     assert!(
         client
-            .active_power_buffer_cache()
+            .client()
+            .services()
+            .active_power_buffer_cache(WorldId(0))
             .unwrap()
             .get(buf)
             .is_some()
@@ -1280,7 +1324,11 @@ fn remove_active_buffer_cleans_up_cache() {
         .remove_active_power_buffer(client.sole_world().unwrap(), buf)
         .unwrap();
 
-    let cache = client.active_power_buffer_cache().unwrap();
+    let cache = client
+        .client()
+        .services()
+        .active_power_buffer_cache(WorldId(0))
+        .unwrap();
     assert!(cache.get(buf).is_none());
     assert!(!cache.is_observed(buf));
 }
@@ -1305,7 +1353,9 @@ fn unobserved_buffer_not_in_cache() {
     // None or a cache without this buf.
     assert!(
         client
-            .active_power_buffer_cache()
+            .client()
+            .services()
+            .active_power_buffer_cache(WorldId(0))
             .is_none_or(|c| c.get(buf).is_none())
     );
 }
@@ -1317,17 +1367,33 @@ fn set_observed_replaces_observation_set() {
     let buf_a = client.add_active_power_buffer(client.sole_world().unwrap(), 1000, 10);
     let buf_b = client.add_active_power_buffer(client.sole_world().unwrap(), 2000, 20);
 
-    client.set_observed_active_power_buffers(&[buf_a, buf_b]);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .set_observed_active_power_buffers(&[buf_a, buf_b]);
     {
-        let cache = client.active_power_buffer_cache().unwrap();
+        let cache = client
+            .client()
+            .services()
+            .active_power_buffer_cache(WorldId(0))
+            .unwrap();
         assert!(cache.is_observed(buf_a));
         assert!(cache.is_observed(buf_b));
     }
 
     // Replace with only buf_b
-    client.set_observed_active_power_buffers(&[buf_b]);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .set_observed_active_power_buffers(&[buf_b]);
     {
-        let cache = client.active_power_buffer_cache().unwrap();
+        let cache = client
+            .client()
+            .services()
+            .active_power_buffer_cache(WorldId(0))
+            .unwrap();
         assert!(!cache.is_observed(buf_a));
         assert!(cache.is_observed(buf_b));
     }
@@ -1343,6 +1409,7 @@ fn setup_networked_client() -> (NetworkedClient, SegmentId) {
 
     client.process(ClientInput::ReceiveWelcome {
         assigned_segments: vec![segment_id],
+        assigned_worlds: vec![factory_types::WorldId(0)],
         initial_tick: 0,
     });
     client.process(ClientInput::LoadSegment {

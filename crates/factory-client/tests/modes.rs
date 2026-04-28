@@ -7,7 +7,9 @@ use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::segment::Segment;
 use factory_host::{ListenHost, LocalClientEvent};
-use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, SegmentId, SlotLimitConfigId};
+use factory_types::{
+    BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, SegmentId, SlotLimitConfigId, WorldId,
+};
 
 fn slot_cfg(client: &mut ListenHost, limit: u16) -> SlotLimitConfigId {
     client.add_slot_limit_config(SlotLimitConfig::new(limit))
@@ -125,7 +127,11 @@ fn offline_client_services_integration() {
     // Observing the segment's belts creates the cache infrastructure; with
     // no belts in this segment the observed list is empty so the cache
     // remains absent.
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
     client.tick(vec![]);
     assert_eq!(client.services().belt_cache_count(), 0);
 
@@ -220,7 +226,11 @@ fn belt_observation_sees_items_moving() {
     client
         .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     let belt_id = BeltId::new(0);
 
@@ -371,7 +381,11 @@ fn belt_observation_shows_backup_when_full() {
     client
         .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     let belt_id = BeltId::new(0);
 
@@ -522,7 +536,11 @@ fn factory_stalls_when_belt_backed_up() {
     client
         .insert_segment(client.sole_world().unwrap(), segment_id, segment)
         .unwrap();
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     let belt_id = BeltId::new(0);
 
@@ -1570,7 +1588,11 @@ fn no_recipe_factory_syncs_on_observation() {
         .unwrap();
 
     // Observe the factory WITHOUT ticking — this should eagerly sync the entry
-    client.set_observed_factories(segment_id, &[factory_id]);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .set_observed_factories(segment_id, &[factory_id]);
 
     let entry = client
         .services()
@@ -2034,7 +2056,11 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
     let storage_ref = factory_types::StorageRef::new(segment_id, storage_id);
 
     // Observe the segment's belts so the cache is populated during sync.
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     // Phase 1 — prime the belt: first item arrives around tick 385-400.
     // Run 400 ticks to match the factory-core drain rate test timing.
@@ -2160,7 +2186,11 @@ fn belt_cache_reflects_drain_rate_full_speed() {
 
     let storage_ref = factory_types::StorageRef::new(segment_id, storage_id);
 
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     // Prime: 9 ticks for first item to traverse 10-slot belt.
     for _ in 0..12 {
@@ -2267,7 +2297,11 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
         .unwrap();
 
     // Observe the factory and run a few ticks so it's producing
-    client.set_observed_factories(segment_id, &[factory_id]);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..5 {
         client.tick(vec![]);
     }
@@ -2473,7 +2507,11 @@ fn belt_cache_after_belt_removal() {
         .belt(factory_core::world::mutation::PendingBeltId(0))
         .unwrap();
 
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     // Run 20 ticks to fill belt cache
     for _ in 0..20 {
@@ -2557,7 +2595,11 @@ fn factory_cache_after_factory_removal() {
         .unwrap();
 
     // Observe the factory and run a few ticks
-    client.set_observed_factories(segment_id, &[factory_id]);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .set_observed_factories(segment_id, &[factory_id]);
     for _ in 0..10 {
         client.tick(vec![]);
     }
@@ -2651,7 +2693,11 @@ fn belt_cache_after_reconnect_edge() {
     let storage_a_ref = factory_types::StorageRef::new(segment_id, storage_a_id);
     let storage_b_ref = factory_types::StorageRef::new(segment_id, storage_b_id);
 
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     // Run 50 ticks — items flow to storage A
     for _ in 0..50 {
@@ -2736,7 +2782,11 @@ fn factory_cache_after_set_recipe_with_buffers() {
         .unwrap();
 
     // Observe and verify NoRecipe status
-    client.set_observed_factories(segment_id, &[factory_id]);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .set_observed_factories(segment_id, &[factory_id]);
     let status = client
         .services()
         .factory_cache(segment_id)
@@ -2834,7 +2884,11 @@ fn add_factory_then_observe_cache_syncs() {
         .unwrap();
 
     // Observe the new factory
-    client.set_observed_factories(segment_id, &[factory_id]);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .set_observed_factories(segment_id, &[factory_id]);
 
     // Run 10 ticks — factory should integrate into execution
     for _ in 0..10 {
@@ -2903,7 +2957,11 @@ fn belt_cache_after_shrink_belt() {
         .belt(factory_core::world::mutation::PendingBeltId(0))
         .unwrap();
 
-    client.observe_segment_belts(segment_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     // Run 50 ticks to fill the belt
     for _ in 0..50 {
@@ -3130,7 +3188,11 @@ fn observe_factory_enables_buffer_port_count() {
     let factory_ref = factory_types::FactoryRef::new(segment_id, factory_id);
 
     // Observe → cache populated
-    client.observe_factory(segment_id, factory_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_factory(segment_id, factory_id);
 
     // factory_buffer_port_count should work (uses cache internally)
     let (inputs, outputs) = client.factory_buffer_port_count(factory_ref).unwrap();
@@ -3184,7 +3246,11 @@ fn factory_slot_reuse_buffer_correctness() {
     let factory_a_ref = FactoryRef::new(segment_id, factory_a);
 
     // Observe A, push items to verify it works
-    client.observe_factory(segment_id, factory_a);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_factory(segment_id, factory_a);
     let leftover = client
         .factory_buffer_push(factory_a_ref, FactoryBufferPort::Input(0), Stack::new(1, 3))
         .unwrap();
@@ -3234,7 +3300,11 @@ fn factory_slot_reuse_buffer_correctness() {
     let factory_b_ref = FactoryRef::new(segment_id, factory_b);
 
     // Observe B
-    client.observe_factory(segment_id, factory_b);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_factory(segment_id, factory_b);
 
     // Verify B's buffer info reflects the NEW recipe (item 10/20, not 1/2)
     let info = client.factory_buffer_info(factory_b_ref).unwrap();
@@ -3318,7 +3388,11 @@ fn recipe_change_buffer_correctness() {
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
     // Observe and verify initial port counts
-    client.observe_factory(segment_id, factory_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_factory(segment_id, factory_id);
     let (inputs, outputs) = client.factory_buffer_port_count(factory_ref).unwrap();
     assert_eq!(inputs, 2, "should start with 2 input buffers");
     assert_eq!(outputs, 1, "should start with 1 output buffer");
@@ -3345,7 +3419,11 @@ fn recipe_change_buffer_correctness() {
         .unwrap();
 
     // Re-observe to pick up new buffer topology
-    client.observe_factory(segment_id, factory_id);
+    client
+        .client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_factory(segment_id, factory_id);
 
     // New port counts should reflect the recipe change
     let (inputs, outputs) = client.factory_buffer_port_count(factory_ref).unwrap();
@@ -3476,7 +3554,10 @@ fn tick_sim_does_not_mutate_services_caches() {
     let segment_id = SegmentId::new(0, 0);
     host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
         .unwrap();
-    host.observe_segment_belts(segment_id);
+    host.client_mut()
+        .observation_mut(WorldId(0))
+        .unwrap()
+        .observe_segment_belts(segment_id);
 
     // Run a few ticks via the convenience wrapper to populate caches with
     // non-trivial sync_tick values.
@@ -3559,7 +3640,10 @@ fn manual_phases_match_convenience_tick() {
         let segment_id = SegmentId::new(0, 0);
         host.insert_segment(host.sole_world().unwrap(), segment_id, segment)
             .unwrap();
-        host.observe_segment_belts(segment_id);
+        host.client_mut()
+            .observation_mut(WorldId(0))
+            .unwrap()
+            .observe_segment_belts(segment_id);
         (host, segment_id)
     }
 

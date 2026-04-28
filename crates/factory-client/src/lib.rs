@@ -203,6 +203,7 @@ pub enum ClientInput {
     /// Received welcome message from server with assigned segments.
     ReceiveWelcome {
         assigned_segments: Vec<SegmentId>,
+        assigned_worlds: Vec<WorldId>,
         initial_tick: Ticks,
     },
     /// Load a segment (called after welcome, game provides snapshot data).
@@ -365,6 +366,11 @@ pub struct SimState {
     /// Scratch buffer reused by `post_tick_sync` to iterate worlds for APB
     /// sync without allocating a fresh `Vec` each tick.
     pub(crate) world_sync_scratch: Vec<WorldId>,
+    /// Worlds the server assigned to this client at welcome time. May be a
+    /// proper subset of [`NetworkedClient::worlds`], which lists every world
+    /// in the universe. Multi-tenant servers use the welcome echo to tell
+    /// each client which subset they own.
+    pub(crate) assigned_worlds: Vec<WorldId>,
 }
 
 /// Owns a [`SimHost`](factory_core::SimHost) + [`SimState`] + [`ClientServices`]
@@ -403,6 +409,7 @@ impl NetworkedClient {
                 awaiting_resync: false,
                 my_client_id: None,
                 world_sync_scratch: Vec::new(),
+                assigned_worlds: Vec::new(),
             },
             services: ClientServices::new(),
         }
@@ -427,6 +434,7 @@ impl NetworkedClient {
                 awaiting_resync: false,
                 my_client_id: None,
                 world_sync_scratch: Vec::new(),
+                assigned_worlds: Vec::new(),
             },
             services: ClientServices::new(),
         }
@@ -675,15 +683,32 @@ impl NetworkedClient {
 
     /// Returns the single world ID when exactly one world exists.
     ///
-    /// Use in single-world client code; errors loudly the moment a second
-    /// world is added, forcing callers to handle multi-world explicitly.
+    /// Fixture guard for tests/demos and single-world client setups; errors
+    /// the moment a second world is added so callers are forced to handle
+    /// multi-world explicitly. New multi-world code should pass an explicit
+    /// `WorldId` (e.g., `WorldId(0)` or a captured `add_world()` return)
+    /// rather than reaching for this accessor.
     pub fn sole_world(&self) -> Result<WorldId, WorldCountError> {
         self.host.universe().sole_world()
     }
 
-    /// Iterates all world IDs in insertion order.
+    /// Iterates all world IDs in insertion order. Lists every world in this
+    /// client's local universe replica — distinct from
+    /// [`Self::assigned_worlds`], which is the subset the server actually
+    /// granted this client at welcome time.
     pub fn worlds(&self) -> impl Iterator<Item = WorldId> + '_ {
         self.host.universe().worlds()
+    }
+
+    /// Returns the worlds the server assigned to this client at welcome time.
+    /// Empty for clients that have not yet received `ServerWelcome`.
+    ///
+    /// Differs from [`Self::worlds`]: a multi-tenant server may give each
+    /// client a strict subset of the universe, and this accessor surfaces
+    /// that subset for world-selection UI without forcing clients to
+    /// introspect the full universe.
+    pub fn assigned_worlds(&self) -> &[WorldId] {
+        &self.sim_state.assigned_worlds
     }
 
     /// Returns a copy of the stack size configuration.
@@ -782,8 +807,9 @@ impl NetworkedClient {
         match input {
             ClientInput::ReceiveWelcome {
                 assigned_segments,
+                assigned_worlds,
                 initial_tick: _, // TODO(netcode): Use initial_tick to sync universe tick counter on mid-session join
-            } => self.handle_welcome(assigned_segments),
+            } => self.handle_welcome(assigned_segments, assigned_worlds),
             ClientInput::LoadSegment {
                 segment_id,
                 segment,
@@ -980,8 +1006,12 @@ impl NetworkedClient {
         )
     }
 
-    fn handle_welcome(&mut self, assigned_segments: Vec<SegmentId>) -> Vec<ClientOutput> {
-        handle_welcome_inner(&mut self.sim_state, assigned_segments)
+    fn handle_welcome(
+        &mut self,
+        assigned_segments: Vec<SegmentId>,
+        assigned_worlds: Vec<WorldId>,
+    ) -> Vec<ClientOutput> {
+        handle_welcome_inner(&mut self.sim_state, assigned_segments, assigned_worlds)
     }
 
     fn handle_load_segment(
@@ -1313,16 +1343,19 @@ pub(crate) fn post_tick_sync(
 pub fn handle_welcome_inner(
     sim_state: &mut SimState,
     assigned_segments: Vec<SegmentId>,
+    assigned_worlds: Vec<WorldId>,
 ) -> Vec<ClientOutput> {
     sim_state.pending_segments = assigned_segments;
+    sim_state.assigned_worlds = assigned_worlds;
     sim_state.state = ClientState::LoadingSegments {
         loaded: 0,
         total: sim_state.pending_segments.len(),
     };
 
     info!(
-        "Received welcome with {} segments",
-        sim_state.pending_segments.len()
+        "Received welcome with {} segments across {} assigned worlds",
+        sim_state.pending_segments.len(),
+        sim_state.assigned_worlds.len()
     );
 
     if let Some(&segment_id) = sim_state.pending_segments.first() {

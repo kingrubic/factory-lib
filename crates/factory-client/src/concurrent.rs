@@ -198,10 +198,11 @@ impl ConcurrentNetworkedClient {
             }
             ClientInput::ReceiveWelcome {
                 assigned_segments,
+                assigned_worlds,
                 initial_tick: _, // TODO(netcode): Use initial_tick to sync universe tick counter on mid-session join
             } => {
                 let mut sim = self.sim.lock();
-                handle_welcome_inner(&mut sim.sim_state, assigned_segments)
+                handle_welcome_inner(&mut sim.sim_state, assigned_segments, assigned_worlds)
             }
             ClientInput::LoadSegment {
                 segment_id,
