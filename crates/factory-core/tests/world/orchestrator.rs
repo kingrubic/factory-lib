@@ -26,6 +26,7 @@ use factory_types::{
 #[test]
 fn world_runs_segment_without_power() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1))
@@ -56,6 +57,7 @@ fn world_runs_segment_without_power() {
 #[test]
 fn world_runs_segment_with_power() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create power via node-based API
     let power_node = {
@@ -120,6 +122,7 @@ fn world_runs_segment_with_power() {
 #[test]
 fn factory_stalls_without_power() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create power node with NO generators
     let power_node = {
@@ -158,6 +161,7 @@ fn factory_stalls_without_power() {
 #[test]
 fn factory_wakes_when_power_becomes_available() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create power node with NO generators initially
     let power_node = {
@@ -259,6 +263,7 @@ fn factory_wakes_when_power_becomes_available() {
 #[test]
 fn mutate_segment_adds_factory() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = SegmentBuilder::new().build();
     let segment = universe
@@ -311,6 +316,7 @@ fn mutate_segment_adds_factory() {
 #[test]
 fn mutate_segment_invalid_id_returns_none() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Try to mutate a non-existent segment
     let result = universe.mutate_segment(SegmentId::new(999, 0), |_mutation| {});
@@ -325,6 +331,7 @@ fn mutate_segment_invalid_id_returns_none() {
 #[test]
 fn remove_segment_removes_from_world() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1))
@@ -356,6 +363,7 @@ fn remove_segment_removes_from_world() {
 #[test]
 fn remove_segment_invalid_id_returns_none() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     assert!(!universe.remove_segment(SegmentId::new(999, 0)));
 }
@@ -363,6 +371,7 @@ fn remove_segment_invalid_id_returns_none() {
 #[test]
 fn remove_segment_unregisters_power_consumers() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create power via node-based API
     let power_node = {
@@ -422,6 +431,7 @@ fn remove_segment_unregisters_power_consumers() {
 #[test]
 fn world_power_network_query_methods() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create power via node-based API
     let power_node = {
@@ -482,6 +492,7 @@ fn world_power_network_query_methods() {
 #[test]
 fn world_add_remove_passive_generator() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create a power node (automatically creates a singleton network)
     let power_node = {
@@ -578,6 +589,7 @@ fn network_stats_returns_bundled_statistics() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create power via node-based API
     let power_node = {
@@ -631,7 +643,8 @@ fn network_stats_returns_bundled_statistics() {
 
 #[test]
 fn network_stats_returns_none_for_missing_network() {
-    let universe = Universe::new();
+    let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let fake_network =
         factory_types::PowerNetworkRef::new(universe.sole_world().unwrap(), PowerNetworkId(9999));
 
@@ -643,6 +656,7 @@ fn power_node_stats_looks_up_network() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Add a power node (this creates a singleton network)
     let node_id = {
@@ -684,7 +698,8 @@ fn power_node_stats_looks_up_network() {
 
 #[test]
 fn power_node_stats_returns_none_for_missing_node() {
-    let universe = Universe::new();
+    let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let fake_node =
         factory_types::PowerNodeRef::new(universe.sole_world().unwrap(), PowerNodeId(9999));
 
@@ -700,7 +715,8 @@ fn power_node_stats_returns_none_for_missing_node() {
 fn factory_builder_with_power_consumer() {
     use factory_types::PowerRole;
 
-    let universe = Universe::new();
+    let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let node_ref =
         factory_types::PowerNodeRef::new(universe.sole_world().unwrap(), PowerNodeId(42));
     let builder =
@@ -723,6 +739,7 @@ fn factory_builder_with_power_consumer() {
 #[test]
 fn drone_logistics_end_to_end() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create power via node-based API
     let power_node = {
@@ -865,6 +882,7 @@ fn drone_logistics_end_to_end() {
 #[test]
 fn segment_local_capacity_broadcasting() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create power via node-based API
     let power_node = {
@@ -1042,6 +1060,7 @@ fn factory_output_count(universe: &Universe, segment_id: SegmentId) -> u16 {
 #[test]
 fn segment_ids_are_universe_unique_across_worlds() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let world_a = universe.sole_world().unwrap();
     let world_b = universe.add_world(WorldCoords::default());
 
@@ -1062,12 +1081,30 @@ fn segment_ids_are_universe_unique_across_worlds() {
     assert_eq!(universe.world_for_segment(seg_b), Some(world_b));
 }
 
+/// Phase 5 contract: a freshly-constructed `Universe` has no worlds.
+/// Callers materialize them explicitly via [`Universe::add_world`]; there
+/// is no implicit default. `sole_world()` reports `NoWorlds` until the
+/// first allocation.
+#[test]
+fn universe_new_creates_empty() {
+    use factory_core::world::WorldCountError;
+
+    let universe = Universe::new();
+    assert_eq!(universe.world_count(), 0);
+    assert_eq!(universe.segment_count(), 0);
+    assert!(matches!(
+        universe.sole_world(),
+        Err(WorldCountError::NoWorlds)
+    ));
+}
+
 /// Two worlds, each with its own power node + generator + powered source
 /// factory. After 5 ticks each factory should have produced output
 /// independently.
 #[test]
 fn two_worlds_run_basic() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let world_a = universe.sole_world().unwrap();
     let world_b = universe.add_world(WorldCoords::default());
 
@@ -1098,6 +1135,7 @@ fn two_worlds_run_basic() {
 #[test]
 fn two_worlds_isolation_under_starvation() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let world_a = universe.sole_world().unwrap();
     let world_b = universe.add_world(WorldCoords::default());
 
@@ -1154,6 +1192,7 @@ fn two_worlds_isolation_under_starvation() {
 fn two_worlds_determinism_threads() {
     fn build(thread_count: usize) -> (Universe, SegmentId, SegmentId) {
         let mut universe = Universe::new_with_threads(thread_count);
+        universe.add_world(factory_types::WorldCoords::default());
         let world_a = universe.sole_world().unwrap();
         let world_b = universe.add_world(WorldCoords::default());
         let (node_a, _) = add_power_network_in(&mut universe, world_a, 1000);
@@ -1200,6 +1239,7 @@ fn add_world_then_segment_lookup() {
 #[test]
 fn cross_world_power_connect_errors() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let world_a = universe.sole_world().unwrap();
     let world_b = universe.add_world(WorldCoords::default());
     let node_a = {

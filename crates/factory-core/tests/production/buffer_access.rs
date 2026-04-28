@@ -20,6 +20,7 @@ const CYCLE_TICKS: u16 = 5;
 /// Uses a buffer capacity of 100 (via SlotLimitConfig).
 fn setup_processor() -> (Universe, factory_types::SegmentId, FactoryRef) {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
     let segment = SegmentBuilder::new()
         .factory(

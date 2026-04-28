@@ -27,6 +27,7 @@ impl TestHarness {
     /// Creates a harness with one server segment and N clients assigned to it.
     fn new(num_clients: usize) -> Self {
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let power_node = {
             let __w = universe.sole_world().unwrap();
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -395,6 +396,7 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 /// Helper to create a server with a production chain that produces items.
 fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -821,6 +823,7 @@ fn snapshot_replaces_load_segment_flow() {
 #[test]
 fn multiple_segments_snapshot_sync() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1175,7 +1178,6 @@ fn client_request_resync_emits_snapshot() {
     }
 
     let outputs = server.process(ServerInput::ClientRequestResync {
-        world: factory_types::WorldId(0),
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: 0xDEADBEEF,
@@ -1210,7 +1212,6 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
 
     // First request ships a snapshot.
     let first = server.process(ServerInput::ClientRequestResync {
-        world: factory_types::WorldId(0),
         client: handle,
         at_tick: 0,
         local_checksum: 0,
@@ -1226,7 +1227,6 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
 
     // Second request (while still AwaitingResync) must be dropped.
     let second = server.process(ServerInput::ClientRequestResync {
-        world: factory_types::WorldId(0),
         client: handle,
         at_tick: 0,
         local_checksum: 0,
@@ -1257,7 +1257,6 @@ fn resync_recovers_client_to_healthy() {
 
     // Client requests resync, dispatch the snapshot to the client (no ack yet).
     let outputs = server.process(ServerInput::ClientRequestResync {
-        world: factory_types::WorldId(0),
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: 0,
@@ -1292,7 +1291,6 @@ fn resync_timeout_disconnects_client() {
 
     // Trigger resync.
     server.process(ServerInput::ClientRequestResync {
-        world: factory_types::WorldId(0),
         client: handle,
         at_tick: 0,
         local_checksum: 0,
@@ -1345,7 +1343,6 @@ fn resync_state_correctness_after_recovery() {
 
     // Client requests resync, gets snapshot, transitions AwaitingResync.
     let outputs = server.process(ServerInput::ClientRequestResync {
-        world: factory_types::WorldId(0),
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: 0,

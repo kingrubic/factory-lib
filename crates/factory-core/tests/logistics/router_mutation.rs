@@ -33,6 +33,7 @@ const BELT_SPEED: BeltSpeed = ITEM_SIZE as BeltSpeed;
 fn world_router_info_via_builder() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Build a segment with a splitter: factory → router → 2 storages
     let segment = SegmentBuilder::new()
@@ -61,7 +62,8 @@ fn world_router_info_via_builder() {
 
 #[test]
 fn world_router_info_returns_none_for_invalid_segment() {
-    let universe = Universe::new_sequential();
+    let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let router_ref = RouterRef::new(
         factory_types::SegmentId::new(99, 0),
         factory_types::RouterId::new(0),
@@ -385,6 +387,7 @@ fn items_flow_through_router_to_multiple_storages() {
 #[test]
 fn world_mutate_segment_creates_router() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = SegmentBuilder::new().build();
     let segment_id = universe

@@ -9,6 +9,7 @@ use factory_core::world::Universe;
 #[test]
 fn buffer_charges_proportional_to_satisfaction() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -58,6 +59,7 @@ fn buffer_charges_proportional_to_satisfaction() {
 #[test]
 fn buffer_charges_at_partial_satisfaction() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -108,6 +110,7 @@ fn buffer_charges_at_partial_satisfaction() {
 #[test]
 fn buffer_caps_at_capacity() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -149,6 +152,7 @@ fn charge_rate_determines_speed_not_capacity() {
     // Two buffers with same capacity but different charge rates
     // should charge at different speeds.
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -203,6 +207,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -314,6 +319,7 @@ fn charge_accumulates_across_satisfaction_changes() {
 #[test]
 fn drain_success_and_insufficient() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -403,6 +409,7 @@ fn charging_reports_demand_on_network() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -468,6 +475,7 @@ fn goes_offline_when_full_resumes_after_drain() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -577,6 +585,7 @@ fn goes_offline_when_full_resumes_after_drain() {
 #[test]
 fn detach_retains_charge_reattach_continues() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -661,6 +670,7 @@ fn remove_while_charging_cleans_up() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -746,6 +756,7 @@ fn network_split_transfers_buffer_demand() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node_a = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -834,6 +845,7 @@ fn network_split_transfers_buffer_demand() {
 #[test]
 fn node_removal_detaches_buffer() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -892,6 +904,7 @@ fn node_removal_detaches_buffer() {
 #[test]
 fn active_power_buffer_info_query() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

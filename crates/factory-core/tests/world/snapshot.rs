@@ -34,7 +34,8 @@ fn snapshot_roundtrip(universe: &Universe) -> Universe {
 
 #[test]
 fn empty_world_roundtrip() {
-    let universe = Universe::new_sequential();
+    let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let mut restored = snapshot_roundtrip(&universe);
 
     assert_eq!(restored.segment_count(), 0);
@@ -422,6 +423,7 @@ fn emission_pending_survives_roundtrip() {
 #[test]
 fn fluid_network_roundtrip() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let power_node = {
         let __w = universe.sole_world().unwrap();
@@ -511,6 +513,7 @@ fn fluid_network_roundtrip() {
 #[test]
 fn fluid_network_generation_sidecar_roundtrip() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             universe.sole_world().unwrap(),
@@ -550,6 +553,7 @@ fn fluid_network_generation_sidecar_roundtrip() {
 #[test]
 fn fluid_brownout_roundtrip() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let power_node = {
         let __w = universe.sole_world().unwrap();
@@ -778,6 +782,7 @@ fn energy_buffer_roundtrip() {
 #[test]
 fn cyclic_generator_roundtrip() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -786,7 +791,10 @@ fn cyclic_generator_roundtrip() {
 
     // Day/night cycle: 100 ticks, ramp at 10-20 and 80-90.
     let solar = PowerCycle::solar(100, 10, 20, 80, 90, 5);
-    let cycle_id = universe.add_power_cycle(solar);
+    let cycle_id = universe
+        .world_mut(power_node.world)
+        .unwrap()
+        .add_power_cycle(solar);
 
     // Add cyclic generator (peak 5000).
     universe
@@ -1184,6 +1192,7 @@ fn build_rich_drone_world() -> Universe {
     use factory_types::{GlobalPosition, SegmentId};
 
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Independent power network per segment (matches the drone/snapshot.rs

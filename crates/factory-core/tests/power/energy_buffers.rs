@@ -18,6 +18,7 @@ use factory_core::world::Universe;
 #[test]
 fn buffer_charges_from_surplus_and_reports_stats() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -64,6 +65,7 @@ fn buffer_charges_from_surplus_and_reports_stats() {
 #[test]
 fn buffer_charges_from_surplus() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -115,6 +117,7 @@ fn buffer_charges_from_surplus() {
 #[test]
 fn no_pool_without_buffers() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -147,6 +150,7 @@ fn no_pool_without_buffers() {
 #[test]
 fn detach_retains_proportional_charge_single_buffer() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -204,6 +208,7 @@ fn detach_retains_proportional_charge_single_buffer() {
 #[test]
 fn detach_retains_proportional_charge_multiple_buffers() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -264,6 +269,7 @@ fn detach_retains_proportional_charge_multiple_buffers() {
 #[test]
 fn reattach_to_different_network() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Network A: charge a buffer
     let node_a = {
@@ -330,6 +336,7 @@ fn reattach_to_different_network() {
 #[test]
 fn remove_buffer_while_attached() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -387,6 +394,7 @@ fn remove_buffer_while_attached() {
 #[test]
 fn remove_unattached_buffer() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let buf = universe
         .world_mut(universe.sole_world().unwrap())
@@ -418,6 +426,7 @@ fn remove_unattached_buffer() {
 #[test]
 fn network_merge_combines_pools() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Network A: buffer with charge
     let node_a = {
@@ -505,6 +514,7 @@ fn network_merge_combines_pools() {
 #[test]
 fn network_split_redistributes_pool() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create two nodes and connect them
     let node_a = {
@@ -601,6 +611,7 @@ fn network_split_redistributes_pool() {
 #[test]
 fn node_removal_detaches_buffers() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -655,6 +666,7 @@ fn node_removal_detaches_buffers() {
 #[test]
 fn attach_already_attached_returns_error() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();
@@ -690,6 +702,7 @@ fn attach_to_nonexistent_node_returns_error() {
     use factory_types::{PowerNodeId, PowerNodeRef};
 
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let buf = universe
         .world_mut(universe.sole_world().unwrap())
         .unwrap()
@@ -711,6 +724,7 @@ fn attach_nonexistent_buffer_returns_error() {
     use factory_types::EnergyBufferId;
 
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -729,6 +743,7 @@ fn attach_nonexistent_buffer_returns_error() {
 #[test]
 fn detach_unattached_returns_none() {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let buf = universe
         .world_mut(universe.sole_world().unwrap())
         .unwrap()
@@ -753,6 +768,7 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
     // Bug: attaching a charged buffer between ticks didn't set dirty,
     // so satisfaction stayed at the brownout value until the next unrelated event.
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -838,6 +854,7 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
 fn detach_draining_pool_triggers_brownout_on_next_tick() {
     // Bug: removing all pool energy between ticks didn't set dirty.
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -902,6 +919,7 @@ fn node_removal_split_preserves_buffer_pools() {
     // after node removal caused a network split. Surviving nodes
     // ended up on new network IDs with no corresponding PowerNetwork.
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create a chain: A — B — C (B is a bridge node)
     let node_a = {
@@ -1017,6 +1035,7 @@ fn node_removal_split_preserves_buffer_pools() {
 fn node_removal_no_split_preserves_network() {
     // Removing a leaf node shouldn't cause problems
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();
@@ -1077,6 +1096,7 @@ fn node_removal_with_buffers_on_bridge_and_surviving_nodes() {
     // Buffers on the removed node are detached; buffers on surviving nodes
     // have their pools redistributed across the split networks.
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();

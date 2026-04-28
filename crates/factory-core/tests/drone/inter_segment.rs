@@ -356,6 +356,7 @@ fn build_demander_segment(
 #[test]
 fn drone_transfers_items_between_segments() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create separate power networks for each segment
@@ -454,6 +455,7 @@ fn drone_transfers_items_between_segments() {
 #[test]
 fn multi_segment_production_chain() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power networks (one per segment)
@@ -740,6 +742,7 @@ fn get_station_available_drones(
 #[test]
 fn pull_mode_multi_segment_transfer() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -801,6 +804,7 @@ fn pull_mode_multi_segment_transfer() {
 #[test]
 fn flight_timing_verification() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -877,6 +881,7 @@ fn flight_timing_verification() {
 #[test]
 fn bidirectional_transfers_between_segments() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -1013,6 +1018,7 @@ fn bidirectional_transfers_between_segments() {
 #[test]
 fn distance_based_routing_across_segments() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -1098,6 +1104,7 @@ fn distance_based_routing_across_segments() {
 #[test]
 fn multiple_drone_networks_isolation() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -1203,6 +1210,7 @@ fn multiple_drone_networks_isolation() {
 #[test]
 fn drone_fleet_exhaustion_and_recovery() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -1283,6 +1291,7 @@ fn drone_fleet_exhaustion_and_recovery() {
 #[test]
 fn energy_depletion_mid_operation() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create a low-power network (limited generation)
     let power_node_0 = {
@@ -1381,6 +1390,7 @@ fn energy_depletion_mid_operation() {
 #[test]
 fn demander_capacity_saturation() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -1449,6 +1459,7 @@ fn demander_capacity_saturation() {
 #[test]
 fn min_batch_size_threshold() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -1543,6 +1554,7 @@ fn min_batch_size_threshold() {
 #[test]
 fn multi_slot_station_transfers() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -1660,6 +1672,7 @@ fn multi_slot_station_transfers() {
 #[test]
 fn production_to_drone_to_consumption_chain() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let (power_node_0, power_net_0) = create_segment_power_network(&mut universe);
@@ -1761,6 +1774,7 @@ fn production_to_drone_to_consumption_chain() {
 #[test]
 fn power_satisfaction_impact_on_drone_operations() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create a power network with higher consumption than generation (50% satisfaction)
     let power_node_0 = {
@@ -1955,6 +1969,7 @@ fn build_global_demander_segment(
 #[test]
 fn cross_global_position_transfer_requires_global_drones() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -2023,6 +2038,7 @@ fn cross_global_position_transfer_requires_global_drones() {
 #[test]
 fn cross_global_position_transfer_fails_without_global_drones() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -2092,6 +2108,7 @@ fn cross_global_position_transfer_fails_without_global_drones() {
 #[test]
 fn same_global_position_prefers_local_over_global() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -2172,6 +2189,7 @@ fn same_global_position_prefers_local_over_global() {
 #[test]
 fn no_global_fallback_for_local_trips() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create a low-power network
     let power_node_0 = {
@@ -2282,6 +2300,7 @@ fn no_global_fallback_for_local_trips() {
 #[test]
 fn mixed_fleet_cross_and_same_global_position() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -2383,6 +2402,7 @@ fn mixed_fleet_cross_and_same_global_position() {
 #[test]
 fn global_fixed_travel_time() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -2454,6 +2474,7 @@ fn global_fixed_travel_time() {
 #[test]
 fn global_drone_returns_to_global_pool() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -2638,6 +2659,7 @@ fn build_no_drone_demander_segment(
 #[test]
 fn cross_global_position_push_with_global_drones() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -2698,6 +2720,7 @@ fn cross_global_position_push_with_global_drones() {
 #[test]
 fn cross_global_position_push_fails_without_global_drones() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
@@ -2773,6 +2796,7 @@ fn cross_global_position_push_fails_without_global_drones() {
 #[test]
 fn segment_receives_parallel_inputs_from_two_drone_networks() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);

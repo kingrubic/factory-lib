@@ -25,6 +25,7 @@ const ITEM_B: ItemType = 2;
 #[test]
 fn split_drops_satisfaction_for_factories_losing_generator() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two power nodes, connected into one network
@@ -136,6 +137,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
 #[test]
 fn split_transfers_online_consumption_correctly() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node_a = {
@@ -247,6 +249,7 @@ fn split_transfers_online_consumption_correctly() {
 #[test]
 fn split_mid_cycle_factory_stalls_without_power() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node_a = {
@@ -319,6 +322,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
 #[test]
 fn split_without_actual_split_no_effect_on_running_factories() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Triangle: A-B, B-C, C-A
@@ -419,6 +423,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
 #[test]
 fn merge_improves_satisfaction_for_underpowered_factory() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create node_b FIRST so it gets the lower PowerNetworkId.
@@ -532,6 +537,7 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
 #[test]
 fn merge_dilutes_satisfaction_for_well_powered_factory() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Node A: 100W generator, 100W consumer → 100%
@@ -626,6 +632,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 #[test]
 fn merge_transfers_online_consumption_from_absorbed_network() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: 200W gen, 100W consumer
@@ -732,6 +739,7 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
 #[test]
 fn remove_node_detaches_mid_cycle_factory() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node = {
@@ -798,6 +806,7 @@ fn remove_node_detaches_mid_cycle_factory() {
 #[test]
 fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Chain: A - B - C. Generator only on A's side.
@@ -923,6 +932,7 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
 #[test]
 fn remove_node_surviving_network_inherits_generator() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node_a = {
@@ -1007,6 +1017,7 @@ fn remove_node_surviving_network_inherits_generator() {
 #[test]
 fn split_affects_factories_across_segments() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node_a = {
@@ -1120,6 +1131,7 @@ const CONSUMER_CYCLE: u16 = 5;
 #[test]
 fn fuel_generator_merge_provides_power_to_consumer() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two disconnected power nodes
@@ -1230,6 +1242,7 @@ fn fuel_generator_merge_provides_power_to_consumer() {
 #[test]
 fn fuel_generator_merge_power_stops_when_fuel_depleted() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two disconnected power nodes
@@ -1337,6 +1350,7 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
 #[test]
 fn detach_running_fuel_generator_reports_capacity_offline() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let node = {
@@ -1423,6 +1437,7 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
 #[test]
 fn disconnect_splits_network_with_running_fuel_generator() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Two connected nodes — one network

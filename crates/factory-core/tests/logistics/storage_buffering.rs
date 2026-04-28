@@ -14,6 +14,7 @@ use factory_core::world::Universe;
 #[test]
 fn storage_to_factory_flow() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Add power node and network
@@ -67,6 +68,7 @@ fn storage_to_factory_flow() {
 #[test]
 fn storage_buffers_between_factories() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     // Limited buffer config for factories — small buffers force items to flow through storage.
     let buf_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(10));

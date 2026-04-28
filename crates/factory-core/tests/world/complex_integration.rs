@@ -53,6 +53,7 @@ const STORAGE_CAPACITY: u32 = 1000;
 #[test]
 fn drone_pipeline_survives_power_outage_on_producer() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power networks
@@ -259,6 +260,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
 #[test]
 fn battery_smooths_generator_removal_and_restoration() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -407,6 +409,7 @@ fn battery_smooths_generator_removal_and_restoration() {
 #[test]
 fn multiple_batteries_smooth_deficit_proportionally() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -513,6 +516,7 @@ fn multiple_batteries_smooth_deficit_proportionally() {
 #[test]
 fn battery_and_drone_station_share_power_network() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -1001,6 +1005,7 @@ fn deep_router_cascade_flows_correctly() {
 #[test]
 fn powered_factory_with_router_splitter_and_power_change() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -1133,6 +1138,7 @@ fn powered_factory_with_router_splitter_and_power_change() {
 #[test]
 fn router_distributes_to_mixed_power_factories() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Three power nodes with different generation levels
@@ -1271,6 +1277,7 @@ fn router_distributes_to_mixed_power_factories() {
 #[test]
 fn router_reconnect_mid_flow_preserves_items() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -1408,6 +1415,7 @@ fn battery_smooths_oscillating_power() {
     // Run with battery
     let items_with_battery = {
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let power_node = {
@@ -1487,6 +1495,7 @@ fn battery_smooths_oscillating_power() {
     // Run without battery (control)
     let items_without_battery = {
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
         let power_node = {
@@ -1564,6 +1573,7 @@ fn battery_smooths_oscillating_power() {
 #[test]
 fn three_segment_drone_relay_chain() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power for all segments
@@ -1781,6 +1791,7 @@ fn three_segment_drone_relay_chain() {
 #[test]
 fn router_splits_items_to_drone_supplier_station() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -1907,6 +1918,7 @@ fn router_splits_items_to_drone_supplier_station() {
 #[test]
 fn battery_absorbs_demand_spike_from_waking_factories() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // 300W generator — enough for two factories plus surplus to charge battery

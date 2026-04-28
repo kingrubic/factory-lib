@@ -24,6 +24,7 @@ const ITEM_C: ItemType = 3;
 /// Creates a universe with power, a drone network, and a slot limit config.
 fn setup_world() -> (Universe, PowerNodeRef, PowerNetworkRef, SlotLimitConfigId) {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

@@ -377,6 +377,21 @@ impl<'a> WorldRef<'a> {
         self.world.power_node_stats(node.local)
     }
 
+    /// Returns the current intensity for a power cycle (0-1024).
+    pub fn power_cycle_intensity(&self, id: crate::power::PowerCycleId) -> u32 {
+        self.world.power_cycle_intensity(id)
+    }
+
+    /// Computes cyclic intensities from this world's power cycles, in
+    /// `PowerCycleId` order.
+    pub fn cyclic_intensities(&self) -> Vec<u32> {
+        self.world
+            .power_cycles
+            .iter()
+            .map(|c| c.intensity())
+            .collect()
+    }
+
     pub fn network_for_node(&self, node: PowerNodeRef) -> Option<PowerNetworkRef> {
         if node.world != self.world_id {
             return None;
@@ -1000,6 +1015,14 @@ impl<'a> WorldMut<'a> {
     // Cyclic generators.
     // -------------------------------------------------------------------------
 
+    /// Registers a power cycle (solar, wind, etc.) on this world.
+    pub fn add_power_cycle(
+        &mut self,
+        cycle: crate::power::PowerCycle,
+    ) -> crate::power::PowerCycleId {
+        self.world_data_mut().add_power_cycle(cycle)
+    }
+
     pub fn add_cyclic_generator(
         &mut self,
         node: PowerNodeRef,
@@ -1448,7 +1471,8 @@ mod tests {
 
     #[test]
     fn world_returns_facade_for_live_world() {
-        let universe = Universe::new_sequential();
+        let mut universe = Universe::new_sequential();
+        universe.add_world(factory_types::WorldCoords::default());
         let sole = universe.sole_world().expect("single-world test");
         let view = universe.world(sole).expect("world view");
         assert_eq!(view.id(), sole);
@@ -1459,6 +1483,7 @@ mod tests {
     #[test]
     fn segment_mismatch_rejects_cross_world_handles() {
         let mut universe = Universe::new_sequential();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_a = universe.sole_world().unwrap();
         let _world_b = universe.add_world(WorldCoords::default());
 

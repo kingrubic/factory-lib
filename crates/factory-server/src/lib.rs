@@ -122,7 +122,6 @@ pub enum ServerInput {
     /// [`Universe::state_hash`]: factory_core::world::Universe::state_hash
     ClientRequestResync {
         client: ClientHandle,
-        world: WorldId,
         at_tick: Ticks,
         local_checksum: u64,
     },
@@ -1399,7 +1398,6 @@ impl<'a> ServerView<'a> {
             }
             ServerInput::ClientRequestResync {
                 client,
-                world: _,
                 at_tick,
                 local_checksum,
             } => handle_client_request_resync_impl(
@@ -2069,23 +2067,19 @@ fn execute_tick_impl(
     // Build outputs
     let mut outputs = Vec::with_capacity(server.clients.len() + 1);
 
-    // Compute per-World checksums once per cadence tick. Off-cadence ticks
-    // send an empty slice (clients skip comparison). Wrapped in `Arc<[_]>` so
-    // all clients share the same allocation this tick.
+    // Per-world checksums are unimplemented; always emit empty so clients
+    // skip lockstep comparison every tick. `Universe::state_hash()` already
+    // covers the entire universe post-Phase-1, so the per-world wire field
+    // is a future optimisation for narrowing-down *which* world drifted —
+    // not a correctness requirement. Until it lands, single-world and
+    // multi-world setups behave identically here.
     //
-    // TODO(multi-world checksum): per-world `state_hash()` is not yet wired
-    // up. Until it is, we only emit checksums when the universe is single-
-    // world; multi-world ticks send an empty slice and clients on those
-    // setups simply skip lockstep comparison. See `.tmp/multi-world-plan.md`
-    // ("Out of scope" → "Per-world checksum/resync").
-    let world_checksums: Arc<[(WorldId, u64)]> = if current
-        .is_multiple_of(factory_core::CHECKSUM_INTERVAL_TICKS)
-        && universe.world_count() == 1
-    {
-        Arc::from([(WorldId(0), universe.state_hash())])
-    } else {
-        Arc::from([])
-    };
+    // TODO(multi-world checksum): wire per-world `state_hash()` and emit one
+    // entry per world (or a single universe-wide hash). See
+    // `.tmp/multi-world-plan.md` ("Out of scope" → "Per-world
+    // checksum/resync").
+    let _ = current;
+    let world_checksums: Arc<[(WorldId, u64)]> = Arc::from([]);
 
     // SendTick for each client
     for (&client, state) in &server.clients {
@@ -2594,6 +2588,7 @@ mod tests {
 
     fn setup_with_segment() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let power_node = {
             let __w = universe.sole_world().unwrap();
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2648,6 +2643,7 @@ mod tests {
     #[test]
     fn assign_client_produces_welcome_and_snapshot() {
         let mut universe = Universe::new_sequential();
+        universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         universe
             .add_segment(
@@ -2701,6 +2697,7 @@ mod tests {
         // Phase 3 regression: a multi-world AssignClient must produce a
         // welcome whose `assigned_worlds` field matches the requested set.
         let mut universe = Universe::new_sequential();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_a = universe.sole_world().unwrap();
         let world_b = universe.add_world(factory_types::WorldCoords::default());
 
@@ -2809,6 +2806,7 @@ mod tests {
     #[test]
     fn client_segments_returns_assigned() {
         let mut universe = Universe::new_sequential();
+        universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let seg0 = universe
             .add_segment(
@@ -2911,6 +2909,7 @@ mod tests {
     #[test]
     fn mutation_on_nonexistent_segment_rejected() {
         let mut universe = Universe::new_sequential();
+        universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         universe
             .add_segment(

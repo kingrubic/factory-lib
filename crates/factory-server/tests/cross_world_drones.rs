@@ -35,6 +35,7 @@ fn setup_universe_with_in_flight_global() -> (
     DroneNetworkId,
 ) {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let world_a = universe.sole_world().unwrap();
     let world_b = universe.add_world(WorldCoords::default());
 
@@ -184,6 +185,7 @@ fn empty_when_no_drone_networks() {
     // Sanity: a universe with 2 worlds but no drone networks must produce
     // empty `incoming_flights` for every client.
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let world_a = universe.sole_world().unwrap();
     let world_b = universe.add_world(WorldCoords::default());
     let seg_a = SegmentBuilder::new().build_for_world(&universe, world_a);

@@ -37,6 +37,7 @@ use factory_types::{BeltDistance, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, TI
 #[test]
 fn belt_sleeps_on_full_storage_wakes_on_drain() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -184,6 +185,7 @@ fn belt_sleeps_on_filter_rejection() {
 #[test]
 fn storage_empty_to_non_empty_wakes_downstream() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -298,6 +300,7 @@ fn storage_empty_to_non_empty_wakes_downstream() {
 #[test]
 fn storage_full_to_non_full_wakes_upstream() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -762,6 +765,7 @@ fn factory_consumes_wakes_upstream_belt() {
 #[test]
 fn router_consumes_wakes_upstream_belt() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],

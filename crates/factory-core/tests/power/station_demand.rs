@@ -24,6 +24,7 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn station_charging_counts_as_demand() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -125,6 +126,7 @@ fn station_charging_counts_as_demand() {
 #[test]
 fn station_demand_causes_brownout() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -197,6 +199,7 @@ fn station_demand_causes_brownout() {
 #[test]
 fn remove_segment_cleans_up_station_demand() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {

@@ -18,6 +18,7 @@ fn setup_source_belt_storage(
     belt_slots: BeltDistance,
 ) -> (Universe, factory_types::SegmentId, factory_types::StorageId) {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let segment_id = universe
         .add_segment(universe.sole_world().unwrap(), empty_segment())
         .unwrap();

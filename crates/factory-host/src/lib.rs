@@ -1046,17 +1046,13 @@ pub(crate) fn tick_sim_inner(
             LocalClientRequest::RequestResync {
                 at_tick,
                 local_checksum,
-            } => {
-                let default_world = host.universe().sole_world().unwrap();
-                ServerView::new(host.universe_mut(), server).process(
-                    ServerInput::ClientRequestResync {
-                        client: LISTEN_HOST_LOCAL_CLIENT,
-                        world: default_world,
-                        at_tick,
-                        local_checksum,
-                    },
-                )
-            }
+            } => ServerView::new(host.universe_mut(), server).process(
+                ServerInput::ClientRequestResync {
+                    client: LISTEN_HOST_LOCAL_CLIENT,
+                    at_tick,
+                    local_checksum,
+                },
+            ),
         };
         server_out.extend(input_outputs);
     }

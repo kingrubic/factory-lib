@@ -15,6 +15,7 @@ const ITEM_A: ItemType = 1;
 
 fn setup_world_with_drone_network() -> (Universe, factory_types::PowerNetworkRef) {
     let mut universe = Universe::new_sequential();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

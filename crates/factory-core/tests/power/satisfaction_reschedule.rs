@@ -25,6 +25,7 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn satisfaction_increase_reschedules_mid_cycle_factories() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with initial 50% capacity
@@ -143,6 +144,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 #[test]
 fn multiple_satisfaction_increases_reschedule_correctly() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node_id = {

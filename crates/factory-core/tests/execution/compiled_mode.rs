@@ -37,6 +37,7 @@ fn empty_segment_can_compile() {
 fn single_source_factory_can_compile() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -78,6 +79,7 @@ fn single_source_factory_can_compile() {
 fn multiple_networks_prevents_compilation() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_a = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -145,6 +147,7 @@ fn decompile_on_no_power() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -239,6 +242,7 @@ fn decompile_restores_state() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -312,6 +316,7 @@ fn compiled_advances_tick_counter() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -373,6 +378,7 @@ fn factory_classification() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -462,6 +468,7 @@ fn compilation_captures_factory_state() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -518,6 +525,7 @@ fn compilation_captures_factory_state() {
 fn can_compile_reports_errors() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_a = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -576,6 +584,7 @@ fn can_compile_reports_errors() {
 fn compile_idempotent() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -608,6 +617,7 @@ fn compile_idempotent() {
 fn decompile_reason_topology_changed() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -687,6 +697,7 @@ fn balanced_chain_compiles() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -761,6 +772,7 @@ fn compiled_vs_interpreted_output_equivalence() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -871,6 +883,7 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

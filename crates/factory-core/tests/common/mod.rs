@@ -96,6 +96,7 @@ fn setup_powered_world_with(
     } else {
         Universe::new()
     };
+    universe.add_world(factory_types::WorldCoords::default());
     let (power_node, network) = add_power_network(&mut universe, power);
     (universe, power_node, network)
 }

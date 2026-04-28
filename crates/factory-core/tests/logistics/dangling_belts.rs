@@ -35,6 +35,7 @@ use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemBatch, TICK_NEVER};
 #[test]
 fn dangling_belt_fills_from_storage() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -144,6 +145,7 @@ fn dangling_belt_fills_from_storage() {
 #[test]
 fn dangling_belt_fills_from_factory() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -250,6 +252,7 @@ fn dangling_belt_fills_from_factory() {
 #[test]
 fn dangling_belt_stalls_when_full() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -341,6 +344,7 @@ fn dangling_belt_stalls_when_full() {
 #[test]
 fn storage_to_router_round_robin_compacts_at_dangling_ends() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -513,6 +517,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
 #[test]
 fn full_dangling_belt_wake_is_tick_never() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -580,6 +585,7 @@ fn full_dangling_belt_wake_is_tick_never() {
 #[test]
 fn slow_belt_wake_spacing_matches_back_space_rate() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -673,6 +679,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
 #[test]
 fn slow_belt_pull_rate_matches_speed() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let segment = factory_core::world::Segment::new(
         vec![],

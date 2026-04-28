@@ -41,6 +41,7 @@ const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 #[test]
 fn dense_connection_50_inputs() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment (no power network needed - factories run freely)
@@ -75,6 +76,7 @@ fn dense_connection_50_inputs() {
 #[test]
 fn dense_connection_various_belt_speeds() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment with various belt speeds (no power network)

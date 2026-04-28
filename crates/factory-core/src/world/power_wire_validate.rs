@@ -754,6 +754,7 @@ mod tests {
 
     fn fresh_universe_with_two_worlds() -> (Universe, WorldId, WorldId) {
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_a = universe.sole_world().unwrap();
         let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
         (universe, world_a, world_b)
@@ -791,7 +792,8 @@ mod tests {
 
     #[test]
     fn unresolved_pending_node_rejects() {
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 
@@ -814,7 +816,8 @@ mod tests {
 
     #[test]
     fn in_batch_remove_invalidates_pending_node() {
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 
@@ -877,6 +880,7 @@ mod tests {
     #[test]
     fn stale_passive_generator_rejects() {
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let gen_id = universe
             .world_mut(world_id)
@@ -917,6 +921,7 @@ mod tests {
     #[test]
     fn stale_node_existence_rejects() {
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let node_local = universe.world_mut(world_id).unwrap().add_power_node();
         let node = PowerNodeRef::new(world_id, node_local);
@@ -948,7 +953,8 @@ mod tests {
 
     #[test]
     fn valid_atomic_batch_passes() {
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 
@@ -968,7 +974,8 @@ mod tests {
 
     #[test]
     fn valid_creation_chain_passes() {
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 
@@ -987,7 +994,8 @@ mod tests {
 
     #[test]
     fn in_batch_duplicate_connect_rejects_at_ingress() {
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 
@@ -1018,7 +1026,8 @@ mod tests {
     #[test]
     fn in_batch_connect_reverse_order_also_collides() {
         // Normalization: `Connect(a, b)` then `Connect(b, a)` still fires.
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 
@@ -1045,7 +1054,8 @@ mod tests {
     fn in_batch_double_disconnect_rejects_at_ingress() {
         // `[Add, Add, Connect, Disconnect, Disconnect]` — second disconnect
         // is an in-batch contradiction.
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 
@@ -1078,7 +1088,8 @@ mod tests {
     fn connect_disconnect_reconnect_is_fine() {
         // Full cycle: ensures the edge-state map doesn't get "stuck" after
         // a disconnect.
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 
@@ -1107,6 +1118,7 @@ mod tests {
         // `[Add, Add, Attach(e, n1), Attach(e, n2)]` — second Attach is the
         // deferred-doc example for entity-already-attached projection.
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         // Factory needs to exist under this world's segment for the
         // attach-targeted entity to resolve. Create a segment.
@@ -1140,6 +1152,7 @@ mod tests {
     #[test]
     fn in_batch_entity_double_detach_rejects_at_ingress() {
         let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let segment =
             crate::utils::builders::SegmentBuilder::new().build_for_world(&universe, world_id);
@@ -1166,7 +1179,8 @@ mod tests {
 
     #[test]
     fn in_batch_generator_double_attach_rejects() {
-        let universe = Universe::new();
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         let world_id = universe.sole_world().unwrap();
         let world = universe.world(world_id).unwrap();
 

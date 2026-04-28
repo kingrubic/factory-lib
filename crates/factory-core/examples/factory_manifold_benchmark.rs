@@ -501,6 +501,7 @@ fn main() {
 
     // Build universe
     let mut universe = Universe::new_with_threads(config.thread_count);
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Stack size scales with N so each belt carries enough items per tick to match
     // factory demand. Each segment produces N/10 items/tick; the supply chain must sustain

@@ -8,6 +8,7 @@ use factory_types::{FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId
 #[test]
 fn power_node_add_creates_singleton_network() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();
@@ -28,6 +29,7 @@ fn power_node_add_creates_singleton_network() {
 #[test]
 fn power_nodes_connect_merges_networks() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();
@@ -65,6 +67,7 @@ fn power_nodes_connect_merges_networks() {
 #[test]
 fn power_nodes_disconnect_splits_network() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();
@@ -102,6 +105,7 @@ fn power_nodes_disconnect_splits_network() {
 #[test]
 fn power_nodes_disconnect_without_split() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();
@@ -153,6 +157,7 @@ fn power_nodes_disconnect_without_split() {
 #[test]
 fn power_node_attach_entity() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -187,6 +192,7 @@ fn power_node_attach_entity() {
 #[test]
 fn power_node_detach_entity() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -225,6 +231,7 @@ fn power_node_detach_entity() {
 #[test]
 fn power_node_remove_detaches_entities() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -256,6 +263,7 @@ fn power_node_remove_detaches_entities() {
 #[test]
 fn power_node_remove_with_connections_splits() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create chain: A - B - C
     let node_a = {
@@ -301,6 +309,7 @@ fn power_node_remove_with_connections_splits() {
 #[test]
 fn power_nodes_in_network_query() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();
@@ -344,6 +353,7 @@ fn power_nodes_in_network_query() {
 #[test]
 fn power_node_entity_follows_network_merge() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node_a = {
         let __w = universe.sole_world().unwrap();
@@ -391,6 +401,7 @@ fn power_node_entity_follows_network_merge() {
 #[test]
 fn network_merge_syncs_factory_configs() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create two separate power nodes with different networks
     let node_a = {
@@ -447,6 +458,7 @@ fn network_merge_syncs_factory_configs() {
 #[test]
 fn network_split_syncs_factory_configs() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create three power nodes in a chain: A - B - C
     let node_a = {
@@ -520,6 +532,7 @@ fn network_split_syncs_factory_configs() {
 #[test]
 fn attach_detach_syncs_factory_config() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     let node = {
         let __w = universe.sole_world().unwrap();
@@ -583,6 +596,7 @@ fn attach_detach_syncs_factory_config() {
 fn generator_auto_attaches_during_segment_insertion() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -620,6 +634,7 @@ fn generator_auto_attaches_during_segment_insertion() {
 fn generator_follows_network_merge() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create two separate power nodes
     let node_a = {
@@ -679,6 +694,7 @@ fn generator_follows_network_merge() {
 fn generator_follows_network_split() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
 
     // Create chain: A - B - C
     let node_a = {
@@ -773,6 +789,7 @@ fn reject_power_independent_factory_attachment() {
     use factory_core::power::PowerNodeError;
 
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let node = {
         let __w = universe.sole_world().unwrap();
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

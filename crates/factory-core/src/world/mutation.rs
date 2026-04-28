@@ -7594,6 +7594,7 @@ mod tests {
         use crate::world::Universe;
 
         let mut universe = Universe::new_sequential();
+        universe.add_world(factory_types::WorldCoords::default());
 
         // Power setup
         let power_node = {

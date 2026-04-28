@@ -28,6 +28,7 @@ const WATER: FluidType = 1;
 #[test]
 fn power_topology_detach_marks_factory_dirty() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let world_id = universe.sole_world().unwrap();
@@ -105,6 +106,7 @@ fn power_topology_detach_marks_factory_dirty() {
 #[test]
 fn power_topology_attach_to_equal_satisfaction_network_marks_dirty() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = universe.sole_world().unwrap();
 
@@ -191,6 +193,7 @@ fn power_topology_attach_to_equal_satisfaction_network_marks_dirty() {
 #[test]
 fn fluid_detach_input_marks_factory_dirty() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = universe.sole_world().unwrap();
 
@@ -266,6 +269,7 @@ fn fluid_detach_input_marks_factory_dirty() {
 #[test]
 fn power_topology_remove_node_split_marks_factories_dirty() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = universe.sole_world().unwrap();
 
@@ -370,6 +374,7 @@ fn power_topology_remove_node_split_marks_factories_dirty() {
 #[test]
 fn fluid_attach_input_marks_factory_dirty() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = universe.sole_world().unwrap();
 
@@ -429,6 +434,7 @@ fn fluid_attach_input_marks_factory_dirty() {
 #[test]
 fn fluid_attach_output_marks_factory_dirty() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = universe.sole_world().unwrap();
 

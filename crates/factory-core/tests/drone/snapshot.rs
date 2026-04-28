@@ -204,6 +204,7 @@ fn build_demander_segment(
 #[test]
 fn drone_mid_flight_roundtrip() {
     let mut universe = Universe::new();
+    universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let (power_node_0, power_net_0) = create_segment_power_network(&mut universe);

@@ -418,15 +418,18 @@ impl NetworkedClient {
     /// Constructs a standalone `NetworkedClient` in `Running` state without
     /// going through the networked welcome handshake.
     ///
-    /// This is a test-only shim for exercising client-sidecar behavior
-    /// without a server. It does NOT route mutations through the
-    /// server tick path, so it is NOT appropriate for gameplay. Use
-    /// [`factory_host::ListenHost`] for single-player, which wraps a
-    /// standalone client plus an authoritative `ServerSubsystem` against
-    /// one shared `Universe`.
+    /// Auto-allocates a single starting world at `WorldId(0)` so test
+    /// fixtures can immediately mint segments. This is a **test-only**
+    /// shim for exercising client-sidecar behavior without a server; it
+    /// does NOT route mutations through the server tick path, so it is
+    /// NOT appropriate for gameplay. Use [`factory_host::ListenHost`] for
+    /// single-player, which wraps a standalone client plus an
+    /// authoritative `ServerSubsystem` against one shared `Universe`.
     pub fn new_standalone() -> Self {
+        let mut universe = Universe::new();
+        universe.add_world(factory_types::WorldCoords::default());
         Self {
-            host: factory_core::SimHost::new(Universe::new()),
+            host: factory_core::SimHost::new(universe),
             sim_state: SimState {
                 state: ClientState::Running,
                 pending_segments: Vec::new(),
@@ -1011,7 +1014,12 @@ impl NetworkedClient {
         assigned_segments: Vec<SegmentId>,
         assigned_worlds: Vec<WorldId>,
     ) -> Vec<ClientOutput> {
-        handle_welcome_inner(&mut self.sim_state, assigned_segments, assigned_worlds)
+        handle_welcome_inner(
+            self.host.universe_mut(),
+            &mut self.sim_state,
+            assigned_segments,
+            assigned_worlds,
+        )
     }
 
     fn handle_load_segment(
@@ -1341,11 +1349,19 @@ pub(crate) fn post_tick_sync(
 /// type.
 #[doc(hidden)]
 pub fn handle_welcome_inner(
+    universe: &mut Universe,
     sim_state: &mut SimState,
     assigned_segments: Vec<SegmentId>,
     assigned_worlds: Vec<WorldId>,
 ) -> Vec<ClientOutput> {
     sim_state.pending_segments = assigned_segments;
+    // Mirror the assigned worlds into the local universe with placeholder
+    // coords so subsequent `LoadSegment` inputs have somewhere to land. The
+    // authoritative `UniverseSnapshot` overwrites the universe on receipt,
+    // replacing these placeholders with real coords + state.
+    for &world_id in &assigned_worlds {
+        universe.ensure_world(world_id, factory_types::WorldCoords::default());
+    }
     sim_state.assigned_worlds = assigned_worlds;
     sim_state.state = ClientState::LoadingSegments {
         loaded: 0,
@@ -1368,6 +1384,12 @@ pub fn handle_welcome_inner(
 
 /// Free-fn body of [`NetworkedClient::handle_load_segment`]. Touches
 /// `host` (universe insert) + `sim_state` (pending list / state).
+///
+/// Routes the inserted segment into the first world the welcome assigned to
+/// this client. Multi-world clients should receive segment state via
+/// `ReceiveUniverseSnapshot` (which carries `segment_to_world`); the
+/// `LoadSegment` input is a single-world test convenience and an alternate
+/// entry point for callers that bootstrap segments outside the snapshot path.
 #[doc(hidden)]
 pub fn handle_load_segment_inner(
     host: &mut factory_core::SimHost,
@@ -1375,7 +1397,17 @@ pub fn handle_load_segment_inner(
     segment_id: SegmentId,
     segment: Segment,
 ) -> Vec<ClientOutput> {
-    let world_id = host.universe().sole_world().unwrap();
+    let world_id = match sim_state.assigned_worlds.first().copied() {
+        Some(id) => id,
+        None => {
+            tracing::error!(
+                "LoadSegment for {:?} arrived before ReceiveWelcome populated \
+                 assigned_worlds; dropping",
+                segment_id
+            );
+            return vec![];
+        }
+    };
     if let Err(e) = host
         .universe_mut()
         .insert_segment(world_id, segment_id, segment)
