@@ -200,6 +200,19 @@ fn processor_chain_roundtrip() {
     // Roundtrip.
     let mut restored = snapshot_roundtrip(&universe);
 
+    // Verify the restored universe matches state immediately, before running
+    // forward. Localizes a snapshot-loss bug to "snapshot dropped items"
+    // instead of conflating it with "snapshot was fine but execution
+    // diverged after restore".
+    let restored_items_b = restored
+        .storage_item_count(StorageRef::new(seg_id, StorageId::new(0)))
+        .unwrap();
+    assert_eq!(
+        items_b, restored_items_b,
+        "ITEM_B count must match immediately after roundtrip"
+    );
+    assert_eq!(universe.current_tick(), restored.current_tick());
+
     // Run both 200 more ticks.
     for _ in 0..200 {
         universe.run();
@@ -638,9 +651,29 @@ fn router_round_robin_roundtrip() {
         s0_before + s1_before > 0,
         "router should have distributed items"
     );
+    // RR distribution should land items in BOTH outputs by tick 200 (otherwise
+    // we wouldn't actually be testing a non-zero round-robin index).
+    assert!(
+        s0_before > 0 && s1_before > 0,
+        "Both RR outputs should have items so the round-robin index is \
+         non-trivially non-zero: s0={s0_before}, s1={s1_before}"
+    );
 
     // Roundtrip.
     let mut restored = snapshot_roundtrip(&universe);
+
+    // Verify items in each storage match immediately after restore (before
+    // running forward). Localizes snapshot-loss bugs.
+    assert_eq!(
+        s0_before,
+        restored.storage_item_count(sref0).unwrap(),
+        "Storage 0 item count must match immediately after roundtrip"
+    );
+    assert_eq!(
+        s1_before,
+        restored.storage_item_count(sref1).unwrap(),
+        "Storage 1 item count must match immediately after roundtrip"
+    );
 
     // Run both 300 more ticks.
     for tick in 0..300 {
@@ -785,9 +818,21 @@ fn cyclic_generator_roundtrip() {
         universe.run();
     }
 
+    // Capture state at snapshot time so we can verify the restore preserved
+    // it directly (rather than only catching corruption via post-restore
+    // divergence after running both forward).
+    let items_before = universe.storage_item_count(sref).unwrap();
+
     // Roundtrip.
     let mut restored = snapshot_roundtrip(&universe);
     assert_eq!(universe.current_tick(), restored.current_tick());
+    assert_eq!(
+        items_before,
+        restored.storage_item_count(sref).unwrap(),
+        "Storage item count must match immediately after roundtrip — \
+         snapshot must preserve mid-cycle generator state and resulting \
+         production output exactly"
+    );
 
     // Run both through a full day/night cycle and compare.
     for tick in 0..200 {
