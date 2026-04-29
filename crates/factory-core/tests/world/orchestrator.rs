@@ -267,7 +267,8 @@ fn mutate_segment_adds_factory() {
         0
     );
 
-    // Add a factory via mutation API (source factory: no inputs, produces item_type 1, quantity 2)
+    // Add a factory via mutation API (source factory: no inputs, produces
+    // item_type 1, quantity 2, ticks_per_cycle = 7).
     let result = universe.mutate_segment(segment, |mutation| {
         mutation.add_factory(FactorySpec::simple(
             vec![],
@@ -275,27 +276,52 @@ fn mutate_segment_adds_factory() {
                 item_type: 1,
                 quantity: 2,
             }],
-            1,
+            7,
             1,
             1,
             SlotLimitConfigId(0),
         ));
     });
 
-    assert!(result.is_some());
-    assert!(result.unwrap().is_ok());
+    let commit = result
+        .expect("segment ID should resolve")
+        .expect("commit should succeed");
+    drop(commit);
 
-    // Now has one factory
+    // Verify the committed factory matches what we asked for: count, recipe
+    // outputs, and ticks_per_cycle. A previous version of this test only
+    // asserted result.is_ok() and len()==1, which would silently pass even
+    // if the mutation pipeline applied the wrong recipe.
+    let segment_lock = universe.segment(segment).unwrap();
+    let segment_guard = segment_lock.lock().unwrap();
+    let arrays = segment_guard.factory_arrays();
+    assert_eq!(arrays.len(), 1, "Segment should hold exactly one factory");
+
+    let factory_id = FactoryId::new(0);
     assert_eq!(
-        universe
-            .segment(segment)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .factory_arrays()
-            .len(),
-        1
+        arrays.ticks_per_cycle(factory_id),
+        7,
+        "Committed factory should have the requested ticks_per_cycle"
     );
+    let config = arrays
+        .config(factory_id)
+        .expect("Factory should have a config");
+    let recipe = config
+        .recipe
+        .as_ref()
+        .expect("Factory should have a recipe");
+    assert!(
+        recipe.input_requirements.is_empty(),
+        "Source factory should have no input requirements, got {:?}",
+        recipe.input_requirements
+    );
+    assert_eq!(
+        recipe.output_products.len(),
+        1,
+        "Source factory should have one output product"
+    );
+    assert_eq!(recipe.output_products[0].item_type, 1);
+    assert_eq!(recipe.output_products[0].quantity, 2);
 }
 
 #[test]
