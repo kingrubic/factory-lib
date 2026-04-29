@@ -2468,6 +2468,7 @@ impl Universe {
                 segment.drain_incoming_pickups();
                 segment.drain_incoming_cargo();
                 segment.drain_drone_returns();
+                segment.drain_incoming_demand_expirations();
             }
         }
 

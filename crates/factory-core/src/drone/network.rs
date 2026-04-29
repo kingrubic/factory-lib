@@ -15,7 +15,7 @@ use crate::drone::cache::SupplierCache;
 use crate::drone::config::TransportCostConfig;
 use crate::drone::flight::{FlightArrays, FlightRequest};
 use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
+    CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
 use crate::drone::transport::TransportDistance;
@@ -92,6 +92,9 @@ pub type DroneReturnBatch = Vec<(SegmentId, DroneReturn)>;
 
 /// Batch of dispatch notifications to route to dispatcher segments.
 pub type DispatchNotificationBatch = Vec<(SegmentId, DispatchNotification)>;
+
+/// Batch of demand-expiration notifications to route to demander segments.
+pub type DemandExpiredBatch = Vec<(SegmentId, DemandExpired)>;
 
 /// A network of logistics stations that can exchange items via drones.
 ///
@@ -232,6 +235,39 @@ impl DroneNetwork {
     /// Returns the number of pending demand requests.
     pub fn pending_demand_count(&self) -> usize {
         self.pending_demands.len()
+    }
+
+    /// Drops demands that have aged past `expiry_ticks` without being scheduled
+    /// and returns one `DemandExpired` notification per dropped entry, bucketed
+    /// by the originating segment for routing back to the demander.
+    ///
+    /// Only `pending_demands` entries are considered — once a demand has been
+    /// dispatched (moved to `pending_dispatches`) a flight is in progress and
+    /// will deliver cargo, so the demander must keep its reservation alive.
+    ///
+    /// Run after `schedule_trips` so the latest scheduling pass has had a
+    /// chance to consume the demand. The threshold should be strictly less
+    /// than the segment-side `DEMAND_REQUEST_TIMEOUT` so this network-driven
+    /// path is the primary cancellation mechanism.
+    pub fn expire_old_demands(&mut self, expiry_ticks: Ticks) -> DemandExpiredBatch {
+        let mut expired = DemandExpiredBatch::new();
+        let current = self.current_tick;
+        let net = self.id;
+        self.pending_demands.retain(|&request_id, request| {
+            if current.wrapping_sub(request.tick) > expiry_ticks {
+                expired.push((
+                    request.demander.segment,
+                    DemandExpired {
+                        request_id,
+                        network_id: net,
+                    },
+                ));
+                false
+            } else {
+                true
+            }
+        });
+        expired
     }
 
     /// Schedules trips for pending demands using PULL-first, PUSH-fallback strategy.
@@ -530,10 +566,16 @@ impl DroneNetwork {
     /// When a segment cannot execute a dispatch (no drone or insufficient energy),
     /// it sends a DispatchFailure back to the network. This method moves the
     /// original demand back to pending_demands for the next scheduling cycle.
+    ///
+    /// The re-queued demand's `tick` is reset to the current network tick so
+    /// `expire_old_demands` gives this fresh scheduling attempt a full
+    /// `NETWORK_DEMAND_EXPIRY_TICKS` window. The segment-side
+    /// `DEMAND_REQUEST_TIMEOUT` safety net still bounds total request
+    /// lifetime (`pending_requests` retain in `mod.rs`).
     pub fn handle_dispatch_failures(&mut self, failures: &[DispatchFailure]) {
         for failure in failures {
-            if let Some(demand) = self.pending_dispatches.remove(&failure.request_id) {
-                // Move back to pending_demands for re-scheduling
+            if let Some(mut demand) = self.pending_dispatches.remove(&failure.request_id) {
+                demand.tick = self.current_tick;
                 self.pending_demands.insert(demand.request_id, demand);
             }
         }
@@ -604,7 +646,7 @@ impl DroneNetwork {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drone::messages::CapacityUpdate;
+    use crate::drone::messages::{CapacityUpdate, DispatchFailureReason};
     use factory_types::{
         GlobalPosition, ItemType, RequestId, StationId, StationRef, TransportMode,
     };
@@ -1417,5 +1459,189 @@ mod tests {
 
         // pending_dispatches should now be empty (cleaned up on delivery)
         assert_eq!(network.pending_dispatches.len(), 0);
+    }
+
+    /// gh #68: when a demand can't be matched (no supplier capacity in cache)
+    /// it must age out of `pending_demands` and surface a `DemandExpired`
+    /// notification so the originating segment can release its slot
+    /// reservation. Without this, segment-side `pending_requests` entries
+    /// hit the `DEMAND_REQUEST_TIMEOUT` safety net unnecessarily.
+    #[test]
+    fn expire_old_demands_drops_unschedulable_and_notifies_segment() {
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+        let demander_segment = factory_types::SegmentId::new(7, 0);
+
+        // No supplier ingested → demand cannot be scheduled.
+        let request_id = RequestId::new(7, 0, 0);
+        let demand = DemandRequest {
+            request_id,
+            demander: StationRef {
+                segment: demander_segment,
+                local: StationId::new(0),
+            },
+            item_type: 42,
+            quantity: 10,
+            has_available_local_drone: true,
+            available_energy: 10000,
+            tick: 0,
+            ..base_demand_request()
+        };
+        network.ingest_demand_requests(&[demand]);
+        assert_eq!(network.pending_demand_count(), 1);
+
+        // Advance one schedule pass — no supplier, demand stays.
+        let cost_config = test_cost_config();
+        let _ = network.schedule_trips(&cost_config);
+        assert_eq!(network.pending_demand_count(), 1);
+
+        // Below threshold: not expired.
+        network.set_tick(50);
+        let expired = network.expire_old_demands(100);
+        assert!(expired.is_empty());
+        assert_eq!(network.pending_demand_count(), 1);
+
+        // Past threshold: expires and routes to demander's segment.
+        network.set_tick(150);
+        let expired = network.expire_old_demands(100);
+        assert_eq!(expired.len(), 1);
+        let (segment_id, msg) = &expired[0];
+        assert_eq!(*segment_id, demander_segment);
+        assert_eq!(msg.request_id, request_id);
+        assert_eq!(msg.network_id, DroneNetworkId(0));
+        assert_eq!(network.pending_demand_count(), 0);
+    }
+
+    /// `pending_dispatches` must NOT be touched by network-side expiry — once
+    /// a demand has been moved into `pending_dispatches`, a flight is in
+    /// progress and the segment is waiting for `CargoDelivery`, not
+    /// `DemandExpired`.
+    #[test]
+    fn expire_old_demands_does_not_touch_pending_dispatches() {
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: StationId::new(1),
+        };
+        network.ingest_capacity_updates(&[make_capacity_update(
+            supplier,
+            StationSlotId(0),
+            42,
+            100,
+            GlobalPosition::at_origin(10, 0),
+            0,
+        )]);
+
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: StationId::new(0),
+        };
+        network.ingest_demand_requests(&[DemandRequest {
+            request_id: RequestId::new(0, 0, 1),
+            demander,
+            item_type: 42,
+            quantity: 10,
+            has_available_local_drone: true,
+            available_energy: 10000,
+            ..base_demand_request()
+        }]);
+
+        let _ = network.schedule_trips(&cost_config);
+        // Now the demand has been moved to `pending_dispatches`.
+        assert_eq!(network.pending_demand_count(), 0);
+        assert_eq!(network.pending_dispatches.len(), 1);
+
+        network.set_tick(1000);
+        let expired = network.expire_old_demands(100);
+        assert!(expired.is_empty());
+        assert_eq!(network.pending_dispatches.len(), 1);
+    }
+
+    /// A demand that bounces through `DispatchFailure` (re-queue from
+    /// `pending_dispatches` back into `pending_demands`) must get its expiry
+    /// clock reset on each fresh attempt — otherwise a long stretch in
+    /// `pending_dispatches` would leave the demand effectively expired the
+    /// instant it lands back in `pending_demands`.
+    #[test]
+    fn dispatch_failure_requeue_resets_expiry_clock() {
+        let cost_config = test_cost_config();
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: StationId::new(1),
+        };
+        network.ingest_capacity_updates(&[make_capacity_update(
+            supplier,
+            StationSlotId(0),
+            42,
+            100,
+            GlobalPosition::at_origin(10, 0),
+            0,
+        )]);
+
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(0, 0),
+            local: StationId::new(0),
+        };
+        let request_id = RequestId::new(0, 0, 1);
+        network.ingest_demand_requests(&[DemandRequest {
+            request_id,
+            demander,
+            item_type: 42,
+            quantity: 10,
+            has_available_local_drone: true,
+            available_energy: 10000,
+            tick: 0,
+            ..base_demand_request()
+        }]);
+
+        // Schedule succeeds and moves the demand into `pending_dispatches`.
+        let (dispatches, _) = network.schedule_trips(&cost_config);
+        assert_eq!(dispatches.len(), 1);
+        assert_eq!(network.pending_dispatches.len(), 1);
+
+        // Long stretch in `pending_dispatches`, then dispatcher reports
+        // failure. Re-queue must stamp the demand with the *current* tick,
+        // not the original `tick: 0`.
+        network.set_tick(500);
+        network.handle_dispatch_failures(&[DispatchFailure {
+            request_id,
+            network_id: DroneNetworkId(0),
+            reason: DispatchFailureReason::NoDroneAvailable,
+        }]);
+        assert_eq!(network.pending_demand_count(), 1);
+        assert_eq!(network.pending_dispatches.len(), 0);
+
+        // Drop the supplier from the cache (zero-capacity update evicts it,
+        // see SupplierCache::apply_updates) so the next schedule_trips pass
+        // can't immediately re-match the re-queued demand. The demand should
+        // then sit in `pending_demands` for the full expiry window measured
+        // from the re-queue tick (500), not the original submission (0).
+        network.ingest_capacity_updates(&[make_capacity_update(
+            supplier,
+            StationSlotId(0),
+            42,
+            0,
+            GlobalPosition::at_origin(10, 0),
+            500,
+        )]);
+        let _ = network.schedule_trips(&cost_config);
+        assert_eq!(network.pending_demand_count(), 1);
+
+        // 99 ticks past re-queue: still alive (would be ancient if we used
+        // the original submission tick).
+        network.set_tick(599);
+        let expired = network.expire_old_demands(100);
+        assert!(expired.is_empty(), "demand expired one tick too early");
+        assert_eq!(network.pending_demand_count(), 1);
+
+        // 101 ticks past re-queue: now genuinely aged out.
+        network.set_tick(601);
+        let expired = network.expire_old_demands(100);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].1.request_id, request_id);
+        assert_eq!(network.pending_demand_count(), 0);
     }
 }

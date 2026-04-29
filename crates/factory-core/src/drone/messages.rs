@@ -157,6 +157,41 @@ pub enum DispatchFailureReason {
 }
 
 // =============================================================================
+// Demand Expired (Network → Demander Segment)
+// =============================================================================
+
+/// Network informs a demander segment that a `DemandRequest` has been
+/// dropped from `pending_demands` without being scheduled.
+///
+/// Emitted when a request has aged past the network's expiry threshold
+/// without any supplier being matched (typically: supplier slot empty,
+/// supplier offline, or item unavailable on the network). The originating
+/// segment uses this to drop its `pending_requests` entry and release the
+/// slot's incoming reservation so the station can re-issue when items can
+/// flow again.
+///
+/// This is the network → segment counterpart to the segment-side timeout
+/// sweep in `mod.rs`, and is the primary cancellation path. The segment's
+/// own timeout sweep (`DEMAND_REQUEST_TIMEOUT`) is a strictly later safety
+/// net for true pipeline message loss.
+///
+/// Unlike `CargoDelivery` / `CargoPickup` / `DroneReturn` /
+/// `DispatchNotification`, this message intentionally carries no
+/// `StationRef`: a `RequestId` is uniquely identifying on its own, and the
+/// orchestrator's `expire_old_demands` already buckets each entry by the
+/// originating `SegmentId` (read from `pending_demands[id].demander.segment`)
+/// before pushing to that segment's queue. Consequently
+/// `drain_incoming_demand_expirations` does not need the defensive
+/// "drop messages routed to the wrong segment" filter that its peers run.
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct DemandExpired {
+    /// The request that was dropped without dispatch.
+    pub request_id: RequestId,
+    /// Drone network the request was submitted to.
+    pub network_id: DroneNetworkId,
+}
+
+// =============================================================================
 // Cargo Pickup (Network → Supplier Segment)
 // =============================================================================
 

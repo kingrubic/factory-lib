@@ -6,9 +6,10 @@
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
 use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
+    CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
+use crate::drone::network::DemandExpiredBatch;
 use factory_types::{DroneNetworkId, SegmentId, Ticks};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
@@ -45,6 +46,8 @@ pub(super) struct NetworkOutputs {
     pub returns: Vec<(SegmentId, DroneReturn)>,
     /// Dispatch notifications from networks to route to dispatcher segments.
     pub dispatches: Vec<(SegmentId, DispatchNotification)>,
+    /// Demand expirations from networks to route to originating segments.
+    pub demand_expirations: DemandExpiredBatch,
 }
 
 impl Universe {
@@ -125,6 +128,12 @@ impl Universe {
 
             let mut network = network_arc.lock().expect("lock poisoned");
 
+            // Sync the network's tick with the Universe so age-based logic
+            // (`expire_old_demands`, `ingest_capacity_updates`,
+            // `invalidate_stale_cache`) compares against a real time
+            // reference instead of the construction-time 0.
+            network.set_tick(current_tick);
+
             // Handle dispatch failures from previous tick - re-schedule failed demands
             network.handle_dispatch_failures(&network_failures);
 
@@ -139,6 +148,15 @@ impl Universe {
             let (dispatches, new_pickups) = network.schedule_trips(cost_config);
             outputs.dispatches.extend(dispatches);
             outputs.pickups.extend(new_pickups);
+
+            // Drop pending demands that aged past the network expiry and route a
+            // DemandExpired back to each originating segment so it can release
+            // the slot reservation. Threshold must be < segment-side
+            // DEMAND_REQUEST_TIMEOUT so this path fires before the segment's
+            // safety-net sweep.
+            outputs
+                .demand_expirations
+                .extend(network.expire_old_demands(crate::drone::NETWORK_DEMAND_EXPIRY_TICKS));
 
             // Advance flights and collect deliveries/returns
             let (cargo_deliveries, drone_returns) = network.advance_flights(current_tick);
@@ -187,6 +205,13 @@ impl Universe {
                 .dispatches
                 .push(dispatch);
         }
+        for (segment_id, expired) in outputs.demand_expirations {
+            per_segment
+                .entry(segment_id)
+                .or_default()
+                .demand_expirations
+                .push(expired);
+        }
 
         for (segment_id, inbox) in per_segment {
             let Some(segment_arc) = self.segment_arc(segment_id) else {
@@ -205,6 +230,9 @@ impl Universe {
             }
             for d in inbox.dispatches {
                 queues.push_dispatch(d);
+            }
+            for e in inbox.demand_expirations {
+                queues.push_demand_expiration(e);
             }
         }
 
@@ -240,4 +268,5 @@ struct SegmentInbox {
     cargo: Vec<CargoDelivery>,
     returns: Vec<DroneReturn>,
     dispatches: Vec<DispatchNotification>,
+    demand_expirations: Vec<DemandExpired>,
 }

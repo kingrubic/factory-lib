@@ -7,7 +7,7 @@
 
 use crate::drone::cache::SupplierCache;
 use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
+    CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
     DispatchNotification, DroneReturn,
 };
 use factory_types::{PowerConsumerId, RequestId, SegmentId, StationId, StationSlotId, Ticks};
@@ -79,6 +79,11 @@ pub struct DroneQueues {
     /// Dispatch notifications (read buffer - segments read here).
     incoming_dispatches_read: Vec<DispatchNotification>,
 
+    /// Demand expirations from network (write buffer - networks write here).
+    incoming_demand_expirations_write: Vec<DemandExpired>,
+    /// Demand expirations from network (read buffer - segments read here).
+    incoming_demand_expirations_read: Vec<DemandExpired>,
+
     /// Local supplier cache (updated from network broadcasts).
     supplier_cache: SupplierCache,
     /// Ticks until next capacity broadcast.
@@ -113,6 +118,8 @@ impl PartialEq for DroneQueues {
             && self.incoming_drone_returns_read == other.incoming_drone_returns_read
             && self.incoming_dispatches_write == other.incoming_dispatches_write
             && self.incoming_dispatches_read == other.incoming_dispatches_read
+            && self.incoming_demand_expirations_write == other.incoming_demand_expirations_write
+            && self.incoming_demand_expirations_read == other.incoming_demand_expirations_read
             && self.supplier_cache == other.supplier_cache
             && self.capacity_broadcast_countdown == other.capacity_broadcast_countdown
     }
@@ -135,6 +142,8 @@ impl Default for DroneQueues {
             incoming_drone_returns_read: Vec::new(),
             incoming_dispatches_write: Vec::new(),
             incoming_dispatches_read: Vec::new(),
+            incoming_demand_expirations_write: Vec::new(),
+            incoming_demand_expirations_read: Vec::new(),
             supplier_cache: SupplierCache::default(),
             capacity_broadcast_countdown: CAPACITY_BROADCAST_INTERVAL,
             segment_index: 0,
@@ -240,6 +249,18 @@ impl DroneQueues {
         self.incoming_dispatches_read.drain(..)
     }
 
+    /// Pushes an incoming demand expiration to the write buffer (called at barrier).
+    pub fn push_demand_expiration(&mut self, expired: DemandExpired) {
+        self.incoming_demand_expirations_write.push(expired);
+    }
+
+    /// Drains all incoming demand expirations from the read buffer (called by segment).
+    pub fn drain_incoming_demand_expirations(
+        &mut self,
+    ) -> impl Iterator<Item = DemandExpired> + '_ {
+        self.incoming_demand_expirations_read.drain(..)
+    }
+
     // === Sync barrier: swap all buffers ===
 
     /// Returns a copy of outgoing capacity updates (for broadcasting to all segment caches).
@@ -281,6 +302,10 @@ impl DroneQueues {
         std::mem::swap(
             &mut self.incoming_dispatches_write,
             &mut self.incoming_dispatches_read,
+        );
+        std::mem::swap(
+            &mut self.incoming_demand_expirations_write,
+            &mut self.incoming_demand_expirations_read,
         );
     }
 

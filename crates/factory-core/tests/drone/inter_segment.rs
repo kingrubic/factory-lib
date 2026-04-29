@@ -2338,10 +2338,11 @@ fn global_fixed_travel_time() {
     );
     let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
-    // Run just enough ticks for global travel + some scheduling overhead
-    // Global is 5 ticks one way = 10 ticks round trip
-    // Add ~30 ticks for scheduling and capacity broadcast
-    for _ in 0..40 {
+    // Default `TransportCostConfig` gives `global_static_ticks = 30` (one
+    // way), so a round trip is 60 ticks. Add ~20 ticks for capacity
+    // broadcast (CAPACITY_BROADCAST_INTERVAL = 10) + demand request +
+    // dispatch + segment-side delivery processing.
+    for _ in 0..80 {
         universe.run();
     }
 

@@ -1,0 +1,333 @@
+//! Universe-level `state_hash` determinism regression tests for gh #68.
+//!
+//! These tests cover the orchestrator's drone-merge phase
+//! (`drone_coord::collect_pending_from_segments`, `SupplierCache::find_supplier*`,
+//! `DroneNetwork::schedule_pull/push_trips`, network-side
+//! `expire_old_demands`) and the multi-segment fluid path, both of which
+//! are invisible to the single-segment determinism tests in
+//! `tests/execution/determinism.rs`.
+//!
+//! Hashes are sampled every tick — matching the existing
+//! `world_state_hash_determinism_*` pattern at
+//! `tests/execution/determinism.rs:419-431` — to pinpoint divergence to
+//! the exact offending tick.
+
+use super::super::common::{TEST_CFG, build_drone_demander_segment, build_drone_supplier_segment};
+use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::Universe;
+use factory_types::{
+    CompactPower, FactoryId, FactoryRef, FluidType, GlobalPosition, ItemType, Power,
+    PowerNetworkRef, PowerNodeRef, SegmentId,
+};
+
+const ITEM: ItemType = 1;
+const SUPPLIER_GEN_POWER: CompactPower = 500;
+const DEMANDER_GEN_POWER: CompactPower = 500;
+const SUPPLIER_INITIAL_ITEMS: u16 = 50;
+
+const FLUID_TICK_COUNT: u32 = 500;
+const DRONE_TICK_COUNT: u32 = 500;
+const REPRO_TICK_COUNT: u32 = 300;
+
+const WATER: FluidType = 1;
+const FLUID_SEGMENT_COUNT: u8 = 3;
+const FLUID_GEN_POWER: Power = 10_000;
+const FLUID_VPC: u16 = 100;
+const FLUID_TPC: u16 = 10;
+const FLUID_FACTORY_POWER: Power = 100;
+
+// =========================================================================
+// Drone — multi-segment + drone-merge phase determinism (gh #68)
+// =========================================================================
+
+/// Builds a 1-supplier:2-demander Universe on a single drone network.
+///
+/// Topology mirrors `tests/world/complex_integration.rs:54-251` but adds a
+/// second demander on the same network — the same shape that previously
+/// triggered the `drone/mod.rs` timeout panic before the network-side
+/// `expire_old_demands` path landed. Three independent power networks
+/// ensure orchestrator Phase 1 iterates more than one `PowerNetwork` and
+/// serializes them deterministically into the snapshot.
+fn build_drone_universe(thread_count: usize) -> Universe {
+    let mut universe = if thread_count == 1 {
+        Universe::new_sequential()
+    } else {
+        Universe::new_with_threads(thread_count)
+    };
+    let world = universe.add_world(factory_types::WorldCoords::default());
+    let cfg = TEST_CFG;
+    // Ensure TEST_CFG slot at index 0 is registered.
+    let _ = universe.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
+
+    let (power_node_supplier, power_net_supplier) =
+        add_power_network(&mut universe, world, SUPPLIER_GEN_POWER);
+    let (_node_a, power_net_a) = add_power_network(&mut universe, world, DEMANDER_GEN_POWER);
+    let (_node_b, power_net_b) = add_power_network(&mut universe, world, DEMANDER_GEN_POWER);
+
+    let drone_net = universe.add_drone_network();
+
+    let supplier = build_drone_supplier_segment(
+        SegmentId::new(0, 0),
+        power_node_supplier,
+        power_net_supplier,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(0, 0),
+        SUPPLIER_INITIAL_ITEMS,
+        cfg,
+    );
+    universe.add_segment(world, supplier).unwrap();
+
+    let demander_a = build_drone_demander_segment(
+        SegmentId::new(1, 0),
+        power_net_a,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(30, 0),
+        cfg,
+    );
+    universe.add_segment(world, demander_a).unwrap();
+
+    let demander_b = build_drone_demander_segment(
+        SegmentId::new(2, 0),
+        power_net_b,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(-30, 0),
+        cfg,
+    );
+    universe.add_segment(world, demander_b).unwrap();
+
+    universe
+}
+
+fn add_power_network(
+    universe: &mut Universe,
+    world_id: factory_types::WorldId,
+    power: CompactPower,
+) -> (PowerNodeRef, PowerNetworkRef) {
+    let node_ref = factory_types::PowerNodeRef::new(
+        world_id,
+        universe.world_mut(world_id).unwrap().add_power_node(),
+    );
+    let net_ref = universe
+        .network_for_node(node_ref)
+        .expect("power node should have network");
+    let mut world = universe.world_mut(world_id).unwrap();
+    let generator = world.add_passive_generator(power);
+    world
+        .attach_passive_generator(generator, node_ref)
+        .expect("node should exist");
+    (node_ref, net_ref)
+}
+
+fn run_drone_state_hash_determinism(thread_count: usize) {
+    let mut a = build_drone_universe(thread_count);
+    let mut b = build_drone_universe(thread_count);
+
+    assert_eq!(
+        a.state_hash(),
+        b.state_hash(),
+        "initial state_hash differs (threads={thread_count})"
+    );
+
+    for tick in 0..DRONE_TICK_COUNT {
+        a.run();
+        b.run();
+        let ha = a.state_hash();
+        let hb = b.state_hash();
+        assert_eq!(
+            ha, hb,
+            "state_hash diverged at tick {tick} (threads={thread_count}): {ha:016x} vs {hb:016x}",
+        );
+    }
+}
+
+/// Two identical Universes with multi-segment + drone-network traffic must
+/// produce the same `state_hash` every tick under sequential execution.
+#[test]
+fn world_state_hash_drone_determinism_sequential() {
+    run_drone_state_hash_determinism(1);
+}
+
+/// Parallel variant — verifies the orchestrator's drone-merge phases and the
+/// per-worker segment partitioning don't introduce non-deterministic state
+/// ordering visible in the canonical `UniverseSnapshot`.
+#[test]
+fn world_state_hash_drone_determinism_parallel() {
+    run_drone_state_hash_determinism(4);
+}
+
+/// Reproduces the gh #68 panic shape: 1 supplier seeded with finite items,
+/// 2 demanders pulling from it. Once the supplier slot drains, demander B's
+/// request can never match; the network-side `expire_old_demands` path
+/// must release the segment-side reservation cleanly so the simulation
+/// keeps running for at least 300 ticks without panicking.
+#[test]
+fn gh68_repro_two_demanders_one_supplier() {
+    let mut universe = build_drone_universe(1);
+    for _ in 0..REPRO_TICK_COUNT {
+        universe.run();
+    }
+    // No-op call — proves `state_hash` is reachable on the post-run universe.
+    let _ = universe.state_hash();
+}
+
+/// Sanity check: `state_hash` must observe drone-pipeline state, otherwise
+/// the determinism tests above would silently pass on a regression that
+/// only diverges in `pending_requests`, `supplier_cache`, or in-flight
+/// trips. Mirrors `world_state_hash_detects_mutation` at
+/// `tests/execution/determinism.rs:463-476`, but for the drone universe
+/// where one tick exercises the drone-merge path.
+#[test]
+fn world_state_hash_detects_drone_mutation() {
+    let mut a = build_drone_universe(1);
+    let b = build_drone_universe(1);
+
+    assert_eq!(a.state_hash(), b.state_hash());
+    a.run();
+    assert_ne!(
+        a.state_hash(),
+        b.state_hash(),
+        "state_hash failed to observe drone-state divergence after a single tick"
+    );
+}
+
+/// Catches the original `expire_old_demands` regression where the
+/// orchestrator never advanced `DroneNetwork::current_tick`, leaving age
+/// arithmetic to compare `request.tick > 0` against a frozen `0` and
+/// either keep demands forever (`request.tick == 0`) or expire them
+/// instantly (`request.tick > 0`). Both bug directions are observable as
+/// a stuck `DroneNetwork::current_tick`.
+///
+/// The network's tick is set at the *start* of each universe tick (in
+/// `run_drone_networks_with_pending`, before `Universe::current_tick` is
+/// incremented), so after a run the network's tick lags the universe's
+/// by exactly 1. The assertion here pins both pieces — and any drift to
+/// "always 0" is immediately visible as a much larger gap.
+#[test]
+fn drone_network_current_tick_advances_with_universe() {
+    let mut universe = build_drone_universe(1);
+    let network_arc = universe
+        .drone_networks_iter()
+        .next()
+        .map(|(_id, arc)| arc.clone())
+        .expect("drone universe should have at least one network");
+    const TICKS: u32 = 10;
+    for _ in 0..TICKS {
+        universe.run();
+    }
+    let universe_tick = universe.current_tick();
+    let network_tick = network_arc
+        .lock()
+        .expect("network lock poisoned")
+        .current_tick();
+    assert_eq!(universe_tick, TICKS, "universe ticked the expected count");
+    assert_eq!(
+        network_tick,
+        universe_tick - 1,
+        "DroneNetwork::current_tick must track Universe::current_tick \
+         (set at start of tick, lags by one after run() returns) so \
+         age-based logic (expire_old_demands, supplier_cache TTL) sees real time"
+    );
+}
+
+// =========================================================================
+// Fluid — multi-segment intra-segment fluid networks under parallel pool
+// =========================================================================
+
+/// Builds a Universe with `FLUID_SEGMENT_COUNT` independent fluid-consuming
+/// factories, each on its own segment with its own (segment-local) fluid
+/// network. Three segments give the 4-thread parallel pool real work to
+/// interleave.
+///
+/// Modeled on `tests/world/fluid.rs:fluid_consumer_consumes_each_cycle_start`.
+fn build_fluid_universe(thread_count: usize) -> Universe {
+    let mut universe = if thread_count == 1 {
+        Universe::new_sequential()
+    } else {
+        Universe::new_with_threads(thread_count)
+    };
+    let world = universe.add_world(factory_types::WorldCoords::default());
+
+    let power_node = factory_types::PowerNodeRef::new(
+        world,
+        universe.world_mut(world).unwrap().add_power_node(),
+    );
+    let _gen = universe
+        .world_mut(world)
+        .unwrap()
+        .add_passive_generator(FLUID_GEN_POWER as CompactPower);
+    universe
+        .world_mut(world)
+        .unwrap()
+        .attach_passive_generator(_gen, power_node)
+        .unwrap();
+
+    let cfg = universe.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
+
+    for _ in 0..FLUID_SEGMENT_COUNT {
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::source(ITEM, 1, FLUID_TPC)
+                    .with_power_consumer(power_node, FLUID_FACTORY_POWER)
+                    .with_fluid_input(WATER, FLUID_VPC, 500),
+            )
+            .storage(10_000, cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_for_world(&universe, world);
+
+        let segment_id = universe.add_segment(world, segment).unwrap();
+        let fluid_net = universe.add_fluid_network(segment_id).unwrap();
+        universe
+            .add_passive_production_to_network(fluid_net, 500)
+            .unwrap();
+        universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+        universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+        universe
+            .attach_fluid_input_to_network(
+                FactoryRef::new(segment_id, FactoryId::new(0)),
+                0,
+                fluid_net,
+            )
+            .unwrap();
+    }
+
+    universe
+}
+
+fn run_fluid_state_hash_determinism(thread_count: usize) {
+    let mut a = build_fluid_universe(thread_count);
+    let mut b = build_fluid_universe(thread_count);
+
+    assert_eq!(
+        a.state_hash(),
+        b.state_hash(),
+        "initial state_hash differs (threads={thread_count})"
+    );
+
+    for tick in 0..FLUID_TICK_COUNT {
+        a.run();
+        b.run();
+        let ha = a.state_hash();
+        let hb = b.state_hash();
+        assert_eq!(
+            ha, hb,
+            "state_hash diverged at tick {tick} (threads={thread_count}): {ha:016x} vs {hb:016x}",
+        );
+    }
+}
+
+/// Multi-segment fluid Universe under sequential execution.
+#[test]
+fn world_state_hash_fluid_determinism_sequential() {
+    run_fluid_state_hash_determinism(1);
+}
+
+/// Multi-segment fluid Universe under the 4-worker parallel pool. Catches
+/// any per-worker fluid-network ordering non-determinism that would slip
+/// past the single-segment test.
+#[test]
+fn world_state_hash_fluid_determinism_parallel() {
+    run_fluid_state_hash_determinism(4);
+}

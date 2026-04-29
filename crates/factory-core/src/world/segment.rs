@@ -1220,6 +1220,11 @@ impl Segment {
             .drain_incoming_dispatches(self.id, &mut self.power_buffers);
     }
 
+    /// Processes demand-expiration notifications from drone networks.
+    pub fn drain_incoming_demand_expirations(&mut self) {
+        self.drone_state.drain_incoming_demand_expirations();
+    }
+
     /// Generates demand requests for all demanding stations.
     pub fn generate_demand_requests(
         &mut self,

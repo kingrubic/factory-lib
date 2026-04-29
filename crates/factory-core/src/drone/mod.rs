@@ -169,8 +169,8 @@ pub use flight::{
     DroneFlightState, FlightArrays, FlightRequest, GlobalOutboundFlight, ObservedFlightState,
 };
 pub use messages::{
-    CapacityUpdate, CargoDelivery, DemandRequest, DispatchFailure, DispatchFailureReason,
-    DispatchNotification, DroneReturn,
+    CapacityUpdate, CargoDelivery, DemandExpired, DemandRequest, DispatchFailure,
+    DispatchFailureReason, DispatchNotification, DroneReturn,
 };
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
@@ -186,8 +186,25 @@ struct DemandSlotInfo {
     max_batch_size: u16,
 }
 
+/// Network-side expiry for un-schedulable `pending_demands`. After this many
+/// ticks without being matched to a supplier, the network drops the demand
+/// and emits a `DemandExpired` notification back to the originating segment.
+///
+/// Sized to ~10 × [`queues::CAPACITY_BROADCAST_INTERVAL`] (10 ticks), so the
+/// network sees ~10 capacity-broadcast cycles from every supplier before
+/// declaring a demand un-matchable.
+///
+/// Strictly less than [`DEMAND_REQUEST_TIMEOUT`]: the segment-side sweep is
+/// the safety net for true pipeline message loss, while this network-driven
+/// path handles the common "no supplier with capacity" case.
+pub const NETWORK_DEMAND_EXPIRY_TICKS: Ticks = 100;
+
 /// Timeout for pending demand requests. If a request hasn't been fulfilled
 /// after this many ticks, the reservation is cleared to prevent leaks.
+///
+/// Under normal operation [`NETWORK_DEMAND_EXPIRY_TICKS`] fires earlier and
+/// the network → segment `DemandExpired` path clears the reservation. This
+/// segment-side sweep is reserved for true pipeline message loss.
 pub const DEMAND_REQUEST_TIMEOUT: Ticks = 200;
 
 /// Ticks between timed retries for sub-threshold demand (space > 0 but < min_batch).
@@ -331,6 +348,29 @@ impl SegmentDroneState {
         }
     }
 
+    /// Processes demand-expiration notifications from drone networks.
+    ///
+    /// Called early in each tick — before `generate_demand_requests` — so the
+    /// reservation released by an expired request becomes available again on
+    /// the same tick the station re-evaluates its demand. Handles the common
+    /// "no supplier with capacity" case so the segment-side
+    /// `DEMAND_REQUEST_TIMEOUT` sweep stays a true safety net for pipeline
+    /// message loss.
+    pub fn drain_incoming_demand_expirations(&mut self) {
+        for expired in self.drone_queues.drain_incoming_demand_expirations() {
+            let Some(pending) = self.pending_requests.remove(&expired.request_id) else {
+                continue;
+            };
+            self.station_arrays.slot_clear_incoming_reservation(
+                pending.station_id,
+                pending.slot_id,
+                pending.reserved_quantity,
+            );
+            // Wake so the station re-evaluates demand once cache shows supply.
+            self.station_arrays.wake(pending.station_id, None);
+        }
+    }
+
     /// Processes cargo pickup notifications from the drone network.
     ///
     /// Called at the start of each tick to remove items from supplier stations
@@ -471,14 +511,23 @@ impl SegmentDroneState {
             TransportCostConfigId,
         >,
     ) {
-        // Sweep stale pending requests to prevent reservation leaks.
-        // Wake affected stations so they can re-request on this tick.
+        // Sweep stale pending requests to prevent reservation leaks. The
+        // primary cancellation path is the network → segment `DemandExpired`
+        // route processed in `drain_incoming_demand_expirations`; that path
+        // fires at `NETWORK_DEMAND_EXPIRY_TICKS`, well before this safety-net
+        // threshold. If we land here it means the network either never
+        // received the original `DemandRequest` or the `DemandExpired`
+        // notification was dropped on the way back — both genuine
+        // pipeline-message-loss bugs worth surfacing in debug builds.
+        // Production cleanup still runs so the station can recover.
         let station_arrays = &mut self.station_arrays;
         self.pending_requests.retain(|request_id, pr| {
             if current_tick.wrapping_sub(pr.submitted_at) > DEMAND_REQUEST_TIMEOUT {
                 debug_assert!(
                     false,
-                    "demand request {request_id:?} timed out after {} ticks — possible pipeline message loss",
+                    "demand request {request_id:?} hit safety-net timeout after {} ticks — \
+                     network-side DemandExpired path failed to deliver (DemandRequest lost or \
+                     DemandExpired dropped en route to segment)",
                     current_tick.wrapping_sub(pr.submitted_at)
                 );
                 station_arrays.slot_clear_incoming_reservation(
