@@ -2459,9 +2459,13 @@ fn zero_capacity_producer_buffer_blocks_output() {
 // Test Coverage Gap: Fluid Brownout Integration
 // =========================================================================
 
-/// When consumption exceeds production with no pool, factory throughput
-/// should be proportionally reduced (brownout). A factory on a 50%
-/// brownout network should produce roughly half the items.
+/// When consumption exceeds production with no pool, factory throughput is
+/// reduced (brownout). The factory's 500 mB consumer buffer absorbs the
+/// shortfall while it has fluid, so a 50% network satisfaction does NOT
+/// translate to 50% factory throughput — it lands closer to 0.65–0.70 of
+/// control. Pinning the measured ratio (~0.67) catches both regressions
+/// (ratio → 1.0, brownout disabled) and over-correction (ratio → 0,
+/// factory stalls).
 #[test]
 fn fluid_brownout_reduces_factory_throughput() {
     let tpc: u16 = 10;
@@ -2580,12 +2584,17 @@ fn fluid_brownout_reduces_factory_throughput() {
         brownout_items > 0,
         "Brownout factory should still produce some items"
     );
-    // With half the passive production, satisfaction drops to ~50% during mid-cycle
-    // (when factory reports consumption_online). This slows buffer fill rate,
-    // meaning the factory takes longer between cycles → fewer items.
+    // Bound the brownout/control ratio in [0.55, 0.75]. Measured value with
+    // the documented setup is ~0.67 (control 98, brownout 66). The window
+    // catches:
+    //   - ratio → 1.0: brownout path is no-op (regression)
+    //   - ratio → 0: factory stalls entirely under partial satisfaction
+    //   - drift outside [0.55, 0.75]: buffer-dynamics or cycle-timing change
+    let ratio = brownout_items as f64 / control_items as f64;
     assert!(
-        brownout_items < control_items,
-        "Brownout factory should produce fewer items than control: brownout={brownout_items}, control={control_items}"
+        (0.55..=0.75).contains(&ratio),
+        "Brownout/control throughput ratio should be ≈ 0.67, got \
+         brownout={brownout_items}, control={control_items}, ratio={ratio:.3}"
     );
 }
 
