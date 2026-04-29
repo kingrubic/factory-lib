@@ -394,9 +394,10 @@ fn drone_transfers_items_between_segments() {
     );
     let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
-    // Run universe for enough ticks to allow drone transfers
-    // Drone speed=10, distance=50, so ~5 ticks one way, ~10 round trip
-    // Plus capacity broadcast interval (~10 ticks) + scheduling + flight
+    // Run universe for enough ticks to allow drone transfers.
+    // Default config: local_static_ticks=30, local_distance_per_tick=10.
+    // Distance 50: 30 + ceil(50/10) = 35 ticks one-way, 70 round-trip.
+    // Plus capacity broadcast interval (~10 ticks) + scheduling overhead.
     for _ in 0..100 {
         universe.run();
     }
@@ -809,7 +810,7 @@ fn flight_timing_verification() {
     );
     let seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
-    // Segment 1: Demander at distance 50 (5 ticks at speed 10)
+    // Segment 1: Demander at distance 50 (35 ticks one-way w/ default config)
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
@@ -819,10 +820,10 @@ fn flight_timing_verification() {
     );
     let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
-    // Distance = 50, Speed = 10 → travel time = 5 ticks
-    // Round trip = 10 ticks
-    // But first we need capacity broadcast + request generation + scheduling
-    // This can take a few ticks before the first flight starts
+    // Default config: local_static_ticks=30, local_distance_per_tick=10.
+    // Distance 50: 30 + ceil(50/10) = 35 ticks one-way, 70 round-trip.
+    // Add capacity broadcast + request generation + scheduling overhead before
+    // the first flight even starts.
 
     // Run a few initial ticks to trigger scheduling
     let mut demander_items_before = 0;
@@ -1193,7 +1194,7 @@ fn drone_fleet_exhaustion_and_recovery() {
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_A, GlobalPosition::at_origin(100, 0))], // distance 100 = 10 ticks travel
+        &[(ITEM_A, GlobalPosition::at_origin(100, 0))], // distance 100: 40 ticks one-way w/ default config
         5,                                              // plenty of drones
         DroneNetworkId(0),
     );
@@ -1216,7 +1217,9 @@ fn drone_fleet_exhaustion_and_recovery() {
         "Some or all drones should be dispatched"
     );
 
-    // Continue running until drones return (round trip = ~20 ticks for distance 100)
+    // Continue running. Round trip = ~80 ticks for distance 100 (40 each way),
+    // so 5 + 50 = 55 ticks is enough for first delivery (one-way ≈ 40) but not
+    // a full round trip — see the strengthened recovery test below.
     for _ in 0..50 {
         universe.run();
     }
@@ -2323,8 +2326,9 @@ fn global_fixed_travel_time() {
     );
     let seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
-    // Segment 1: Demander at global position 1 (cross-global-position)
-    // Even at distance 1000, global should still take only 5 ticks one way
+    // Segment 1: Demander at global position 1 (cross-global-position).
+    // Default config: global_static_ticks=30, global_distance_per_tick=0, so
+    // every global trip is exactly 30 ticks one-way regardless of distance.
     let segment_1 = build_global_demander_segment(
         SegmentId::new(1, 0),
         ITEM_A,
@@ -2350,7 +2354,7 @@ fn global_fixed_travel_time() {
     let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
     assert!(
         demander_items > 0,
-        "Global should complete quickly regardless of distance, got {} items in 40 ticks",
+        "Global should complete in fixed time regardless of distance, got {} items in 80 ticks",
         demander_items
     );
 
