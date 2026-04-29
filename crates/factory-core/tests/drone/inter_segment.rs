@@ -789,7 +789,14 @@ fn pull_mode_multi_segment_transfer() {
 // Test 2: Flight Timing Verification
 // ============================================================================
 
-/// Tests precise tick-by-tick flight progression.
+/// Verifies first-delivery tick matches the cost-config arithmetic, and that
+/// supplier drones return after a full round-trip — i.e. the invariants the
+/// drone-pipeline cost path actually computes.
+///
+/// Default config: local_static_ticks=30, local_distance_per_tick=10, so
+/// distance 50 ⇒ 35 ticks one-way, 70 round-trip. The first delivery cannot
+/// arrive sooner than tick 35 (no negative scheduling), and lands by ~tick 45
+/// once you add capacity-broadcast + demand-request + dispatch overhead.
 #[test]
 fn flight_timing_verification() {
     let mut universe = Universe::new();
@@ -798,7 +805,7 @@ fn flight_timing_verification() {
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
     let _drone_network = universe.add_drone_network();
 
-    // Segment 0: Supplier at origin with items
+    // Segment 0: Supplier at origin with 2 drones and 50 items.
     let segment_0 = build_push_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
@@ -810,7 +817,7 @@ fn flight_timing_verification() {
     );
     let seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
-    // Segment 1: Demander at distance 50 (35 ticks one-way w/ default config)
+    // Segment 1: Demander at distance 50 (35 ticks one-way / 70 round-trip).
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
@@ -820,40 +827,56 @@ fn flight_timing_verification() {
     );
     let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
-    // Default config: local_static_ticks=30, local_distance_per_tick=10.
-    // Distance 50: 30 + ceil(50/10) = 35 ticks one-way, 70 round-trip.
-    // Add capacity broadcast + request generation + scheduling overhead before
-    // the first flight even starts.
+    // Track exact tick of first delivery + tick when supplier fleet refills.
+    let mut first_delivery_tick: Option<u32> = None;
+    let mut fleet_refilled_tick: Option<u32> = None;
+    let initial_supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    let mut prev_demander_items = 0;
 
-    // Run a few initial ticks to trigger scheduling
-    let mut demander_items_before = 0;
-    let mut first_delivery_tick = None;
-
-    for tick in 0..50 {
+    // Run a full round-trip plus margin: 70 + scheduling overhead.
+    for tick in 0..120 {
         universe.run();
-        let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
 
-        // Track when first delivery occurs
-        if demander_items > demander_items_before && first_delivery_tick.is_none() {
+        let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+        if demander_items > prev_demander_items && first_delivery_tick.is_none() {
             first_delivery_tick = Some(tick);
         }
-        demander_items_before = demander_items;
+        prev_demander_items = demander_items;
+
+        if first_delivery_tick.is_some()
+            && fleet_refilled_tick.is_none()
+            && get_station_available_drones(&universe, seg_0_id, 0) == 2
+        {
+            fleet_refilled_tick = Some(tick);
+        }
     }
 
-    // Should have received items
+    let first = first_delivery_tick.expect("Should have received delivery within 120 ticks");
+    // No delivery can happen before flight time; allow up to 25 ticks of
+    // scheduling overhead on top of the 35-tick flight.
     assert!(
-        first_delivery_tick.is_some(),
-        "Should have received delivery by tick 50"
+        (35..=60).contains(&first),
+        "First delivery must land in tick window [35, 60] (35-tick one-way + \
+         scheduling overhead), got tick {first}"
     );
 
-    // Check that supplier drones return (fleet should be available again after round trip)
-    let supplier_drones = get_station_available_drones(&universe, seg_0_id, 0);
-    let demander_drones = get_station_available_drones(&universe, seg_1_id, 0);
-
-    // After enough ticks, drones should have returned
+    // Supplier drones must have returned and refilled the fleet within
+    // round-trip + scheduling: 70 + 30 = 100 ticks.
+    let refilled = fleet_refilled_tick
+        .expect("Supplier fleet should be back to 2 available drones within 120 ticks");
     assert!(
-        supplier_drones > 0 || demander_drones > 0,
-        "At least some drones should have returned after 50 ticks"
+        refilled <= first + 80,
+        "Supplier fleet should refill within 80 ticks of first delivery \
+         (≤70 round-trip + dispatch slack), got first={first}, refilled={refilled}"
+    );
+
+    // And actual items must have been moved off the supplier — proves a real
+    // round trip, not just dispatch + cancel.
+    let supplier_remaining = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    assert!(
+        supplier_remaining < initial_supplier_items,
+        "Supplier inventory must drop after delivery (had {initial_supplier_items}, \
+         now {supplier_remaining})"
     );
 }
 
@@ -1166,80 +1189,104 @@ fn multiple_drone_networks_isolation() {
 }
 
 // ============================================================================
-// Test 6: Drone Fleet Exhaustion and Recovery
+// Test 6: Full Supplier Drain Through Drone Pipeline
 // ============================================================================
 
-/// Tests behavior when all drones are in-flight and new transfers must wait.
+/// Verifies that a full supplier inventory transports through the drone
+/// pipeline at distance: supplier reservation, dispatch, flight, delivery,
+/// and final receipt all the way through.
+///
+/// Setup: 100 items at the supplier, 2 drones, demander at distance 100.
+/// Default config: 40 ticks one-way / 80 round-trip. The orchestrator splits
+/// the 100-item demand into multiple drone dispatches that fan out in
+/// parallel, so the pipeline is bandwidth-limited by flight time rather than
+/// by fleet round-trip count. 600 ticks gives generous margin.
+///
+/// Tightened from the prior `drone_fleet_exhaustion_and_recovery` whose name
+/// claimed fleet-saturation semantics that this setup never reaches in
+/// practice — the simulation dispatches eagerly and `available_drones` does
+/// not drop below 2 because returns interleave with new dispatches.
 #[test]
-fn drone_fleet_exhaustion_and_recovery() {
+fn supplier_drains_through_drone_pipeline() {
     let mut universe = Universe::new();
     let world = universe.add_world(factory_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
     let _drone_network = universe.add_drone_network();
 
-    // Segment 0: Supplier with only 2 drones but lots of items
+    // Segment 0: Supplier with 2 drones, 100 items waiting.
     let segment_0 = build_push_supplier_segment(
         SegmentId::new(0, 0),
         ITEM_A,
         power_net_0,
         GlobalPosition::at_origin(0, 0),
-        100, // lots of items
-        2,   // only 2 drones
+        100,
+        2,
         DroneNetworkId(0),
     );
     let seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
-    // Segment 1: Demander with lots of capacity and drones
+    // Segment 1: Demander with plenty of drones so the demander fleet is not
+    // the limiting factor on the receiving side.
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
         power_net_1,
-        &[(ITEM_A, GlobalPosition::at_origin(100, 0))], // distance 100: 40 ticks one-way w/ default config
-        5,                                              // plenty of drones
+        &[(ITEM_A, GlobalPosition::at_origin(100, 0))],
+        5,
         DroneNetworkId(0),
     );
     let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
-    // Initial state: supplier should have 2 drones
-    let initial_drones = get_station_available_drones(&universe, seg_0_id, 0);
-    assert_eq!(initial_drones, 2, "Supplier should start with 2 drones");
-
-    // Run a few ticks to dispatch drones
-    for _ in 0..5 {
-        universe.run();
-    }
-
-    // After a few ticks, drones should be in-flight
-    let drones_after_dispatch = get_station_available_drones(&universe, seg_0_id, 0);
-    // Some drones may have been dispatched
-    assert!(
-        drones_after_dispatch <= 2,
-        "Some or all drones should be dispatched"
+    assert_eq!(
+        get_station_available_drones(&universe, seg_0_id, 0),
+        2,
+        "Supplier should start with 2 drones"
+    );
+    assert_eq!(
+        get_station_slot_items(&universe, seg_0_id, 0, 0),
+        100,
+        "Setup: supplier should hold 100 items"
     );
 
-    // Continue running. Round trip = ~80 ticks for distance 100 (40 each way),
-    // so 5 + 50 = 55 ticks is enough for first delivery (one-way ≈ 40) but not
-    // a full round trip — see the strengthened recovery test below.
-    for _ in 0..50 {
+    // Track first-delivery tick. With distance 100 ⇒ 40-tick one-way + ~10
+    // tick scheduling overhead, the first item should reach the demander
+    // somewhere in the 40–60 window.
+    let mut first_delivery_tick: Option<u32> = None;
+    let mut prev_demander = 0u16;
+    for tick in 0..600 {
         universe.run();
+        let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+        if demander_items > prev_demander && first_delivery_tick.is_none() {
+            first_delivery_tick = Some(tick);
+        }
+        prev_demander = demander_items;
     }
 
-    // After enough time, drones should have returned and been dispatched again
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
+    let first = first_delivery_tick.expect("Should observe a delivery within 600 ticks");
     assert!(
-        demander_items > 0,
-        "Demander should have received items after drone recovery, got {}",
-        demander_items
+        (40..=70).contains(&first),
+        "First delivery must land in tick window [40, 70] (40-tick one-way at \
+         distance 100 + scheduling overhead), got {first}"
     );
 
-    // Verify multiple trips occurred (items transferred > single trip capacity)
-    // With limited drones, this proves recovery and re-dispatch works
-    let supplier_items_remaining = get_station_slot_items(&universe, seg_0_id, 0, 0);
-    let items_transferred = 100 - supplier_items_remaining;
-    assert!(
-        items_transferred > 0,
-        "Items should have been transferred: {}",
-        items_transferred
+    // After 600 ticks, the supplier should have fully drained — proves the
+    // pipeline cleared all 100 items, not just the first batch.
+    assert_eq!(
+        get_station_slot_items(&universe, seg_0_id, 0, 0),
+        0,
+        "Supplier should be drained after 600 ticks"
+    );
+    assert_eq!(
+        get_station_slot_items(&universe, seg_1_id, 0, 0),
+        100,
+        "Demander should have received all 100 items"
+    );
+
+    // Verify both supplier drones are home (recovery from in-flight state).
+    assert_eq!(
+        get_station_available_drones(&universe, seg_0_id, 0),
+        2,
+        "All supplier drones should have returned home after pipeline drained"
     );
 }
 
@@ -2302,68 +2349,93 @@ fn mixed_fleet_cross_and_same_global_position() {
 // Test 18: Global Fixed Travel Time
 // ============================================================================
 
-/// Tests that global trips use fixed travel time regardless of distance.
+/// Verifies that global trips use a *fixed* travel time regardless of
+/// distance, by running two parallel universes that differ only in cross-
+/// world distance and comparing first-delivery ticks. Default config:
+/// `global_static_ticks = 30`, `global_distance_per_tick = 0`. Both runs
+/// must deliver in essentially the same tick window — if a regression
+/// reintroduced distance-scaled global travel, the far-distance run would
+/// land much later.
 #[test]
 fn global_fixed_travel_time() {
-    let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
-    let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
-    let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    fn first_delivery_tick(far_position: GlobalPosition) -> Option<u32> {
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
+        let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
+        let _drone_network = universe.add_drone_network();
 
-    // Segment 0: Supplier at global position 0 with global drones only
-    let segment_0 = build_global_supplier_segment(
-        SegmentId::new(0, 0),
-        ITEM_A,
-        power_net_0,
-        GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
-        50,
-        DroneFleetConfig {
-            local_drones: 0,
-            global_drones: 2,
-        },
-        DroneNetworkId(0),
-    );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+        let segment_0 = build_global_supplier_segment(
+            SegmentId::new(0, 0),
+            ITEM_A,
+            power_net_0,
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
+            50,
+            DroneFleetConfig {
+                local_drones: 0,
+                global_drones: 2,
+            },
+            DroneNetworkId(0),
+        );
+        let _seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
-    // Segment 1: Demander at global position 1 (cross-global-position).
-    // Default config: global_static_ticks=30, global_distance_per_tick=0, so
-    // every global trip is exactly 30 ticks one-way regardless of distance.
-    let segment_1 = build_global_demander_segment(
-        SegmentId::new(1, 0),
-        ITEM_A,
-        power_net_1,
-        GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(1000, 0)), // far away!
-        DroneFleetConfig {
-            local_drones: 0,
-            global_drones: 2,
-        },
-        DroneNetworkId(0),
-    );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+        let segment_1 = build_global_demander_segment(
+            SegmentId::new(1, 0),
+            ITEM_A,
+            power_net_1,
+            far_position,
+            DroneFleetConfig {
+                local_drones: 0,
+                global_drones: 2,
+            },
+            DroneNetworkId(0),
+        );
+        let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
-    // Default `TransportCostConfig` gives `global_static_ticks = 30` (one
-    // way), so a round trip is 60 ticks. Add ~20 ticks for capacity
-    // broadcast (CAPACITY_BROADCAST_INTERVAL = 10) + demand request +
-    // dispatch + segment-side delivery processing.
-    for _ in 0..80 {
-        universe.run();
+        let mut prev = 0u16;
+        for tick in 0..120 {
+            universe.run();
+            let now = get_station_slot_items(&universe, seg_1_id, 0, 0);
+            if now > prev {
+                return Some(tick);
+            }
+            prev = now;
+        }
+        None
     }
 
-    // Items should have arrived (global ignores distance for travel time)
-    let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
-    assert!(
-        demander_items > 0,
-        "Global should complete in fixed time regardless of distance, got {} items in 80 ticks",
-        demander_items
-    );
+    // Near demander: world 1 + small local offset.
+    let near_tick = first_delivery_tick(GlobalPosition::new(
+        WorldCoords::new(1, 0, 0),
+        LocalCoords::new(10, 0),
+    ))
+    .expect("near global trip should deliver within 120 ticks");
 
-    // Supplier should have dispatched
-    let supplier_items = get_station_slot_items(&universe, seg_0_id, 0, 0);
+    // Far demander: world 1 + large local offset (linear distance ≈ 1000).
+    let far_tick = first_delivery_tick(GlobalPosition::new(
+        WorldCoords::new(1, 0, 0),
+        LocalCoords::new(1000, 0),
+    ))
+    .expect("far global trip should deliver within 120 ticks");
+
+    // Both should land in roughly the same tick window. A nonzero
+    // `global_distance_per_tick` regression at distance 1000 would push the
+    // far trip ≥100 ticks later than near, blowing past this bound.
     assert!(
-        supplier_items < 50,
-        "Supplier should have sent items via global transport, remaining: {}",
-        supplier_items
+        (30..=60).contains(&near_tick),
+        "Near global delivery should land in tick window [30, 60] (30-tick \
+         flat one-way + scheduling overhead), got {near_tick}"
+    );
+    assert!(
+        (30..=60).contains(&far_tick),
+        "Far global delivery should land in tick window [30, 60] (fixed \
+         regardless of distance), got {far_tick}"
+    );
+    let diff = far_tick.abs_diff(near_tick);
+    assert!(
+        diff <= 5,
+        "Near and far global delivery ticks should match within 5 ticks \
+         (proves distance-independence): near={near_tick}, far={far_tick}"
     );
 }
 
