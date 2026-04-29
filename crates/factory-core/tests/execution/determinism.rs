@@ -111,6 +111,24 @@ fn build_complex_segment(
 // Determinism Tests
 // =========================================================================
 
+/// Cycles satisfaction through a fixed sequence so determinism tests
+/// exercise variable-power code paths (brownout) instead of only the
+/// always-full-power case.
+///
+/// POWER_SCALE = 1024. The pattern stays within [256, 1024] (deep
+/// brownout to full) so factories do not fully stall — these tests call
+/// `segment.run()` directly without the Universe-level power-change wake
+/// plumbing, so a 0% segment can stay sleeping indefinitely. The brownout
+/// path itself (satisfaction < POWER_SCALE) is what determinism could
+/// previously break under, and is what the variable pattern targets.
+fn satisfaction_pattern(tick: u32) -> u64 {
+    const PATTERN: [u64; 8] = [
+        1024, 768, 512, 256, // ramp down
+        512, 768, 1024, 1024, // ramp up
+    ];
+    PATTERN[(tick as usize) % PATTERN.len()]
+}
+
 /// Tests that two identical segments produce identical results when run tick-by-tick.
 #[test]
 fn segment_determinism_with_power_and_routers() {
@@ -147,12 +165,16 @@ fn segment_determinism_with_power_and_routers() {
     // Verify initial state is identical
     assert!(segment_a == segment_b, "Initial segment states differ");
 
-    // Run both segments for many ticks
+    // Run both segments for many ticks. Cycle satisfaction so determinism is
+    // exercised under variable power (brownout, stall, wake), not just the
+    // always-full-power case. Both segments get the same satisfaction
+    // sequence — a deterministic implementation must produce identical
+    // state regardless of the fact that satisfaction varies.
     let tick_count = 200;
     for tick in 0..tick_count {
-        // Update power satisfaction (simulate what Universe does)
-        segment_a.set_network_satisfactions(&[1024]); // 100% satisfaction (1024 = POWER_SCALE)
-        segment_b.set_network_satisfactions(&[1024]);
+        let sat = satisfaction_pattern(tick);
+        segment_a.set_network_satisfactions(&[sat]);
+        segment_b.set_network_satisfactions(&[sat]);
 
         // Update the power network to track power delivery over time
         universe
@@ -174,12 +196,12 @@ fn segment_determinism_with_power_and_routers() {
         segment_b.prepare_sync_bitmaps();
         segment_b.run(&[network_ref], &config, &registry);
 
-        // Compare state every 10 ticks to avoid excessive overhead
-        if tick % 10 == 0 || tick == tick_count - 1 {
+        // Compare state every tick for the first 50 ticks (where transitions
+        // are most likely to surface order-dependence), then every 10 ticks.
+        if tick < 50 || tick % 10 == 0 || tick == tick_count - 1 {
             assert!(
                 segment_a == segment_b,
-                "Segment states diverged at tick {}",
-                tick
+                "Segment states diverged at tick {tick} (satisfaction={sat})"
             );
         }
     }
@@ -248,10 +270,13 @@ fn segment_determinism_simple_fuel_bootstrap() {
     // Verify initial state
     assert!(segment_a == segment_b, "Initial segment states differ");
 
-    // Run for 100 ticks
+    // Run for 100 ticks under variable satisfaction. Compare every tick
+    // (the test is small and per-tick comparison surfaces transient
+    // divergences that a sparse sample could miss).
     for tick in 0..100 {
-        segment_a.set_network_satisfactions(&[1024]);
-        segment_b.set_network_satisfactions(&[1024]);
+        let sat = satisfaction_pattern(tick);
+        segment_a.set_network_satisfactions(&[sat]);
+        segment_b.set_network_satisfactions(&[sat]);
 
         // Update the power network to track power delivery over time
         universe
@@ -269,16 +294,26 @@ fn segment_determinism_simple_fuel_bootstrap() {
         segment_a.run(&[network_ref], &config, &registry);
         segment_b.prepare_sync_bitmaps();
         segment_b.run(&[network_ref], &config, &registry);
+
+        assert!(
+            segment_a == segment_b,
+            "Segment states diverged at tick {tick} (satisfaction={sat})"
+        );
     }
 
     // Final comparison
     assert!(segment_a == segment_b, "Final segment states differ");
 
-    // Verify production happened
+    // Verify production happened under variable power. Pattern average
+    // satisfaction is ≈ 73%, so expect ~14 items over 100 ticks (5-tick
+    // cycle × 0.73 effective ratio = 14.6 cycles). Measured: 13.
     let output_a = segment_a.storages()[1].total_item_count();
     assert!(
-        output_a > 0,
-        "Expected production to happen in simple setup"
+        (10..=18).contains(&output_a),
+        "Expected ~13 items under variable power (≈73% avg satisfaction × \
+         100 ticks / 5-tick cycle), got {output_a}. A regression that \
+         bypasses brownout entirely would land near 19; one that stalls \
+         the factory would land near 0."
     );
 }
 
@@ -339,10 +374,11 @@ fn segment_determinism_router_distribution() {
 
     assert!(segment_a == segment_b, "Initial segment states differ");
 
-    // Run for 150 ticks
+    // Run for 150 ticks under variable satisfaction.
     for tick in 0..150 {
-        segment_a.set_network_satisfactions(&[1024]);
-        segment_b.set_network_satisfactions(&[1024]);
+        let sat = satisfaction_pattern(tick);
+        segment_a.set_network_satisfactions(&[sat]);
+        segment_b.set_network_satisfactions(&[sat]);
 
         // Update the power network to track power delivery over time
         universe
@@ -361,11 +397,10 @@ fn segment_determinism_router_distribution() {
         segment_b.prepare_sync_bitmaps();
         segment_b.run(&[network_ref], &config, &registry);
 
-        if tick % 10 == 0 {
+        if tick < 50 || tick % 10 == 0 {
             assert!(
                 segment_a == segment_b,
-                "Segment states diverged at tick {}",
-                tick
+                "Segment states diverged at tick {tick} (satisfaction={sat})"
             );
         }
     }
