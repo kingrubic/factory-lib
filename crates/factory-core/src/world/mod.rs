@@ -34,9 +34,7 @@ pub use mutation::{
     PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation, StationIdRef,
     StationSpec, StorageIdRef, StorageSpec,
 };
-pub use orchestrator::{
-    AddSegmentError, InsertError, SegmentEntityError, Universe, World, WorldCountError,
-};
+pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops};
 pub use power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,

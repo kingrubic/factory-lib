@@ -12,7 +12,7 @@ use factory_client::SlotLimitConfig;
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::world::{FactorySpec, segment::Segment};
-use factory_client::factory_types::{FactoryId, PowerRole, WorldCoords};
+use factory_client::factory_types::{FactoryId, PowerRole, WorldCoords, WorldId};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{MutationOp, MutationRequest};
 use factory_protocol::power_topology::{
@@ -42,9 +42,7 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
     let mut listen = ListenHost::new();
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let segment_id = listen
-        .add_segment(listen.sole_world().unwrap(), empty_segment())
-        .unwrap();
+    let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     // Pre-observe factory id 0 so the factory cache is primed. This is how
     // the client opts in to cache tracking for a particular factory; we
@@ -120,9 +118,7 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
     let mut listen = ListenHost::new();
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let segment_id = listen
-        .add_segment(listen.sole_world().unwrap(), empty_segment())
-        .unwrap();
+    let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     // Submit one add-factory mutation up front.
     let request = MutationRequest {
@@ -178,14 +174,12 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
     listen.set_min_apply_latency(Some(2));
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let segment_id = listen
-        .add_segment(listen.sole_world().unwrap(), empty_segment())
-        .unwrap();
+    let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     let start = listen.current_tick();
     let (handle, schedule_events) = listen
         .schedule_server_mutation(
-            listen.sole_world().unwrap(),
+            WorldId(0),
             segment_id,
             vec![MutationOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
@@ -250,13 +244,11 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
     listen.set_min_apply_latency(Some(3));
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let segment_id = listen
-        .add_segment(listen.sole_world().unwrap(), empty_segment())
-        .unwrap();
+    let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     let (handle, _) = listen
         .schedule_server_mutation(
-            listen.sole_world().unwrap(),
+            WorldId(0),
             segment_id,
             vec![MutationOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
@@ -300,9 +292,7 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
 #[test]
 fn listen_mode_local_client_stays_live_across_long_run() {
     let mut listen = ListenHost::new();
-    listen
-        .add_segment(listen.sole_world().unwrap(), empty_segment())
-        .unwrap();
+    listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     // 1500 ticks > 2 × LIVENESS_TIMEOUT_TICKS.
     for _ in 0..1500 {
@@ -327,9 +317,7 @@ fn listen_mode_local_client_stays_live_across_long_run() {
 fn listen_mode_mutation_applied_event_observed() {
     let mut listen = ListenHost::new();
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let segment_id = listen
-        .add_segment(listen.sole_world().unwrap(), empty_segment())
-        .unwrap();
+    let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     // Submit three mutations on successive ticks. Each should produce
     // exactly one `MutationAccepted` (on submission) and one
@@ -376,7 +364,7 @@ fn listen_mode_mutation_applied_event_observed() {
 #[test]
 fn power_topology_request_add_add_connect_applied() {
     let mut listen = ListenHost::new();
-    let world_id = listen.sole_world().unwrap();
+    let world_id = WorldId(0);
     // A segment is needed so the world is non-empty; the power nodes
     // themselves are world-scoped and don't require segment placement.
     let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
@@ -438,7 +426,7 @@ fn power_topology_request_add_add_connect_applied() {
 #[test]
 fn power_topology_cross_world_connect_surfaces_as_op_failure() {
     let mut listen = ListenHost::new();
-    let world_a = listen.sole_world().unwrap();
+    let world_a = WorldId(0);
     let world_b = listen
         .client_mut()
         .host_mut()
@@ -490,7 +478,7 @@ fn client_side_validator_rejects_cross_world_pre_submission() {
     use factory_protocol::power_topology::PowerTopologyErrorKind;
 
     let mut client = NetworkedClient::new_standalone();
-    let world_a = client.sole_world().unwrap();
+    let world_a = WorldId(0);
     let world_b = client
         .host_mut()
         .universe_mut()
@@ -562,7 +550,7 @@ fn client_side_validator_rejects_cross_world_pre_submission() {
 #[test]
 fn power_topology_disconnect_roundtrip_splits_network() {
     let mut listen = ListenHost::new();
-    let world_id = listen.sole_world().unwrap();
+    let world_id = WorldId(0);
     let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
 
     // Setup: two nodes in one world, connect them via a single wire request.
@@ -663,7 +651,7 @@ fn power_topology_disconnect_roundtrip_splits_network() {
 #[test]
 fn power_topology_creation_chain_attaches_generator() {
     let mut listen = ListenHost::new();
-    let world_id = listen.sole_world().unwrap();
+    let world_id = WorldId(0);
     let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
 
     // Pre-existing node via the synchronous fixture path.
@@ -733,7 +721,7 @@ fn power_topology_creation_chain_attaches_generator() {
 #[test]
 fn power_topology_best_effort_partial_success() {
     let mut listen = ListenHost::new();
-    let world_id = listen.sole_world().unwrap();
+    let world_id = WorldId(0);
     let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
 
     let request = PowerTopologyRequest {
@@ -823,7 +811,7 @@ fn power_topology_best_effort_partial_success() {
 #[test]
 fn power_topology_attach_syncs_observed_factory_cache() {
     let mut listen = ListenHost::new();
-    let world_id = listen.sole_world().unwrap();
+    let world_id = WorldId(0);
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
 

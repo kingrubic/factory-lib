@@ -56,7 +56,7 @@ phases can hold the borrows they need without aliasing:
 ```
 NetworkedClient::
   worlds() -> impl Iterator<WorldId>                      ─ enumeration
-  sole_world() -> Result<WorldId, WorldCountError>        ─ enumeration
+  assigned_worlds() -> &[WorldId]                         ─ enumeration
   universe() -> &Universe                                 ─ escape hatch
   host() / host_mut()                                     ─ escape hatch
   services() / services_mut() -> &[mut] ClientServices    ─ sync-path access; renderers should prefer render_view()

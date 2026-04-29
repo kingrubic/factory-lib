@@ -10,11 +10,11 @@ use crate::world::Universe;
 #[test]
 fn fluid_type_mismatch_prevents_connection() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -36,11 +36,11 @@ fn fluid_type_mismatch_prevents_connection() {
 #[test]
 fn fluid_merge_typed_with_typeless_succeeds() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -63,11 +63,11 @@ fn fluid_merge_typed_with_typeless_succeeds() {
 #[test]
 fn fluid_merge_same_type_succeeds() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -86,11 +86,11 @@ fn fluid_merge_same_type_succeeds() {
 #[test]
 fn fluid_typeless_with_typed_succeeds_and_inherits_type() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 

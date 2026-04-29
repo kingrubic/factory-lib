@@ -37,9 +37,9 @@ fn empty_segment_can_compile() {
 fn single_source_factory_can_compile() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_id = universe
@@ -79,16 +79,16 @@ fn single_source_factory_can_compile() {
 fn multiple_networks_prevents_compilation() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_a = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_a = universe
         .network_for_node(power_node_a)
         .expect("power node should have network");
     let power_node_b = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_b = universe
@@ -115,11 +115,7 @@ fn multiple_networks_prevents_compilation() {
 
     // Add segment to universe to trigger auto-attach (sets network_id on factory configs)
     universe
-        .insert_segment(
-            universe.sole_world().unwrap(),
-            SegmentId::new(0, 0),
-            segment,
-        )
+        .insert_segment(world, SegmentId::new(0, 0), segment)
         .unwrap();
     let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
@@ -147,9 +143,9 @@ fn decompile_on_no_power() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -173,11 +169,7 @@ fn decompile_on_no_power() {
 
     // Add segment to universe to trigger auto-attach (sets network_id on factory configs)
     universe
-        .insert_segment(
-            universe.sole_world().unwrap(),
-            SegmentId::new(0, 0),
-            segment,
-        )
+        .insert_segment(world, SegmentId::new(0, 0), segment)
         .unwrap();
     let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
@@ -242,9 +234,9 @@ fn decompile_restores_state() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -316,9 +308,9 @@ fn compiled_advances_tick_counter() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -378,9 +370,9 @@ fn factory_classification() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -406,11 +398,7 @@ fn factory_classification() {
 
     // Add segment to universe to trigger auto-attach (sets network_id on factory configs)
     universe
-        .insert_segment(
-            universe.sole_world().unwrap(),
-            SegmentId::new(0, 0),
-            segment,
-        )
+        .insert_segment(world, SegmentId::new(0, 0), segment)
         .unwrap();
     let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let mut segment = segment_arc.lock().unwrap();
@@ -468,9 +456,9 @@ fn compilation_captures_factory_state() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -525,16 +513,16 @@ fn compilation_captures_factory_state() {
 fn can_compile_reports_errors() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_a = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_a = universe
         .network_for_node(power_node_a)
         .expect("power node should have network");
     let power_node_b = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_b = universe
@@ -559,11 +547,7 @@ fn can_compile_reports_errors() {
 
     // Add segment to universe to trigger auto-attach (sets network_id on factory configs)
     universe
-        .insert_segment(
-            universe.sole_world().unwrap(),
-            SegmentId::new(0, 0),
-            segment,
-        )
+        .insert_segment(world, SegmentId::new(0, 0), segment)
         .unwrap();
     let segment_arc = universe.segment(SegmentId::new(0, 0)).unwrap();
     let segment = segment_arc.lock().unwrap();
@@ -584,9 +568,9 @@ fn can_compile_reports_errors() {
 fn compile_idempotent() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_id = universe
@@ -617,9 +601,9 @@ fn compile_idempotent() {
 fn decompile_reason_topology_changed() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_id = universe
@@ -697,9 +681,9 @@ fn balanced_chain_compiles() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -720,7 +704,7 @@ fn balanced_chain_compiles() {
                 .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
         )
         .connect_factories(0, 0, 1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
     // Run to let items flow
     let mut checker = BeltOrderChecker::from_segment(&segment);
@@ -772,9 +756,9 @@ fn compiled_vs_interpreted_output_equivalence() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -883,9 +867,9 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
     let config = StackSizeConfig::default();
     let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -907,7 +891,7 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
                     .with_power_consumer(power_node_id, FACTORY_ENERGY_PER_TICK),
             )
             .connect_factories(0, 0, 1, 0)
-            .build_for_world(&universe, universe.sole_world().unwrap())
+            .build_for_world(&universe, world)
     };
 
     let mut interpreted = build_segment(SegmentId::new(0, 0));

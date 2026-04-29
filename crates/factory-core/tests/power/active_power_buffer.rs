@@ -9,13 +9,13 @@ use factory_core::world::Universe;
 #[test]
 fn buffer_charges_proportional_to_satisfaction() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -26,7 +26,7 @@ fn buffer_charges_proportional_to_satisfaction() {
 
     // capacity=10000, charge_rate=200 → 200/tick at 100% satisfaction
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 200);
     universe
@@ -37,7 +37,7 @@ fn buffer_charges_proportional_to_satisfaction() {
 
     universe.run();
     let charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert_eq!(
@@ -50,7 +50,7 @@ fn buffer_charges_proportional_to_satisfaction() {
         universe.run();
     }
     let charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert_eq!(charge, 1000, "5 ticks * 200 = 1000");
@@ -59,13 +59,13 @@ fn buffer_charges_proportional_to_satisfaction() {
 #[test]
 fn buffer_charges_at_partial_satisfaction() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -75,10 +75,7 @@ fn buffer_charges_at_partial_satisfaction() {
         .unwrap();
 
     // Add a passive consumer to halve satisfaction
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(200);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(200);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -87,7 +84,7 @@ fn buffer_charges_at_partial_satisfaction() {
 
     // charge_rate=200, at 50% satisfaction: 200 * 512 / 1024 = 100
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 200);
     universe
@@ -98,7 +95,7 @@ fn buffer_charges_at_partial_satisfaction() {
 
     universe.run();
     let charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert_eq!(
@@ -110,13 +107,13 @@ fn buffer_charges_at_partial_satisfaction() {
 #[test]
 fn buffer_caps_at_capacity() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -127,7 +124,7 @@ fn buffer_caps_at_capacity() {
 
     // charge_rate=50 → 50/tick, capacity=100 → fills in 2 ticks
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(100, 50);
     universe
@@ -141,7 +138,7 @@ fn buffer_caps_at_capacity() {
         universe.run();
     }
     let charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert_eq!(charge, 100, "charge should cap at capacity");
@@ -152,13 +149,13 @@ fn charge_rate_determines_speed_not_capacity() {
     // Two buffers with same capacity but different charge rates
     // should charge at different speeds.
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100_000);
     universe
@@ -168,11 +165,11 @@ fn charge_rate_determines_speed_not_capacity() {
         .unwrap();
 
     let fast = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 500);
     let slow = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 50);
     universe
@@ -191,11 +188,11 @@ fn charge_rate_determines_speed_not_capacity() {
     }
 
     let fast_charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(fast))
         .unwrap();
     let slow_charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(slow))
         .unwrap();
     assert_eq!(fast_charge, 5000, "500/tick * 10 ticks");
@@ -207,14 +204,14 @@ fn charge_accumulates_across_satisfaction_changes() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(200);
     universe
@@ -225,7 +222,7 @@ fn charge_accumulates_across_satisfaction_changes() {
 
     // capacity=10000, charge_rate=200 → 200/tick at 100% satisfaction
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 200);
     universe
@@ -240,7 +237,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     }
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         600
@@ -248,10 +245,7 @@ fn charge_accumulates_across_satisfaction_changes() {
 
     // Add passive consumer that halves satisfaction.
     // With buffer online: 200W / (200W buffer + 200W passive) = 50%
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(200);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(200);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -270,7 +264,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     );
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         600 + 100
@@ -280,7 +274,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     universe.run();
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         600 + 200
@@ -289,7 +283,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     // Remove the passive consumer — satisfaction goes back to 100%
     // (takes effect next tick since buffer is still online)
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .remove_passive_consumer(consumer)
         .unwrap();
@@ -305,7 +299,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     );
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         600 + 200 + 200
@@ -319,13 +313,13 @@ fn charge_accumulates_across_satisfaction_changes() {
 #[test]
 fn drain_success_and_insufficient() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -336,7 +330,7 @@ fn drain_success_and_insufficient() {
 
     // charge_rate=200 → 200/tick at 100%
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 200);
     universe
@@ -350,20 +344,20 @@ fn drain_success_and_insufficient() {
         universe.run();
     }
     let charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert_eq!(charge, 1000);
 
     // Drain less than available — succeeds
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .drain_active_power_buffer(buf, 300)
         .unwrap();
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         700
@@ -372,14 +366,14 @@ fn drain_success_and_insufficient() {
     // Drain more than available — fails, charge unchanged
     assert!(
         universe
-            .world_mut(universe.sole_world().unwrap())
+            .world_mut(world)
             .unwrap()
             .drain_active_power_buffer(buf, 5000)
             .is_err()
     );
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         700
@@ -387,13 +381,13 @@ fn drain_success_and_insufficient() {
 
     // Drain exactly remaining
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .drain_active_power_buffer(buf, 700)
         .unwrap();
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         0
@@ -409,14 +403,14 @@ fn charging_reports_demand_on_network() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(200);
     universe
@@ -426,10 +420,7 @@ fn charging_reports_demand_on_network() {
         .unwrap();
 
     // Add a passive consumer so we can observe satisfaction changes
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(200);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(200);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -437,7 +428,7 @@ fn charging_reports_demand_on_network() {
         .unwrap();
 
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 200);
     universe
@@ -475,14 +466,14 @@ fn goes_offline_when_full_resumes_after_drain() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -493,7 +484,7 @@ fn goes_offline_when_full_resumes_after_drain() {
 
     // charge_rate=100 → 100/tick, capacity=1000 → fills in 10 ticks
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(1000, 100);
     universe
@@ -503,10 +494,7 @@ fn goes_offline_when_full_resumes_after_drain() {
         .unwrap();
 
     // Add passive consumer so we can observe satisfaction changes
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(100);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(100);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -539,7 +527,7 @@ fn goes_offline_when_full_resumes_after_drain() {
     }
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         1000
@@ -559,7 +547,7 @@ fn goes_offline_when_full_resumes_after_drain() {
 
     // Drain enough that refilling takes multiple ticks (charge_rate=100/tick)
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .drain_active_power_buffer(buf, 500)
         .unwrap();
@@ -585,13 +573,13 @@ fn goes_offline_when_full_resumes_after_drain() {
 #[test]
 fn detach_retains_charge_reattach_continues() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -602,7 +590,7 @@ fn detach_retains_charge_reattach_continues() {
 
     // charge_rate=200 → 200/tick
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 200);
     universe
@@ -616,14 +604,14 @@ fn detach_retains_charge_reattach_continues() {
         universe.run();
     }
     let charge_before_detach = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert!(charge_before_detach > 0);
 
     // Detach — should return charge and retain it
     let returned_charge = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .detach_active_power_buffer(buf)
         .unwrap();
@@ -632,7 +620,7 @@ fn detach_retains_charge_reattach_continues() {
     // Charge should still be accessible
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         charge_before_detach
@@ -642,7 +630,7 @@ fn detach_retains_charge_reattach_continues() {
     universe.run();
     assert_eq!(
         universe
-            .world(universe.sole_world().unwrap())
+            .world(world)
             .and_then(|w| w.active_power_buffer_charge(buf))
             .unwrap(),
         charge_before_detach
@@ -656,7 +644,7 @@ fn detach_retains_charge_reattach_continues() {
         .unwrap();
     universe.run();
     let charge_after_reattach = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert!(
@@ -670,14 +658,14 @@ fn remove_while_charging_cleans_up() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -687,10 +675,7 @@ fn remove_while_charging_cleans_up() {
         .unwrap();
 
     // Add passive consumer so we can observe satisfaction changes
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(100);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(100);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -698,7 +683,7 @@ fn remove_while_charging_cleans_up() {
         .unwrap();
 
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 100);
     universe
@@ -729,7 +714,7 @@ fn remove_while_charging_cleans_up() {
 
     // Remove — should clean up demand (reports offline)
     let final_charge = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .remove_active_power_buffer(buf);
     assert!(final_charge.is_ok());
@@ -756,13 +741,13 @@ fn network_split_transfers_buffer_demand() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node_a = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let node_b = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
 
@@ -773,7 +758,7 @@ fn network_split_transfers_buffer_demand() {
         .connect_power_nodes(node_a, node_b)
         .unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -784,7 +769,7 @@ fn network_split_transfers_buffer_demand() {
 
     // Active buffer on node_b
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 200);
     universe
@@ -796,7 +781,7 @@ fn network_split_transfers_buffer_demand() {
     // Run a tick so demand is reported and buffer charges
     universe.run();
     let charge_before_split = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert!(charge_before_split > 0);
@@ -812,7 +797,7 @@ fn network_split_transfers_buffer_demand() {
 
     // Buffer should now be on network_b
     let info = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_info(buf))
         .unwrap();
     assert_eq!(info.network, Some(network_b.local));
@@ -845,13 +830,13 @@ fn network_split_transfers_buffer_demand() {
 #[test]
 fn node_removal_detaches_buffer() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -861,7 +846,7 @@ fn node_removal_detaches_buffer() {
         .unwrap();
 
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10000, 200);
     universe
@@ -873,7 +858,7 @@ fn node_removal_detaches_buffer() {
     // Charge one tick
     universe.run();
     let charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
         .unwrap();
     assert!(charge > 0);
@@ -886,7 +871,7 @@ fn node_removal_detaches_buffer() {
         .unwrap();
 
     let info = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_info(buf))
         .unwrap();
     assert_eq!(info.node, None);
@@ -904,18 +889,18 @@ fn node_removal_detaches_buffer() {
 #[test]
 fn active_power_buffer_info_query() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
 
     let buf = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(5000, 200);
     let info = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_info(buf))
         .unwrap();
     assert_eq!(info.capacity, 5000);
@@ -930,7 +915,7 @@ fn active_power_buffer_info_query() {
         .attach_active_power_buffer(buf, node)
         .unwrap();
     let info = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_info(buf))
         .unwrap();
     assert_eq!(info.node, Some(node.local));

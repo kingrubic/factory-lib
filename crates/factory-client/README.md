@@ -38,7 +38,7 @@ client.set_client_id(ClientId(welcome.assigned_client_id));
 // advances local state, not a wall-clock timer.
 
 fn pump_transport(client: &mut NetworkedClient, transport: &mut Transport) {
-    let w = client.sole_world().unwrap();
+    let w = client.assigned_worlds()[0];  // pick whichever world this intent targets
 
     for intent in drain_player_intents() {
         let ack = client
@@ -55,7 +55,7 @@ fn pump_transport(client: &mut NetworkedClient, transport: &mut Transport) {
 }
 
 fn render_frame(client: &mut NetworkedClient, frame_fraction: f32) {
-    let w = client.sole_world().unwrap();
+    let w = client.assigned_worlds()[0];  // pick the world being rendered
     client.observation_mut(w).unwrap()
           .set_observed_factories(segment_id, &visible_factory_ids);
 

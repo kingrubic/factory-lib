@@ -59,7 +59,7 @@ fn transport_cost_config_registry_via_world() {
     use factory_core::world::Universe;
 
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let _world = universe.add_world(factory_types::WorldCoords::default());
     let config_id = universe.add_transport_cost_config(TransportCostConfig {
         local_static_energy: 10,
         local_energy_per_distance: 5,

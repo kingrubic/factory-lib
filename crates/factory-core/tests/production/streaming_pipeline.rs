@@ -20,7 +20,7 @@ use factory_types::{StorageId, StorageRef};
 /// inputs would then be silently dropped on the next `emit_outputs` call.
 #[test]
 fn factory_does_not_consume_when_output_blocked() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source (fast, cycle=3) → Processor (slow, cycle=10) → Storage
@@ -45,11 +45,9 @@ fn factory_does_not_consume_when_output_blocked() {
         // Source → Processor → Storage
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for enough ticks for the source to produce many items
     run_checked(&mut universe, segment_id, 300);
@@ -91,7 +89,7 @@ fn factory_does_not_consume_when_output_blocked() {
 /// finished products hostage.
 #[test]
 fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Slow source (cycle=20) → Fast processor (cycle=5) → Storage
@@ -112,11 +110,9 @@ fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
         // Source → Processor → Storage
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     run_checked(&mut universe, segment_id, 200);
 

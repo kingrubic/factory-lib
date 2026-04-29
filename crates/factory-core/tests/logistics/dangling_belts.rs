@@ -35,8 +35,7 @@ use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemBatch, TICK_NEVER};
 #[test]
 fn dangling_belt_fills_from_storage() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -45,9 +44,7 @@ fn dangling_belt_fills_from_storage() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;
@@ -145,8 +142,7 @@ fn dangling_belt_fills_from_storage() {
 #[test]
 fn dangling_belt_fills_from_factory() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -155,9 +151,7 @@ fn dangling_belt_fills_from_factory() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let belt_slots: usize = 8;
     let cycle_ticks = 4;
@@ -252,8 +246,7 @@ fn dangling_belt_fills_from_factory() {
 #[test]
 fn dangling_belt_stalls_when_full() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -262,9 +255,7 @@ fn dangling_belt_stalls_when_full() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 5;
@@ -344,8 +335,7 @@ fn dangling_belt_stalls_when_full() {
 #[test]
 fn storage_to_router_round_robin_compacts_at_dangling_ends() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -354,9 +344,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 10;
@@ -517,8 +505,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
 #[test]
 fn full_dangling_belt_wake_is_tick_never() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -527,9 +514,7 @@ fn full_dangling_belt_wake_is_tick_never() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 5;
@@ -585,8 +570,7 @@ fn full_dangling_belt_wake_is_tick_never() {
 #[test]
 fn slow_belt_wake_spacing_matches_back_space_rate() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -595,9 +579,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;
@@ -679,8 +661,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
 #[test]
 fn slow_belt_pull_rate_matches_speed() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -689,9 +670,7 @@ fn slow_belt_pull_rate_matches_speed() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;

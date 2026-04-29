@@ -131,7 +131,7 @@ NetworkedClient (or ListenHost wrapping one)
 - `render_view()` is `&self`-clean; you can hold it for rendering without releasing other immutable borrows of the client.
 - `services_mut()` is needed only for sync-path code (e.g. inside `sync_render_caches`); renderer code should use `render_view()` instead.
 
-Single-world setups (the common case) use `client.sole_world().unwrap()` instead of threading a `WorldId` through every call. It returns `Err` on zero or multi-world universes.
+Single-world setups (the common case) use `client.assigned_worlds()[0]` instead of threading a `WorldId` through every call. `NetworkedClient::new_standalone()` and `ListenHost::new()` pre-populate `assigned_worlds` with `WorldId(0)`; networked clients see their assignment land via `ClientInput::ReceiveWelcome`. Multi-world clients should iterate `client.assigned_worlds()` (or pass the relevant `WorldId` through explicitly).
 
 ## Mode 1 — Local (networked) client
 
@@ -206,7 +206,9 @@ client.set_client_id(ClientId(welcome.assigned_client_id));
 // Fixed-rate or transport-poll callback — ideally run at least as often
 // as the server's tick rate so latency stays low.
 fn pump_transport(client: &mut NetworkedClient, transport: &mut Transport) {
-    let w = client.sole_world().unwrap();
+    // Single-world client: read the lone assigned world.
+    // Multi-world code should pass `w` in instead of grabbing `[0]`.
+    let w = client.assigned_worlds()[0];
 
     // Outbound: translate player input into wire submissions.
     for intent in drain_player_intents() {
@@ -231,7 +233,7 @@ fn pump_transport(client: &mut NetworkedClient, transport: &mut Transport) {
 // Per-frame callback — observe what the camera sees, then render with
 // a `RenderTick` whose fraction is "real time since last applied tick".
 fn render_frame(client: &mut NetworkedClient, frame_fraction: f32) {
-    let w = client.sole_world().unwrap();
+    let w = client.assigned_worlds()[0];
     client
         .observation_mut(w).unwrap()
         .set_observed_factories(camera_segment, &visible_factories);
@@ -256,7 +258,7 @@ The engine wires these into its scheduler. `route_client_output` is where event 
 Two wire families, reached through the same `WorldMutationClient` facade:
 
 ```rust
-let w = client.sole_world().unwrap();
+let w = client.assigned_worlds()[0];
 let mut mutations = client.world_mut(w).unwrap();
 let mut submit = mutations.mutations();
 
@@ -327,7 +329,9 @@ use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_client::RenderTick;
 
 let mut host = ListenHost::new();
-let w = host.sole_world().unwrap();
+// `ListenHost::new()` auto-allocates `WorldId(0)` and registers it in
+// the inner client's `assigned_worlds`.
+let w = host.client().assigned_worlds()[0];
 
 // --- Setup time: build the initial universe ---
 let segment_id = host.add_segment(w, build_starting_segment())?;
@@ -365,7 +369,7 @@ fn fixed_step(host: &mut ListenHost) {
 
 // Per-frame callback — observe + render.
 fn render_frame(host: &mut ListenHost, frame_fraction: f32) {
-    let w = host.sole_world().unwrap();
+    let w = host.client().assigned_worlds()[0];
     host.client_mut()
         .observation_mut(w).unwrap()
         .set_observed_factories(segment_id, &visible_factory_ids);
@@ -456,7 +460,7 @@ use factory_host::concurrent::ConcurrentListenHost;
 
 // 1. Build the host single-threaded with all setup-time state.
 let mut host = ListenHost::new();
-let world = host.sole_world().unwrap();
+let world = host.client().assigned_worlds()[0];
 let segment_id = host.add_segment(world, segment).unwrap();
 host.client_mut()
     .observation_mut(world)

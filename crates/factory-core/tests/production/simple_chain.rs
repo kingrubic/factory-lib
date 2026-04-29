@@ -8,7 +8,7 @@
 //! All factories are powered by a passive generator.
 
 use super::super::common::{
-    ITEM_A, ITEM_B, ITEM_C, add_power_network, build_dual_source_dual_processor_segment,
+    ITEM_A, ITEM_B, ITEM_C, add_power_network_in, build_dual_source_dual_processor_segment,
     run_checked,
 };
 use factory_core::logistics::SlotLimitConfig;
@@ -23,10 +23,11 @@ const ENERGY_PER_TICK: u64 = 100;
 #[test]
 fn production_chain_produces_items() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
 
     // Create a power node (4 factories at 100 energy each = 400 J/tick)
-    let (power_node_id, network_id) = add_power_network(&mut universe, ENERGY_PER_TICK * 4);
+    let (power_node_id, network_id) =
+        add_power_network_in(&mut universe, world, ENERGY_PER_TICK * 4);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build and add segment
@@ -39,10 +40,9 @@ fn production_chain_produces_items() {
         power_node_id,
         cfg,
         &universe,
+        world,
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for 100 ticks
     run_checked(&mut universe, segment_id, 100);

@@ -8,21 +8,21 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::StationSpec;
 use factory_types::{
-    DroneNetworkId, GlobalPosition, ItemType, SlotLimitConfigId, StationRef, StationSlotId,
+    DroneNetworkId, GlobalPosition, ItemType, SlotLimitConfigId, StationRef, StationSlotId, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
 
-fn setup_world_with_drone_network() -> (Universe, factory_types::PowerNetworkRef) {
+fn setup_world_with_drone_network() -> (Universe, WorldId, factory_types::PowerNetworkRef) {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100_000);
     universe
@@ -32,7 +32,7 @@ fn setup_world_with_drone_network() -> (Universe, factory_types::PowerNetworkRef
         .unwrap();
     universe.add_drone_network();
     universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    (universe, network)
+    (universe, world, network)
 }
 
 fn supply_station(
@@ -78,7 +78,7 @@ fn demand_station(
 /// `set_station_coords` updates the coordinates and `station_coords` reads them back.
 #[test]
 fn set_and_get_station_coords() {
-    let (mut universe, power_net) = setup_world_with_drone_network();
+    let (mut universe, world, power_net) = setup_world_with_drone_network();
 
     let segment = factory_core::world::Segment::with_id(
         factory_types::SegmentId::new(0, 0),
@@ -89,9 +89,7 @@ fn set_and_get_station_coords() {
         factory_core::logistics::ConnectionBufferArrays::new(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Add station at (10, 20)
     let result = universe
@@ -128,7 +126,7 @@ fn set_and_get_station_coords() {
 /// This test verifies the Universe API path for coord changes.
 #[test]
 fn coord_change_persists_through_simulation() {
-    let (mut universe, power_net) = setup_world_with_drone_network();
+    let (mut universe, world, power_net) = setup_world_with_drone_network();
 
     let segment = factory_core::world::Segment::with_id(
         factory_types::SegmentId::new(0, 0),
@@ -139,9 +137,7 @@ fn coord_change_persists_through_simulation() {
         factory_core::logistics::ConnectionBufferArrays::new(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Add supplier and demander stations
     let result = universe

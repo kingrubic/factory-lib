@@ -17,7 +17,7 @@ use factory_core::world::{StationSpec, Universe};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
     ItemType, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, SegmentId,
-    SlotLimitConfigId, StationSlotId, StorageId,
+    SlotLimitConfigId, StationSlotId, StorageId, WorldId,
 };
 
 /// Builds a production chain segment with two sources feeding two processors.
@@ -38,6 +38,7 @@ pub fn build_dual_source_dual_processor_segment(
     power_node_id: PowerNodeRef,
     cfg: SlotLimitConfigId,
     universe: &Universe,
+    world: WorldId,
 ) -> Segment {
     SegmentBuilder::new()
         // Factory 0: Source A (outputs to C1 and C2)
@@ -81,7 +82,7 @@ pub fn build_dual_source_dual_processor_segment(
         // Connections: Processors -> Storage
         .connect_factory_to_storage(2, 0)
         .connect_factory_to_storage(3, 0)
-        .build_for_world(universe, universe.sole_world().unwrap())
+        .build_for_world(universe, world)
 }
 
 /// Test-local registry helper that populates entries up to `max_id`.

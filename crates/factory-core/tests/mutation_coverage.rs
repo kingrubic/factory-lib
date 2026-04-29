@@ -1164,13 +1164,11 @@ fn dangling_belt_from_factory_receives_items() {
     use factory_core::world::Universe;
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = empty_segment();
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Add a source factory with an output belt that has no sink
     let commit = universe
@@ -1221,13 +1219,11 @@ fn dangling_belt_to_factory_delivers_items() {
     use factory_core::world::Universe;
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = empty_segment();
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Add a consumer factory with an input belt that has no source
     let commit = universe
@@ -1545,15 +1541,15 @@ fn remove_factory_cascade_then_continue_execution() {
     use factory_types::{FactoryId, StorageId, StorageRef};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -1569,11 +1565,9 @@ fn remove_factory_cascade_then_continue_execution() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Run to establish steady state
@@ -1616,15 +1610,15 @@ fn remove_storage_cascade_then_continue_execution() {
     use factory_types::StorageRef;
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -1641,11 +1635,9 @@ fn remove_storage_cascade_then_continue_execution() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
     // Run to establish flow
@@ -1688,15 +1680,15 @@ fn remove_router_cascade_then_continue_execution() {
     use factory_types::{RouterId, StorageRef};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -1715,11 +1707,9 @@ fn remove_router_cascade_then_continue_execution() {
             0,
             [Endpoint::storage(0), Endpoint::storage(1)],
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_a = StorageRef::new(segment_id, StorageId::new(0));
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
@@ -1775,15 +1765,15 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(2000);
     universe
@@ -1794,9 +1784,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
 
     // Start with an empty segment, add one source → storage via mutation
     let segment = empty_segment();
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let commit = universe
         .mutate_segment(segment_id, |mutation| {
@@ -1891,15 +1879,15 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -1909,9 +1897,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
         .unwrap();
 
     let segment = empty_segment();
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Source → Belt → Storage A; Storage B exists unconnected
     let commit = universe
@@ -2014,15 +2000,15 @@ fn remove_one_router_output_branch_other_continues() {
     use factory_types::{BeltId, StorageRef};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1000);
     universe
@@ -2042,11 +2028,9 @@ fn remove_one_router_output_branch_other_continues() {
             0,
             [Endpoint::storage(0), Endpoint::storage(1)],
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_a = StorageRef::new(segment_id, StorageId::new(0));
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
@@ -2104,15 +2088,15 @@ fn lifecycle_add_run_remove_run() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(2000);
     universe
@@ -2122,9 +2106,7 @@ fn lifecycle_add_run_remove_run() {
         .unwrap();
 
     let segment = empty_segment();
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Phase 1: Add source → storage
     let commit = universe
@@ -3252,11 +3234,11 @@ fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
     use factory_core::world::{FluidTankIdRef, Universe};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -3318,11 +3300,11 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
     use factory_core::world::{FluidTankIdRef, Universe};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -3464,11 +3446,11 @@ fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
     use factory_core::world::{PassiveFluidSourceIdRef, Universe};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -3521,11 +3503,11 @@ fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found(
     use factory_core::world::{PassiveFluidSourceIdRef, Universe};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -3731,7 +3713,7 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -3747,8 +3729,8 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
 
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
     let factory = universe
@@ -3805,7 +3787,7 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut fluid_spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     fluid_spec.fluid_inputs = vec![FluidRequirement {
@@ -3816,8 +3798,8 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
 
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -3894,11 +3876,11 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
     use factory_core::world::{FluidNodeIdRef, Universe};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -3934,7 +3916,7 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -3945,8 +3927,8 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
 
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
     let factory_id = universe
@@ -3994,7 +3976,7 @@ fn test_same_batch_fluid_port_move_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -4005,8 +3987,8 @@ fn test_same_batch_fluid_port_move_succeeds() {
 
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
     let factory_id = universe
@@ -4106,7 +4088,7 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -4117,8 +4099,8 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
 
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
     let factory_id = universe
@@ -4165,7 +4147,7 @@ fn test_disconnect_only_batch_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -4176,8 +4158,8 @@ fn test_disconnect_only_batch_succeeds() {
 
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
     let factory_id = universe
@@ -4220,7 +4202,7 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
     spec.fluid_inputs = vec![FluidRequirement {
@@ -4231,8 +4213,8 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
 
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
     let factory_a = universe

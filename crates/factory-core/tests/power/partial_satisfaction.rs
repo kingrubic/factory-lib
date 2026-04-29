@@ -30,21 +30,18 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn factory_produces_at_partial_satisfaction() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with weak passive generator
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node_id.world)
         .unwrap()
@@ -59,11 +56,9 @@ fn factory_produces_at_partial_satisfaction() {
         .storage(1000, cfg)
         // Connect: Consumer → Storage
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Initially, factory is idle (hasn't started a cycle yet)
     // So online_consumption = 0, and satisfaction = 100%
@@ -129,20 +124,16 @@ fn factory_produces_at_partial_satisfaction() {
 #[test]
 fn partial_power_bootstraps_to_full_power() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     // Create power node and network with weak passive generator
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node_id.world)
         .unwrap()
@@ -158,11 +149,9 @@ fn partial_power_bootstraps_to_full_power() {
         .factory(FactoryBuilder::sink(vec![(COAL, 1)], 5).with_power_producer(power_node_id, 200))
         // Connect: CoalProducer output 0 → PowerProducer input 0
         .connect_factories(0, 0, 1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Track satisfaction progression
     let mut saw_partial_satisfaction = false;
@@ -234,19 +223,19 @@ fn partial_power_bootstraps_to_full_power() {
 #[test]
 fn fuel_generator_adds_capacity() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -270,11 +259,9 @@ fn fuel_generator_adds_capacity() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Track states
     let mut saw_fuel_generator_online = false;
@@ -335,19 +322,19 @@ fn fuel_generator_adds_capacity() {
 #[test]
 fn fuel_generator_increases_capacity_headroom() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node and network with passive generator providing exactly enough
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(200);
     universe
@@ -372,11 +359,9 @@ fn fuel_generator_increases_capacity_headroom() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Consumer1 → Storage1
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Initial satisfaction should be 100% (200/200)
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);

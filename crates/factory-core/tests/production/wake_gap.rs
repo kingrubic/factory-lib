@@ -36,7 +36,7 @@ fn storage_items(universe: &Universe, segment_id: SegmentId, storage_idx: u16) -
 /// threshold mechanism.
 #[test]
 fn factory_resumes_after_output_drain_long_belt() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     // Small buffer limit so the output buffer fills quickly
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(5));
 
@@ -49,11 +49,9 @@ fn factory_resumes_after_output_drain_long_belt() {
             EdgeSpec::factory_to_storage(0, 0)
                 .with_belt(ITEM_SIZE as BeltDistance * 32, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run enough ticks for the factory to fill the output buffer,
     // go idle, and then resume after the belt drains items.
@@ -75,7 +73,7 @@ fn factory_resumes_after_output_drain_long_belt() {
 /// have fired anyway.
 #[test]
 fn factory_resumes_after_output_drain_short_belt() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(5));
 
     let segment = SegmentBuilder::new()
@@ -85,11 +83,9 @@ fn factory_resumes_after_output_drain_short_belt() {
             EdgeSpec::factory_to_storage(0, 0)
                 .with_belt(ITEM_SIZE as BeltDistance, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     run_checked(&mut universe, segment_id, 500);
 
     let items = storage_items(&universe, segment_id, 0);
@@ -104,7 +100,7 @@ fn factory_resumes_after_output_drain_short_belt() {
 /// The factory should wake up after the mutation and start producing again.
 #[test]
 fn factory_resumes_after_mutation_attaches_belt() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(10));
 
     // Start with a source factory and NO output connection.
@@ -112,11 +108,9 @@ fn factory_resumes_after_mutation_attaches_belt() {
     // then go idle.
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 5).with_power_consumer(power_node, 100))
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run until factory fills output buffer and goes idle
     for _ in 0..100 {
@@ -155,7 +149,7 @@ fn factory_resumes_after_mutation_attaches_belt() {
 /// The processor should wake when items arrive at its input.
 #[test]
 fn input_side_wake_regression() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(20));
 
     // Source factory produces ITEM_A (2 per cycle, 5-tick cycle)
@@ -169,11 +163,9 @@ fn input_side_wake_regression() {
         .storage(1000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     run_checked(&mut universe, segment_id, 500);
 
     let items = storage_items(&universe, segment_id, 0);
@@ -188,7 +180,7 @@ fn input_side_wake_regression() {
 /// until byproduct buffer drains (no spurious wakes from main belt).
 #[test]
 fn byproduct_factory_no_spurious_wake() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     // Very small limit so byproduct buffer fills quickly
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(4));
 
@@ -210,11 +202,9 @@ fn byproduct_factory_no_spurious_wake() {
             EdgeSpec::new(Endpoint::factory_port(0, 1), Endpoint::storage(1))
                 .with_belt(ITEM_SIZE as BeltDistance * 16, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run enough ticks for the byproduct buffer to fill and factory to go idle.
     // Then continue — the main belt keeps draining main buffer, but the factory
@@ -246,7 +236,7 @@ fn byproduct_factory_no_spurious_wake() {
 /// enough items, then fire. The processor must still eventually produce.
 #[test]
 fn input_threshold_processor_resumes_when_buffer_fills() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
 
     // Source produces 1 ITEM_A per 10-tick cycle (slow trickle).
@@ -260,11 +250,9 @@ fn input_threshold_processor_resumes_when_buffer_fills() {
         .storage(1000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run enough ticks for the source to produce 5 items, the processor to
     // accumulate them, start a cycle, and deliver output to storage.
@@ -283,7 +271,7 @@ fn input_threshold_processor_resumes_when_buffer_fills() {
 /// Verifies input thresholds work per-buffer (not just "any input arrived").
 #[test]
 fn input_threshold_multi_input_waits_for_all() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
 
     // Source A: fast (1 ITEM_A per 5 ticks)
@@ -300,11 +288,9 @@ fn input_threshold_multi_input_waits_for_all() {
         .connect_factories(0, 0, 2, 0) // source A → processor input 0
         .connect_factories(1, 0, 2, 1) // source B → processor input 1
         .connect_factory_to_storage(2, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     run_checked(&mut universe, segment_id, 500);
 
     let items = storage_items(&universe, segment_id, 0);
@@ -324,7 +310,7 @@ fn input_threshold_multi_input_waits_for_all() {
 /// to ensure the threshold suppresses spurious wakes.
 #[test]
 fn input_threshold_long_belt_suppresses_spurious_wakes() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
 
     // Source produces 1 ITEM_A per 5-tick cycle.
@@ -341,11 +327,9 @@ fn input_threshold_long_belt_suppresses_spurious_wakes() {
                 .with_belt(ITEM_SIZE as BeltDistance * 32, ITEM_SIZE as BeltSpeed),
         )
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     run_checked(&mut universe, segment_id, 1000);
 
     let items = storage_items(&universe, segment_id, 0);
@@ -362,7 +346,7 @@ fn input_threshold_long_belt_suppresses_spurious_wakes() {
 /// factory should still make progress.
 #[test]
 fn input_threshold_double_blocked_factory_recovers() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     // Tiny output buffer limit so output blocks quickly
     let small_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(3));
 
@@ -378,11 +362,9 @@ fn input_threshold_double_blocked_factory_recovers() {
         .storage(1000, small_cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     run_checked(&mut universe, segment_id, 1000);
 
     let items = storage_items(&universe, segment_id, 0);
@@ -398,18 +380,16 @@ fn input_threshold_double_blocked_factory_recovers() {
 /// Verifies input thresholds work for pure sinks (no output buffers).
 #[test]
 fn input_threshold_sink_factory() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     // Source produces 1 ITEM_A per 5 ticks. Sink needs 3 per 10-tick cycle.
     // After 500 ticks: source produces ~100 items, sink can consume ~30 cycles.
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 5).with_power_consumer(power_node, 100))
         .factory(FactoryBuilder::sink(vec![(ITEM_A, 3)], 10).with_power_consumer(power_node, 100))
         .connect_factories(0, 0, 1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run and verify no panics/invariant violations.
     // The sink doesn't produce output, so we verify via the source's output buffer:
@@ -433,7 +413,7 @@ fn input_threshold_sink_factory() {
 /// during the miner's cycle, reducing throughput.
 #[test]
 fn miner_downstream_wake_on_restart_from_idle() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let small_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(5));
     let large_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
 
@@ -452,11 +432,9 @@ fn miner_downstream_wake_on_restart_from_idle() {
             EdgeSpec::new(Endpoint::storage(0), Endpoint::storage(1))
                 .with_belt(ITEM_SIZE as BeltDistance * 8, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     run_checked(&mut universe, segment_id, 500);
 
@@ -481,7 +459,7 @@ fn miner_downstream_wake_on_restart_from_idle() {
 /// process_idle_factories which skips emission entirely.
 #[test]
 fn miner_no_item_loss_after_ff_output_blocked() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let tiny_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(2));
     let large_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
 
@@ -500,11 +478,9 @@ fn miner_no_item_loss_after_ff_output_blocked() {
             EdgeSpec::new(Endpoint::storage(0), Endpoint::storage(1))
                 .with_belt(ITEM_SIZE as BeltDistance * 8, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     run_checked(&mut universe, segment_id, 500);
 
@@ -526,7 +502,7 @@ fn miner_no_item_loss_after_ff_output_blocked() {
 /// backpressure. Guards against future regressions in the wake system.
 #[test]
 fn miner_steady_state_throughput() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(u16::MAX));
 
     // Miner produces 1 ITEM_A per 5-tick cycle → large storage.
@@ -537,11 +513,9 @@ fn miner_steady_state_throughput() {
             EdgeSpec::factory_to_storage(0, 0)
                 .with_belt(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed),
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     run_checked(&mut universe, segment_id, 1000);
 
@@ -566,17 +540,15 @@ fn miner_steady_state_throughput() {
 /// equal to the current tick and pull the entire output buffer in one go.
 #[test]
 fn late_belt_connection_drains_gradually_not_burst() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(10));
 
     // Source factory: 1 item per tick cycle. No output belt yet.
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 1).with_power_consumer(power_node, 100))
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run until factory fills output buffer (capacity=10) and goes idle.
     // At 1 item/tick, ~10 ticks to fill + some extra to confirm it's blocked.

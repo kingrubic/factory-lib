@@ -22,20 +22,12 @@ fn empty_segment() -> Segment {
 /// Creates a universe with test segments.
 fn test_world() -> Universe {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     universe
-        .insert_segment(
-            universe.sole_world().unwrap(),
-            SegmentId::new(0, 0),
-            empty_segment(),
-        )
+        .insert_segment(world, SegmentId::new(0, 0), empty_segment())
         .unwrap();
     universe
-        .insert_segment(
-            universe.sole_world().unwrap(),
-            SegmentId::new(1, 0),
-            empty_segment(),
-        )
+        .insert_segment(world, SegmentId::new(1, 0), empty_segment())
         .unwrap();
     universe
 }

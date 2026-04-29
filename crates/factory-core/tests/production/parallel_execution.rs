@@ -7,13 +7,13 @@
 //! to test parallel power distribution.
 
 use super::super::common::{
-    BeltOrderChecker, ITEM_A, ITEM_B, ITEM_C, add_power_network,
+    BeltOrderChecker, ITEM_A, ITEM_B, ITEM_C, add_power_network_in,
     build_dual_source_dual_processor_segment, run_checked_multi,
 };
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::world::Universe;
-use factory_types::{PowerNodeRef, SlotLimitConfigId, StorageId, StorageRef};
+use factory_types::{PowerNodeRef, SlotLimitConfigId, StorageId, StorageRef, WorldId};
 
 // Factory timing
 const CYCLE_TICKS: u16 = 5;
@@ -24,6 +24,7 @@ fn build_production_segment(
     power_node_id: PowerNodeRef,
     cfg: SlotLimitConfigId,
     universe: &Universe,
+    world: WorldId,
 ) -> factory_core::world::segment::Segment {
     build_dual_source_dual_processor_segment(
         ITEM_A,
@@ -34,28 +35,26 @@ fn build_production_segment(
         power_node_id,
         cfg,
         universe,
+        world,
     )
 }
 
 #[test]
 fn parallel_segments_produce_identical_results_per_tick() {
     let mut universe = Universe::new_with_threads(2);
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
 
     // Create shared power node (8 factories total across 2 segments at 100 energy each = 800 J/tick)
-    let (power_node_id, network_id) = add_power_network(&mut universe, ENERGY_PER_TICK * 8);
+    let (power_node_id, network_id) =
+        add_power_network_in(&mut universe, world, ENERGY_PER_TICK * 8);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create two identical segments
-    let segment_0 = build_production_segment(power_node_id, cfg, &universe);
-    let segment_1 = build_production_segment(power_node_id, cfg, &universe);
+    let segment_0 = build_production_segment(power_node_id, cfg, &universe, world);
+    let segment_1 = build_production_segment(power_node_id, cfg, &universe, world);
 
-    let seg_0_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment_0)
-        .unwrap();
-    let seg_1_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment_1)
-        .unwrap();
+    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
     // Run 100 ticks, verifying per-tick equivalence
     let mut checker = BeltOrderChecker::from_world(&universe, &[seg_0_id, seg_1_id]);
@@ -105,19 +104,20 @@ fn parallel_execution_matches_sequential() {
 
     // Sequential run
     let mut world_seq = Universe::new_sequential();
-    world_seq.add_world(factory_types::WorldCoords::default());
-    let (power_node_seq, _network_id_seq) = add_power_network(&mut world_seq, ENERGY_PER_TICK * 8);
+    let world_seq_id = world_seq.add_world(factory_types::WorldCoords::default());
+    let (power_node_seq, _network_id_seq) =
+        add_power_network_in(&mut world_seq, world_seq_id, ENERGY_PER_TICK * 8);
     let cfg_seq = world_seq.add_slot_limit_config(SlotLimitConfig::unlimited());
     let seg_0_id_seq = world_seq
         .add_segment(
-            world_seq.sole_world().unwrap(),
-            build_production_segment(power_node_seq, cfg_seq, &world_seq),
+            world_seq_id,
+            build_production_segment(power_node_seq, cfg_seq, &world_seq, world_seq_id),
         )
         .unwrap();
     let seg_1_id_seq = world_seq
         .add_segment(
-            world_seq.sole_world().unwrap(),
-            build_production_segment(power_node_seq, cfg_seq, &world_seq),
+            world_seq_id,
+            build_production_segment(power_node_seq, cfg_seq, &world_seq, world_seq_id),
         )
         .unwrap();
 
@@ -132,19 +132,20 @@ fn parallel_execution_matches_sequential() {
 
     // Parallel run
     let mut world_par = Universe::new_with_threads(2);
-    world_par.add_world(factory_types::WorldCoords::default());
-    let (power_node_par, _network_id_par) = add_power_network(&mut world_par, ENERGY_PER_TICK * 8);
+    let world_par_id = world_par.add_world(factory_types::WorldCoords::default());
+    let (power_node_par, _network_id_par) =
+        add_power_network_in(&mut world_par, world_par_id, ENERGY_PER_TICK * 8);
     let cfg_par = world_par.add_slot_limit_config(SlotLimitConfig::unlimited());
     let seg_0_id_par = world_par
         .add_segment(
-            world_par.sole_world().unwrap(),
-            build_production_segment(power_node_par, cfg_par, &world_par),
+            world_par_id,
+            build_production_segment(power_node_par, cfg_par, &world_par, world_par_id),
         )
         .unwrap();
     let seg_1_id_par = world_par
         .add_segment(
-            world_par.sole_world().unwrap(),
-            build_production_segment(power_node_par, cfg_par, &world_par),
+            world_par_id,
+            build_production_segment(power_node_par, cfg_par, &world_par, world_par_id),
         )
         .unwrap();
 

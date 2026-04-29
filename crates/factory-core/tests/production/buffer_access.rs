@@ -20,17 +20,15 @@ const CYCLE_TICKS: u16 = 5;
 /// Uses a buffer capacity of 100 (via SlotLimitConfig).
 fn setup_processor() -> (Universe, factory_types::SegmentId, FactoryRef) {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
     let segment = SegmentBuilder::new()
         .factory(
             FactoryBuilder::processor(vec![(ITEM_A, 2)], vec![(ITEM_B, 1)], CYCLE_TICKS)
                 .with_slot_limit_config(cfg),
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     (universe, segment_id, factory_ref)
 }

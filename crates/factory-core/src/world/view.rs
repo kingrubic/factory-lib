@@ -1472,8 +1472,7 @@ mod tests {
     #[test]
     fn world_returns_facade_for_live_world() {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
-        let sole = universe.sole_world().expect("single-world test");
+        let sole = universe.add_world(factory_types::WorldCoords::default());
         let view = universe.world(sole).expect("world view");
         assert_eq!(view.id(), sole);
         assert_eq!(view.segment_count(), 0);
@@ -1483,8 +1482,7 @@ mod tests {
     #[test]
     fn segment_mismatch_rejects_cross_world_handles() {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
-        let world_a = universe.sole_world().unwrap();
+        let world_a = universe.add_world(factory_types::WorldCoords::default());
         let _world_b = universe.add_world(WorldCoords::default());
 
         let view_a = universe.world(world_a).unwrap();

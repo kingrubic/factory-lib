@@ -56,7 +56,7 @@
 //! let mut client = ListenHost::new();
 //!
 //! // Add segments and power networks directly
-//! let world = client.sole_world().unwrap();
+//! let world = factory_types::WorldId(0);
 //! client.insert_segment(world, segment_id, segment);
 //! client.add_power_network(network_id, network);
 //!
@@ -153,7 +153,7 @@ pub use factory_core::utils::DenseMap;
 pub use factory_core::world::mutation::{
     CommitFailures, CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
 };
-pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError, WorldCountError};
+pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError};
 pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;
@@ -434,7 +434,7 @@ impl NetworkedClient {
     /// authoritative `ServerSubsystem` against one shared `Universe`.
     pub fn new_standalone() -> Self {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         Self {
             host: factory_core::SimHost::new(universe),
             sim_state: SimState {
@@ -444,7 +444,11 @@ impl NetworkedClient {
                 awaiting_resync: false,
                 my_client_id: None,
                 world_sync_scratch: Vec::new(),
-                assigned_worlds: Vec::new(),
+                // Pre-populate assigned_worlds with the auto-allocated
+                // world so standalone callers can discover it via the
+                // same accessor a networked client would use after
+                // welcome.
+                assigned_worlds: vec![world],
             },
             services: ClientServices::new(),
         }
@@ -689,17 +693,6 @@ impl NetworkedClient {
     /// Returns a reference to the universe.
     pub fn universe(&self) -> &Universe {
         self.host.universe()
-    }
-
-    /// Returns the single world ID when exactly one world exists.
-    ///
-    /// Fixture guard for tests/demos and single-world client setups; errors
-    /// the moment a second world is added so callers are forced to handle
-    /// multi-world explicitly. New multi-world code should pass an explicit
-    /// `WorldId` (e.g., `WorldId(0)` or a captured `add_world()` return)
-    /// rather than reaching for this accessor.
-    pub fn sole_world(&self) -> Result<WorldId, WorldCountError> {
-        self.host.universe().sole_world()
     }
 
     /// Iterates all world IDs in insertion order. Lists every world in this

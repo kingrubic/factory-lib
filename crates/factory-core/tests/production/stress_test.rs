@@ -530,8 +530,7 @@ fn build_merging_segment(
 fn stress_test_dense_world() {
     // Use parallel execution with 4 threads
     let mut universe = Universe::new_with_threads(4);
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     // Create power nodes and networks
     let seg1_factories = NUM_PRODUCERS * (NUM_LAYERS + 1);
     let seg2_factories = NUM_PRODUCERS * (NUM_LAYERS + 1);
@@ -539,7 +538,7 @@ fn stress_test_dense_world() {
 
     // Power node for segment 1
     let power_node_1 = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_id_1 = universe
@@ -548,7 +547,7 @@ fn stress_test_dense_world() {
     let seg1_power_requirement = (seg1_factories as u64) * ENERGY_PER_TICK;
     let seg1_power_with_headroom = (seg1_power_requirement as f64 * 1.2) as u64;
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(seg1_power_with_headroom as u32);
     universe
@@ -559,7 +558,7 @@ fn stress_test_dense_world() {
 
     // Power node for segment 2
     let power_node_2 = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_id_2 = universe
@@ -568,7 +567,7 @@ fn stress_test_dense_world() {
     let seg2_power_requirement = (seg2_factories as u64) * ENERGY_PER_TICK;
     let seg2_power_with_headroom = (seg2_power_requirement as f64 * 1.2) as u64;
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(seg2_power_with_headroom as u32);
     universe
@@ -579,7 +578,7 @@ fn stress_test_dense_world() {
 
     // Power node for segment 3 (uses 2x power per factory for multi-input processors)
     let power_node_3 = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_id_3 = universe
@@ -588,7 +587,7 @@ fn stress_test_dense_world() {
     let seg3_power_requirement = (seg3_factories as u64) * (ENERGY_PER_TICK * 2);
     let seg3_power_with_headroom = (seg3_power_requirement as f64 * 1.2) as u64;
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(seg3_power_with_headroom as u32);
     universe
@@ -602,19 +601,13 @@ fn stress_test_dense_world() {
 
     // Build segments
     let segment_1 = build_linear_pipeline_segment(SegmentId::new(0, 0), 10000, power_node_1, cfg);
-    let seg_1_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment_1)
-        .unwrap();
+    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
     let segment_2 = build_linear_pipeline_segment(SegmentId::new(1, 0), 20000, power_node_2, cfg);
-    let seg_2_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment_2)
-        .unwrap();
+    let seg_2_id = universe.add_segment(world, segment_2).unwrap();
 
     let segment_3 = build_merging_segment(SegmentId::new(2, 0), power_node_3, cfg);
-    let seg_3_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment_3)
-        .unwrap();
+    let seg_3_id = universe.add_segment(world, segment_3).unwrap();
 
     // Run simulation
     // With belt travel times properly accounted (items enter at back, travel to front):
@@ -714,11 +707,10 @@ fn stress_test_large_factory_count() {
 
     // Create universe with power network
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     // Create power node and network
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network_id = universe
@@ -728,7 +720,7 @@ fn stress_test_large_factory_count() {
     // Plenty of power for all factories
     let total_energy = (TOTAL_FACTORIES as u64) * ENERGY_PER_TICK * 2;
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(total_energy as u32);
     universe
@@ -785,10 +777,8 @@ fn stress_test_large_factory_count() {
         builder = builder.connect_factory_to_storage(pipeline_end - 1, pipeline);
     }
 
-    let segment = builder.build_for_world(&universe, universe.sole_world().unwrap());
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment = builder.build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     // Run simulation for enough ticks to produce output
     // Pipeline latency: 11 stages × 10 ticks + belt transit ≈ 200 ticks minimum

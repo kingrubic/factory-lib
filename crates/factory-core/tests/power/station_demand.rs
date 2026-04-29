@@ -24,16 +24,16 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn station_charging_counts_as_demand() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -69,9 +69,7 @@ fn station_charging_counts_as_demand() {
     });
     mutation.commit(universe.slot_limit_registry()).unwrap();
 
-    universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Tick 1: satisfaction calculated (no consumption yet → 100%),
     //         station buffer charges and reports 100W online.
@@ -126,16 +124,16 @@ fn station_charging_counts_as_demand() {
 #[test]
 fn station_demand_causes_brownout() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -172,9 +170,7 @@ fn station_demand_causes_brownout() {
     });
     mutation.commit(universe.slot_limit_registry()).unwrap();
 
-    universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Tick 1: station charges, reports 1000W online
     universe.run();
@@ -199,16 +195,16 @@ fn station_demand_causes_brownout() {
 #[test]
 fn remove_segment_cleans_up_station_demand() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe.network_for_node(power_node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -245,9 +241,7 @@ fn remove_segment_cleans_up_station_demand() {
     });
     mutation.commit(universe.slot_limit_registry()).unwrap();
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run a couple ticks so station goes online
     universe.run();

@@ -7594,16 +7594,16 @@ mod tests {
         use crate::world::Universe;
 
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
 
         // Power setup
-        let power_node = {
-            let __w = universe.sole_world().unwrap();
-            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
-        };
+        let power_node = factory_types::PowerNodeRef::new(
+            world,
+            universe.world_mut(world).unwrap().add_power_node(),
+        );
         let _network = universe.network_for_node(power_node).unwrap();
         let pg = universe
-            .world_mut(universe.sole_world().unwrap())
+            .world_mut(world)
             .unwrap()
             .add_passive_generator(10_000);
         universe
@@ -7657,9 +7657,7 @@ mod tests {
             )
         };
 
-        let segment_id = universe
-            .add_segment(universe.sole_world().unwrap(), segment)
-            .unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         // Run for a bit - items should be produced but not flow to storage (dangling)
         for _ in 0..100 {

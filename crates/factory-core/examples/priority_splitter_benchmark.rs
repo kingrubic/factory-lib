@@ -97,6 +97,7 @@ fn build_chain_segment(
     chain_length: usize,
     cfg: SlotLimitConfigId,
     universe: &Universe,
+    world: factory_types::WorldId,
 ) -> factory_core::world::Segment {
     let mut builder = SegmentBuilder::new();
 
@@ -171,7 +172,7 @@ fn build_chain_segment(
         }
     }
 
-    builder.build_for_world(universe, universe.sole_world().unwrap())
+    builder.build_for_world(universe, world)
 }
 
 fn main() {
@@ -188,14 +189,18 @@ fn main() {
     eprintln!();
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     universe.set_stack_size_config(StackSizeConfig::new(1));
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let segment = build_chain_segment(config.num_chains, config.chain_length, cfg, &universe);
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment = build_chain_segment(
+        config.num_chains,
+        config.chain_length,
+        cfg,
+        &universe,
+        world,
+    );
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     // Warmup: 100 ticks to fill pipeline
     for _ in 0..100 {

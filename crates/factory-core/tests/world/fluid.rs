@@ -33,14 +33,13 @@ const STEAM: FluidType = 2;
 #[test]
 fn fluid_consumer_consumes_each_cycle_start() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -63,11 +62,9 @@ fn fluid_consumer_consumes_each_cycle_start() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -111,8 +108,7 @@ fn fluid_consumer_consumes_each_cycle_start() {
 #[test]
 fn fluid_only_factory_reports_transitions() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Fluid-only factory (no power_node). vpc=100, tpc=10 -> fills in 10 ticks.
@@ -122,11 +118,9 @@ fn fluid_only_factory_reports_transitions() {
         .factory(FactoryBuilder::source(ITEM_A, 1, tpc).with_fluid_input(WATER, vpc, 500))
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -175,14 +169,13 @@ fn fluid_only_factory_reports_transitions() {
 #[test]
 fn producer_overflow_returns_to_buffer() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -202,11 +195,9 @@ fn producer_overflow_returns_to_buffer() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Pool already at capacity.
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -245,14 +236,13 @@ fn producer_overflow_returns_to_buffer() {
 #[test]
 fn detached_fluid_output_does_not_lose_production() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -272,11 +262,9 @@ fn detached_fluid_output_does_not_lose_production() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 10_000).unwrap();
@@ -316,14 +304,13 @@ fn detached_fluid_output_does_not_lose_production() {
 #[test]
 fn remove_online_fluid_factory_decrements_rates() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -351,11 +338,9 @@ fn remove_online_fluid_factory_decrements_rates() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -413,14 +398,13 @@ fn remove_online_fluid_factory_decrements_rates() {
 #[test]
 fn compiled_mode_rejects_fluid_factories() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -439,11 +423,9 @@ fn compiled_mode_rejects_fluid_factories() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -482,14 +464,13 @@ fn compiled_mode_rejects_fluid_factories() {
 #[test]
 fn mid_sim_factory_add_no_backfill() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -505,11 +486,9 @@ fn mid_sim_factory_add_no_backfill() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 60).with_power_consumer(power_node, 100))
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let _segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let _segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for 500 ticks so fluid_delivered accumulates significantly.
     for _ in 0..500 {
@@ -528,11 +507,9 @@ fn mid_sim_factory_add_no_backfill() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let fluid_segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), fluid_segment)
-        .unwrap();
+    let fluid_segment_id = universe.add_segment(world, fluid_segment).unwrap();
 
     // Create fluid network on the same segment as the factory.
     let fluid_net = universe.add_fluid_network(fluid_segment_id).unwrap();
@@ -585,14 +562,13 @@ const HEAVY_OIL_RESIDUE: FluidType = 3;
 #[test]
 fn processor_with_fluid_input_gates_on_both() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -616,11 +592,9 @@ fn processor_with_fluid_input_gates_on_both() {
         .storage(10_000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let water_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -676,15 +650,14 @@ fn processor_with_fluid_input_gates_on_both() {
 #[test]
 fn refinery_chain_fluid_and_item_pipeline() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     // Power
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -718,11 +691,9 @@ fn refinery_chain_fluid_and_item_pipeline() {
         // Belt connections: Extractor -> Refinery -> Plasticizer -> Storage
         .connect_chain(&[0, 1, 2])
         .connect_factory_to_storage(2, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water fluid network (passive source, abundant supply)
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -798,14 +769,13 @@ fn refinery_chain_fluid_and_item_pipeline() {
 #[test]
 fn fluid_consumer_threshold_fires_on_fill() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -827,11 +797,9 @@ fn fluid_consumer_threshold_fires_on_fill() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -865,14 +833,13 @@ fn fluid_consumer_threshold_fires_on_fill() {
 #[test]
 fn fluid_producer_threshold_fires_after_drain() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -896,11 +863,9 @@ fn fluid_producer_threshold_fires_after_drain() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Large tank so drain has room
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -931,14 +896,13 @@ fn fluid_producer_threshold_fires_after_drain() {
 #[test]
 fn targeted_wake_produces_in_refinery_chain() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -970,11 +934,9 @@ fn targeted_wake_produces_in_refinery_chain() {
         .storage(10_000, cfg)
         .connect_chain(&[0, 1, 2])
         .connect_factory_to_storage(2, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let water_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1016,14 +978,13 @@ fn targeted_wake_produces_in_refinery_chain() {
 #[test]
 fn threshold_cleared_on_cycle_start() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1045,11 +1006,9 @@ fn threshold_cleared_on_cycle_start() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1096,14 +1055,13 @@ fn threshold_cleared_on_cycle_start() {
 /// (universe, segment_id, fluid_network_id). The factory is at FactoryId(0,0).
 fn setup_fluid_consumer_world() -> (Universe, SegmentId, factory_types::FluidNetworkRef) {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1122,11 +1080,9 @@ fn setup_fluid_consumer_world() -> (Universe, SegmentId, factory_types::FluidNet
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1146,14 +1102,13 @@ fn setup_fluid_consumer_world() -> (Universe, SegmentId, factory_types::FluidNet
 /// (universe, segment_id, fluid_network_id).
 fn setup_fluid_producer_world() -> (Universe, SegmentId, factory_types::FluidNetworkRef) {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1172,11 +1127,9 @@ fn setup_fluid_producer_world() -> (Universe, SegmentId, factory_types::FluidNet
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -1195,14 +1148,13 @@ fn fluid_detach_consumer_retains_buffer_level() {
     // After ~60 ticks the buffer fills to 100+, factory starts, consumes 100,
     // then refills during the 60-tick cycle.
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1221,11 +1173,9 @@ fn fluid_detach_consumer_retains_buffer_level() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1350,14 +1300,13 @@ fn fluid_attach_consumer_to_new_network_resumes_production() {
 #[test]
 fn fluid_attach_type_mismatch_returns_error() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1383,11 +1332,9 @@ fn fluid_attach_type_mismatch_returns_error() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Create a STEAM network and attach the STEAM producer to set its type
     let steam_net = universe.add_fluid_network(segment_id).unwrap();
@@ -1627,14 +1574,13 @@ fn fluid_attach_prevents_backfill_on_new_network() {
 #[test]
 fn factory_fluid_buffer_info_returns_correct_state() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1658,11 +1604,9 @@ fn factory_fluid_buffer_info_returns_correct_state() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let water_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1717,15 +1661,13 @@ fn factory_fluid_buffer_info_returns_correct_state() {
 #[test]
 fn factory_fluid_buffer_info_returns_none_for_invalid() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // No factory at index 99
     let result =
@@ -1737,14 +1679,13 @@ fn factory_fluid_buffer_info_returns_none_for_invalid() {
 #[test]
 fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1759,11 +1700,9 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
@@ -1782,14 +1721,13 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
 #[test]
 fn recipe_change_swaps_fluid_type() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1812,11 +1750,9 @@ fn recipe_change_swaps_fluid_type() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let water_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1925,14 +1861,13 @@ fn recipe_change_swaps_fluid_type() {
 #[test]
 fn resize_fluid_buffers_below_active_recipe_returns_error() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1948,11 +1883,9 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Set a recipe that includes a fluid consumer via set_factory_recipe_with_buffers.
@@ -2012,14 +1945,13 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
 #[test]
 fn producer_and_consumer_share_fluid_network() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -2051,11 +1983,9 @@ fn producer_and_consumer_share_fluid_network() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Shared fluid network — no passive source. All fluid comes from the producer factory.
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -2123,14 +2053,13 @@ fn producer_and_consumer_share_fluid_network() {
 #[test]
 fn long_simulation_no_fluid_drift() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -2152,11 +2081,9 @@ fn long_simulation_no_fluid_drift() {
         )
         .storage(100_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -2209,11 +2136,11 @@ fn long_simulation_no_fluid_drift() {
 #[test]
 fn tank_capacity_reduction_clamps_pool_level() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -2256,86 +2183,87 @@ fn tank_capacity_reduction_clamps_pool_level() {
 #[test]
 fn parallel_execution_with_fluid() {
     // Run both sequential and parallel, compare final state.
-    let run_simulation = |universe: &mut Universe| -> (u32, u32, u32, u32) {
-        let power_node = {
-            let __w = universe.sole_world().unwrap();
-            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
+    let run_simulation =
+        |universe: &mut Universe, world: factory_types::WorldId| -> (u32, u32, u32, u32) {
+            let power_node = factory_types::PowerNodeRef::new(
+                world,
+                universe.world_mut(world).unwrap().add_power_node(),
+            );
+            let _gen = universe
+                .world_mut(world)
+                .unwrap()
+                .add_passive_generator(10_000);
+            universe
+                .world_mut(power_node.world)
+                .unwrap()
+                .attach_passive_generator(_gen, power_node)
+                .unwrap();
+
+            let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+            let tpc: u16 = 10;
+            let vpc: u16 = 100;
+
+            // Single segment with two consumer factories.
+            let segment = SegmentBuilder::new()
+                .factory(
+                    FactoryBuilder::source(ITEM_A, 1, tpc)
+                        .with_power_consumer(power_node, 100)
+                        .with_fluid_input(WATER, vpc, 500),
+                )
+                .factory(
+                    FactoryBuilder::source(ITEM_B, 1, tpc)
+                        .with_power_consumer(power_node, 100)
+                        .with_fluid_input(WATER, vpc, 500),
+                )
+                .storage(10_000, cfg)
+                .storage(10_000, cfg)
+                .connect_factory_to_storage(0, 0)
+                .connect_factory_to_storage(1, 1)
+                .build_for_world(universe, world);
+            let seg_id = universe.add_segment(world, segment).unwrap();
+
+            let fluid_net = universe.add_fluid_network(seg_id).unwrap();
+            universe
+                .add_passive_production_to_network(fluid_net, 500)
+                .unwrap();
+            universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+            universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+
+            let f1 = FactoryRef::new(seg_id, FactoryId::new(0));
+            universe
+                .attach_fluid_input_to_network(f1, 0, fluid_net)
+                .unwrap();
+
+            let f2 = FactoryRef::new(seg_id, FactoryId::new(1));
+            universe
+                .attach_fluid_input_to_network(f2, 0, fluid_net)
+                .unwrap();
+
+            for _ in 0..200 {
+                universe.run();
+            }
+
+            let seg = universe.segment(seg_id).unwrap();
+            let seg = seg.lock().unwrap();
+            let items1 = seg.storages()[0].total_item_count();
+            let items2 = seg.storages()[1].total_item_count();
+            drop(seg);
+            let (level, _) = universe.fluid_pool_level(fluid_net).unwrap();
+            let stats = universe.fluid_network_stats(fluid_net).unwrap();
+
+            (items1, items2, level, stats.consumption)
         };
-        let _gen = universe
-            .world_mut(universe.sole_world().unwrap())
-            .unwrap()
-            .add_passive_generator(10_000);
-        universe
-            .world_mut(power_node.world)
-            .unwrap()
-            .attach_passive_generator(_gen, power_node)
-            .unwrap();
-
-        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-
-        let tpc: u16 = 10;
-        let vpc: u16 = 100;
-
-        // Single segment with two consumer factories.
-        let segment = SegmentBuilder::new()
-            .factory(
-                FactoryBuilder::source(ITEM_A, 1, tpc)
-                    .with_power_consumer(power_node, 100)
-                    .with_fluid_input(WATER, vpc, 500),
-            )
-            .factory(
-                FactoryBuilder::source(ITEM_B, 1, tpc)
-                    .with_power_consumer(power_node, 100)
-                    .with_fluid_input(WATER, vpc, 500),
-            )
-            .storage(10_000, cfg)
-            .storage(10_000, cfg)
-            .connect_factory_to_storage(0, 0)
-            .connect_factory_to_storage(1, 1)
-            .build_for_world(universe, universe.sole_world().unwrap());
-        let seg_id = universe
-            .add_segment(universe.sole_world().unwrap(), segment)
-            .unwrap();
-
-        let fluid_net = universe.add_fluid_network(seg_id).unwrap();
-        universe
-            .add_passive_production_to_network(fluid_net, 500)
-            .unwrap();
-        universe.add_tank_capacity(fluid_net, 100_000).unwrap();
-        universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
-
-        let f1 = FactoryRef::new(seg_id, FactoryId::new(0));
-        universe
-            .attach_fluid_input_to_network(f1, 0, fluid_net)
-            .unwrap();
-
-        let f2 = FactoryRef::new(seg_id, FactoryId::new(1));
-        universe
-            .attach_fluid_input_to_network(f2, 0, fluid_net)
-            .unwrap();
-
-        for _ in 0..200 {
-            universe.run();
-        }
-
-        let seg = universe.segment(seg_id).unwrap();
-        let seg = seg.lock().unwrap();
-        let items1 = seg.storages()[0].total_item_count();
-        let items2 = seg.storages()[1].total_item_count();
-        drop(seg);
-        let (level, _) = universe.fluid_pool_level(fluid_net).unwrap();
-        let stats = universe.fluid_network_stats(fluid_net).unwrap();
-
-        (items1, items2, level, stats.consumption)
-    };
 
     let mut sequential = Universe::new_sequential();
-    sequential.add_world(factory_types::WorldCoords::default());
-    let (seq_items1, seq_items2, seq_level, seq_consumption) = run_simulation(&mut sequential);
+    let seq_world = sequential.add_world(factory_types::WorldCoords::default());
+    let (seq_items1, seq_items2, seq_level, seq_consumption) =
+        run_simulation(&mut sequential, seq_world);
 
     let mut parallel = Universe::new_with_threads(4);
-    parallel.add_world(factory_types::WorldCoords::default());
-    let (par_items1, par_items2, par_level, par_consumption) = run_simulation(&mut parallel);
+    let par_world = parallel.add_world(factory_types::WorldCoords::default());
+    let (par_items1, par_items2, par_level, par_consumption) =
+        run_simulation(&mut parallel, par_world);
 
     // Both should produce items (the exact count may differ slightly due to
     // execution order, but both should be non-zero and close).
@@ -2382,14 +2310,13 @@ fn parallel_execution_with_fluid() {
 #[test]
 fn factory_removal_with_active_fluid_threshold() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -2411,11 +2338,9 @@ fn factory_removal_with_active_fluid_threshold() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Small passive source so the factory is likely waiting for fluid (threshold set).
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -2459,14 +2384,13 @@ fn factory_removal_with_active_fluid_threshold() {
 #[test]
 fn zero_capacity_producer_buffer_blocks_output() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -2487,11 +2411,9 @@ fn zero_capacity_producer_buffer_blocks_output() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -2549,14 +2471,13 @@ fn fluid_brownout_reduces_factory_throughput() {
     // --- Control run: production >= consumption → full satisfaction ---
     let control_items = {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
-
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let power_node = {
-            let __w = universe.sole_world().unwrap();
+            let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
         };
         let _gen = universe
-            .world_mut(universe.sole_world().unwrap())
+            .world_mut(world)
             .unwrap()
             .add_passive_generator(10_000);
         universe
@@ -2575,11 +2496,9 @@ fn fluid_brownout_reduces_factory_throughput() {
             )
             .storage(100_000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_for_world(&universe, universe.sole_world().unwrap());
+            .build_for_world(&universe, world);
 
-        let segment_id = universe
-            .add_segment(universe.sole_world().unwrap(), segment)
-            .unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // Passive source at 10 mB/tick matches consumption → 100% satisfaction.
@@ -2604,14 +2523,13 @@ fn fluid_brownout_reduces_factory_throughput() {
     // --- Brownout run: production = half of consumption → ~50% satisfaction ---
     let brownout_items = {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
-
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let power_node = {
-            let __w = universe.sole_world().unwrap();
+            let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
         };
         let _gen = universe
-            .world_mut(universe.sole_world().unwrap())
+            .world_mut(world)
             .unwrap()
             .add_passive_generator(10_000);
         universe
@@ -2630,11 +2548,9 @@ fn fluid_brownout_reduces_factory_throughput() {
             )
             .storage(100_000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_for_world(&universe, universe.sole_world().unwrap());
+            .build_for_world(&universe, world);
 
-        let segment_id = universe
-            .add_segment(universe.sole_world().unwrap(), segment)
-            .unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // 5 mB/tick production vs 10 mB/tick consumption → 50% satisfaction.
@@ -2683,14 +2599,13 @@ fn fluid_brownout_reduces_factory_throughput() {
 #[test]
 fn pool_full_then_consumer_drains_and_producer_resumes() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -2725,11 +2640,9 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
         .storage(100_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Small pool capacity — will fill quickly from the producer.
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -2782,14 +2695,13 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
 #[test]
 fn dual_item_and_fluid_output_blocking_recovery() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -2815,11 +2727,9 @@ fn dual_item_and_fluid_output_blocking_recovery() {
         )
         .storage(10_000, small_cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -2865,14 +2775,13 @@ const LIGHT_OIL: FluidType = 6;
 #[test]
 fn factory_with_two_fluid_outputs() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -2895,11 +2804,9 @@ fn factory_with_two_fluid_outputs() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let heavy_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(heavy_net, 100_000).unwrap();
@@ -2953,14 +2860,13 @@ fn factory_with_two_fluid_outputs() {
 #[test]
 fn dual_fluid_output_blocks_when_one_buffer_full() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -2982,11 +2888,9 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Heavy oil network: no consumer, tiny pool → will fill up and block.
     let heavy_net = universe.add_fluid_network(segment_id).unwrap();
@@ -3036,14 +2940,13 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
 #[test]
 fn adding_passive_source_recovers_from_brownout() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -3064,11 +2967,9 @@ fn adding_passive_source_recovers_from_brownout() {
         )
         .storage(100_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Start with zero production → brownout when factory starts consuming.
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -3140,14 +3041,13 @@ fn fluid_stress_many_factories_shared_network() {
     const TICKS: u32 = 200;
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1_000_000);
     universe
@@ -3188,10 +3088,8 @@ fn fluid_stress_many_factories_shared_network() {
         builder = builder.connect_factory_to_storage(i, i);
     }
 
-    let segment = builder.build_for_world(&universe, universe.sole_world().unwrap());
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment = builder.build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 1_000_000).unwrap();
@@ -3255,14 +3153,13 @@ fn fluid_stress_many_factories_shared_network() {
 #[test]
 fn untyped_network_gets_type_on_first_attach() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -3281,10 +3178,8 @@ fn untyped_network_gets_type_on_first_attach() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(seg_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -3306,14 +3201,13 @@ fn untyped_network_gets_type_on_first_attach() {
 #[test]
 fn type_mismatch_after_first_attach() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -3339,10 +3233,8 @@ fn type_mismatch_after_first_attach() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(seg_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -3404,14 +3296,13 @@ fn flush_returns_pool_contents() {
 #[test]
 fn flush_resets_type_allows_retyping() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -3437,11 +3328,9 @@ fn flush_resets_type_allows_retyping() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -3490,14 +3379,13 @@ fn flush_resets_type_allows_retyping() {
 #[test]
 fn item_starved_factory_does_not_create_phantom_fluid() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -3521,11 +3409,9 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
         )
         .storage_with_items(cfg, ITEM_A, 5) // Only 5 items → 5 cycles then offline
         .connect_storage_to_factory(0, 0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Large passive source so satisfaction stays at 100%.
@@ -3606,14 +3492,13 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
 #[test]
 fn passive_priority_factory_stalls_when_passive_covers_demand() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1_000_000);
     universe
@@ -3642,10 +3527,8 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
         .storage(10_000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Passive produces 500 mB/tick, consumer needs 100 mB/tick.
@@ -3704,14 +3587,13 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
 #[test]
 fn passive_priority_factory_produces_when_deficit_exists() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1_000_000);
     universe
@@ -3740,10 +3622,8 @@ fn passive_priority_factory_produces_when_deficit_exists() {
         .storage(10_000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Passive produces 50 mB/tick, consumer needs 100 mB/tick.
@@ -3789,14 +3669,13 @@ fn passive_priority_factory_produces_when_deficit_exists() {
 #[test]
 fn passive_stalled_query_api() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(1_000_000);
     universe
@@ -3816,10 +3695,8 @@ fn passive_stalled_query_api() {
         )
         .storage_with_items(cfg, ITEM_A, 60_000)
         .connect_storage_to_factory(0, 0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), consumer_seg)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, consumer_seg).unwrap();
 
     let (fluid_node, fluid_net) = universe.add_fluid_node(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 1000).unwrap();
@@ -3874,14 +3751,13 @@ fn passive_stalled_query_api() {
 #[test]
 fn mixed_input_factory_blocked_without_fluid() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -3904,11 +3780,9 @@ fn mixed_input_factory_blocked_without_fluid() {
         .storage(10_000, cfg)
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(0, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Fluid network with tank but NO source and NO pool fluid
     let (fluid_node, _fluid_net) = universe.add_fluid_node(segment_id).unwrap();
@@ -3951,12 +3825,12 @@ fn mixed_input_factory_blocked_without_fluid() {
 #[test]
 fn coal_generator_with_passive_water_steady_state() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power network — no passive generator; power comes from the coal generator.
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
 
@@ -3981,11 +3855,9 @@ fn coal_generator_with_passive_water_steady_state() {
         .connect_storage_to_factory(0, 0, 0)
         // Connect: Miner → Storage0 (coal loops back)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water network — passive source only, NO explicit tank.
     // Implicit capacity = rate = 500 mB. This is the feature under test.
@@ -4060,16 +3932,16 @@ fn coal_generator_with_passive_water_steady_state() {
 #[test]
 fn active_water_extractor_with_power_bootstrap_removal() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power network — passive generator bootstraps, removed later.
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let bootstrap_gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4111,11 +3983,9 @@ fn active_water_extractor_with_power_bootstrap_removal() {
         .connect_factory_to_storage(1, 0)
         // Connect: Extractor → Storage1 (item output)
         .connect_factory_to_storage(2, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water network — NO passive source, NO tank beyond what's needed for
     // the factory producer buffer to drain into the pool.
@@ -4162,7 +4032,7 @@ fn active_water_extractor_with_power_bootstrap_removal() {
 
     // === Phase 2: Remove bootstrap power — system must self-sustain ===
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .remove_passive_generator(bootstrap_gen)
         .unwrap();
@@ -4239,14 +4109,13 @@ fn flush_errors_when_in_use() {
 #[test]
 fn surplus_fills_buffer_above_consumption_rate() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4271,11 +4140,9 @@ fn surplus_fills_buffer_above_consumption_rate() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Passive source producing 500 mB/tick (far exceeds consumer's 20 mB/tick demand)
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4317,14 +4184,13 @@ fn surplus_fills_buffer_above_consumption_rate() {
 #[test]
 fn conservation_with_factory_production() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4346,11 +4212,9 @@ fn conservation_with_factory_production() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 10_000).unwrap();
@@ -4394,14 +4258,13 @@ fn conservation_with_factory_production() {
 #[test]
 fn factory_with_two_fluid_inputs_gates_on_both() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4425,11 +4288,9 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Both networks have abundant supply.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4491,14 +4352,13 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
 #[test]
 fn dual_fluid_input_blocks_when_one_starved() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4521,11 +4381,9 @@ fn dual_fluid_input_blocks_when_one_starved() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water: abundant supply.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4566,14 +4424,13 @@ fn dual_fluid_input_blocks_when_one_starved() {
 #[test]
 fn dual_fluid_input_resumes_when_starved_input_supplied() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4596,11 +4453,9 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water: abundant.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4664,14 +4519,13 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
 #[test]
 fn factory_with_dual_inputs_and_dual_outputs() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4696,11 +4550,9 @@ fn factory_with_dual_inputs_and_dual_outputs() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Input networks: abundant supply.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4769,14 +4621,13 @@ fn factory_with_dual_inputs_and_dual_outputs() {
 #[test]
 fn dual_io_blocks_when_one_output_full() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4799,11 +4650,9 @@ fn dual_io_blocks_when_one_output_full() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Input: abundant.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4859,14 +4708,13 @@ fn dual_io_blocks_when_one_output_full() {
 #[test]
 fn dual_io_resumes_when_input_supplied() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -4890,11 +4738,9 @@ fn dual_io_resumes_when_input_supplied() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water input: NO source, NO pool → factory can't fill consumer buffer.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4968,14 +4814,13 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
     // --- Control: both inputs at 100% satisfaction ---
     let control_items = {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
-
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let power_node = {
-            let __w = universe.sole_world().unwrap();
+            let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
         };
         let _gen = universe
-            .world_mut(universe.sole_world().unwrap())
+            .world_mut(world)
             .unwrap()
             .add_passive_generator(10_000);
         universe
@@ -4995,11 +4840,9 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             )
             .storage(100_000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_for_world(&universe, universe.sole_world().unwrap());
+            .build_for_world(&universe, world);
 
-        let segment_id = universe
-            .add_segment(universe.sole_world().unwrap(), segment)
-            .unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         // Both networks: production matches consumption → 100%.
         let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -5031,14 +4874,13 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
     // --- Brownout: water at 50%, steam at 100% ---
     let brownout_items = {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
-
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let power_node = {
-            let __w = universe.sole_world().unwrap();
+            let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
         };
         let _gen = universe
-            .world_mut(universe.sole_world().unwrap())
+            .world_mut(world)
             .unwrap()
             .add_passive_generator(10_000);
         universe
@@ -5058,11 +4900,9 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             )
             .storage(100_000, cfg)
             .connect_factory_to_storage(0, 0)
-            .build_for_world(&universe, universe.sole_world().unwrap());
+            .build_for_world(&universe, world);
 
-        let segment_id = universe
-            .add_segment(universe.sole_world().unwrap(), segment)
-            .unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         // Water: half production → 50% satisfaction.
         let water_net = universe.add_fluid_network(segment_id).unwrap();

@@ -27,14 +27,14 @@ impl TestHarness {
     /// Creates a harness with one server segment and N clients assigned to it.
     fn new(num_clients: usize) -> Self {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
-        let power_node = {
-            let __w = universe.sole_world().unwrap();
-            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
-        };
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let power_node = factory_types::PowerNodeRef::new(
+            world,
+            universe.world_mut(world).unwrap().add_power_node(),
+        );
         let _network = universe.network_for_node(power_node).unwrap();
         let pg = universe
-            .world_mut(universe.sole_world().unwrap())
+            .world_mut(world)
             .unwrap()
             .add_passive_generator(10000);
         universe
@@ -46,10 +46,8 @@ impl TestHarness {
 
         let segment = SegmentBuilder::new()
             .storage(100, cfg)
-            .build_for_world(&universe, universe.sole_world().unwrap());
-        let segment_id = universe
-            .add_segment(universe.sole_world().unwrap(), segment)
-            .unwrap();
+            .build_for_world(&universe, world);
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         let mut server = DedicatedServer::new(universe);
 
@@ -68,12 +66,12 @@ impl TestHarness {
             // just a detached networked client stub for harness testing).
             let mut client = NetworkedClient::new_standalone();
             client.add_slot_limit_config(SlotLimitConfig::unlimited());
+            let client_world = factory_types::WorldId(0);
             let client_segment = SegmentBuilder::new()
                 .storage(100, cfg)
-                .build_for_world(client.universe(), client.universe().sole_world().unwrap());
-            let world = client.sole_world().unwrap();
+                .build_for_world(client.universe(), client_world);
             client
-                .world_mut(world)
+                .world_mut(client_world)
                 .unwrap()
                 .insert_segment(segment_id, client_segment)
                 .unwrap();
@@ -201,9 +199,8 @@ impl TestHarness {
     /// Get storage count for a client's view of the segment.
     fn client_storage_count(&self, client_index: usize) -> usize {
         let client = &self.clients[client_index].1;
-        let world = client.sole_world().unwrap();
         client
-            .world(world)
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_count(self.segment_id)
             .unwrap()
@@ -396,14 +393,14 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 /// Helper to create a server with a production chain that produces items.
 fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-    let power_node = {
-        let __w = universe.sole_world().unwrap();
-        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
-    };
+    let world = universe.add_world(factory_types::WorldCoords::default());
+    let power_node = factory_types::PowerNodeRef::new(
+        world,
+        universe.world_mut(world).unwrap().add_power_node(),
+    );
     let _network = universe.network_for_node(power_node).unwrap();
     let pg = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100_000);
     universe
@@ -418,10 +415,8 @@ fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) 
         .factory(FactoryBuilder::source(item_a, 2, 30).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let server = DedicatedServer::new(universe);
     (server, segment_id, cfg)
@@ -504,7 +499,7 @@ fn late_join_client_receives_snapshot_and_matches_server() {
 
     // Client should have same item count as server
     let client_items = client_b
-        .world(client_b.sole_world().unwrap())
+        .world(factory_types::WorldId(0))
         .unwrap()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
@@ -547,12 +542,12 @@ fn late_join_client_runs_in_sync_after_snapshot() {
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_a_items = client_a
-        .world(client_a.sole_world().unwrap())
+        .world(factory_types::WorldId(0))
         .unwrap()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_b_items = client_b
-        .world(client_b.sole_world().unwrap())
+        .world(factory_types::WorldId(0))
         .unwrap()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
@@ -602,7 +597,7 @@ fn snapshot_includes_pending_mutations() {
     let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
 
     // Verify pending mutation count on client B
-    let world_b = client_b.host().universe().sole_world().unwrap();
+    let world_b = factory_types::WorldId(0);
     assert_eq!(
         client_b
             .world_mut(world_b)
@@ -624,7 +619,7 @@ fn snapshot_includes_pending_mutations() {
     assert_eq!(server.universe().storage_count(segment_id).unwrap(), 2);
     assert_eq!(
         client_a
-            .world(client_a.sole_world().unwrap())
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_count(segment_id)
             .unwrap(),
@@ -632,7 +627,7 @@ fn snapshot_includes_pending_mutations() {
     );
     assert_eq!(
         client_b
-            .world(client_b.sole_world().unwrap())
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_count(segment_id)
             .unwrap(),
@@ -662,7 +657,7 @@ fn snapshot_includes_pending_power_topology() {
     // Submit a power-topology request (apply_at_tick = current + 1).
     let request = PowerTopologyRequest {
         request_id: 77,
-        world_id: server.universe().sole_world().unwrap(),
+        world_id: factory_types::WorldId(0),
         ops: vec![
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::AddPowerNode,
@@ -689,7 +684,7 @@ fn snapshot_includes_pending_power_topology() {
     // scheduled request so client B applies it at the same tick as A.
     let handle_b = ClientHandle(2);
     let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
-    let world_b = client_b.host().universe().sole_world().unwrap();
+    let world_b = factory_types::WorldId(0);
     assert_eq!(
         client_b
             .world_mut(world_b)
@@ -723,7 +718,7 @@ fn snapshot_includes_pending_power_topology() {
     dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
     dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
 
-    let world = server.universe().sole_world().unwrap();
+    let world = factory_types::WorldId(0);
     let new_node_a = factory_types::PowerNodeRef::new(world, applied.id_mappings.power_nodes[0].1);
     let new_node_b = factory_types::PowerNodeRef::new(world, applied.id_mappings.power_nodes[1].1);
     let server_net_a = server
@@ -745,7 +740,7 @@ fn snapshot_includes_pending_power_topology() {
         "post-apply server nodes must share a network",
     );
     for (label, c) in [("client_a", &client_a), ("client_b", &client_b)] {
-        let w = c.host().universe().sole_world().unwrap();
+        let w = factory_types::WorldId(0);
         let net_a = c.world(w).unwrap().network_for_node(new_node_a);
         let net_b = c.world(w).unwrap().network_for_node(new_node_b);
         assert_eq!(net_a, server_net_a, "{label}: node_a network mismatch");
@@ -813,7 +808,7 @@ fn snapshot_replaces_load_segment_flow() {
     // Client should have the segment
     assert!(
         client
-            .world(client.sole_world().unwrap())
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_count(segment_id)
             .is_some()
@@ -823,14 +818,14 @@ fn snapshot_replaces_load_segment_flow() {
 #[test]
 fn multiple_segments_snapshot_sync() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-    let power_node = {
-        let __w = universe.sole_world().unwrap();
-        factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
-    };
+    let world = universe.add_world(factory_types::WorldCoords::default());
+    let power_node = factory_types::PowerNodeRef::new(
+        world,
+        universe.world_mut(world).unwrap().add_power_node(),
+    );
     let _network = universe.network_for_node(power_node).unwrap();
     let pg = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100_000);
     universe
@@ -848,19 +843,15 @@ fn multiple_segments_snapshot_sync() {
         .factory(FactoryBuilder::source(item_a, 2, 30).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let seg_id_1 = universe
-        .add_segment(universe.sole_world().unwrap(), segment1)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let seg_id_1 = universe.add_segment(world, segment1).unwrap();
 
     let segment2 = SegmentBuilder::new()
         .factory(FactoryBuilder::source(item_b, 3, 20).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let seg_id_2 = universe
-        .add_segment(universe.sole_world().unwrap(), segment2)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let seg_id_2 = universe.add_segment(world, segment2).unwrap();
 
     let mut server = DedicatedServer::new(universe);
 
@@ -921,7 +912,7 @@ fn multiple_segments_snapshot_sync() {
 
     assert_eq!(
         client
-            .world(client.sole_world().unwrap())
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
             .unwrap(),
@@ -929,7 +920,7 @@ fn multiple_segments_snapshot_sync() {
     );
     assert_eq!(
         client
-            .world(client.sole_world().unwrap())
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
             .unwrap(),
@@ -954,7 +945,7 @@ fn multiple_segments_snapshot_sync() {
 
     assert_eq!(
         client
-            .world(client.sole_world().unwrap())
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_item_count(StorageRef::new(seg_id_1, StorageId::new(0)))
             .unwrap(),
@@ -962,7 +953,7 @@ fn multiple_segments_snapshot_sync() {
     );
     assert_eq!(
         client
-            .world(client.sole_world().unwrap())
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_item_count(StorageRef::new(seg_id_2, StorageId::new(0)))
             .unwrap(),
@@ -1014,7 +1005,7 @@ fn snapshot_sync_after_mutations_applied() {
     // Client B should see 4 storages from the snapshot
     assert_eq!(
         client_b
-            .world(client_b.sole_world().unwrap())
+            .world(factory_types::WorldId(0))
             .unwrap()
             .storage_count(segment_id)
             .unwrap(),
@@ -1372,7 +1363,7 @@ fn resync_state_correctness_after_recovery() {
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
     let client_items = client
-        .world(client.sole_world().unwrap())
+        .world(factory_types::WorldId(0))
         .unwrap()
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();

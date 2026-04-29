@@ -58,7 +58,7 @@
 //! use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 //!
 //! let mut listen = ListenHost::new();
-//! let segment_id = listen.add_segment(listen.sole_world().unwrap(), my_segment)?;
+//! let segment_id = listen.add_segment(factory_types::WorldId(0), my_segment)?;
 //!
 //! // Submit a mutation and advance one tick.
 //! let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
@@ -86,7 +86,7 @@ use factory_client::factory_core::world::mutation::{
     CommitFailures, CommitResult, SegmentMutation,
 };
 use factory_client::factory_core::world::segment::Segment;
-use factory_client::factory_core::world::{AddSegmentError, Universe, WorldCountError};
+use factory_client::factory_core::world::{AddSegmentError, Universe};
 use factory_client::{ClientView, ClientWorldMut, EntityCache, LocalBeltCache, NetworkedClient};
 use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationRequest};
 use factory_protocol::power_topology::{
@@ -268,8 +268,8 @@ impl ListenHost {
 
     /// Returns a mutable world facade for `world_id`, panicking if the world
     /// doesn't exist. Used by the host's flat forwarders, where the caller
-    /// either passed `sole_world()` or just received the id from a successful
-    /// `add_world` — a missing id at that point is a caller bug.
+    /// just received the id from a successful `add_world` — a missing id at
+    /// that point is a caller bug.
     fn world_mut_unchecked(&mut self, world_id: WorldId) -> ClientWorldMut<'_> {
         self.client
             .world_mut(world_id)
@@ -321,19 +321,6 @@ impl ListenHost {
     /// Returns a reference to the underlying `Universe`.
     pub fn universe(&self) -> &Universe {
         self.client.universe()
-    }
-
-    /// Returns the single world ID when exactly one world exists.
-    ///
-    /// Fixture guard for tests/demos and single-world host setup; errors the
-    /// moment a second world is added so callers are forced to handle
-    /// multi-world explicitly. The seven single-world observation forwarders
-    /// that previously routed through this accessor have been removed —
-    /// multi-world callers should reach observation/cache state via
-    /// `client_mut().observation_mut(world)` or
-    /// `client().services().active_power_buffer_cache(world)` directly.
-    pub fn sole_world(&self) -> Result<WorldId, WorldCountError> {
-        self.client.universe().sole_world()
     }
 
     /// Iterates all world IDs in insertion order.

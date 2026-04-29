@@ -45,7 +45,7 @@ fn empty_segment() -> Segment {
 fn build_test_host() -> (ListenHost, SegmentId) {
     let mut listen = ListenHost::new();
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let world = listen.sole_world().unwrap();
+    let world = WorldId(0);
     let segment_id = listen.add_segment(world, empty_segment()).unwrap();
 
     // Add a factory directly via the loopback so we have something

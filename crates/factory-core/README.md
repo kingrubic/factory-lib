@@ -31,10 +31,10 @@ Cross-world power connections are a type error (the `WorldId` mismatches `PowerN
 use factory_core::world::Universe;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::logistics::SlotLimitConfig;
-use factory_types::{PowerNodeRef, StorageRef, StorageId, FactoryRef, FactoryId};
+use factory_types::{PowerNodeRef, StorageRef, StorageId, FactoryRef, FactoryId, WorldCoords};
 
 let mut universe = Universe::new_sequential();
-let w = universe.sole_world().unwrap();
+let w = universe.add_world(WorldCoords::default());
 
 // Power: per-world, route through the WorldMut facade.
 let node = {

@@ -28,10 +28,10 @@ const WATER: FluidType = 1;
 #[test]
 fn power_topology_detach_marks_factory_dirty() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let world_id = universe.sole_world().unwrap();
+    let world_id = world;
 
     // Power node + generator with plenty of capacity.
     let power_node = {
@@ -106,9 +106,9 @@ fn power_topology_detach_marks_factory_dirty() {
 #[test]
 fn power_topology_attach_to_equal_satisfaction_network_marks_dirty() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let world_id = universe.sole_world().unwrap();
+    let world_id = world;
 
     // Two power networks, both with surplus capacity (= 100% sat).
     let node_a = {
@@ -193,9 +193,9 @@ fn power_topology_attach_to_equal_satisfaction_network_marks_dirty() {
 #[test]
 fn fluid_detach_input_marks_factory_dirty() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let world_id = universe.sole_world().unwrap();
+    let world_id = world;
 
     // Power so the factory can run at all.
     let power_node = {
@@ -269,9 +269,9 @@ fn fluid_detach_input_marks_factory_dirty() {
 #[test]
 fn power_topology_remove_node_split_marks_factories_dirty() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let world_id = universe.sole_world().unwrap();
+    let world_id = world;
 
     // Build a chain: gen ── node_a ── node_bridge ── node_b ── (sink) so
     // that removing `node_bridge` splits the network into two components.
@@ -374,9 +374,9 @@ fn power_topology_remove_node_split_marks_factories_dirty() {
 #[test]
 fn fluid_attach_input_marks_factory_dirty() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let world_id = universe.sole_world().unwrap();
+    let world_id = world;
 
     // Power so the factory can run.
     let power_node = {
@@ -434,9 +434,9 @@ fn fluid_attach_input_marks_factory_dirty() {
 #[test]
 fn fluid_attach_output_marks_factory_dirty() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let world_id = universe.sole_world().unwrap();
+    let world_id = world;
 
     let power_node = {
         let local = universe.world_mut(world_id).unwrap().add_power_node();

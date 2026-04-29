@@ -15,7 +15,7 @@ SimState (factory-client)  ← Game engine integration, rendering caches
    Segment (factory-core)         ← Self-contained simulation unit (factories, belts, fluid, ...)
 ```
 
-**Universe owns Worlds.** A `World` is a power-closed segment group. Cross-World power connections are a type error. `Universe::new()` creates one default world at `WorldId(0)`; additional worlds come from `Universe::add_world(coords)`. Per-world state (power graphs, segment membership, fluid topology) is reached through the [`WorldRef`/`WorldMut` facade](#layer-selection-guide) returned from `Universe::world(id)` / `Universe::world_mut(id)`. For single-world setups, `client.sole_world()` returns the lone `WorldId` (errors on 0 or multi-world universes — replaces the old `default_world_id`).
+**Universe owns Worlds.** A `World` is a power-closed segment group. Cross-World power connections are a type error. There is no implicit "default" world — every world is created explicitly via `Universe::add_world(coords)`. Per-world state (power graphs, segment membership, fluid topology) is reached through the [`WorldRef`/`WorldMut` facade](#layer-selection-guide) returned from `Universe::world(id)` / `Universe::world_mut(id)`. Networked clients learn their assigned worlds via `ClientInput::ReceiveWelcome` and read them back from `client.assigned_worlds()` (a `&[WorldId]`); single-process fixtures (`NetworkedClient::new_standalone()` / `ListenHost::new()`) auto-allocate `WorldId(0)` and pre-populate `assigned_worlds`, so single-world code can use `client.assigned_worlds()[0]` (or the literal `WorldId(0)`).
 
 ## Layer Selection Guide
 
@@ -66,9 +66,10 @@ let stats = universe.world(world).unwrap()
 ```rust
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 
-// Create a listen-host game.
+// Create a listen-host game. `ListenHost::new()` auto-allocates
+// `WorldId(0)` and registers it in the inner client's `assigned_worlds`.
 let mut client = ListenHost::new();
-let world = client.sole_world().unwrap();
+let world = client.client().assigned_worlds()[0];
 
 // Setup-time: build the initial shared universe (segments, power, fluid, …).
 // These are direct forwarders — they mutate the shared `Universe` before any
@@ -296,7 +297,7 @@ Mutation paths in `factory-core` call `Segment::mark_<kind>_dirty(id)` (which de
 
 ```rust
 let mut universe = Universe::new_sequential();
-let world = universe.sole_world().unwrap();
+let world = universe.add_world(WorldCoords::default());
 
 // Power setup — power lives per-world; route through WorldMut.
 let power_node_local = universe.world_mut(world).unwrap().add_power_node();
@@ -483,11 +484,12 @@ Intra-batch refs (`PendingInBatch(N)`) have no such constraint — they resolve 
 
 ```rust
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_types::WorldCoords;
 
 #[test]
 fn production_chain() {
     let mut universe = Universe::new_sequential();
-    let world = universe.sole_world().unwrap();
+    let world = universe.add_world(WorldCoords::default());
 
     // Power — power lives per-world, route through the WorldMut facade.
     let power_node = {
@@ -573,7 +575,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | Run one tick | factory-host | `client.tick(vec![])` (or with `LocalClientRequest`s) |
 | Run one tick (direct) | factory-core | `universe.run()` |
 | Get current tick | both | `client.current_tick()` / `universe.current_tick()` |
-| Sole world (single-world setups) | factory-client | `client.sole_world()?` (errors if 0 or >1 worlds) |
+| Assigned worlds (post-welcome) | factory-client | `client.assigned_worlds()` → `&[WorldId]`; single-world fixtures use `client.assigned_worlds()[0]` (standalone clients / `ListenHost::new()` pre-populate `WorldId(0)`) |
 | Add segment (auto-ID) | factory-client | `client.world_mut(world).unwrap().add_segment(seg)` |
 | Insert segment (fixed ID) | factory-client | `client.world_mut(world).unwrap().insert_segment(id, seg)` |
 | Remove segment | factory-client | `client.world_mut(world).unwrap().remove_segment(id)` |

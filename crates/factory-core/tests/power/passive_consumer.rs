@@ -10,14 +10,14 @@ use factory_core::world::Universe;
 #[test]
 fn passive_consumer_drains_satisfaction() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -26,10 +26,7 @@ fn passive_consumer_drains_satisfaction() {
         .attach_passive_generator(_gen, node)
         .unwrap();
 
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(100);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(100);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -47,10 +44,7 @@ fn passive_consumer_drains_satisfaction() {
     );
 
     // Add another 100W consumer
-    let consumer2 = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(100);
+    let consumer2 = universe.world_mut(world).unwrap().add_passive_consumer(100);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -74,14 +68,14 @@ fn passive_consumer_drains_satisfaction() {
 #[test]
 fn passive_consumer_attach_detach() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -90,10 +84,7 @@ fn passive_consumer_attach_detach() {
         .attach_passive_generator(_gen, node)
         .unwrap();
 
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(200);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(200);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -111,7 +102,7 @@ fn passive_consumer_attach_detach() {
 
     // Detach
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .detach_passive_consumer(consumer)
         .unwrap();
@@ -129,14 +120,14 @@ fn passive_consumer_attach_detach() {
 #[test]
 fn passive_consumer_remove_while_attached() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -145,10 +136,7 @@ fn passive_consumer_remove_while_attached() {
         .attach_passive_generator(_gen, node)
         .unwrap();
 
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(200);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(200);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -165,7 +153,7 @@ fn passive_consumer_remove_while_attached() {
 
     // Remove (should detach automatically)
     let power = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .remove_passive_consumer(consumer);
     assert_eq!(power, Ok(200));
@@ -186,14 +174,14 @@ fn passive_consumer_remove_while_attached() {
 #[test]
 fn update_power_while_attached() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -202,10 +190,7 @@ fn update_power_while_attached() {
         .attach_passive_generator(_gen, node)
         .unwrap();
 
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(100);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(100);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -222,7 +207,7 @@ fn update_power_while_attached() {
 
     // Double the drain
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .set_passive_consumer_power(consumer, 200)
         .unwrap();
@@ -237,7 +222,7 @@ fn update_power_while_attached() {
 
     // Reduce back
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .set_passive_consumer_power(consumer, 50)
         .unwrap();
@@ -254,14 +239,14 @@ fn update_power_while_attached() {
 #[test]
 fn update_power_while_detached() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -270,13 +255,10 @@ fn update_power_while_detached() {
         .attach_passive_generator(_gen, node)
         .unwrap();
 
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(50);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(50);
     // Update power before attaching
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .set_passive_consumer_power(consumer, 200)
         .unwrap();
@@ -304,18 +286,15 @@ fn update_power_while_detached() {
 #[test]
 fn passive_consumer_info() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
 
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(42);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(42);
     let info = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.passive_consumer_info(consumer))
         .unwrap();
     assert_eq!(info.power, 42);
@@ -328,7 +307,7 @@ fn passive_consumer_info() {
         .attach_passive_consumer(consumer, node)
         .unwrap();
     let info = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.passive_consumer_info(consumer))
         .unwrap();
     assert_eq!(info.power, 42);
@@ -343,16 +322,13 @@ fn passive_consumer_info() {
 #[test]
 fn passive_consumption_drains_battery_pool() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -360,10 +336,7 @@ fn passive_consumption_drains_battery_pool() {
         .unwrap();
 
     // Add energy buffer (battery) with some charge
-    let buf = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_energy_buffer(10000);
+    let buf = universe.world_mut(world).unwrap().add_energy_buffer(10000);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -371,10 +344,7 @@ fn passive_consumption_drains_battery_pool() {
         .unwrap();
 
     // Passive consumer exceeds production
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(100);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(100);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -399,14 +369,14 @@ fn passive_consumption_drains_battery_pool() {
 #[test]
 fn network_stats_includes_passive_consumption() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(node).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -415,10 +385,7 @@ fn network_stats_includes_passive_consumption() {
         .attach_passive_generator(_gen, node)
         .unwrap();
 
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(42);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(42);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -437,13 +404,13 @@ fn network_stats_includes_passive_consumption() {
 #[test]
 fn passive_consumer_on_network_split() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node_a = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let node_b = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
 
@@ -455,7 +422,7 @@ fn passive_consumer_on_network_split() {
         .unwrap();
     let network = universe.network_for_node(node_a).unwrap();
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -465,10 +432,7 @@ fn passive_consumer_on_network_split() {
         .unwrap();
 
     // Passive consumer on node_b
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(100);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(100);
     universe
         .world_mut(node_b.world)
         .unwrap()
@@ -517,13 +481,13 @@ fn passive_consumer_on_network_split() {
 #[test]
 fn passive_consumer_on_node_removal() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -532,10 +496,7 @@ fn passive_consumer_on_node_removal() {
         .attach_passive_generator(_gen, node)
         .unwrap();
 
-    let consumer = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_consumer(50);
+    let consumer = universe.world_mut(world).unwrap().add_passive_consumer(50);
     universe
         .world_mut(node.world)
         .unwrap()
@@ -551,7 +512,7 @@ fn passive_consumer_on_node_removal() {
 
     // Consumer still exists but is detached
     let info = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.passive_consumer_info(consumer))
         .unwrap();
     assert_eq!(info.node, None);

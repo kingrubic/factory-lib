@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 // Game clients only depend on factory-client. Access factory-core and factory-types
 // through its re-exports.
 use factory_client::factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
-use factory_client::factory_types::{FactoryId, FactoryRef, SegmentId};
+use factory_client::factory_types::{FactoryId, FactoryRef, SegmentId, WorldId};
 use factory_client::{FactoryStatus, NetworkedClient, RenderTick};
 use factory_host::ListenHost;
 
@@ -81,9 +81,9 @@ fn main() {
         .build();
 
     let mut client = ListenHost::new();
-    let segment_id = client
-        .add_segment(client.sole_world().unwrap(), segment)
-        .unwrap();
+    // ListenHost::new auto-allocates a single starting world at WorldId(0).
+    let world = WorldId(0);
+    let segment_id = client.add_segment(world, segment).unwrap();
 
     // Timing configuration
     let tick_duration = Duration::from_secs_f64(1.0 / TICK_RATE as f64);
@@ -149,7 +149,8 @@ fn main() {
 
 /// Prints statistics about the current state of the pipeline using NetworkedClient APIs.
 fn print_stats(client: &NetworkedClient, segment_id: SegmentId, tick: u32) {
-    let world = client.sole_world().unwrap();
+    // ListenHost wraps a standalone client which allocates WorldId(0).
+    let world = WorldId(0);
     let w = client.world(world).unwrap();
     let factory_count = w.factory_count(segment_id).unwrap_or(0);
     let belt_count = w.belt_count(segment_id).unwrap_or(0);

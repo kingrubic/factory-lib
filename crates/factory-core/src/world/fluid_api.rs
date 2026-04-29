@@ -2842,11 +2842,11 @@ mod sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
-                universe.sole_world().unwrap(),
-                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
             )
             .unwrap();
         (universe, seg_id)
@@ -3003,11 +3003,11 @@ mod fluid_tank_sidecar_tests {
 
     fn make_world_with_node() -> (Universe, SegmentId, FluidNodeRef) {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
-                universe.sole_world().unwrap(),
-                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
             )
             .unwrap();
         let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
@@ -3126,11 +3126,11 @@ mod fluid_node_sidecar_tests {
 
     fn make_world_with_node() -> (Universe, SegmentId, FluidNodeRef) {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
-                universe.sole_world().unwrap(),
-                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
             )
             .unwrap();
         let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
@@ -3187,11 +3187,11 @@ mod passive_fluid_source_sidecar_tests {
 
     fn make_world() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
-                universe.sole_world().unwrap(),
-                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
             )
             .unwrap();
         (universe, seg_id)
@@ -3326,11 +3326,11 @@ mod fluid_consumer_sidecar_tests {
 
     fn make_world() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
-                universe.sole_world().unwrap(),
-                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
             )
             .unwrap();
         (universe, seg_id)
@@ -3441,11 +3441,11 @@ mod fluid_producer_sidecar_tests {
 
     fn make_world() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
-                universe.sole_world().unwrap(),
-                SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
             )
             .unwrap();
         (universe, seg_id)

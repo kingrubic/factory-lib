@@ -34,11 +34,10 @@ fn build_running_client() -> NetworkedClient {
     NetworkedClient::new_standalone()
 }
 
-fn sole_world(client: &NetworkedClient) -> WorldId {
-    client
-        .universe()
-        .sole_world()
-        .expect("standalone client has exactly one world")
+fn sole_world(_client: &NetworkedClient) -> WorldId {
+    // `NetworkedClient::new_standalone()` auto-allocates a single starting
+    // world at `WorldId(0)`.
+    WorldId(0)
 }
 
 fn snapshot_state(client: &NetworkedClient) -> u64 {

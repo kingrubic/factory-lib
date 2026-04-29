@@ -37,8 +37,7 @@ use factory_types::{BeltDistance, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, TI
 #[test]
 fn belt_sleeps_on_full_storage_wakes_on_drain() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -47,9 +46,7 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let commit = universe
@@ -185,8 +182,7 @@ fn belt_sleeps_on_filter_rejection() {
 #[test]
 fn storage_empty_to_non_empty_wakes_downstream() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -195,9 +191,7 @@ fn storage_empty_to_non_empty_wakes_downstream() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let commit = universe
@@ -300,8 +294,7 @@ fn storage_empty_to_non_empty_wakes_downstream() {
 #[test]
 fn storage_full_to_non_full_wakes_upstream() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -310,9 +303,7 @@ fn storage_full_to_non_full_wakes_upstream() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let commit = universe
@@ -682,7 +673,8 @@ fn belt_delivers_at_belt_speed_after_stall_wake() {
 #[test]
 fn factory_consumes_wakes_upstream_belt() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let (mut universe, power_node, _network) = super::super::common::setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) =
+        super::super::common::setup_powered_world(10_000);
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -696,9 +688,7 @@ fn factory_consumes_wakes_upstream_belt() {
         .storage(1000, cfg)
         .build();
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     // Add source storage with items and connect via belt to factory input
@@ -765,8 +755,7 @@ fn factory_consumes_wakes_upstream_belt() {
 #[test]
 fn router_consumes_wakes_upstream_belt() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
         Default::default(),
@@ -775,9 +764,7 @@ fn router_consumes_wakes_upstream_belt() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let commit = universe
@@ -855,7 +842,8 @@ fn router_consumes_wakes_upstream_belt() {
 #[test]
 fn belt_sleeps_on_full_factory_buffer() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let (mut universe, power_node, _network) = super::super::common::setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) =
+        super::super::common::setup_powered_world(10_000);
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -869,9 +857,7 @@ fn belt_sleeps_on_full_factory_buffer() {
         .storage(1000, cfg)
         .build();
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     // Add source storage and connect to factory input

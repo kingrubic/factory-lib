@@ -44,7 +44,7 @@ use factory_types::{
 /// universe-wide concern with no per-world facade method.
 fn two_world_client() -> (NetworkedClient, WorldId, WorldId, SegmentId, SegmentId) {
     let mut client = NetworkedClient::new_standalone();
-    let world_a = client.sole_world().unwrap();
+    let world_a = WorldId(0);
     let world_b = client
         .host_mut()
         .universe_mut()
@@ -216,7 +216,7 @@ fn observation_methods_live_only_on_observation_mut() {
     // test runs and the architectural intent is documented at the type's
     // module doc.
     let mut client = NetworkedClient::new_standalone();
-    let world = client.sole_world().unwrap();
+    let world = WorldId(0);
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 30))
         .build_for_world(client.universe(), world);
@@ -241,7 +241,7 @@ fn observation_methods_live_only_on_observation_mut() {
 #[test]
 fn standalone_world_facade_roundtrip() {
     let mut client = NetworkedClient::new_standalone();
-    let world = client.sole_world().unwrap();
+    let world = WorldId(0);
 
     // `FactoryBuilder::source` defaults to `PowerRole::None`, so the factory
     // runs without any power infrastructure — minimum viable segment.
@@ -298,7 +298,7 @@ fn two_world_client_with_factory_in_a() -> (
     FactoryRef,
 ) {
     let mut client = NetworkedClient::new_standalone();
-    let world_a = client.sole_world().unwrap();
+    let world_a = WorldId(0);
     let world_b = client
         .host_mut()
         .universe_mut()
@@ -527,7 +527,7 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
     use factory_types::ActivePowerBufferId;
 
     let mut client = NetworkedClient::new_standalone();
-    let world = client.sole_world().unwrap();
+    let world = WorldId(0);
 
     // Power infra: node + generator + APB (capacity 10000, charge_rate 200).
     let buf = {
@@ -615,7 +615,7 @@ fn detach_active_power_buffer_resyncs_cache_to_offline() {
 /// that need to exercise the per-segment grouping path.
 fn single_world_two_segments_two_factories() -> (NetworkedClient, WorldId, SegmentId, SegmentId) {
     let mut client = NetworkedClient::new_standalone();
-    let world = client.sole_world().unwrap();
+    let world = WorldId(0);
 
     let seg0_segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 30))
@@ -946,7 +946,7 @@ fn two_world_client_with_apb_each() -> (
 ) {
     use factory_types::ActivePowerBufferId;
     let mut client = NetworkedClient::new_standalone();
-    let world_a = client.sole_world().unwrap();
+    let world_a = WorldId(0);
     let world_b = client
         .host_mut()
         .universe_mut()
@@ -1127,7 +1127,7 @@ fn single_segment_with_belt() -> (NetworkedClient, WorldId, SegmentId, factory_t
     use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE};
 
     let mut client = NetworkedClient::new_standalone();
-    let world = client.sole_world().unwrap();
+    let world = WorldId(0);
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let seg = SegmentBuilder::new()
@@ -1185,7 +1185,7 @@ fn belt_observation_set_replaces_prior() {
     use factory_types::{BeltDistance, BeltId, BeltRef, BeltSpeed, ITEM_SIZE};
 
     let mut client = NetworkedClient::new_standalone();
-    let world = client.sole_world().unwrap();
+    let world = WorldId(0);
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build a segment with two factories, two storages, two belts.
@@ -1363,7 +1363,7 @@ fn single_world_shared_network_with_tanks() -> (
     use factory_types::FluidTankRef;
 
     let mut client = NetworkedClient::new_standalone();
-    let world = client.sole_world().unwrap();
+    let world = WorldId(0);
 
     let seg = SegmentBuilder::new().build_for_world(client.universe(), world);
     let seg_id = client.world_mut(world).unwrap().add_segment(seg).unwrap();
@@ -1596,7 +1596,7 @@ fn removed_belt_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
     use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE};
 
     let mut client = NetworkedClient::new_standalone();
-    let world = client.sole_world().unwrap();
+    let world = WorldId(0);
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let seg = SegmentBuilder::new()

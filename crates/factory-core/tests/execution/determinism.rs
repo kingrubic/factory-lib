@@ -32,6 +32,7 @@ fn build_complex_segment(
     cfg: SlotLimitConfigId,
     universe: &Universe,
 ) -> factory_core::world::Segment {
+    let world = power_node_id.world;
     SegmentBuilder::new()
         .with_id(segment_id)
         // Storage 0: Fuel source (enough fuel for the entire test)
@@ -103,7 +104,7 @@ fn build_complex_segment(
         .connect_factory_to_storage(3, 3)
         // Product Maker B -> Storage 4
         .connect_factory_to_storage(4, 4)
-        .build_for_world(universe, universe.sole_world().unwrap())
+        .build_for_world(universe, world)
 }
 
 // =========================================================================
@@ -117,9 +118,9 @@ fn segment_determinism_with_power_and_routers() {
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     // Create a universe with a power node
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -130,7 +131,7 @@ fn segment_determinism_with_power_and_routers() {
     // The segment has multiple consumers each needing FACTORY_ENERGY_PER_TICK (50) power.
     // We add a passive generator providing GENERATOR_POWER_OUTPUT (1000) power.
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     universe
@@ -202,9 +203,9 @@ fn segment_determinism_simple_fuel_bootstrap() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -215,7 +216,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
     // The consumer needs FACTORY_ENERGY_PER_TICK (50) power per tick.
     // We add a passive generator providing 1000 power (more than enough).
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     universe
@@ -238,7 +239,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
             .storage(1000, cfg)
             .connect_storage_to_factory(0, 0, 0)
             .connect_factory_to_storage(1, 1)
-            .build_for_world(&universe, universe.sole_world().unwrap())
+            .build_for_world(&universe, world)
     };
 
     let mut segment_a = build_segment(SegmentId::new(0, 0));
@@ -287,9 +288,9 @@ fn segment_determinism_router_distribution() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -298,7 +299,7 @@ fn segment_determinism_router_distribution() {
 
     // Configure the power network with sufficient generation capacity.
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     universe
@@ -330,7 +331,7 @@ fn segment_determinism_router_distribution() {
             // Connect producer outputs to consumers via router
             .connect_factories(0, 0, 1, 0)
             .connect_factories(0, 1, 2, 0)
-            .build_for_world(&universe, universe.sole_world().unwrap())
+            .build_for_world(&universe, world)
     };
 
     let mut segment_a = build_segment(SegmentId::new(0, 0));
@@ -380,15 +381,15 @@ fn segment_determinism_router_distribution() {
 /// power network, suitable for `state_hash` determinism comparisons.
 fn build_world_for_hash_test(thread_count: usize) -> Universe {
     let mut universe = Universe::new_with_threads(thread_count);
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
 
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let generator = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(GENERATOR_POWER_OUTPUT as u32);
     universe
@@ -399,7 +400,7 @@ fn build_world_for_hash_test(thread_count: usize) -> Universe {
 
     let seg = build_complex_segment(SegmentId::new(0, 0), power_node_id, cfg, &universe);
     universe
-        .add_segment(universe.sole_world().unwrap(), seg)
+        .add_segment(world, seg)
         .expect("should add segment");
 
     universe
@@ -486,9 +487,9 @@ fn factory_satisfaction_uses_network_id_from_builder() {
 
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -499,7 +500,7 @@ fn factory_satisfaction_uses_network_id_from_builder() {
         .factory(FactoryBuilder::source(PRODUCT, 1, 5u16).with_power_consumer(power_node_id, 50))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
     let factory_id = factory_types::FactoryId::new(0);
 

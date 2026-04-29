@@ -2607,14 +2607,14 @@ mod tests {
 
     fn setup_with_segment() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
         let mut universe = Universe::new();
-        universe.add_world(factory_types::WorldCoords::default());
-        let power_node = {
-            let __w = universe.sole_world().unwrap();
-            factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
-        };
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let power_node = factory_types::PowerNodeRef::new(
+            world,
+            universe.world_mut(world).unwrap().add_power_node(),
+        );
         let _network = universe.network_for_node(power_node).unwrap();
         let pg = universe
-            .world_mut(universe.sole_world().unwrap())
+            .world_mut(world)
             .unwrap()
             .add_passive_generator(10000);
         universe
@@ -2626,10 +2626,8 @@ mod tests {
 
         let segment = SegmentBuilder::new()
             .storage(100, cfg)
-            .build_for_world(&universe, universe.sole_world().unwrap());
-        let segment_id = universe
-            .add_segment(universe.sole_world().unwrap(), segment)
-            .unwrap();
+            .build_for_world(&universe, world);
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         let mut subsystem = DedicatedServer::new(universe);
 
@@ -2662,14 +2660,14 @@ mod tests {
     #[test]
     fn assign_client_produces_welcome_and_snapshot() {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         universe
             .add_segment(
-                universe.sole_world().unwrap(),
+                world,
                 SegmentBuilder::new()
                     .storage(100, cfg)
-                    .build_for_world(&universe, universe.sole_world().unwrap()),
+                    .build_for_world(&universe, world),
             )
             .unwrap();
         let mut subsystem = DedicatedServer::new(universe);
@@ -2716,8 +2714,7 @@ mod tests {
         // Phase 3 regression: a multi-world AssignClient must produce a
         // welcome whose `assigned_worlds` field matches the requested set.
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
-        let world_a = universe.sole_world().unwrap();
+        let world_a = universe.add_world(factory_types::WorldCoords::default());
         let world_b = universe.add_world(factory_types::WorldCoords::default());
 
         let mut subsystem = DedicatedServer::new(universe);
@@ -2825,22 +2822,22 @@ mod tests {
     #[test]
     fn client_segments_returns_assigned() {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let seg0 = universe
             .add_segment(
-                universe.sole_world().unwrap(),
+                world,
                 SegmentBuilder::new()
                     .storage(100, cfg)
-                    .build_for_world(&universe, universe.sole_world().unwrap()),
+                    .build_for_world(&universe, world),
             )
             .unwrap();
         let seg1 = universe
             .add_segment(
-                universe.sole_world().unwrap(),
+                world,
                 SegmentBuilder::new()
                     .storage(100, cfg)
-                    .build_for_world(&universe, universe.sole_world().unwrap()),
+                    .build_for_world(&universe, world),
             )
             .unwrap();
         let segments = vec![seg0, seg1];
@@ -2928,14 +2925,14 @@ mod tests {
     #[test]
     fn mutation_on_nonexistent_segment_rejected() {
         let mut universe = Universe::new_sequential();
-        universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         universe
             .add_segment(
-                universe.sole_world().unwrap(),
+                world,
                 SegmentBuilder::new()
                     .storage(100, cfg)
-                    .build_for_world(&universe, universe.sole_world().unwrap()),
+                    .build_for_world(&universe, world),
             )
             .unwrap();
         let mut subsystem = DedicatedServer::new(universe);

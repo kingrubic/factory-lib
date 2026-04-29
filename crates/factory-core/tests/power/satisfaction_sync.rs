@@ -19,20 +19,17 @@ const ITEM_B: ItemType = 2;
 #[test]
 fn satisfaction_increase_populates_changed_factories() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 50% power
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node.world)
         .unwrap()
@@ -43,11 +40,9 @@ fn satisfaction_increase_populates_changed_factories() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Run a few ticks so factory is mid-cycle at 50%
@@ -65,10 +60,7 @@ fn satisfaction_increase_populates_changed_factories() {
     );
 
     // Add more power → satisfaction jumps to 100%
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node.world)
         .unwrap()
@@ -99,29 +91,23 @@ fn satisfaction_increase_populates_changed_factories() {
 #[test]
 fn satisfaction_decrease_populates_changed_factories() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 100% power (two 50W generators so we can remove one)
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node.world)
         .unwrap()
         .attach_passive_generator(_gen, power_node)
         .unwrap();
-    let gen_to_remove = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let gen_to_remove = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node.world)
         .unwrap()
@@ -132,11 +118,9 @@ fn satisfaction_decrease_populates_changed_factories() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Run a few ticks so factory is mid-cycle at 100%
@@ -155,7 +139,7 @@ fn satisfaction_decrease_populates_changed_factories() {
 
     // Remove half the power → satisfaction drops to 50%
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .remove_passive_generator(gen_to_remove)
         .unwrap();
@@ -184,15 +168,15 @@ fn satisfaction_decrease_populates_changed_factories() {
 #[test]
 fn stable_satisfaction_has_empty_changed_factories() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(100);
     universe
@@ -205,11 +189,9 @@ fn stable_satisfaction_has_empty_changed_factories() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Let factory stabilise
     for _ in 0..5 {
@@ -234,19 +216,16 @@ fn stable_satisfaction_has_empty_changed_factories() {
 #[test]
 fn multi_network_mixed_changes_populates_both() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Network A: starts at 50%, will increase to 100%
     let node_a = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_a = universe.network_for_node(node_a).unwrap();
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(node_a.world)
         .unwrap()
@@ -256,23 +235,17 @@ fn multi_network_mixed_changes_populates_both() {
     // Network B: starts at 100%, will decrease to 50%
     // (two 50W generators so we can remove one)
     let node_b = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_b = universe.network_for_node(node_b).unwrap();
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(node_b.world)
         .unwrap()
         .attach_passive_generator(_gen, node_b)
         .unwrap();
-    let gen_b_to_remove = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let gen_b_to_remove = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(node_b.world)
         .unwrap()
@@ -286,11 +259,9 @@ fn multi_network_mixed_changes_populates_both() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let factory_a = FactoryId::new(0);
     let factory_b = FactoryId::new(1);
 
@@ -303,17 +274,14 @@ fn multi_network_mixed_changes_populates_both() {
 
     // Network A: add power (50% → 100%)
     // Network B: remove power (100% → 50%)
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(node_a.world)
         .unwrap()
         .attach_passive_generator(_gen, node_a)
         .unwrap();
     universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .remove_passive_generator(gen_b_to_remove)
         .unwrap();
@@ -353,20 +321,17 @@ fn multi_network_mixed_changes_populates_both() {
 #[test]
 fn non_consumer_factories_excluded_from_changed() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network = universe.network_for_node(power_node).unwrap();
 
     // Start with 50% satisfaction for the consumer
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node.world)
         .unwrap()
@@ -382,11 +347,9 @@ fn non_consumer_factories_excluded_from_changed() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let consumer_id = FactoryId::new(0);
     let unpowered_id = FactoryId::new(1);
 
@@ -405,10 +368,7 @@ fn non_consumer_factories_excluded_from_changed() {
     );
 
     // Increase satisfaction to 100%
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node.world)
         .unwrap()

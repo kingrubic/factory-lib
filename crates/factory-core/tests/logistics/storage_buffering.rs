@@ -4,7 +4,7 @@
 //! This was a bug where belts connected to storage outputs were not woken
 //! when items arrived in storage.
 
-use super::super::common::{ITEM_A, add_power_network, run_checked, with_segment};
+use super::super::common::{ITEM_A, add_power_network_in, run_checked, with_segment};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
@@ -14,11 +14,11 @@ use factory_core::world::Universe;
 #[test]
 fn storage_to_factory_flow() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Add power node and network
-    let (power_node_id, _network_id) = add_power_network(&mut universe, 1000);
+    let (power_node_id, _network_id) = add_power_network_in(&mut universe, world, 1000);
 
     // Build segment: source -> storage -> sink
     let segment = SegmentBuilder::new()
@@ -27,11 +27,9 @@ fn storage_to_factory_flow() {
         .storage(100, cfg)
         .connect_factory_to_storage(0, 0) // source -> storage
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for enough ticks for items to flow through the system
     // Source produces every 5 ticks, items need to:
@@ -68,13 +66,13 @@ fn storage_to_factory_flow() {
 #[test]
 fn storage_buffers_between_factories() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     // Limited buffer config for factories — small buffers force items to flow through storage.
     let buf_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(10));
 
     // Add power node and network
-    let (power_node_id, _network_id) = add_power_network(&mut universe, 1000);
+    let (power_node_id, _network_id) = add_power_network_in(&mut universe, world, 1000);
 
     // Build segment: fast source -> storage -> slow sink
     let segment = SegmentBuilder::new()
@@ -91,11 +89,9 @@ fn storage_buffers_between_factories() {
         .storage(1000, cfg) // Large buffer
         .connect_factory_to_storage(0, 0)
         .connect_storage_to_factory(0, 1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run simulation
     run_checked(&mut universe, segment_id, 200);

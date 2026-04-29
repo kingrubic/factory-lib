@@ -35,7 +35,7 @@ fn snapshot_roundtrip(universe: &Universe) -> Universe {
 #[test]
 fn empty_world_roundtrip() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let _world = universe.add_world(factory_types::WorldCoords::default());
     let mut restored = snapshot_roundtrip(&universe);
 
     assert_eq!(restored.segment_count(), 0);
@@ -51,18 +51,16 @@ fn empty_world_roundtrip() {
 
 #[test]
 fn simple_production_chain_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 60).with_power_consumer(power_node, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run 200 ticks to build up production.
     for _ in 0..200 {
@@ -111,7 +109,7 @@ fn simple_production_chain_roundtrip() {
 
 #[test]
 fn multi_segment_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(50_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(50_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Segment 1: source → storage
@@ -119,20 +117,16 @@ fn multi_segment_roundtrip() {
         .factory(FactoryBuilder::source(ITEM_A, 4, 30).with_power_consumer(power_node, 100))
         .storage(5000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let seg1_id = universe
-        .add_segment(universe.sole_world().unwrap(), seg1)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let seg1_id = universe.add_segment(world, seg1).unwrap();
 
     // Segment 2: different production chain.
     let seg2 = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_B, 2, 60).with_power_consumer(power_node, 200))
         .storage(3000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    let seg2_id = universe
-        .add_segment(universe.sole_world().unwrap(), seg2)
-        .unwrap();
+        .build_for_world(&universe, world);
+    let seg2_id = universe.add_segment(world, seg2).unwrap();
 
     // Run 300 ticks.
     for _ in 0..300 {
@@ -177,7 +171,7 @@ fn multi_segment_roundtrip() {
 
 #[test]
 fn processor_chain_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(100_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(100_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let segment = SegmentBuilder::new()
@@ -189,11 +183,9 @@ fn processor_chain_roundtrip() {
         .storage(5000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     // Run long enough for processor to complete multiple cycles.
     for _ in 0..500 {
@@ -232,7 +224,7 @@ fn processor_chain_roundtrip() {
 
 #[test]
 fn research_state_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
 
     let research_type = ResearchTypeId(0);
 
@@ -243,11 +235,9 @@ fn research_state_roundtrip() {
                 .with_power_consumer(power_node, 100)
                 .with_research(research_type, 10),
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let _seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let _seg_id = universe.add_segment(world, segment).unwrap();
 
     // Run to accumulate research.
     for _ in 0..200 {
@@ -273,18 +263,16 @@ fn research_state_roundtrip() {
 
 #[test]
 fn snapshot_serialization_produces_nonzero_bytes() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 60).with_power_consumer(power_node, 100))
         .storage(500, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     for _ in 0..100 {
         universe.run();
@@ -314,7 +302,7 @@ fn snapshot_serialization_produces_nonzero_bytes() {
 
 #[test]
 fn long_run_deterministic_after_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(50_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(50_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let segment = SegmentBuilder::new()
@@ -326,11 +314,9 @@ fn long_run_deterministic_after_roundtrip() {
         .storage(5000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     // Run to build up meaningful state.
     for _ in 0..300 {
@@ -367,7 +353,7 @@ fn long_run_deterministic_after_roundtrip() {
 /// emission after snapshot restore, not lose its products.
 #[test]
 fn emission_pending_survives_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
 
     // Use a slot limit of 1 so each storage slot holds exactly 1 item.
     // Storage has capacity=2 → holds 2 items max. Source produces 2 per cycle
@@ -377,11 +363,9 @@ fn emission_pending_survives_roundtrip() {
         .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node, 100))
         .storage(2, cfg_tiny)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run enough ticks for the storage to fill and the factory to be output-blocked
@@ -423,14 +407,13 @@ fn emission_pending_survives_roundtrip() {
 #[test]
 fn fluid_network_roundtrip() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -450,11 +433,9 @@ fn fluid_network_roundtrip() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(seg_id).unwrap();
     universe
@@ -513,11 +494,11 @@ fn fluid_network_roundtrip() {
 #[test]
 fn fluid_network_generation_sidecar_roundtrip() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
-            universe.sole_world().unwrap(),
-            SegmentBuilder::new().build_for_world(&universe, universe.sole_world().unwrap()),
+            world,
+            SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
 
@@ -553,14 +534,13 @@ fn fluid_network_generation_sidecar_roundtrip() {
 #[test]
 fn fluid_brownout_roundtrip() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
-
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -580,11 +560,9 @@ fn fluid_brownout_roundtrip() {
         )
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     // Small passive source (10 mB/tick) with large consumption.
     let fluid_net = universe.add_fluid_network(seg_id).unwrap();
@@ -629,7 +607,7 @@ fn fluid_brownout_roundtrip() {
 /// Distribution pattern continues correctly after restore.
 #[test]
 fn router_round_robin_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Source → Router (splitter) → Storage A, Storage B
@@ -642,11 +620,9 @@ fn router_round_robin_roundtrip() {
             0,
             [Endpoint::storage(0), Endpoint::storage(1)],
         )
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
     let sref0 = StorageRef::new(seg_id, StorageId::new(0));
     let sref1 = StorageRef::new(seg_id, StorageId::new(1));
 
@@ -699,13 +675,10 @@ fn router_round_robin_roundtrip() {
 /// Energy buffer with partial charge survives roundtrip.
 #[test]
 fn energy_buffer_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
 
     // Add an energy buffer with large capacity, attach to power node.
-    let buffer_id = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_energy_buffer(50_000);
+    let buffer_id = universe.world_mut(world).unwrap().add_energy_buffer(50_000);
     universe
         .world_mut(power_node.world)
         .unwrap()
@@ -719,11 +692,9 @@ fn energy_buffer_roundtrip() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 100))
         .storage(5000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Run to charge the buffer.
     for _ in 0..200 {
@@ -731,7 +702,7 @@ fn energy_buffer_roundtrip() {
     }
 
     let charge_before = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.energy_buffer_charge(buffer_id))
         .unwrap();
     assert!(charge_before > 0, "buffer should have charged");
@@ -739,13 +710,10 @@ fn energy_buffer_roundtrip() {
     // Roundtrip.
     let mut restored = snapshot_roundtrip(&universe);
 
-    let charge_restored = {
-        let w = restored.sole_world().unwrap();
-        restored
-            .world(w)
-            .and_then(|w| w.energy_buffer_charge(buffer_id))
-            .unwrap()
-    };
+    let charge_restored = restored
+        .world(world)
+        .and_then(|w| w.energy_buffer_charge(buffer_id))
+        .unwrap();
     assert_eq!(
         charge_before, charge_restored,
         "buffer charge should match after roundtrip"
@@ -758,16 +726,13 @@ fn energy_buffer_roundtrip() {
     }
 
     let orig_charge = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.energy_buffer_charge(buffer_id))
         .unwrap();
-    let rest_charge = {
-        let w = restored.sole_world().unwrap();
-        restored
-            .world(w)
-            .and_then(|w| w.energy_buffer_charge(buffer_id))
-            .unwrap()
-    };
+    let rest_charge = restored
+        .world(world)
+        .and_then(|w| w.energy_buffer_charge(buffer_id))
+        .unwrap();
     assert_eq!(
         orig_charge, rest_charge,
         "buffer charge should track identically"
@@ -782,9 +747,9 @@ fn energy_buffer_roundtrip() {
 #[test]
 fn cyclic_generator_roundtrip() {
     let mut universe = Universe::new_sequential();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let _network = universe.network_for_node(power_node).unwrap();
@@ -810,11 +775,9 @@ fn cyclic_generator_roundtrip() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 100))
         .storage(5000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run to mid-cycle (tick 55 = in the "day" plateau).
@@ -851,11 +814,11 @@ fn cyclic_generator_roundtrip() {
 /// Active power buffer with charge_rate continues charging identically.
 #[test]
 fn active_power_buffer_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
 
     // Active buffer: capacity=10000, charge_rate=100.
     let buffer_id = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_active_power_buffer(10_000, 100);
     universe
@@ -870,11 +833,9 @@ fn active_power_buffer_roundtrip() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 100))
         .storage(5000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Run to partially charge the buffer.
     for _ in 0..100 {
@@ -882,7 +843,7 @@ fn active_power_buffer_roundtrip() {
     }
 
     let charge_before = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buffer_id))
         .unwrap();
     assert!(charge_before > 0, "active buffer should have charged");
@@ -890,13 +851,10 @@ fn active_power_buffer_roundtrip() {
     // Roundtrip.
     let mut restored = snapshot_roundtrip(&universe);
 
-    let charge_restored = {
-        let w = restored.sole_world().unwrap();
-        restored
-            .world(w)
-            .and_then(|w| w.active_power_buffer_charge(buffer_id))
-            .unwrap()
-    };
+    let charge_restored = restored
+        .world(world)
+        .and_then(|w| w.active_power_buffer_charge(buffer_id))
+        .unwrap();
     assert_eq!(
         charge_before, charge_restored,
         "active buffer charge should match"
@@ -909,16 +867,13 @@ fn active_power_buffer_roundtrip() {
     }
 
     let orig = universe
-        .world(universe.sole_world().unwrap())
+        .world(world)
         .and_then(|w| w.active_power_buffer_charge(buffer_id))
         .unwrap();
-    let rest = {
-        let w = restored.sole_world().unwrap();
-        restored
-            .world(w)
-            .and_then(|w| w.active_power_buffer_charge(buffer_id))
-            .unwrap()
-    };
+    let rest = restored
+        .world(world)
+        .and_then(|w| w.active_power_buffer_charge(buffer_id))
+        .unwrap();
     assert_eq!(
         orig, rest,
         "active buffer should charge identically after restore"
@@ -932,11 +887,11 @@ fn active_power_buffer_roundtrip() {
 /// Passive consumer drain continues correctly after roundtrip.
 #[test]
 fn passive_consumer_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
 
     // Passive consumer draining 5000 from a 10000 generator → 50% satisfaction.
     let consumer_id = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_consumer(5_000);
     universe
@@ -952,11 +907,9 @@ fn passive_consumer_roundtrip() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 30).with_power_consumer(power_node, 5_000))
         .storage(5000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     for _ in 0..200 {
@@ -987,7 +940,7 @@ fn passive_consumer_roundtrip() {
 /// LIFO storage drain order is preserved across roundtrip.
 #[test]
 fn storage_lifo_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Source → LIFO storage.
@@ -995,11 +948,9 @@ fn storage_lifo_roundtrip() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node, 100))
         .storage_with_mode(1000, cfg, StorageMode::Lifo)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Fill some items.
@@ -1041,7 +992,7 @@ fn storage_lifo_roundtrip() {
 /// at the correct future tick.
 #[test]
 fn belt_sleep_wake_roundtrip() {
-    let (mut universe, power_node, _network) = setup_powered_world(10_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Source → Processor → Storage, with belts that will alternate
@@ -1055,11 +1006,9 @@ fn belt_sleep_wake_roundtrip() {
         .storage(5000, cfg)
         .connect_factories(0, 0, 1, 0)
         .connect_factory_to_storage(1, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let seg_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run to establish sleep/wake patterns.
@@ -1133,7 +1082,7 @@ fn assert_worlds_eq(a: &Universe, b: &Universe, context: &str) {
 /// power consumers, and a fluid network on one segment. Used as the substrate
 /// for strong round-trip tests.
 fn build_rich_world() -> Universe {
-    let (mut universe, power_node, _network) = setup_powered_world(100_000);
+    let (mut universe, world, power_node, _network) = setup_powered_world(100_000);
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let seg1 = SegmentBuilder::new()
@@ -1143,19 +1092,15 @@ fn build_rich_world() -> Universe {
         .storage(5000, cfg)
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    universe
-        .add_segment(universe.sole_world().unwrap(), seg1)
-        .unwrap();
+        .build_for_world(&universe, world);
+    universe.add_segment(world, seg1).unwrap();
 
     let seg2 = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 20).with_power_consumer(power_node, 80))
         .storage(3000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
-    universe
-        .add_segment(universe.sole_world().unwrap(), seg2)
-        .unwrap();
+        .build_for_world(&universe, world);
+    universe.add_segment(world, seg2).unwrap();
 
     for _ in 0..200 {
         universe.run();
@@ -1192,18 +1137,18 @@ fn build_rich_drone_world() -> Universe {
     use factory_types::{GlobalPosition, SegmentId};
 
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Independent power network per segment (matches the drone/snapshot.rs
     // layout used by drone_mid_flight_roundtrip).
     let power_node_0 = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let power_net_0 = universe.network_for_node(power_node_0).unwrap();
     let gen_0 = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1213,12 +1158,12 @@ fn build_rich_drone_world() -> Universe {
         .unwrap();
 
     let power_node_1 = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let power_net_1 = universe.network_for_node(power_node_1).unwrap();
     let gen_1 = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(10_000);
     universe
@@ -1239,9 +1184,7 @@ fn build_rich_drone_world() -> Universe {
         40,
         cfg,
     );
-    universe
-        .add_segment(universe.sole_world().unwrap(), supplier)
-        .unwrap();
+    universe.add_segment(world, supplier).unwrap();
 
     let demander = super::super::common::build_drone_demander_segment(
         SegmentId::new(1, 0),
@@ -1251,9 +1194,7 @@ fn build_rich_drone_world() -> Universe {
         GlobalPosition::at_origin(50, 0),
         cfg,
     );
-    universe
-        .add_segment(universe.sole_world().unwrap(), demander)
-        .unwrap();
+    universe.add_segment(world, demander).unwrap();
 
     // Tick past CAPACITY_BROADCAST_INTERVAL + scheduling + first flights so
     // the snapshot captures a system with populated `SupplierCache.entries`,
@@ -1400,8 +1341,8 @@ fn build_two_world_universe() -> (
 ) {
     use factory_types::WorldCoords;
 
-    let (mut universe, node_a, _net_a) = setup_powered_world(50_000);
-    let world_a = universe.sole_world().unwrap();
+    let (mut universe, world, node_a, _net_a) = setup_powered_world(50_000);
+    let world_a = world;
     let world_b = universe.add_world(WorldCoords::default());
     let (node_b, _net_b) =
         super::super::common::add_power_network_in(&mut universe, world_b, 50_000);

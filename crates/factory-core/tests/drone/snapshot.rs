@@ -18,7 +18,7 @@ use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
     ItemType, PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationSlotId,
-    StorageId,
+    StorageId, WorldId,
 };
 
 const ITEM_C: ItemType = 3;
@@ -46,16 +46,19 @@ fn build_test_registry(max_id: SlotLimitConfigId) -> SlotLimitConfigRegistry {
     registry
 }
 
-fn create_segment_power_network(universe: &mut Universe) -> (PowerNodeRef, PowerNetworkRef) {
+fn create_segment_power_network(
+    universe: &mut Universe,
+    world: WorldId,
+) -> (PowerNodeRef, PowerNetworkRef) {
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
         .network_for_node(power_node_id)
         .expect("power node should have network");
     let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
+        .world_mut(world)
         .unwrap()
         .add_passive_generator(500);
     universe
@@ -204,11 +207,11 @@ fn build_demander_segment(
 #[test]
 fn drone_mid_flight_roundtrip() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let (power_node_0, power_net_0) = create_segment_power_network(&mut universe);
-    let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe);
+    let (power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
+    let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
 
     let _drone_network_id = universe.add_drone_network();
 
@@ -222,9 +225,7 @@ fn drone_mid_flight_roundtrip() {
         20,
         cfg,
     );
-    let seg_0_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment_0)
-        .unwrap();
+    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
     // Demander at distance 50.
     let segment_1 = build_demander_segment(
@@ -233,9 +234,7 @@ fn drone_mid_flight_roundtrip() {
         &[(ITEM_C, GlobalPosition::at_origin(50, 0))],
         cfg,
     );
-    let seg_1_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment_1)
-        .unwrap();
+    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
     // Run enough ticks for drones to start flying (capacity broadcast ~10 ticks
     // + scheduling + flight start).

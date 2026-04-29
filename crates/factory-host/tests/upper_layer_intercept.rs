@@ -15,7 +15,7 @@ use factory_client::factory_core::world::mutation::{
     BeltEndpointRef, BufferedNodeRef, ConnectionTarget, PendingEdgeSpec,
 };
 use factory_client::factory_core::world::{FactorySpec, segment::Segment};
-use factory_client::factory_types::PowerRole;
+use factory_client::factory_types::{PowerRole, WorldId};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{MutationOp, MutationRequest};
 
@@ -55,14 +55,12 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
     // pending batch 1 (longer delay) with a later-submitted batch 2.
     let mut listen = ListenHost::with_min_apply_latency(Some(5));
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let segment_id = listen
-        .add_segment(listen.sole_world().unwrap(), empty_segment())
-        .unwrap();
+    let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     // Step 1: defer batch 1. delay=8 → apply_at_tick=8.
     let (h_server, _) = listen
         .schedule_server_mutation(
-            listen.sole_world().unwrap(),
+            WorldId(0),
             segment_id,
             vec![MutationOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 1, cfg),

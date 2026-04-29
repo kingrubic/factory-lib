@@ -41,14 +41,12 @@ const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 #[test]
 fn dense_connection_50_inputs() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment (no power network needed - factories run freely)
     let segment = build_dense_segment(cfg);
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for many ticks to exercise belt scheduling under high fan-in
     run_checked(&mut universe, segment_id, SIMULATION_TICKS);
@@ -76,14 +74,12 @@ fn dense_connection_50_inputs() {
 #[test]
 fn dense_connection_various_belt_speeds() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment with various belt speeds (no power network)
     let segment = build_dense_segment_with_speeds(cfg);
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for many ticks
     run_checked(&mut universe, segment_id, SIMULATION_TICKS);

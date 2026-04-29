@@ -25,12 +25,12 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn satisfaction_increase_reschedules_mid_cycle_factories() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create power node with initial 50% capacity
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -38,10 +38,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
         .expect("power node should have network");
 
     // Start with 50% power (generator provides 50, consumer needs 100)
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node_id.world)
         .unwrap()
@@ -53,11 +50,9 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node_id, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run a few ticks to let factory start its cycle at 50% satisfaction
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
@@ -79,10 +74,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
     );
 
     // Add more power -> satisfaction jumps to 100%
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node_id.world)
         .unwrap()
@@ -144,11 +136,11 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 #[test]
 fn multiple_satisfaction_increases_reschedule_correctly() {
     let mut universe = Universe::new();
-    universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node_id = {
-        let __w = universe.sole_world().unwrap();
+        let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
     };
     let network_id = universe
@@ -156,10 +148,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .expect("power node should have network");
 
     // Start with 25% power
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(25);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(25);
     universe
         .world_mut(power_node_id.world)
         .unwrap()
@@ -171,11 +160,9 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 40).with_power_consumer(power_node_id, 100))
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
-        .build_for_world(&universe, universe.sole_world().unwrap());
+        .build_for_world(&universe, world);
 
-    let segment_id = universe
-        .add_segment(universe.sole_world().unwrap(), segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run until factory starts
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
@@ -194,10 +181,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     );
 
     // Jump to 50%
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(25);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(25);
     universe
         .world_mut(power_node_id.world)
         .unwrap()
@@ -220,10 +204,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     }
 
     // Jump to 100%
-    let _gen = universe
-        .world_mut(universe.sole_world().unwrap())
-        .unwrap()
-        .add_passive_generator(50);
+    let _gen = universe.world_mut(world).unwrap().add_passive_generator(50);
     universe
         .world_mut(power_node_id.world)
         .unwrap()
