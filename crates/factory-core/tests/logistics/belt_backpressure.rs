@@ -269,8 +269,31 @@ fn test_router_input_priority_with_starvation() {
         ))
         .build();
 
-    // Run until priority input is exhausted and RR inputs are processed
-    run_segment_checked(&mut segment, &[], 800);
+    // Phase 1: while priority items are still draining, RR items should
+    // barely move. A regression that processes RR concurrently with priority
+    // (instead of strictly after) would surface as ITEM_B/C > a small
+    // belt-latency margin at this checkpoint. Run 15 ticks (less than the
+    // ~20 needed to drain all 20 ITEM_A through the router's 1-item/tick
+    // throughput).
+    run_segment_checked(&mut segment, &[], 15);
+    let mid_a = count_items(&segment.storages()[3], ITEM_A);
+    let mid_b = count_items(&segment.storages()[3], ITEM_B);
+    let mid_c = count_items(&segment.storages()[3], ITEM_C);
+    assert!(
+        mid_a >= 10,
+        "Priority items should be flowing by tick 15, got mid_a={mid_a}"
+    );
+    // mid_b/mid_c should be 0 under strict priority. Allow ≤ 2 each as belt
+    // pipeline-fill margin, but no more — that would be RR sneaking through.
+    assert!(
+        mid_b <= 2 && mid_c <= 2,
+        "RR items should NOT flow while priority input still has items: \
+         mid_a={mid_a} (priority), mid_b={mid_b}, mid_c={mid_c} \
+         (RR — strict priority means these should be ~0 during priority drain)"
+    );
+
+    // Phase 2: run to completion.
+    run_segment_checked(&mut segment, &[], 800 - 15);
 
     let output_a = count_items(&segment.storages()[3], ITEM_A);
     let output_b = count_items(&segment.storages()[3], ITEM_B);

@@ -53,8 +53,23 @@ fn test_1_to_n_split() {
 
     assert_eq!(segment.graph_edges().len(), 3); // 3 GraphEdges for buffer-model connections
 
-    // Run simulation
-    run_segment_checked(&mut segment, &[], 1000);
+    // Throughput checkpoint: with default belt speed (1 item per tick) and
+    // a router that round-robins between two outputs, all 40 items should
+    // have moved off Storage0 well within 200 ticks. A regression that
+    // slows the router by 10x would still drain by tick 1000 — pinning
+    // the early checkpoint catches it.
+    run_segment_checked(&mut segment, &[], 200);
+    let total_at_200 =
+        count_items(&segment.storages()[1], ITEM_A) + count_items(&segment.storages()[2], ITEM_A);
+    assert_eq!(
+        total_at_200, 40,
+        "All 40 items should have transferred by tick 200 \
+         (default belt+router throughput is 1 item/tick), got {total_at_200}"
+    );
+
+    // Run extra ticks to confirm the steady state is stable (no oscillation
+    // would re-take items off the destinations).
+    run_segment_checked(&mut segment, &[], 800);
 
     let s0 = count_items(&segment.storages()[1], ITEM_A);
     let s1 = count_items(&segment.storages()[2], ITEM_A);
