@@ -75,26 +75,43 @@ fn factory_produces_at_partial_satisfaction() {
         initial_satisfaction
     );
 
-    // After a few ticks, the factory should start and satisfaction should drop to 50%
-    let mut saw_partial_satisfaction = false;
-    for _ in 0..30 {
+    // The source factory has no input requirements, so it should start a
+    // cycle immediately and report consumption_online by tick 2-3. Track the
+    // FIRST tick where satisfaction drops to 50% — pinning this catches a
+    // regression where brownout kicks in at the wrong tick or never.
+    let mut first_brownout_tick: Option<u32> = None;
+    let mut last_satisfaction = initial_satisfaction;
+    for tick in 0..30 {
         universe.run();
         checker.verify_world(&universe);
         let satisfaction = universe
             .world(network_id.world)
             .map(|w| w.power_satisfaction(network_id))
             .unwrap_or(0);
-        if satisfaction == POWER_SCALE / 2 {
-            saw_partial_satisfaction = true;
+        if satisfaction == POWER_SCALE / 2 && first_brownout_tick.is_none() {
+            first_brownout_tick = Some(tick);
         }
+        last_satisfaction = satisfaction;
     }
 
+    let first = first_brownout_tick
+        .expect("Factory should report online and trip 50% brownout within 30 ticks");
     assert!(
-        saw_partial_satisfaction,
-        "Should see 50% satisfaction after factory starts"
+        first <= 5,
+        "Source factory with no inputs should trip brownout within 5 ticks of \
+         starting, got tick {first}"
+    );
+    assert_eq!(
+        last_satisfaction,
+        POWER_SCALE / 2,
+        "Satisfaction should still be 50% at end of run (factory continues \
+         consuming 100 vs 50 produced)"
     );
 
-    // Verify items were produced
+    // At 50% satisfaction with a 5-tick cycle, each cycle takes ~10 effective
+    // ticks. Over ~28 productive ticks (after pipeline fill), expect 2-3
+    // outputs. Pin bounds tight enough to catch a regression that drops the
+    // factory from "running slow" to "stalled" or "running full speed".
     let storage_items = universe
         .segment(segment_id)
         .unwrap()
@@ -103,9 +120,9 @@ fn factory_produces_at_partial_satisfaction() {
         .storages()[0]
         .total_item_count();
     assert!(
-        storage_items > 0,
-        "Factory should produce items at 50% satisfaction, got {}",
-        storage_items
+        (1..=4).contains(&storage_items),
+        "Factory at 50% satisfaction should produce 1-4 items in 30 ticks \
+         (5-tick cycle × 2x slowdown), got {storage_items}"
     );
 }
 
