@@ -61,11 +61,15 @@ fn production_chain_produces_items() {
     let storage_items = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
         .unwrap();
-    // With 5-tick cycles and 2 processors, after pipeline fill (~tick 15),
-    // each processor completes ~1 cycle per 5 ticks → ~18 items over 100 ticks.
-    assert!(
-        storage_items >= 15,
-        "Storage should have accumulated items after 100 ticks, got {}",
+    // With 5-tick cycles and 2 processors sharing single A and B streams (each
+    // source produces 1 unit / 5 ticks), C production is bottlenecked by source
+    // throughput at 1 C / 5 ticks. Measured value is exactly 18 over 100 ticks
+    // (pipeline fill ≈ 10 ticks, then 18 cycles complete). Pinning the exact
+    // count makes throughput regressions visible — including the silent kind
+    // where a refactor drops one tick per cycle.
+    assert_eq!(
+        storage_items, 18,
+        "Storage should hold exactly 18 C items after 100 ticks, got {}",
         storage_items
     );
 }
