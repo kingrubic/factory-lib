@@ -359,7 +359,9 @@ fn test_multi_stage_processing_chain() {
     // Check compilation eligibility
     let eligibility = validate_compilation_eligibility(&segment);
 
-    if !eligibility.is_eligible {}
-
-    // We expect this to pass (assuming factories don't need to be ready for this test)
+    assert!(
+        eligibility.is_eligible,
+        "Multi-stage processing chain should be compilation-eligible, got: {:?}",
+        eligibility
+    );
 }
