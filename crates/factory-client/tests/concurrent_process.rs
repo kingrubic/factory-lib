@@ -40,10 +40,6 @@ fn sole_world(_client: &NetworkedClient) -> WorldId {
     WorldId(0)
 }
 
-fn snapshot_state(client: &NetworkedClient) -> u64 {
-    client.universe().state_hash()
-}
-
 /// Runs `input` against both a bare client and a wrapper built from a
 /// fresh clone-equivalent. Asserts the output `Vec`s and the post-call
 /// `state_hash`es match.
@@ -85,9 +81,18 @@ fn process_receive_tick_clean_matches_bare() {
 
 #[test]
 fn process_receive_tick_checksum_match_no_resync() {
-    // Predict the post-tick state hash using a throw-away client, then
-    // send that as the server checksum to both bare and wrapper.
-    // Matching checksum → no RequestResync.
+    // Predict the post-tick *per-world* state hash using a throw-away
+    // client, then send that as the server checksum to both bare and
+    // wrapper. Matching checksum → no RequestResync.
+    //
+    // The wire protocol carries `(WorldId, u64)` tuples whose `u64` is
+    // the per-world `World::state_hash`, NOT the universe-wide hash.
+    // The client compares against `Universe::world_state_hash(world_id)`
+    // (`crates/factory-client/src/lib.rs`'s desync-detection block).
+    // Pre-d7f12f5 the protocol carried a single universe-wide hash, so
+    // an earlier draft of this test sent `universe().state_hash()` and
+    // happened to be right; after the per-world rework that value is no
+    // longer the right comparand.
     let mut probe = build_running_client();
     let world = sole_world(&probe);
     let _ = probe.process(ClientInput::ReceiveTick {
@@ -97,7 +102,10 @@ fn process_receive_tick_checksum_match_no_resync() {
         power_topology_applied: vec![],
         world_checksums: Arc::from(Vec::new()),
     });
-    let post_tick_hash = snapshot_state(&probe);
+    let post_tick_hash = probe
+        .universe()
+        .world_state_hash(world)
+        .expect("standalone client auto-allocates the sole world");
     let checksums: Arc<[(WorldId, u64)]> = Arc::from(vec![(world, post_tick_hash)]);
 
     let mut bare = build_running_client();
