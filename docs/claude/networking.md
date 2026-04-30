@@ -126,15 +126,17 @@ Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsy
 - `DedicatedServer::set_min_apply_latency(floor)` / `ServerSubsystem::set_min_apply_latency(floor)` — server-wide apply-latency floor (default: `None` → auto, today meaning 1 tick; future RTT-observed). Applies uniformly to both wire families.
 
 **Server-origin scheduling:**
-- `DedicatedServer::schedule_server_mutation(world_id, segment, ops, delay)` → `(ScheduledMutationHandle, Vec<ServerOutput>)` — inject a scheduled mutation with caller-chosen delay (clamped up against the floor). Upper-layer game rules (construction drones, NPC actions, timed events) use this instead of routing through a synthetic client. Returns a handle the caller can later pass to `cancel_scheduled`.
+- `DedicatedServer::schedule_server_mutation(world_id, segment, ops, delay)` → `Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError>` — inject a scheduled mutation with caller-chosen delay (clamped up against the floor). Upper-layer game rules (construction drones, NPC actions, timed events) use this instead of routing through a synthetic client. Returns a handle the caller can later pass to `cancel_scheduled`.
 - `DedicatedServer::schedule_server_power_topology(...)` — sibling for the world-scoped wire family.
 - `DedicatedServer::cancel_scheduled(handle)` — withdraw a scheduled entry (segment or power-topology) before its `apply_at_tick`. Emits `BroadcastMutationCancelled` on success; `CancelError::NotFound` if the handle is unknown OR already applied (storage cannot distinguish drained-past-apply from never-existed; both collapse to the same variant).
 
 **Tick execution:**
-- `try_tick(cache_sink)` — advance only if all clients acked (lockstep)
-- `force_tick(cache_sink)` — advance regardless (single-player/debug)
+- `try_tick(cache_sink, power_sink)` — advance only if all clients acked (lockstep)
+- `force_tick(cache_sink, power_sink)` — advance regardless (single-player/debug)
 
 The `cache_sink: &mut dyn FnMut(SegmentId, &CommitResult)` parameter fires for every successful per-segment `CommitResult` produced during mutation application, before the per-client `AppliedMutation` is extracted. It is the mechanism by which `ListenHost` routes server-side commits into the client sidecar's cache layer. `DedicatedServer` passes a no-op sink internally.
+
+The `power_sink: &mut dyn FnMut(WorldId, &[FactoryRef])` parameter is the parallel surface for the world-scoped power-topology wire family: it fires once per applied `PowerTopologyRequest` with `(world_id, &affected_factories)`. `ListenHost` routes this into client-side factory-cache sync; `DedicatedServer` passes a no-op sink.
 
 **Client management:**
 - `AssignClient { client, worlds: Vec<WorldId> }` → server resolves each world's segments, emits `SendWelcome { assigned_segments, ... }` + `SendUniverseSnapshot` (with pending mutations). Inserts the client into the registry with `sync_state = Healthy` and `acked_tick = current`.

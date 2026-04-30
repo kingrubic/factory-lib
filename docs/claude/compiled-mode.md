@@ -30,7 +30,7 @@ produce, modulo bounded per-tick drift in:
 
 The throughput validator is **load-bearing for conservation.** Compiled mode
 trusts that the segment's production and consumption rates balance. Any hole
-in `validate_throughput` (`validation.rs:825-927`) becomes a hole in the
+in `validate_throughput` (`validation.rs:1070-1076`) becomes a hole in the
 conservation guarantee — runtime cannot detect imbalance because the
 intermediate buffers that would back-pressure don't update.
 
@@ -115,7 +115,7 @@ The design's load-bearing axioms. `run_compiled` enforces (1)–(3) at runtime;
 
 ## Decompile triggers
 
-`DecompileReason` (`compiled_state.rs:117-160`):
+`DecompileReason` (`compiled_state.rs:114-155`):
 
 | Variant | Where it fires | Rule violated |
 |---|---|---|

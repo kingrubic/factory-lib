@@ -137,7 +137,7 @@ Universe            ← global state: research, registries, power cycles, drone 
 - **`World`**: Power-closed segment group. Cross-World power connections are a type error.
   - **Owns:** `segments: BTreeMap<SegmentId, Arc<Mutex<Segment>>>`, all power state (power_networks, power_node_graph, energy_buffer_arrays, passive_consumer_arrays, active_power_buffer_arrays, passive_generator_arrays, cyclic_generator_arrays + reverse indexes), `power_cycles`, `coords: WorldCoords`.
   - **Key methods**: `id()`, `coords()`, `segments()`, `segment(id)` (within-world lookup), plus all the power API methods moved here from Universe (see `world/power_api.rs`).
-  - **Construction**: Each Universe auto-creates a default world at `WorldId(0)` in `Universe::new()`. Additional worlds via `Universe::add_world(coords)`.
+  - **Construction**: A freshly-constructed Universe has **no worlds**; callers allocate them explicitly via `Universe::add_world(coords)`.
 
 - **`Segment`**: Self-contained execution unit with internal SoA storage.
   - **Key methods**: `factory_count()`, `belt_count()`, `storage_count()`, `alive_belts()`, `begin_mutation()`

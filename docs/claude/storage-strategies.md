@@ -27,7 +27,7 @@ Primary storage for each entity kind, with the ID width that indexes it. "Hot" m
 | Station power buffer | `StationPowerBuffers` (SoA) | `PowerConsumerId` u16 | Hot | `power/buffers.rs` |
 | Power network | `DenseMap<PowerNetworkId, PowerNetwork>` | `PowerNetworkId` u32 | Hot | `world/orchestrator.rs` |
 | Power node graph | `BTreeMap`-backed `PowerNodeGraph` | `PowerNodeId` u32 (monotonic) | Cold | `power/node_graph.rs` (via `define_node_graph!`) |
-| Power-node reverse indexes (5×) | `BTreeMap<PowerNodeId, Vec<X>>` | `PowerNodeId` u32 | Cold | `world/orchestrator.rs:175-183` |
+| Power-node reverse indexes (5×) | `BTreeMap<PowerNodeId, Vec<X>>` | `PowerNodeId` u32 | Cold | `world/orchestrator.rs:148-156` |
 | Energy buffer / passive consumer / passive generator / cyclic generator / active power buffer | `*Arrays` (SoA, universe-level) | u32 | Hot | `world/power_api.rs` |
 | Drone network | `DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>` | `DroneNetworkId` u32 | Hot | `world/orchestrator.rs` |
 | Research counter / cap | `DenseMap<ResearchTypeId, u64>` | `ResearchTypeId` u8 (≤256) | Cold | `world/orchestrator.rs`, `world/segment.rs` |
@@ -67,7 +67,7 @@ Where the ID type is bounded by definition (`u8`, ≤256 entries), the DenseMap 
 
 Ordered iteration is bytewise-stable across rebuilds (required by `Universe::state_hash`, gh #67); ABA-free because monotonic keys never collide; `O(log n)` lookup is fine on cold paths.
 
-- **Examples**: `Universe.segment_to_world`, `World.segments`, the `nodes` / `entity_to_node` / `network_to_nodes` maps inside `define_node_graph!` (shared by power and fluid), and the **five power-node reverse indexes** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) defined at `world/orchestrator.rs:175-183`.
+- **Examples**: `Universe.segment_to_world`, `World.segments`, the `nodes` / `entity_to_node` / `network_to_nodes` maps inside `define_node_graph!` (shared by power and fluid), and the **five power-node reverse indexes** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) defined at `world/orchestrator.rs:148-156`.
 
 ### `HashMap` for derived non-serialized lookups
 
@@ -97,7 +97,7 @@ The fix is either:
 1. Switch to `BTreeMap`. Removed entries are truly removed.
 2. Switch to `DenseMap::allocate` so reuse pops freed slots — but this only works if you can also redesign the ID's source allocator.
 
-Historical reference: `world/orchestrator.rs:175-183` previously held five `DenseMap<PowerNodeId, Vec<X>>` reverse indexes. `PowerNodeId` is allocated by a monotonic counter (`power/node_graph.rs:185-186`) that never reuses — exactly the leaky configuration. They are now `BTreeMap`. The decision is enforced by the rubric in [architecture.md → "What not to do"](architecture.md#what-not-to-do).
+Historical reference: `world/orchestrator.rs:148-156` previously held five `DenseMap<PowerNodeId, Vec<X>>` reverse indexes. `PowerNodeId` is allocated by a monotonic counter (`power/node_graph.rs:185-186`) that never reuses — exactly the leaky configuration. They are now `BTreeMap`. The decision is enforced by the rubric in [architecture.md → "What not to do"](architecture.md#what-not-to-do).
 
 ## Verification
 
