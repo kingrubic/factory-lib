@@ -985,8 +985,11 @@ fn remap_tank_ref(r: &mut FluidTankIdRef, remap: &[Option<u16>]) -> Result<(), W
 
 /// Builds the per-kind remap tables for `remap_pending_refs_in_op`.
 ///
-/// `dropped` is the set of original wire op indices the wire-layer filter
-/// removed (stale `Existing*` refs and unresolvable `PendingInScheduled`).
+/// `is_dropped` is called once per op index; returns `true` for ops the
+/// wire-layer filter removed (stale `Existing*` refs and unresolvable
+/// `PendingInScheduled`). Inlined over the filter set so callers can
+/// avoid materializing a `HashSet` just for this pass.
+///
 /// Returns `(belt_remap, tank_remap)` where each entry is keyed by the
 /// original kind-position of an `AddEdge` / `AddTank` op:
 ///
@@ -1001,16 +1004,19 @@ fn remap_tank_ref(r: &mut FluidTankIdRef, remap: &[Option<u16>]) -> Result<(), W
 /// allocation.
 pub fn build_pending_remap_tables(
     operations: &[MutationOp],
-    dropped: &std::collections::HashSet<usize>,
+    is_dropped: &dyn Fn(usize) -> bool,
 ) -> (Vec<Option<u16>>, Vec<Option<u16>>) {
-    let mut belt_remap: Vec<Option<u16>> = Vec::new();
-    let mut tank_remap: Vec<Option<u16>> = Vec::new();
+    // Cap each remap at `operations.len()` — the worst case is "every op
+    // is an AddEdge / AddTank." Almost always overshoots; the alternative
+    // (count-then-allocate) costs a second pass over the batch.
+    let mut belt_remap: Vec<Option<u16>> = Vec::with_capacity(operations.len());
+    let mut tank_remap: Vec<Option<u16>> = Vec::with_capacity(operations.len());
     let mut next_belt: u16 = 0;
     let mut next_tank: u16 = 0;
     for (i, op) in operations.iter().enumerate() {
         match op {
             MutationOp::AddEdge { .. } => {
-                if dropped.contains(&i) {
+                if is_dropped(i) {
                     belt_remap.push(None);
                 } else {
                     belt_remap.push(Some(next_belt));
@@ -1021,7 +1027,7 @@ pub fn build_pending_remap_tables(
                 }
             }
             MutationOp::AddTank { .. } => {
-                if dropped.contains(&i) {
+                if is_dropped(i) {
                     tank_remap.push(None);
                 } else {
                     tank_remap.push(Some(next_tank));
@@ -1034,6 +1040,26 @@ pub fn build_pending_remap_tables(
         }
     }
     (belt_remap, tank_remap)
+}
+
+/// Inverts a remap table from
+/// [`build_pending_remap_tables`]: given `remap[orig] = Some(post)` for
+/// surviving ops, returns a `Vec<u16>` where index `post` carries the
+/// original wire kind-position `orig`.
+///
+/// Used to re-key `IdMappings` so the first tuple element matches the
+/// original wire kind-position rather than the builder's post-filter
+/// position. Without this, cross-batch `PendingInScheduled.op_index`
+/// refs would land on the wrong entity when an `AddEdge` / `AddTank`
+/// earlier in the same batch was filtered.
+pub fn invert_pending_remap(remap: &[Option<u16>]) -> Vec<u16> {
+    let mut out: Vec<u16> = Vec::with_capacity(remap.len());
+    for (orig, slot) in remap.iter().enumerate() {
+        if slot.is_some() {
+            out.push(orig as u16);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1081,16 +1107,13 @@ mod cascade_remap_tests {
         }
     }
 
-    fn ds(items: &[usize]) -> std::collections::HashSet<usize> {
-        items.iter().copied().collect()
-    }
-
     /// Build_pending_remap_tables: nothing dropped — every `AddEdge` /
     /// `AddTank` slot is `Some(i)` matching its kind-position.
     #[test]
     fn build_remap_no_drops_is_identity() {
         let ops = vec![add_edge_op(), add_tank_op(), add_edge_op(), add_tank_op()];
-        let (belt, tank) = build_pending_remap_tables(&ops, &ds(&[]));
+        let dropped: &[usize] = &[];
+        let (belt, tank) = build_pending_remap_tables(&ops, &|i| dropped.contains(&i));
         assert_eq!(belt, vec![Some(0), Some(1)]);
         assert_eq!(tank, vec![Some(0), Some(1)]);
     }
@@ -1108,13 +1131,85 @@ mod cascade_remap_tests {
             add_edge_op(),
             add_tank_op(),
         ];
-        let (belt, tank) = build_pending_remap_tables(&ops, &ds(&[0, 4]));
+        let dropped: &[usize] = &[0, 4];
+        let (belt, tank) = build_pending_remap_tables(&ops, &|i| dropped.contains(&i));
         // belt_remap is keyed by AddEdge kind-position. Original positions
         // 0/1/2 (op[0]/op[2]/op[3]) → drop / Some(0) / Some(1).
         assert_eq!(belt, vec![None, Some(0), Some(1)]);
         // tank_remap keyed by AddTank kind-position. Originals 0/1
         // (op[1]/op[4]) → Some(0) / drop.
         assert_eq!(tank, vec![Some(0), None]);
+    }
+
+    /// `invert_pending_remap` produces a `Vec<u16>` whose index is the
+    /// post-filter kind-position and whose value is the original wire
+    /// kind-position. Drives the IdMappings re-keying so cross-batch
+    /// `PendingInScheduled.op_index` resolves against original-wire
+    /// positions instead of builder positions.
+    #[test]
+    fn invert_remap_recovers_original_positions() {
+        // Original AddEdge kind-positions [0, 1, 2]; op[0] dropped, op[1]
+        // and op[2] survive → builder allocates positions 0 and 1 for
+        // them.
+        let belt_remap = vec![None, Some(0), Some(1)];
+        let inverse = invert_pending_remap(&belt_remap);
+        // Builder PendingBeltId(0) came from original kind-position 1.
+        // Builder PendingBeltId(1) came from original kind-position 2.
+        assert_eq!(inverse, vec![1, 2]);
+    }
+
+    /// Sentinel: every `MutationOp` variant is named explicitly in this
+    /// match. Adding a new variant breaks the build until the author
+    /// has classified it as carrying a `BeltIdRef::Pending` /
+    /// `FluidTankIdRef::Pending` (then update `remap_pending_refs_in_op`)
+    /// or not. Mirrors the no-catch-all stance the dispatch in
+    /// `remap_pending_refs_in_op` is supposed to enforce.
+    #[test]
+    fn every_mutation_op_variant_is_classified_for_remap() {
+        // The match arms here mirror `remap_pending_refs_in_op`; if a
+        // new MutationOp variant is added, both will fail to compile
+        // until the author has decided whether it carries a Pending
+        // belt or fluid-tank ref.
+        fn classify(op: &MutationOp) -> &'static str {
+            match op {
+                MutationOp::RemoveBelt { .. }
+                | MutationOp::DisconnectBeltEnd { .. }
+                | MutationOp::ConnectBeltToRouter { .. } => "belt-pending",
+                MutationOp::RemoveTank { .. } => "tank-pending",
+                MutationOp::AddFactory { .. }
+                | MutationOp::AddStorage { .. }
+                | MutationOp::AddRouter { .. }
+                | MutationOp::AddEdge { .. }
+                | MutationOp::AddStation { .. }
+                | MutationOp::RemoveFactory { .. }
+                | MutationOp::RemoveStorage { .. }
+                | MutationOp::RemoveRouter { .. }
+                | MutationOp::RemoveStation { .. }
+                | MutationOp::SetFactoryRecipe { .. }
+                | MutationOp::ClearFactoryRecipe { .. }
+                | MutationOp::ResizeFactoryBuffers { .. }
+                | MutationOp::SetFactoryRecipeWithBuffers { .. }
+                | MutationOp::AddFluidNode
+                | MutationOp::RemoveFluidNode { .. }
+                | MutationOp::ConnectFluidNodes { .. }
+                | MutationOp::DisconnectFluidNodes { .. }
+                | MutationOp::AddTank { .. }
+                | MutationOp::AddPassiveFluidSource { .. }
+                | MutationOp::RemovePassiveFluidSource { .. }
+                | MutationOp::AttachPassiveFluidSource { .. }
+                | MutationOp::DetachPassiveFluidSource { .. }
+                | MutationOp::ConnectFluidInput { .. }
+                | MutationOp::DisconnectFluidInput { .. }
+                | MutationOp::ConnectFluidOutput { .. }
+                | MutationOp::DisconnectFluidOutput { .. } => "no-pending-belt-or-tank",
+            }
+        }
+        // Spot-check one variant from each class to keep the test
+        // self-evidently exercising the match. The compile-time check
+        // is the load-bearing part.
+        assert_eq!(classify(&remove_belt(0)), "belt-pending");
+        assert_eq!(classify(&remove_tank(0)), "tank-pending");
+        assert_eq!(classify(&add_edge_op()), "no-pending-belt-or-tank");
     }
 
     /// Remap rewrites surviving `Pending(N)` refs in place.

@@ -28,11 +28,19 @@ use rkyv::{Archive, Deserialize, Serialize};
 pub use factory_core::world::{
     MutationOp, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
     apply_ops_to_mutation, build_pending_remap_tables, collect_wire_validation_failures,
-    remap_pending_refs_in_op, validate_wire_ops,
+    invert_pending_remap, remap_pending_refs_in_op, validate_wire_ops,
 };
 
 /// Build `IdMappings` from a [`CommitResult`], pairing each real id with
-/// the generation its per-array sidecar held at allocation time.
+/// the generation its per-array sidecar held at allocation time. The
+/// resulting mapping is keyed by **builder kind-position**, which is the
+/// same as the original wire kind-position when no `Add*` op was
+/// filtered before the builder ran. Use this overload when no remap
+/// took place (no wire-layer filter ran, or the filter dropped no
+/// `AddEdge` / `AddTank` ops). Otherwise call
+/// [`build_id_mappings_remapped`] with inverse remap tables so cross-
+/// batch refs (`PendingInScheduled.op_index`) resolve against the
+/// original wire kind-position.
 ///
 /// Every pending id in a `{kind}_id_map` must have a matching entry in
 /// `{kind}_generations` — populated in the same `add_*_to_segment`
@@ -53,6 +61,34 @@ pub use factory_core::world::{
 ///
 /// [`CommitResult`]: factory_core::world::CommitResult
 pub fn build_id_mappings(result: &factory_core::world::CommitResult) -> IdMappings {
+    build_id_mappings_remapped(result, &[], &[])
+}
+
+/// Like [`build_id_mappings`] but applies inverse remap tables so the
+/// `pending_index` of every belt / fluid-tank tuple is the **original
+/// wire kind-position**, not the post-filter builder position.
+///
+/// `belt_inverse[N]` is the original wire kind-position (i.e., index of
+/// the N-th surviving `AddEdge` in the pre-filter batch); `tank_inverse`
+/// is the same shape for `AddTank`. Both are produced by
+/// [`invert_pending_remap`] from the tables that
+/// [`build_pending_remap_tables`] returns. Empty tables behave as the
+/// identity map (no remap), so callers that don't filter can pass
+/// `&[]` for either.
+///
+/// Required for cross-batch ref correctness: the resolver
+/// (`crate::resolver::resolve_cross_batch_refs`) compares
+/// `PendingInScheduled.op_index` against the tuple's first field. That
+/// op_index is in original-wire kind-space (the user wrote it against
+/// the wire batch they submitted, not the post-filter batch the server
+/// applied). Without remapping the keys here, a future batch's ref
+/// would land on the wrong belt / tank when an earlier `AddEdge` /
+/// `AddTank` was filtered.
+pub fn build_id_mappings_remapped(
+    result: &factory_core::world::CommitResult,
+    belt_inverse: &[u16],
+    tank_inverse: &[u16],
+) -> IdMappings {
     const MISSING_GEN: &str = "pending id in id_map has no matching generations entry";
     fn sorted<P: Copy, I: Copy>(
         id_map: &std::collections::HashMap<P, I>,
@@ -69,6 +105,23 @@ pub fn build_id_mappings(result: &factory_core::world::CommitResult) -> IdMappin
         out.sort_by_key(|(pending_index, _, _)| *pending_index);
         out
     }
+    // Translate a builder kind-position to its original wire
+    // kind-position via the inverse table. Empty inverse = identity
+    // (no remap happened); look up otherwise. A missing entry is a
+    // builder bug — the inverse table has one slot per surviving
+    // `Add*` op, so every `pending_id.0` from `belt_id_map` /
+    // `fluid_tank_id_map` must be in range.
+    let translate = |inverse: &[u16], builder_pos: u16| -> u16 {
+        if inverse.is_empty() {
+            builder_pos
+        } else {
+            *inverse
+                .get(builder_pos as usize)
+                .expect("builder kind-position must be in range of the inverse remap table")
+        }
+    };
+    let belt_inverse_owned: Vec<u16> = belt_inverse.to_vec();
+    let tank_inverse_owned: Vec<u16> = tank_inverse.to_vec();
     IdMappings {
         factories: sorted(
             &result.factory_id_map,
@@ -88,7 +141,7 @@ pub fn build_id_mappings(result: &factory_core::world::CommitResult) -> IdMappin
         belts: sorted(
             &result.belt_id_map,
             |p| result.belt_generations.get(p).copied(),
-            |p| p.0,
+            |p| translate(&belt_inverse_owned, p.0),
         ),
         stations: sorted(
             &result.station_id_map,
@@ -103,7 +156,7 @@ pub fn build_id_mappings(result: &factory_core::world::CommitResult) -> IdMappin
         fluid_tanks: sorted(
             &result.fluid_tank_id_map,
             |p| result.fluid_tank_generations.get(p).copied(),
-            |p| p.0,
+            |p| translate(&tank_inverse_owned, p.0),
         ),
         fluid_sources: sorted(
             &result.fluid_source_id_map,
@@ -111,6 +164,193 @@ pub fn build_id_mappings(result: &factory_core::world::CommitResult) -> IdMappin
             |p| p.0,
         ),
     }
+}
+
+// =============================================================================
+// Shared apply pipeline
+// =============================================================================
+
+/// Outcome of running [`apply_wire_segment_batch`] against a segment.
+///
+/// The pipeline is best-effort: per-op failures populate [`Self::failures`]
+/// but the segment commits all successfully-applied ops and is left in a
+/// valid state. Callers handle their own broadcast / cache-sync /
+/// handle-mappings storage on top of this result.
+#[derive(Debug)]
+pub struct WireApplyOutcome {
+    /// Builder commit result. Successful ops update the segment;
+    /// `removed_*` / `item_loss` carry side effects.
+    pub commit_result: factory_core::world::CommitResult,
+    /// Pending→real id mappings, keyed by **original wire kind-position**
+    /// for belt and fluid-tank entries. Other kinds keep builder
+    /// kind-position == wire kind-position because their `Add*` ops can't
+    /// be filtered.
+    pub id_mappings: IdMappings,
+    /// All per-op failures keyed by the original wire batch index, with
+    /// `is_dependency_failure` distinguishing direct failures from
+    /// in-batch cascades.
+    pub failures: Vec<(u32, OperationFailureInfo)>,
+}
+
+/// Categorizes hard apply-time errors that abort the whole batch.
+/// Per-op failures live in [`WireApplyOutcome::failures`] instead.
+#[derive(Debug)]
+pub enum WireApplyError {
+    /// Target segment isn't in the universe at apply time.
+    SegmentMissing,
+}
+
+/// Single source of truth for the wire-mutation apply pipeline. Called
+/// by both server (`apply_single_mutation`) and client
+/// (`apply_scheduled_mutations_impl`) so they apply byte-identical
+/// effective ops to byte-identical segment state — load-bearing for
+/// lockstep determinism.
+///
+/// Pipeline:
+///
+/// 1. Cross-batch resolver: rewrites `PendingInScheduled` → `Existing`
+///    via `handle_lookup`. Unresolvable refs go to per-op failures.
+/// 2. Wire validation: checks `Existing*` generation claims against
+///    the universe's per-array sidecars. Stale refs go to per-op
+///    failures. `SegmentMissing` aborts.
+/// 3. Cascade + remap: drops ops that failed (1) or (2), rewrites
+///    surviving `BeltIdRef::Pending` / `FluidTankIdRef::Pending` to
+///    their post-filter kind-positions, and surfaces dropped-target
+///    refs as `is_dependency_failure: true` cascades.
+/// 4. Apply: hands the post-filter `effective_ops` to
+///    `apply_ops_to_mutation` inside `universe.mutate_segment`.
+/// 5. Re-key: builds `IdMappings` keyed by original wire kind-position
+///    so cross-batch refs from later batches resolve correctly.
+///
+/// All four failure sources land in `failures` keyed by the original
+/// wire batch index — consumers can correlate against the pre-rewrite
+/// `MutationOp` slice they broadcast / received.
+pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
+    universe: &mut factory_core::world::Universe,
+    handle_lookup: &H,
+    segment_id: SegmentId,
+    mut operations: Vec<MutationOp>,
+) -> Result<WireApplyOutcome, WireApplyError> {
+    use factory_core::world::FailureKind;
+
+    // 1. Cross-batch resolver pre-pass.
+    let unresolved_failures =
+        crate::resolver::resolve_cross_batch_refs(&mut operations, handle_lookup);
+
+    // 2. Wire-validation pre-pass.
+    let wire_failures = collect_wire_validation_failures(universe, segment_id, &operations);
+    if wire_failures
+        .iter()
+        .any(|e| matches!(e, WireValidationError::SegmentMissing))
+    {
+        return Err(WireApplyError::SegmentMissing);
+    }
+
+    // 3. Cascade + remap. Walk the operations once, categorizing each
+    //    by op_index without materializing a `dropped` HashSet — `is_dropped`
+    //    folds the two filter sources into a single closure.
+    let is_dropped = |i: usize| -> bool {
+        wire_failures
+            .iter()
+            .any(|e| matches!(e, WireValidationError::StaleRef { op_index, .. } if *op_index == i))
+            || unresolved_failures
+                .iter()
+                .any(|(idx, _)| *idx as usize == i)
+    };
+    let (belt_remap, tank_remap) = build_pending_remap_tables(&operations, &is_dropped);
+
+    let cap = operations.len();
+    let mut effective_ops: Vec<MutationOp> = Vec::with_capacity(cap);
+    let mut original_op_index_for: Vec<usize> = Vec::with_capacity(cap);
+    let mut cascade_failures: Vec<(u32, OperationFailureInfo)> = Vec::new();
+    for (i, mut op) in operations.into_iter().enumerate() {
+        if is_dropped(i) {
+            continue;
+        }
+        match remap_pending_refs_in_op(&mut op, &belt_remap, &tank_remap) {
+            Ok(()) => {
+                effective_ops.push(op);
+                original_op_index_for.push(i);
+            }
+            Err(reason) => cascade_failures.push((
+                i as u32,
+                OperationFailureInfo {
+                    reason: reason.to_string(),
+                    is_dependency_failure: true,
+                },
+            )),
+        }
+    }
+
+    // 4. Apply via the segment builder.
+    let result = universe.mutate_segment(segment_id, |m| {
+        apply_ops_to_mutation(m, &effective_ops);
+    });
+    let (commit_result, builder_failures) = match result {
+        Some(Ok(r)) => (r, Vec::new()),
+        Some(Err(cf)) => (cf.partial_result, cf.failures),
+        None => return Err(WireApplyError::SegmentMissing),
+    };
+
+    // 5. Re-key id_mappings against original wire kind-positions.
+    let belt_inverse = invert_pending_remap(&belt_remap);
+    let tank_inverse = invert_pending_remap(&tank_remap);
+    let id_mappings = build_id_mappings_remapped(&commit_result, &belt_inverse, &tank_inverse);
+
+    // 6. Aggregate per-op failures (all keyed by original wire index).
+    let mut failures: Vec<(u32, OperationFailureInfo)> = Vec::with_capacity(
+        wire_failures.len()
+            + builder_failures.len()
+            + unresolved_failures.len()
+            + cascade_failures.len(),
+    );
+    failures.extend(wire_failures.iter().filter_map(|e| match e {
+        WireValidationError::StaleRef {
+            op_index,
+            kind,
+            error,
+        } => Some((
+            *op_index as u32,
+            OperationFailureInfo {
+                reason: format!("stale {kind:?} ref: {error:?}"),
+                is_dependency_failure: false,
+            },
+        )),
+        WireValidationError::SegmentMissing => None,
+    }));
+    failures.extend(builder_failures.iter().map(|(post_idx, failure)| {
+        // `original_op_index_for` is built in lockstep with `effective_ops`,
+        // so `post_idx` is in range by construction. Use `expect` so a
+        // future regression where the builder reports out-of-range op_index
+        // surfaces loudly rather than silently misattributing the failure.
+        let original_idx = original_op_index_for
+            .get(*post_idx)
+            .copied()
+            .expect("builder op_index must be in range of the effective_ops vec");
+        (
+            original_idx as u32,
+            OperationFailureInfo {
+                reason: failure.error.to_string(),
+                is_dependency_failure: failure.kind == FailureKind::DependencyFailed,
+            },
+        )
+    }));
+    failures.extend(unresolved_failures.into_iter().map(|(idx, kind)| {
+        (
+            idx,
+            OperationFailureInfo {
+                reason: format!("{kind:?}"),
+                is_dependency_failure: false,
+            },
+        )
+    }));
+    failures.extend(cascade_failures);
+
+    Ok(WireApplyOutcome {
+        commit_result,
+        id_mappings,
+        failures,
+    })
 }
 
 // =============================================================================

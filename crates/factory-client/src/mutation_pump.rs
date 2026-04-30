@@ -12,17 +12,14 @@
 //! the tick pipeline; that helper now ignores the `CommitResult` and
 //! routes through the same bitmap walk.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 use factory_core::world::Universe;
 use factory_core::world::apply_power_topology_ops;
 use factory_core::world::mutation::CommitResult;
 use factory_protocol::ScheduledMutationHandle;
-use factory_protocol::mutation::{
-    IdMappings, MutationOp, MutationScheduled, apply_ops_to_mutation,
-};
+use factory_protocol::mutation::{IdMappings, MutationScheduled};
 use factory_protocol::power_topology::PowerTopologyScheduled;
-use factory_protocol::resolver::resolve_cross_batch_refs;
 use factory_types::{SegmentId, Ticks};
 
 use crate::services::ClientServices;
@@ -177,106 +174,48 @@ pub(crate) fn apply_scheduled_mutations_impl(
         // has terminally transitioned and a later `cancel(request_id)`
         // would silently hit the server's already-applied branch.
         request_to_handle.remove(&request_id);
-        let mut operations = mutation.operations;
 
-        // Cross-batch resolver pre-pass. Rewrites refs in place; uses
-        // the bare-map `HandleMappingLookup` impl on
-        // `HashMap<Handle, IdMappings>` so the mutable inserts after
-        // apply don't overlap a borrow of the full bookkeeping struct.
-        let unresolved_failures = resolve_cross_batch_refs(&mut operations, &*handle_mappings);
-        let unresolved_op_indices: HashSet<usize> = unresolved_failures
-            .iter()
-            .map(|(idx, _)| *idx as usize)
-            .collect();
-
-        // Wire-validation pre-pass — mirror server's
-        // `collect_wire_validation_failures` + `stale_op_indices` filter
-        // (`crates/factory-server/src/lib.rs` `apply_single_mutation`).
-        // Without this, stale `Existing { id, generation }` refs the
-        // server filters would reach the client's builder, whose
-        // `From<FooIdRef> for BuilderFooRef` drops the generation claim
-        // — applying to a reused slot and silently diverging state
-        // from the server. Load-bearing for lockstep.
-        let wire_failures = factory_protocol::mutation::collect_wire_validation_failures(
+        // Single source of truth for the apply pipeline lives in
+        // `factory-protocol::mutation::apply_wire_segment_batch`. Using it
+        // here (vs. inlining filter+remap+cascade like the previous client
+        // implementation) is load-bearing for lockstep determinism: the
+        // server calls the same function and remaps `BeltIdRef::Pending` /
+        // `FluidTankIdRef::Pending` after a wire-layer drop. A client that
+        // skipped the remap would either resolve those refs to a different
+        // surviving entity or fail them as `DependencyFailed`, diverging
+        // from the server's segment state.
+        let outcome = match factory_protocol::mutation::apply_wire_segment_batch(
             universe,
+            &*handle_mappings,
             segment_id,
-            &operations,
-        );
-        if wire_failures.iter().any(|e| {
-            matches!(
-                e,
-                factory_protocol::mutation::WireValidationError::SegmentMissing
-            )
-        }) {
-            tracing::warn!(
-                "Client mutation request_id={request_id}: segment {segment_id:?} missing at apply time",
+            mutation.operations,
+        ) {
+            Ok(o) => o,
+            Err(factory_protocol::mutation::WireApplyError::SegmentMissing) => {
+                tracing::warn!(
+                    "Client mutation request_id={request_id}: segment {segment_id:?} missing at apply time",
+                );
+                continue;
+            }
+        };
+
+        if outcome.failures.is_empty() {
+            tracing::debug!(
+                "Client applied mutation request_id={request_id} on segment {segment_id:?} at tick {apply_tick}",
             );
-            continue;
-        }
-        let stale_op_indices: HashSet<usize> = wire_failures
-            .iter()
-            .filter_map(|e| match e {
-                factory_protocol::mutation::WireValidationError::StaleRef { op_index, .. } => {
-                    Some(*op_index)
-                }
-                factory_protocol::mutation::WireValidationError::SegmentMissing => None,
-            })
-            .collect();
-
-        let effective_ops: Vec<MutationOp> = operations
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| !unresolved_op_indices.contains(i) && !stale_op_indices.contains(i))
-            .map(|(_, op)| op)
-            .collect();
-
-        if !unresolved_failures.is_empty() || !stale_op_indices.is_empty() {
+        } else {
             tracing::warn!(
-                "Client filter: request_id={} handle={:?} dropped {} unresolved + {} stale-ref ops",
-                request_id,
-                handle,
-                unresolved_failures.len(),
-                stale_op_indices.len(),
+                "Client mutation request_id={request_id} committed partially: {} failures",
+                outcome.failures.len(),
             );
         }
-
-        let result = universe.mutate_segment(segment_id, |m| {
-            apply_ops_to_mutation(m, &effective_ops);
-        });
-
-        match result {
-            // The CommitResult itself is no longer collected — cache sync is
-            // bitmap-driven via segment.sync_dirty_* / sync_removed_*. We
-            // only extract `id_mappings` here for downstream wire-protocol
-            // code, then drop the rest.
-            Some(Ok(commit)) => {
-                tracing::debug!(
-                    "Client applied mutation request_id={request_id} on segment {segment_id:?} at tick {apply_tick}",
-                );
-                let id_mappings = factory_protocol::mutation::build_id_mappings(&commit);
-                handle_mappings.insert(handle, id_mappings);
-                apply_ticks.insert(handle, apply_tick);
-            }
-            Some(Err(cf)) => {
-                // Partial commit: some ops committed, others failed.
-                // The committed part still populates `handle_mappings`
-                // so later cross-batch refs resolve — mirrors the
-                // server's behavior of building `id_mappings` from the
-                // partial `CommitResult`.
-                tracing::warn!(
-                    "Client mutation request_id={request_id} committed partially: {} failures",
-                    cf.failures.len(),
-                );
-                let id_mappings = factory_protocol::mutation::build_id_mappings(&cf.partial_result);
-                handle_mappings.insert(handle, id_mappings);
-                apply_ticks.insert(handle, apply_tick);
-            }
-            None => {
-                tracing::warn!(
-                    "Client mutation request_id={request_id}: segment {segment_id:?} not found",
-                );
-            }
-        }
+        // The id_mappings is keyed by original wire kind-position (so
+        // future `PendingInScheduled.op_index` refs from this handle
+        // resolve correctly). Insert even on partial failure: any op
+        // that did commit gets a real id, and later cross-batch refs
+        // need to find them. Drop everything else.
+        handle_mappings.insert(handle, outcome.id_mappings);
+        apply_ticks.insert(handle, apply_tick);
     }
 }
 
